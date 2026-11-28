@@ -1,181 +1,172 @@
 # Operate
 
-Daily work happens on anix. The Mac is a build target and an NFS client.
+Daily commands for a working pair. Run anix commands on anix and Mac commands
+on the Mac, unless a step says otherwise.
 
 ## Rebuild
 
 ```sh
 scripts/rebuild          # current host
-scripts/rebuild anix     # NixOS-WSL
-scripts/rebuild amac     # local Mac, or over SSH from anix
+scripts/rebuild amac     # from anix, over ssh
 ```
 
-The wrapper picks `anix` on Linux and `amac` on Darwin when you give no target.
-It runs `nixos-rebuild switch` or `darwin-rebuild switch` from the checkout.
-`scripts/rebuild amac` from anix first copies the checkout to the Mac, so the
-Mac builds the current flake rather than the last copy. That path needs
-Remote Login with full disk access for remote users, because nix-darwin
-refuses app updates over SSH otherwise.
+The script picks `anix` on Linux and `amac` on macOS. Rebuild both hosts after
+changing `users.nix` or a Home Manager module they share.
 
 ## Update
 
 ```sh
 nix flake update
-scripts/check.sh
 scripts/rebuild
 scripts/rebuild amac
 ```
 
-anix follows `nixos-unstable`; amac follows `nixpkgs` 26.05 through a separate
-input. Update both hosts in the same session, then check them.
+`flake.lock` is committed, so both hosts build the same inputs. anix follows
+`nixos-unstable`; amac follows `nixpkgs` 26.05 and its matching Home Manager and
+sops-nix inputs.
 
-## Check
+## Projects and NFS
 
-```sh
-scripts/check.sh
-```
+anix exports the project root over NFSv4 to the tailnet. A relative
+`<PROJECT_DIR>` lives at `/home/<ANIX_USER>/<PROJECT_DIR>`; an absolute one
+must be under the anix home or `/mnt/<name>`, excluding `/mnt/wsl` and
+`/mnt/wslg`. Hidden segments and protected names such as `Downloads` or
+`Library` are rejected.
 
-It evaluates both host configurations, parses the Windows helper with pwsh,
-then runs `bash -n`, shellcheck, and typos over the repository. Missing tools come from `nix shell nixpkgs#...`, so the
-check works before either host is installed.
-
-## Packages on the Mac
-
-Apple silicon uses Homebrew only.
-
-On Intel, MacPorts is the default and Homebrew is kept for casks:
+The Mac mounts the export at `/Users/<MAC_USER>/<basename>`. A launchd daemon
+runs `scripts/mount-src` at load and every five minutes. Its log is
+`/var/log/anix-nfs.log`.
 
 ```sh
-brew install jq           # port when an archive exists, Homebrew otherwise
-brew list                 # ports and Homebrew formulae
-brew install --cask stats # the real Homebrew
-sudo port install cmake   # full MacPorts syntax when you need variants
+sudo scripts/mount-src   # mount now
 ```
 
-Casks, taps, and bundles go to the real Homebrew at `/usr/local/bin/brew`;
-everything else is answered from MacPorts.
-
-Mutations need a password: the shim runs `sudo -n` and prints the exact
-`sudo port ...` command instead of prompting. The first switch installs
-MacPorts 2.12.7 from the signed package, and every switch runs `port sync` with
-a 300 second timeout. A failed sync or package install is a warning; the
-switch still completes.
-
-## Backups
-
-Keep two things outside the repository: the personal age key in a password
-manager, and the optional recovery key offline. On anix, `scripts/install-apw`
-provides apw, `scripts/apw backup check` verifies the saved key, and `--prepare`
-restores a missing key from Apple Passwords or saves a new one. The encrypted
-`secrets/secrets.yaml` is committed to your fork and is the ciphertext backup.
-
-The repository holds the configuration. Projects live in the configured root
-(`projectsDir` in `users.nix`, default `~/src`) on anix. The Mac holds build
-outputs only; both can be rebuilt from the fork.
-
-Host SSH keys are not backed up. If one is lost, regenerate it with
-`sudo ssh-keygen -A`, add the new recipient, run `sops updatekeys`, and rebuild
-that host.
-
-## NFS
-
-anix exports the configured project root to amac over Tailscale. The Mac
-mounts it at `$ANIX_MAC_HOME/<name>`. A launchd daemon named `anix-nfs` runs
-`scripts/mount-src` from the Nix store at boot and retries when the server is
-not ready.
-
-```sh
-sudo ~/.config/anix/scripts/mount-src
-```
-
-`ANIX_NFS_HOST` changes the server name; the default is `anix`, the Windows
-Tailscale node name. Set it if your Windows node has a different name.
-`ANIX_PROJECTS_DIR` selects the project root; only its last path component is
-used for the default mount point. `ANIX_MOUNT_POINT` overrides the mount point.
-The export squashes all clients to uid 1000 on anix, so file ownership is the
-same on both hosts.
-
-File watchers on the Mac do not see remote changes reliably. Keep build
-artifacts on local disk, and run editors on anix.
+To move projects that still live directly under the home directory, run
+`scripts/migrate-projects.sh` on anix. With no names it lists candidates and
+exits 1; pass names to move them and leave a symlink at the old path.
 
 ## Remote builds
 
-anix sends Darwin builds to amac over SSH with `ssh-ng`. The builder advertises
-both `aarch64-darwin` and `x86_64-darwin`; the Mac serves its own architecture.
-The builder key is the `mac-builder-key` secret, installed at
-`/etc/nix/mac-builder` on anix. The Mac trusts the amac user through
-`nix.settings.trusted-users`.
+`nix.distributedBuilds` is on, with amac as the only builder. A Darwin
+derivation requested on anix is sent over `ssh-ng` with
+`/etc/nix/mac-builder`. The Mac serves its own architecture: Intel cannot build
+`aarch64-darwin`, and Apple silicon builds `x86_64-darwin` only under Rosetta.
 
-`scripts/bootstrap-mac-remote` records the Mac host key in root's `known_hosts`
-after the first switch. To do it again by hand:
+## iOS
 
 ```sh
-sudo ssh -i /etc/nix/mac-builder -o StrictHostKeyChecking=accept-new "$ANIX_MAC_USER@amac" true
+scripts/ios <PROJECT> <SCHEME> [DEVICE_UDID] [--build-only] [--configuration NAME]
 ```
 
-That records the key and confirms the builder key works.
+`<PROJECT>` is an absolute path on the Mac or a name under the shared project
+root. From anix the build runs over `ssh amac`; on the Mac it runs locally.
+Derived data goes to `/tmp`, not NFS. Automatic signing needs an Apple ID and a
+team selected in Xcode.
 
-Test a Darwin build from anix. Use the Mac's architecture:
+## Secrets
+
+Four files carry the setup:
+
+| File | Purpose |
+| --- | --- |
+| `~/.config/sops/age/keys.txt` | personal age key |
+| `~/.ssh/mac-builder` | key anix uses to reach the Mac and build on it |
+| `secrets/secrets.yaml` | encrypted values, tracked in git |
+| `.sops.yaml` | public recipients and creation rules |
+
+`secrets/secrets.yaml` declares three values: `mac-builder-key`,
+`cachix-token`, and `mac-login-password`. `mac-login-password` is the Mac's
+`sudo` password and auto-login value, so it is a root credential. With
+FileVault off and auto-login on, physical access to the Mac can read the
+secrets it holds.
+
+Edit the file with:
 
 ```sh
-# Apple silicon
-nix build --no-link .#packages.aarch64-darwin.herdr
-# Intel
-nix build --no-link .#packages.x86_64-darwin.herdr
+sops secrets/secrets.yaml
 ```
 
-## tssh transport
+Declare a new value under `sops.secrets` in `hosts/anix/sops.nix` or
+`hosts/amac/sops.nix`, then rebuild that host.
 
-Rootshell reaches the host through tssh. A normal SSH login runs one `tsshd`
-per session, the session moves to UDP, and the SSH connection carries only the
-bootstrap. Herdr's control mode needs the auxiliary channel tssh provides;
-Mosh has none.
-
-The repo packages rootshell's fork, which speaks protocol 3. The Ubuntu PPA
-build speaks protocol 1 and cannot carry the control stream.
+To add or replace a host recipient, put its public age key in `.sops.yaml` and
+update the data key:
 
 ```sh
-nix build .#tsshd
-sudo install -m755 result/bin/tsshd /usr/local/bin/tsshd
-tsshd --version    # trzsz sshd 0.1.10
+sops updatekeys -y secrets/secrets.yaml
 ```
 
-Start it by hand to confirm the protocol:
+The host's age key comes from its SSH host key:
 
 ```sh
-tsshd --attachable --port 61000-61999 --kcp
+ssh-to-age < /etc/ssh/ssh_host_ed25519_key.pub
 ```
 
-The printed JSON carries `"ProtoVer":3`. Ports 61000-61999 must be reachable
-over UDP; on WSL, forward that range from Windows because the NAT does not pass
-inbound UDP on its own.
+The optional recovery recipient is the way back if the personal key is lost.
+Keep its private half offline. To use it, point `SOPS_AGE_KEY_FILE` at the
+recovery key before running `sops`.
 
-`tsshd` needs an SSH login. `anix` runs OpenSSH with key authentication only,
-reachable from the Tailscale range on TCP 22, and opens UDP 61000-61999 to the
-same range. `scripts/provision` carries `~/.ssh/authorized_keys` into the new
-host, so the device key keeps working after the switch.
+## Screen sharing
 
-## VS Code tunnel
+The Mac desktop is reachable through the Screen Sharing service on port 5900.
+The activation script enables it, and the Mac bootstrap checks it before the
+first switch.
 
-anix runs Microsoft's `code tunnel` as a systemd service. It connects outbound
-to Microsoft over TCP 443 and does not listen for inbound connections, so no
-firewall rule is needed. The token is local OAuth state in
-`~/.vscode/cli/token.json`.
+```sh
+scripts/mac-screen-sharing           # report state
+scripts/mac-screen-sharing --enable  # asks for the Mac admin password
+scripts/mac-screen-sharing --disable
+```
 
-VS Code on amac connects to the tunnel and opens the project root. The NFS
-mount is for Finder and other local tools, not for the editor.
+`--host`, `--user`, and `--key` point the script at another Mac or identity.
+Point Rootshell's Screen Sharing client at `<MAC_HOST>` and sign in as
+`<MAC_USER>` with the Mac login password. With FileVault off and auto-login
+set, the desktop returns after a reboot.
 
 ## Power
 
-The Mac runs with the lid closed: `pmset` disables sleep and hibernation,
-enables wake on network, and restarts after a power failure. The Mac bootstrap
-asks before it disables FileVault; auto-login needs it off.
+The Mac stays awake with the lid closed. Activation runs `pmset` with sleep and
+hibernation off, wake on network on, and restart after power failure on. A
+macOS update can reset these; the next switch restores them. Intel laptops may
+reject `disablesleep`; activation warns and continues.
 
-## Cache
+## VS Code tunnel
 
-A Cachix token can live in `secrets/secrets.yaml` for a cache named `anix`. No
-substituter is configured by the flake, so use the CLI when you need it:
+The `code-tunnel` service on anix starts only when
+`~/.vscode/cli/token.json` exists. To create it, log in as the anix user:
 
 ```sh
-nix shell nixpkgs#cachix -c cachix push anix
+VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github
 ```
+
+The tunnel is named `anix` and installs the remote extensions listed in
+`home/default/editors/extensions-remote.txt`. Desktop VS Code on the Mac reads
+the settings and keybindings from the same repository.
+
+## Apple Passwords
+
+Optional, Linux only. `scripts/install-apw` builds apw and installs it to
+`~/.local/bin`; `--path DIR` builds from a local checkout and `--force`
+replaces an existing install. The binary needs `glibc`, `libdbus-1`,
+`libgcc_s`, and `libsystemd` at runtime.
+
+`scripts/apw` wraps it with a stable interface:
+
+```sh
+scripts/apw available
+scripts/apw backup check
+scripts/apw secret get <NAME>
+```
+
+Set `APW_MODE=off` to disable the adapter, `APW_MODE=required` to make the
+bootstrap stop when apw is unavailable, and `APW_BIN` to use another binary.
+The default backup name is `anix-sops-age-key`.
+
+## Smoke
+
+```sh
+scripts/smoke anix   # code tunnel, NFS export, Headroom, sshd, tsshd, Mac, apw
+scripts/smoke amac   # Homebrew, MacPorts on Intel, NFS mount
+```
+
+Both are read-only and print one line per check.
