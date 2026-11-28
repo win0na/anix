@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# The console check compares `id -u <mac user>` with /dev/console.
+set -u
+if [[ ${1:-} == -un ]]; then
+  IFS=: read -r -a dirs <<<"$PATH"
+  for dir in "${dirs[@]}"; do
+    [[ $dir == "$ANIX_E2E_STUBS" ]] && continue
+    [[ -x $dir/id ]] && exec "$dir/id" "$@"
+  done
+fi
+
+case "${1:-}" in
+  -u) printf '%s\n' "${ANIX_E2E_MAC_UID:-1000}" ;;
+  *) exit 0 ;;
+esac

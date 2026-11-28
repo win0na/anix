@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# sudo without root: two paths the first Mac switch writes into /root go to the
-# fake system root; everything else runs as the current user.
+# sudo without root: the few paths the Mac phases write outside $HOME go to the
+# fake system root; everything else runs as the current user. -S -v only warms
+# the sudo timestamp the real script relies on.
 set -u
 case "$*" in
+  "-S -v") exit 0 ;;
   "install -d -m 700 /root/.ssh")
     mkdir -p "${ANIX_E2E_SYSTEM:?}/root/.ssh"
     exit 0
@@ -13,4 +15,7 @@ case "$*" in
     exit 0
     ;;
 esac
+if [[ ${1:-} == -S ]]; then
+  shift
+fi
 exec "$@"

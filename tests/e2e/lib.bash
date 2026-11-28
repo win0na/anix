@@ -63,7 +63,7 @@ SOPS
     printf 'mac-builder-key: |\n'
     sed 's/^/  /' "$fx/home/.ssh/mac-builder"
     printf 'cachix-token: ""\n'
-    printf 'mac-login-password: ""\n'
+    printf 'mac-login-password: "macpass"\n'
   } >"$plain"
   sops --encrypt --age "$pub,$recovery" "$plain" >secrets/secrets.yaml
   rm -f "$plain"
@@ -116,5 +116,16 @@ assert_contains() {
 
 E2E_USER=${E2E_USER:-$(id -un)}
 export E2E_USER
+# The stub id/stat answers; UID avoids calling the id stub before it is read.
+export ANIX_E2E_MAC_UID=${ANIX_E2E_MAC_UID:-${UID:-1000}}
+
+# Set a scalar in the encrypted secrets file. The value is a JSON string; the
+# tests use it for empty and non-empty passwords.
+e2e_set_secret() {
+  local path=$1 value=$2
+  printf '"%s"' "$value" |
+    SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" \
+      sops set --value-stdin "$(e2e_repo)/secrets/secrets.yaml" "$path"
+}
 : "${ANIX_E2E_SOURCE:=$(cd "$ANIX_E2E_TESTS/../.." && pwd)}"
 export ANIX_E2E_SOURCE

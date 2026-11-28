@@ -22,8 +22,12 @@ sops CLI behaves the same on NixOS and macOS.
 | Secret | Read by |
 | --- | --- |
 | `mac-builder-key` | The anix remote builder, installed at `/etc/nix/mac-builder`. |
-| `mac-login-password` | The amac auto-login script. |
+| `mac-login-password` | The Mac `sudo` password and the amac auto-login value. |
 | `cachix-token` | Pushing to the `anix` cache, when you use one. |
+
+`scripts/bootstrap-mac-remote` prompts for `mac-login-password` when it is empty
+and stores it after the first successful `sudo`, so the password is entered
+once. Under `--yes` it never prompts or stores.
 
 The VS Code tunnel token is not here. It is OAuth state in
 `~/.vscode/cli/token.json`, created by `code tunnel user login`.
@@ -179,8 +183,11 @@ recipient, and rebuild that host.
 
 ## Security notes
 
-- FileVault is off on the Mac so auto-login works. Anyone with physical access
-  can read its keys. Treat the Mac as an appliance on a trusted tailnet.
+- FileVault is off on the Mac after the bootstrap so auto-login works. Anyone
+  with physical access can read its keys. Treat the Mac as an appliance on a
+  trusted tailnet.
+- `mac-login-password` authorizes root on the Mac through `sudo`. Treat it as
+  a root credential, not only an auto-login value.
 - The personal key is a bearer credential. The password manager copy is a
   backup, not a runtime dependency.
 - `scripts/apw` is a thin adapter over [apw](https://github.com/win0na/apw).

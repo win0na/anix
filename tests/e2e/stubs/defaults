@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# autoLoginUser comes from the sysadminctl stub; the env value is the mismatch
+# case.
+set -u
+state=${ANIX_E2E_MAC_SYSTEM:?}/anix-e2e
+case "$*" in
+  "read /Library/Preferences/com.apple.loginwindow autoLoginUser")
+    if [[ -f $state/autologin-user ]]; then
+      cat "$state/autologin-user"
+    else
+      printf '%s\n' "${ANIX_E2E_AUTOLOGIN_USER:-}"
+    fi
+    exit 0
+    ;;
+esac
+exit 1

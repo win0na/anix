@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# The Mac bootstrap probes 5900 locally on the Mac and from anix. Set
+# ANIX_E2E_SCREENSHARING=closed to make both fail.
+set -u
+if [[ ${ANIX_E2E_SCREENSHARING:-open} == closed ]]; then
+  exit 1
+fi
+exit 0

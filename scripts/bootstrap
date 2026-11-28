@@ -655,10 +655,16 @@ ensure_secrets() {
     ask_secret "Cachix token (blank to skip):" cachix || true
     secrets_set_value '["cachix-token"]' "${cachix:-}"
   fi
-  if ! secrets_has '["mac-login-password"]'; then
-    local macpass
+  # An empty value is present to sops but unusable for sudo or auto-login, so
+  # re-ask instead of accepting it. --prepare must not treat it as set.
+  local macpass current_macpass
+  current_macpass="$(secrets_get '["mac-login-password"]')"
+  if ! secrets_has '["mac-login-password"]' || [[ -z $current_macpass ]]; then
     ask_secret "Mac login password (blank to skip):" macpass || true
     secrets_set_value '["mac-login-password"]' "${macpass:-}"
+    if [[ $assume_yes -eq 1 && -z ${macpass:-} ]]; then
+      warn "mac-login-password is still empty; the Mac bootstrap prompts for it when run without --yes and stops under --yes"
+    fi
   fi
 }
 

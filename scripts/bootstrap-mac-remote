@@ -11,17 +11,28 @@ usage() {
 Usage: scripts/bootstrap-mac-remote [options]
 
 Run on anix after the anix bootstrap. Prepares a fresh Mac over SSH, adds its
-host key as a sops recipient, and starts the first darwin-rebuild in the Mac's
-logged-in Terminal. Apple silicon and Intel are both detected. The macOS TCC
-prompts are approved on the Mac.
+host key as a sops recipient, keeps it awake, and starts the first
+darwin-rebuild in the Mac's logged-in Terminal. Apple silicon and Intel are
+both detected.
+
+The only prerequisite on the Mac is Remote Login. Screen Sharing is enabled
+first, so the App Management prompt can be approved from another machine. The
+first switch may need one retry and one Terminal sudo prompt.
+
+If mac-login-password is empty, an interactive run prompts for it and stores
+it in sops after the first sudo. --yes never prompts or stores.
 
 Options:
   --mac-host HOST   Tailscale/MagicDNS name. Default amac.
   --mac-user USER   Mac login. Default from users.nix.
   --anix-user USER  anix login. Default from users.nix.
+  --disable-filevault
+                    Disable FileVault on the Mac. Interactive runs still
+                    prompt before decrypting; --yes never opts in.
   -y, --yes         Accept prompts; never removes anything.
   --dry-run         Print actions without changing either host.
-  --no-first-switch Stop after the Mac host key is a recipient.
+  --no-first-switch Prepare the Mac and add the host key, then stop before the
+                    first switch.
   -h, --help        Show this help.
 EOF
 }
@@ -29,6 +40,7 @@ EOF
 assume_yes=0
 dry_run=0
 do_switch=1
+disable_filevault=0
 mac_host=amac
 mac_user=
 anix_user=
@@ -41,6 +53,7 @@ while [[ $# -gt 0 ]]; do
     --mac-user=*) mac_user=${1#*=}; shift ;;
     --anix-user) [[ $# -ge 2 ]] || die "--anix-user needs a value"; anix_user=$2; shift 2 ;;
     --anix-user=*) anix_user=${1#*=}; shift ;;
+    --disable-filevault) disable_filevault=1; shift ;;
     -y|--yes) assume_yes=1; shift ;;
     --dry-run) dry_run=1; shift ;;
     --no-first-switch) do_switch=0; shift ;;
@@ -55,6 +68,8 @@ cd "$repo_root"
 [[ -s $HOME/.config/sops/age/keys.txt ]] ||
   die "missing personal age key; run scripts/bootstrap --prepare to restore it from Apple Passwords"
 [[ -s secrets/secrets.yaml ]] || die "missing secrets/secrets.yaml"
+[[ -s $HOME/.ssh/mac-builder && -s $HOME/.ssh/mac-builder.pub ]] ||
+  die "missing ~/.ssh/mac-builder; run scripts/bootstrap --prepare"
 
 # shellcheck source=lib/config.sh
 # shellcheck disable=SC1091
@@ -70,19 +85,148 @@ for n in "$mac_host" "$mac_user" "$anix_user"; do
   [[ $n =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid name or host: $n"
 done
 
+secrets_file="$repo_root/secrets/secrets.yaml"
 sops_cmd() { nix --extra-experimental-features 'nix-command flakes' shell --inputs-from "$repo_root" nixpkgs#sops -c sops "$@"; }
 ssh_to_age_cmd() { nix --extra-experimental-features 'nix-command flakes' shell --inputs-from "$repo_root" nixpkgs#ssh-to-age -c ssh-to-age; }
-control="/tmp/anix-mac-${mac_user}@${mac_host}.sock"
-# The comma is part of the ssh PreferredAuthentications value.
-# shellcheck disable=SC2054
-SSH=(ssh -o BatchMode=no -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new -o ControlMaster=auto -o "ControlPath=$control" -o ControlPersist=900 -o PreferredAuthentications=password,keyboard-interactive,publickey -i "$HOME/.ssh/mac-builder" "$mac_user@$mac_host")
+# sops set --value-stdin wants a JSON value, not a bare string.
+json_stream() {
+  if command -v jq >/dev/null 2>&1; then
+    jq -Rs .
+  else
+    nix --extra-experimental-features 'nix-command flakes' shell --inputs-from "$repo_root" nixpkgs#jq -c jq -Rs .
+  fi
+}
 
 if [[ $dry_run -eq 1 ]]; then
   say "Dry run: Mac host $mac_host, user $mac_user"
   echo "  check SSH, install Nix if missing, copy ~/.config/anix, add the amac recipient,"
-  echo "  write ~/anix-first-switch/first-switch.command, open Terminal, poll post.ok"
+  echo "  keep the Mac awake, enable Screen Sharing, and verify 5900 locally and remotely"
+  if [[ $disable_filevault -eq 1 ]]; then
+    echo "  disable FileVault and wait for decryption"
+  else
+    echo "  leave FileVault alone unless the run prompts and you accept"
+  fi
+  echo "  set auto-login from mac-login-password, verify it, then open the first switch"
   exit 0
 fi
+
+# Read the secret before the first SSH attempt: a fresh Mac authenticates with
+# the login password until the builder key is authorized. An empty or missing
+# value is prompted for when the run is interactive, then stored only after a
+# sudo phase proves it works.
+say "Reading mac-login-password"
+mac_password=
+mac_password_prompted=0
+if ! mac_password=$(SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" \
+  sops_cmd decrypt --extract '["mac-login-password"]' "$secrets_file" 2>/dev/null); then
+  mac_password=
+fi
+if [[ -z $mac_password ]]; then
+  if [[ $assume_yes -eq 1 ]]; then
+    cat >&2 <<'EOF'
+error: mac-login-password is empty in secrets/secrets.yaml.
+  With --yes this script never prompts for or stores a password.
+  Rerun without --yes to be prompted, or set it with:
+
+  printf '%s' 'THE_MAC_PASSWORD' | jq -Rs . | SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" sops set --value-stdin secrets/secrets.yaml '["mac-login-password"]'
+
+then rerun this script.
+EOF
+    exit 1
+  fi
+  ask_secret "Mac login password for $mac_user:" mac_password
+  [[ -n $mac_password ]] ||
+    die "a Mac login password is required; rerun without --yes to be prompted"
+  mac_password_prompted=1
+  say "Using the password for this run; it is stored after the first sudo phase succeeds"
+fi
+
+# Everything after the builder key is authorized uses key-only SSH with no
+# control socket, so a reboot cannot leave a stale master behind.
+ssh_key() {
+  ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new \
+    -o ControlPath=none -o PasswordAuthentication=no \
+    -o KbdInteractiveAuthentication=no -o PreferredAuthentications=publickey \
+    -i "$HOME/.ssh/mac-builder" "$mac_user@$mac_host" "$@"
+}
+ssh_key_tty() {
+  ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new \
+    -o ControlPath=none -o PasswordAuthentication=no \
+    -o KbdInteractiveAuthentication=no -o PreferredAuthentications=publickey \
+    -i "$HOME/.ssh/mac-builder" -tt "$mac_user@$mac_host" "$@"
+}
+
+# The password helper exists only when the builder key is not authorized yet.
+# The password lives in a 0600 file inside a 0700 directory, never in argv.
+askpass_dir=
+setup_askpass() {
+  askpass_dir=$(mktemp -d "${TMPDIR:-/tmp}/anix-askpass.XXXXXX")
+  chmod 700 "$askpass_dir"
+  printf '%s\n' "$mac_password" >"$askpass_dir/password"
+  chmod 600 "$askpass_dir/password"
+  cat >"$askpass_dir/askpass" <<'EOF'
+#!/bin/sh
+exec cat "$(dirname "$0")/password"
+EOF
+  chmod 700 "$askpass_dir/askpass"
+  export SSH_ASKPASS="$askpass_dir/askpass"
+  export SSH_ASKPASS_REQUIRE=force
+  export DISPLAY=${DISPLAY:-:0}
+}
+# shellcheck disable=SC2329  # invoked by the EXIT trap
+cleanup_askpass() {
+  [[ -z ${askpass_dir:-} ]] || rm -rf "$askpass_dir"
+}
+trap cleanup_askpass EXIT
+
+# Password-capable for the first login, used only after key-only SSH fails.
+ssh_pw() {
+  ssh -o BatchMode=no -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new \
+    -o NumberOfPasswordPrompts=1 \
+    -o PreferredAuthentications=password,keyboard-interactive,publickey \
+    -i "$HOME/.ssh/mac-builder" "$mac_user@$mac_host" "$@"
+}
+
+# Prefer nc; a minimal host may not carry it, and bash can open TCP itself.
+port_open_from_anix() {
+  if command -v nc >/dev/null 2>&1; then
+    nc -z -w 2 "$mac_host" 5900
+    return
+  fi
+  timeout 3 bash -c "exec 3<>/dev/tcp/$mac_host/5900"
+}
+
+# Every sudo phase is one ssh -tt session. It reads the password from stdin,
+# disables echo first, authenticates sudo once, and then runs the script on the
+# rest of stdin. The cached sudo timestamp covers the other sudo calls in that
+# same session. The leading blank line is consumed while echo may still be on;
+# the password follows after the remote stty has run.
+sudo_phase_cmd='set -eu; stty -echo 2>/dev/null || true; IFS= read -r anix_mac_ignored || true; IFS= read -r anix_mac_password || { printf "error: could not read mac-login-password\n" >&2; exit 1; }; stty echo 2>/dev/null || true; printf "\n"; printf "%s\n" "$anix_mac_password" | sudo -S -v >/dev/null || { printf "error: sudo rejected mac-login-password; update it with the sops command in the error above\n" >&2; exit 1; }; unset anix_mac_ignored anix_mac_password; exec bash -s'
+
+mac_sudo_phase() {
+  local script
+  script=$(cat)
+  {
+    printf '\n'
+    sleep 1
+    printf '%s\n' "$mac_password"
+    printf '%s\n' "$script"
+  } | ssh_key_tty "$sudo_phase_cmd"
+}
+
+# Auto-login needs the password twice in one session: once for sudo, once for
+# sysadminctl's own stdin. It cannot come from the script on stdin, so this
+# phase keeps it in a shell variable and never in argv or a file on the Mac.
+mac_autologin() {
+  local cmd
+  cmd='set -eu; stty -echo 2>/dev/null || true; IFS= read -r anix_mac_ignored || true; IFS= read -r anix_mac_password || { printf "error: could not read mac-login-password\n" >&2; exit 1; }; stty echo 2>/dev/null || true; printf "\n"; printf "%s\n" "$anix_mac_password" | sudo -S -v >/dev/null || { printf "error: sudo rejected mac-login-password\n" >&2; exit 1; }; printf "%s\n" "$anix_mac_password" | sudo sysadminctl -autologin set -userName __ANIX_MAC_USER__ -password -; status=$?; unset anix_mac_ignored anix_mac_password; exit $status'
+  cmd=${cmd//__ANIX_MAC_USER__/$mac_user}
+  {
+    printf '\n'
+    sleep 1
+    printf '%s\n' "$mac_password"
+  } | ssh_key_tty "$cmd"
+}
 
 say "Checking the NFS export"
 if ! systemctl is-active --quiet nfs-server 2>/dev/null; then
@@ -101,23 +245,63 @@ if ! systemctl is-active --quiet nfs-server 2>/dev/null; then
   exit 1
 fi
 
-say "Waiting for SSH to $mac_user@$mac_host"
-echo "  On the Mac: connect Tailscale, then System Settings > Sharing > Remote Login."
-attempt=0
-while true; do
-  if ssh_error=$("${SSH[@]}" true 2>&1); then
-    break
+say "Checking SSH to $mac_user@$mac_host"
+# Bounded: a wrong host or a Mac with Remote Login off must fail here, not
+# retry until the user gives up.
+ssh_ok=0
+key_login=0
+ssh_error=
+if ssh_key true 2>/dev/null; then
+  ssh_ok=1
+  key_login=1
+  say "Builder key already authorized; using key-only SSH"
+else
+  # The password is unavoidable until the key is authorized.
+  setup_askpass
+  for attempt in 1 2 3; do
+    if ssh_error=$(ssh_pw true 2>&1); then
+      ssh_ok=1
+      break
+    fi
+    [[ $attempt -lt 3 ]] && sleep 3
+  done
+fi
+if [[ $ssh_ok -ne 1 ]]; then
+  # A reachable Mac that refuses the password must not send the user to the
+  # Remote Login settings. Only a genuine connection failure does that.
+  auth_refused=0
+  case "$ssh_error" in
+    *"Permission denied"* | *"Authentication failed"* | *"Too many authentication failures"*)
+      auth_refused=1
+      ;;
+  esac
+  if [[ $auth_refused -eq 1 ]]; then
+    cat >&2 <<'EOF'
+error: reached the Mac, but SSH authentication was refused.
+  The builder key is not authorized yet, and mac-login-password was refused.
+  Update the Mac login password in sops with:
+
+  printf '%s' 'THE_MAC_PASSWORD' | jq -Rs . | SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" sops set --value-stdin secrets/secrets.yaml '["mac-login-password"]'
+
+then rerun this script.
+EOF
+    echo "  ssh said: $ssh_error" >&2
+    exit 1
   fi
-  attempt=$((attempt + 1))
-  [[ -n $ssh_error ]] && echo "  $ssh_error"
-  if [[ $assume_yes -eq 1 && $attempt -ge 12 ]]; then
-    die "SSH still unavailable; enable Remote Login on the Mac and rerun"
-  fi
-  if ! ask "SSH is not available yet. Retry?" y; then die "enable Remote Login and rerun"; fi
-  sleep 5
-done
+  cat >&2 <<EOF
+error: cannot reach $mac_user@$mac_host over SSH
+  ${ssh_error:-no response}
+
+On the Mac, turn on Remote Login for $mac_user:
+  System Settings > General > Sharing > Remote Login
+Enable it, allow $mac_user, and connect Tailscale if it is not already up.
+Then rerun this script; it does not retry indefinitely.
+EOF
+  exit 1
+fi
+
 say "Checking the Mac"
-mac_arch=$("${SSH[@]}" 'uname -m') || die "could not read the Mac architecture"
+mac_arch=$(ssh_key 'uname -m') || die "could not read the Mac architecture"
 case "$mac_arch" in
   arm64) ;;
   x86_64)
@@ -127,19 +311,119 @@ case "$mac_arch" in
   *) die "unsupported Mac architecture: $mac_arch" ;;
 esac
 say "Mac architecture: $mac_arch"
-# Accept the winona-era ordering: authorize the builder key before nix-darwin
-# disables password login, otherwise a failed switch locks SSH out.
+
+# Authorize the builder key before FileVault or any reboot. nix-darwin disables
+# password login, and a failed switch must not lock SSH out.
 say "Authorizing the builder key for $mac_user"
-"${SSH[@]}" 'set -e; mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; chmod 600 "$HOME/.ssh/authorized_keys"; key=$(cat); if ! grep -qxF "$key" "$HOME/.ssh/authorized_keys"; then [ -z "$(tail -c 1 "$HOME/.ssh/authorized_keys")" ] || printf "\n" >> "$HOME/.ssh/authorized_keys"; printf "%s\n" "$key" >> "$HOME/.ssh/authorized_keys"; fi' < "$HOME/.ssh/mac-builder.pub"
+authorize_key='set -e; mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; chmod 600 "$HOME/.ssh/authorized_keys"; key=$(cat); if ! grep -qxF "$key" "$HOME/.ssh/authorized_keys"; then [ -z "$(tail -c 1 "$HOME/.ssh/authorized_keys")" ] || printf "\n" >> "$HOME/.ssh/authorized_keys"; printf "%s\n" "$key" >> "$HOME/.ssh/authorized_keys"; fi'
+if [[ $key_login -eq 1 ]]; then
+  ssh_key "$authorize_key" <"$HOME/.ssh/mac-builder.pub"
+else
+  ssh_pw "$authorize_key" <"$HOME/.ssh/mac-builder.pub"
+fi
+
+key_ok=0
+for attempt in 1 2 3; do
+  if ssh_key true 2>/dev/null; then
+    key_ok=1
+    break
+  fi
+  sleep 2
+done
+if [[ $key_ok -ne 1 ]]; then
+  die "the builder key is not authorized for $mac_user@$mac_host; check ~/.ssh/authorized_keys on the Mac"
+fi
+say "Key-only SSH works; dropping the password helper"
+cleanup_askpass
+askpass_dir=
+
+say "Preparing $mac_host"
+if [[ $assume_yes -eq 1 ]]; then
+  say "--yes accepts the Screen Sharing and power prompts; FileVault is handled separately"
+elif ! ask "Enable Screen Sharing and keep $mac_host awake now?" y; then
+  die "the Mac was not prepared; rerun when ready"
+fi
+
+say "Keeping $mac_host awake"
+mac_sudo_phase <<'EOS'
+set -eu
+if ! sudo pmset -a disablesleep 1 sleep 0 hibernatemode 0 standby 0 autopoweroff 0 womp 1 autorestart 1; then
+  echo "warning: pmset rejected disablesleep (common on Intel Macs); applying the rest" >&2
+  sudo pmset -a sleep 0 hibernatemode 0 standby 0 autopoweroff 0 womp 1 autorestart 1 || true
+fi
+EOS
+
+# The sudo phase above proves the prompted password works. Store it now, before
+# the repository is copied to the Mac, so the first switch decrypts this value.
+if [[ $mac_password_prompted -eq 1 ]]; then
+  say "Storing mac-login-password in sops"
+  printf '%s' "$mac_password" | json_stream |
+    SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" \
+      sops_cmd set --value-stdin "$secrets_file" '["mac-login-password"]'
+  stored_password=$(SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" \
+    sops_cmd decrypt --extract '["mac-login-password"]' "$secrets_file" 2>/dev/null || true)
+  if [[ $stored_password != "$mac_password" ]]; then
+    die "mac-login-password was not stored correctly; rerun without --yes to be prompted again"
+  fi
+  say "mac-login-password stored in secrets/secrets.yaml"
+fi
+
+say "Enabling Screen Sharing on $mac_host"
+screensharing_ready=0
+for attempt in 1 2; do
+  if ! mac_sudo_phase <<'EOS'
+set -eu
+sudo launchctl enable system/com.apple.screensharing
+sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true
+sudo launchctl kickstart -k system/com.apple.screensharing 2>/dev/null || true
+EOS
+  then
+    warn "could not enable Screen Sharing over SSH"
+  fi
+  for _ in 1 2 3 4 5; do
+    if ssh_key 'nc -z -w 2 127.0.0.1 5900' >/dev/null 2>&1 &&
+      port_open_from_anix >/dev/null 2>&1; then
+      screensharing_ready=1
+      break 2
+    fi
+    sleep 2
+  done
+  if [[ $attempt -eq 1 ]]; then
+    warn "Screen Sharing is not answering on $mac_host:5900"
+    say "Check the Mac's System Settings > General > Sharing > Screen Sharing, then this retries once."
+    if [[ $assume_yes -eq 0 ]]; then
+      read -r -p "Press Enter to retry: " _ || true
+    else
+      sleep 5
+    fi
+  fi
+done
+if [[ $screensharing_ready -ne 1 ]]; then
+  cat >&2 <<EOF
+error: Screen Sharing did not answer on $mac_host:5900
+  On the Mac, check System Settings > General > Sharing > Screen Sharing.
+  Then run as $mac_user:
+
+  sudo launchctl enable system/com.apple.screensharing
+  sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist
+  sudo launchctl kickstart -k system/com.apple.screensharing
+
+and rerun this script.
+EOF
+  exit 1
+fi
+say "Screen Sharing is reachable on $mac_host:5900"
 
 say "Checking the Command Line Tools on the Mac"
-if ! "${SSH[@]}" 'xcode-select -p >/dev/null 2>&1'; then
-  echo "  Install the Command Line Tools on the Mac: xcode-select --install"
+if ! ssh_key 'xcode-select -p >/dev/null 2>&1'; then
+  say "The Command Line Tools are missing on the Mac"
+  echo "  Connect through Screen Sharing, then run on the Mac:"
+  echo "  xcode-select --install"
   if [[ $assume_yes -eq 1 ]]; then
-    die "the Command Line Tools are missing on the Mac; run xcode-select --install there, then rerun this script"
+    die "the Command Line Tools are missing on the Mac; connect through Screen Sharing, run xcode-select --install, then rerun this script"
   fi
   ask "Continue once the installer is finished?" y || die "CLT is required"
-  "${SSH[@]}" 'xcode-select -p >/dev/null 2>&1' ||
+  ssh_key 'xcode-select -p >/dev/null 2>&1' ||
     die "the Command Line Tools are still missing on the Mac; run xcode-select --install there"
 fi
 
@@ -149,17 +433,30 @@ if ! grep -qF "builderKey = \"$(cat "$HOME/.ssh/mac-builder.pub")\"" "$repo_root
 fi
 
 nix_mac=/nix/var/nix/profiles/default/bin/nix
-if ! "${SSH[@]}" "test -x $nix_mac"; then
-  ask "Install Nix on the Mac now? It asks for the Mac sudo password once." y || die "Nix is required"
+if ! ssh_key "test -x $nix_mac"; then
+  if [[ $assume_yes -eq 0 ]]; then
+    ask "Install Nix on the Mac now?" y || die "Nix is required"
+  fi
   # Download first: a truncated pipe into sh is hard to diagnose, and curl
   # exits before sh has run.
-  "${SSH[@]}" 'curl --proto "=https" --tlsv1.2 -sSfL https://nixos.org/nix/install -o "$HOME/anix-nix-install.sh"' ||
+  ssh_key 'curl --proto "=https" --tlsv1.2 -sSfL https://nixos.org/nix/install -o "$HOME/anix-nix-install.sh"' ||
     die "could not download the Nix installer on the Mac"
-  "${SSH[@]}" -tt 'sh "$HOME/anix-nix-install.sh" --daemon; status=$?; rm -f "$HOME/anix-nix-install.sh"; exit $status'
-  "${SSH[@]}" "test -x $nix_mac" || die "Nix was not installed"
+  if ! mac_sudo_phase <<'EOS'
+set +e
+sh "$HOME/anix-nix-install.sh" --daemon
+status=$?
+set -e
+rm -f "$HOME/anix-nix-install.sh"
+exit "$status"
+EOS
+  then
+    ssh_key 'rm -f "$HOME/anix-nix-install.sh"' >/dev/null 2>&1 || true
+    die "the Nix installer failed on the Mac"
+  fi
+  ssh_key "test -x $nix_mac" || die "Nix was not installed"
 fi
 
-if "${SSH[@]}" 'test -e "$HOME/.config/anix/.git"'; then
+if ssh_key 'test -e "$HOME/.config/anix/.git"'; then
   if ! ask "Replace the existing ~/.config/anix checkout on the Mac?" y; then
     die "move or remove the Mac checkout and rerun"
   fi
@@ -168,14 +465,17 @@ say "Copying the repository to ~/.config/anix"
 # Build the new checkout beside the old one, then swap. A failed copy leaves
 # the previous checkout in place, and the old one is kept as .bak.<epoch>.
 tar -C "$repo_root" -cf - . |
-  "${SSH[@]}" 'set -euo pipefail; rm -rf "$HOME/.config/anix.new"; mkdir -p "$HOME/.config/anix.new"; tar -xf - -C "$HOME/.config/anix.new"' ||
+  ssh_key 'set -euo pipefail; rm -rf "$HOME/.config/anix.new"; mkdir -p "$HOME/.config/anix.new"; tar -xf - -C "$HOME/.config/anix.new"' ||
   die "could not copy the repository to the Mac"
-"${SSH[@]}" 'set -euo pipefail; if [ -e "$HOME/.config/anix" ]; then mv "$HOME/.config/anix" "$HOME/.config/anix.bak.$(date +%Y%m%d%H%M%S)"; fi; mv "$HOME/.config/anix.new" "$HOME/.config/anix"' ||
+ssh_key 'set -euo pipefail; if [ -e "$HOME/.config/anix" ]; then mv "$HOME/.config/anix" "$HOME/.config/anix.bak.$(date +%Y%m%d%H%M%S)"; fi; mv "$HOME/.config/anix.new" "$HOME/.config/anix"' ||
   die "could not move the new checkout into place on the Mac"
 
 say "Generating the Mac host key"
-"${SSH[@]}" -tt 'sudo ssh-keygen -A'
-recipient=$("${SSH[@]}" 'cat /etc/ssh/ssh_host_ed25519_key.pub' | ssh_to_age_cmd)
+mac_sudo_phase <<'EOS'
+set -eu
+sudo ssh-keygen -A
+EOS
+recipient=$(ssh_key 'cat /etc/ssh/ssh_host_ed25519_key.pub' | ssh_to_age_cmd)
 [[ $recipient == age1* ]] || die "could not convert the Mac host key"
 if grep -q '^  amac:' "$repo_root/.sops.yaml"; then
   sed -i "s|^  amac: &amac .*|  amac: \&amac $recipient|" "$repo_root/.sops.yaml"
@@ -200,17 +500,233 @@ if [[ $dry_run -eq 0 ]]; then
       warn "the amac recipient commit failed; the working tree still goes to the Mac"
     fi
   fi
-  tar -C "$repo_root" -cf - .sops.yaml secrets/secrets.yaml | "${SSH[@]}" 'tar -xf - -C "$HOME/.config/anix"'
+  tar -C "$repo_root" -cf - .sops.yaml secrets/secrets.yaml | ssh_key 'tar -xf - -C "$HOME/.config/anix"'
+fi
+
+say "Checking FileVault"
+filevault_off=0
+decrypting=0
+fv_status=$(ssh_key 'fdesetup status' 2>/dev/null || true)
+fv_lower=$(printf '%s' "$fv_status" | tr '[:upper:]' '[:lower:]')
+case "$fv_lower" in
+  *"filevault is off."*)
+    say "FileVault is already off"
+    filevault_off=1
+    ;;
+  *"decryption in progress"*)
+    say "FileVault decryption is already running; waiting for it to finish"
+    decrypting=1
+    ;;
+  *)
+    # On, unknown, or unreadable. Only --disable-filevault or an interactive
+    # yes may start decryption; --yes alone must not.
+    fv_consent=0
+    if [[ $disable_filevault -eq 1 ]]; then
+      fv_consent=1
+    elif [[ $assume_yes -eq 0 ]]; then
+      ask "Disable FileVault on $mac_host? It removes at-rest encryption so auto-login can work." n && fv_consent=1
+    fi
+    if [[ $fv_consent -eq 1 ]]; then
+      say "Disabling FileVault (exit 1 or 2 means already off or busy)"
+      mac_sudo_phase <<'EOS'
+set +e
+sudo fdesetup disable -verbose
+status=$?
+case $status in
+  0) ;;
+  1|2) echo "fdesetup reported already off or busy (status $status)" >&2 ;;
+  *) echo "fdesetup disable failed (status $status)" >&2; exit "$status" ;;
+esac
+EOS
+      # Root can be asked for the FileVault password, in which case disable
+      # exits 0 without starting. Check briefly before the long wait.
+      fv_started=0
+      for _ in $(seq 1 12); do
+        fv_status=$(ssh_key 'fdesetup status' 2>/dev/null || true)
+        fv_lower=$(printf '%s' "$fv_status" | tr '[:upper:]' '[:lower:]')
+        if [[ $fv_lower == *"filevault is off."* || $fv_lower == *"decryption in progress"* ]]; then
+          fv_started=1
+          break
+        fi
+        sleep 5
+      done
+      if [[ $fv_started -ne 1 ]]; then
+        cat >&2 <<EOF
+error: fdesetup could not start FileVault decryption on $mac_host
+  FileVault is still on. Data Protection asks for the FileVault password when
+  root runs fdesetup, and this script cannot enter it.
+
+  Connect with Screen Sharing:
+  Host      $mac_host
+  User      $mac_user
+  Password  the macOS login password
+
+  Then run on the Mac and enter the FileVault password at the prompt:
+  sudo fdesetup disable
+
+  Rerun this script afterward; it resumes and skips the consent prompt.
+EOF
+        exit 1
+      fi
+      decrypting=1
+    else
+      warn "FileVault stays on; auto-login will not start a session after a reboot"
+    fi
+    ;;
+esac
+
+if [[ $decrypting -eq 1 ]]; then
+  say "Waiting for FileVault decryption"
+  fv_done=0
+  for i in $(seq 1 2160); do
+    fv_status=$(ssh_key 'fdesetup status' 2>/dev/null || true)
+    fv_lower=$(printf '%s' "$fv_status" | tr '[:upper:]' '[:lower:]')
+    if [[ $fv_lower == *"filevault is off."* ]]; then
+      fv_done=1
+      break
+    fi
+    if (( i % 60 == 0 )); then
+      say "decryption still running after $((i * 5 / 60)) minutes"
+    fi
+    sleep 5
+  done
+  if [[ $fv_done -ne 1 ]]; then
+    warn "FileVault decryption is still running on the Mac"
+    warn "it continues without this script; rerun this script to resume and skip the consent prompt"
+    exit 1
+  fi
+  say "FileVault decryption finished"
+  filevault_off=1
+fi
+
+say "Setting auto-login for $mac_user"
+autologin_verified=0
+if mac_autologin; then
+  verify_script=$(cat <<'EOS'
+set -eu
+fail=0
+size=$(stat -f%z /etc/kcpassword 2>/dev/null || echo 0)
+if [ "${size:-0}" -le 0 ]; then
+  echo "/etc/kcpassword is missing or empty"
+  fail=1
+fi
+auto_user=$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true)
+if [ "$auto_user" != "@MAC_USER@" ]; then
+  echo "autoLoginUser is '${auto_user:-unset}', expected @MAC_USER@"
+  fail=1
+fi
+token=$(sysadminctl -secureTokenStatus @MAC_USER@ 2>&1 || true)
+case "$token" in
+  *ENABLED*|*enabled*) ;;
+  *) echo "secure token is not enabled for @MAC_USER@: $token"; fail=1 ;;
+esac
+[ "$fail" -eq 0 ]
+EOS
+)
+  verify_script=${verify_script//@MAC_USER@/$mac_user}
+  if verify_out=$(printf '%s\n' "$verify_script" | mac_sudo_phase); then
+    autologin_verified=1
+    say "auto-login verified"
+  else
+    # The command substitution holds the reason lines when the script fails.
+    warn "auto-login verification failed:"
+    printf '%s\n' "$verify_out" | sed 's/^/  /' >&2
+  fi
+else
+  warn "sysadminctl could not set auto-login; the sops password may not match the Mac login password"
+fi
+
+say "Checking the console user"
+console_uid=$(ssh_key 'stat -f%u /dev/console' 2>/dev/null | tr -d '[:space:]' || true)
+mac_uid=$(ssh_key "id -u $mac_user" 2>/dev/null | tr -d '[:space:]' || true)
+[[ -n $console_uid && -n $mac_uid ]] ||
+  die "could not read /dev/console and the uid for $mac_user"
+
+if [[ $console_uid == "$mac_uid" ]]; then
+  say "$mac_user is logged in at the console"
+elif [[ $console_uid == 0 ]]; then
+  if [[ $autologin_verified -ne 1 || $filevault_off -ne 1 ]]; then
+    cat >&2 <<EOF
+error: the Mac is at the login window and auto-login is not verified.
+  Do not reboot it. Connect with Screen Sharing:
+
+  Host      $mac_host
+  User      $mac_user
+  Password  the macOS login password
+
+  Log in at the login window, then rerun this script. If auto-login still
+  fails, check the secure token and /etc/kcpassword on the Mac.
+EOF
+    exit 1
+  fi
+  say "The Mac is at the login window; rebooting so auto-login starts $mac_user"
+  if ! mac_sudo_phase <<'EOS'
+set -eu
+sudo shutdown -r now "anix: starting the auto-login session"
+EOS
+  then
+    die "could not request a reboot; reboot the Mac through Screen Sharing, then rerun"
+  fi
+
+  say "Waiting for the Mac to reboot"
+  ssh_down=0
+  for _ in $(seq 1 24); do
+    if ! ssh_key true >/dev/null 2>&1; then
+      ssh_down=1
+      break
+    fi
+    sleep 5
+  done
+  [[ $ssh_down -eq 1 ]] || die "the Mac stayed reachable after the reboot request; check it through Screen Sharing and rerun"
+
+  ssh_up=0
+  for _ in $(seq 1 72); do
+    if ssh_key true >/dev/null 2>&1; then
+      ssh_up=1
+      break
+    fi
+    sleep 5
+  done
+  [[ $ssh_up -eq 1 ]] || die "the Mac did not come back over SSH; connect through Screen Sharing, then rerun"
+
+  new_console=$(ssh_key 'stat -f%u /dev/console' 2>/dev/null | tr -d '[:space:]' || true)
+  if [[ $new_console != "$mac_uid" ]]; then
+    cat >&2 <<EOF
+error: auto-login did not start $mac_user after the reboot (console uid ${new_console:-unknown}).
+  Connect with Screen Sharing:
+
+  Host      $mac_host
+  User      $mac_user
+  Password  the macOS login password
+
+  Log in, check that FileVault is off and $mac_user has a secure token, then
+  rerun this script.
+EOF
+    exit 1
+  fi
+  say "$mac_user started at the console after the reboot; SSH is key-only"
+else
+  cat >&2 <<EOF
+error: uid $console_uid is logged in at the console, not $mac_user (uid $mac_uid).
+  Connect with Screen Sharing:
+
+  Host      $mac_host
+  User      $mac_user
+  Password  the macOS login password
+
+  Log the other user out and log in as $mac_user, then rerun this script.
+EOF
+  exit 1
 fi
 
 if [[ $do_switch -eq 0 ]]; then
-  say "Mac host key added; first switch skipped"
+  say "Mac prepared and host key added; first switch skipped"
   exit 0
 fi
 
 say "Writing the first switch command"
-"${SSH[@]}" 'mkdir -p "$HOME/anix-first-switch"; rm -f "$HOME/anix-first-switch/post.ok" "$HOME/anix-first-switch/post.fail"'
-"${SSH[@]}" 'cat > "$HOME/anix-first-switch/first-switch.command"' <<'EOS'
+ssh_key 'mkdir -p "$HOME/anix-first-switch"; rm -f "$HOME/anix-first-switch/post.ok" "$HOME/anix-first-switch/post.fail"'
+ssh_key 'cat > "$HOME/anix-first-switch/first-switch.command"' <<'EOS'
 #!/bin/zsh
 set -euo pipefail
 export PATH=/nix/var/nix/profiles/default/bin:$PATH
@@ -248,42 +764,84 @@ sudo env PATH="/nix/var/nix/profiles/default/bin:$PATH" \
   switch --flake "$HOME/.config/anix#$flake_attr"
 date > "$dir/post.ok"
 EOS
-"${SSH[@]}" 'chmod +x "$HOME/anix-first-switch/first-switch.command"'
+ssh_key 'chmod +x "$HOME/anix-first-switch/first-switch.command"'
+
+launch_first_switch() {
+  ssh_key 'rm -f "$HOME/anix-first-switch/post.ok" "$HOME/anix-first-switch/post.fail"' >/dev/null 2>&1 || true
+  local opened=0
+  for _ in 1 2 3 4 5; do
+    if ssh_key "open -a Terminal /Users/$mac_user/anix-first-switch/first-switch.command" >/dev/null 2>&1; then
+      opened=1
+      break
+    fi
+    sleep 2
+  done
+  if [[ $opened -ne 1 ]]; then
+    warn "could not open Terminal over SSH; run on the Mac:"
+    echo "  /Users/$mac_user/anix-first-switch/first-switch.command"
+  fi
+}
+
+# 0 finished, 1 the command wrote post.fail, 3 the wait timed out.
+wait_first_switch() {
+  local i
+  for i in $(seq 1 540); do
+    if ssh_key 'test -e "$HOME/anix-first-switch/post.ok"' 2>/dev/null; then
+      return 0
+    fi
+    if ssh_key 'test -e "$HOME/anix-first-switch/post.fail"' 2>/dev/null; then
+      return 1
+    fi
+    sleep 10
+    if (( i % 60 == 0 )); then
+      say "still building after $((i / 6)) minutes; the first switch compiles Herdr from source"
+    fi
+  done
+  return 3
+}
 
 echo "  If Terminal does not open, run on the Mac:"
 echo "  /Users/$mac_user/anix-first-switch/first-switch.command"
-"${SSH[@]}" "open -a Terminal /Users/$mac_user/anix-first-switch/first-switch.command" 2>/dev/null || \
-  warn "could not open Terminal over SSH; run the command above"
-
 say "Waiting for the Mac first switch"
-# The first switch builds Herdr from source; 90 minutes is not unusual.
-for i in $(seq 1 540); do
-  if "${SSH[@]}" 'test -e "$HOME/anix-first-switch/post.ok"' 2>/dev/null; then
-    say "Mac first switch finished"
-    "${SSH[@]}" 'uname -m; mount | grep " on /Users/" || true; herdr plugin list 2>/dev/null || true'
-    if ! sudo ssh-keygen -F "$mac_host" >/dev/null 2>&1; then
-      sudo install -d -m 700 /root/.ssh
-      "${SSH[@]}" 'cat /etc/ssh/ssh_host_ed25519_key.pub' |
-        awk -v h="$mac_host" '{print h, $1, $2}' |
-        sudo tee -a /root/.ssh/known_hosts >/dev/null
-      say "recorded the Mac host key for the root builder"
-    fi
-    say "Installing the Herdr plugins"
-    "${SSH[@]}" 'cd "$HOME/.config/anix" && ./scripts/install-herdr-plugins.sh' ||
-      warn "Herdr plugin install failed; rerun it after the first GUI login"
-    exit 0
+launch_first_switch
+wait_rc=0
+wait_first_switch || wait_rc=$?
+if [[ $wait_rc -eq 1 ]]; then
+  warn "the first switch stopped; read /Users/$mac_user/anix-first-switch/first-switch.log"
+  say "Approve the App Management prompt in the Screen Sharing session, then this retries once"
+  if [[ $assume_yes -eq 0 ]]; then
+    read -r -p "Press Enter to retry, or Ctrl-C to stop: " _ || true
+  else
+    sleep 5
   fi
-  if "${SSH[@]}" 'test -e "$HOME/anix-first-switch/post.fail"' 2>/dev/null; then
-    warn "the first switch stopped; read /Users/$mac_user/anix-first-switch/first-switch.log"
-    echo "  Approve the App Management prompt, then run on the Mac:"
-    echo "  /Users/$mac_user/anix-first-switch/first-switch.command"
-    exit 1
+  launch_first_switch
+  wait_rc=0
+  wait_first_switch || wait_rc=$?
+fi
+
+if [[ $wait_rc -eq 0 ]]; then
+  say "Mac first switch finished"
+  ssh_key 'uname -m; mount | grep " on /Users/" || true; herdr plugin list 2>/dev/null || true'
+  if ! sudo ssh-keygen -F "$mac_host" >/dev/null 2>&1; then
+    sudo install -d -m 700 /root/.ssh
+    ssh_key 'cat /etc/ssh/ssh_host_ed25519_key.pub' |
+      awk -v h="$mac_host" '{print h, $1, $2}' |
+      sudo tee -a /root/.ssh/known_hosts >/dev/null
+    say "recorded the Mac host key for the root builder"
   fi
-  sleep 10
-  if (( i % 60 == 0 )); then
-    say "still building after $((i / 6)) minutes; the first switch compiles Herdr from source"
-  fi
-done
+  say "Installing the Herdr plugins"
+  ssh_key 'cd "$HOME/.config/anix" && ./scripts/install-herdr-plugins.sh' ||
+    warn "Herdr plugin install failed; rerun it after the first GUI login"
+  exit 0
+fi
+
+if [[ $wait_rc -eq 1 ]]; then
+  warn "the first switch stopped again; read /Users/$mac_user/anix-first-switch/first-switch.log"
+  echo "  Approve the App Management prompt, then run on the Mac:"
+  echo "  /Users/$mac_user/anix-first-switch/first-switch.command"
+  exit 1
+fi
+
 warn "no post.ok yet; inspect /Users/$mac_user/anix-first-switch/first-switch.log"
 warn "the switch may still be running; wait for post.ok before rerunning, or two switches will race"
 exit 1

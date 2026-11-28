@@ -146,6 +146,18 @@ in
     '';
   };
 
+  # The Mac sits away from where it is used, so the desktop has to be reachable
+  # without standing in front of it. Rootshell's Screen Sharing client connects
+  # to this service over the tailnet. launchd keeps the enable across reboots;
+  # activation restores it after a macOS update clears the override.
+  system.activationScripts.screenSharing.text = ''
+    if ! /bin/launchctl print system/com.apple.screensharing >/dev/null 2>&1; then
+      /bin/launchctl enable system/com.apple.screensharing
+      /bin/launchctl bootstrap system \
+        /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true
+    fi
+  '';
+
   # nix-darwin's power check rejects "restart after power failure" on Macs that
   # do not support it, which fails the whole first switch. The activation script
   # below sets autorestart with pmset instead.

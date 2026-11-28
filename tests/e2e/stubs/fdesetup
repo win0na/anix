@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# FileVault state machine. ANIX_E2E_FILEVAULT is on, off or decrypting.
+# Decryption survives a drop, so a rerun that starts in decrypting reports Off
+# on the next status call.
+set -u
+state=${ANIX_E2E_MAC_SYSTEM:?}/anix-e2e
+mkdir -p "$state"
+file=$state/filevault
+[[ -f $file ]] || printf '%s\n' "${ANIX_E2E_FILEVAULT:-off}" >"$file"
+
+case "${1:-status}" in
+  status)
+    case "$(cat "$file")" in
+      off) echo "FileVault is Off." ;;
+      on) echo "FileVault is On." ;;
+      decrypting)
+        echo "FileVault is On."
+        echo "Decryption in progress: Percent completed = 50"
+        printf 'off\n' >"$file"
+        ;;
+    esac
+    exit 0
+    ;;
+  disable)
+    printf 'disable\n' >>"$state/fdesetup.log"
+    if [[ ${ANIX_E2E_FDESETUP_LEAVE_ON:-0} == 1 ]]; then
+      echo "FileVault is On."
+      exit 0
+    fi
+    if [[ -n ${ANIX_E2E_FDESETUP_EXIT:-} ]]; then
+      printf 'off\n' >"$file"
+      exit "$ANIX_E2E_FDESETUP_EXIT"
+    fi
+    case "$(cat "$file")" in
+      off)
+        echo "FileVault is Off."
+        exit 0
+        ;;
+      decrypting)
+        echo "FileVault is already being decrypted" >&2
+        exit 2
+        ;;
+      on)
+        printf 'decrypting\n' >"$file"
+        echo "Decryption started"
+        exit 0
+        ;;
+    esac
+    ;;
+esac
+exit 0

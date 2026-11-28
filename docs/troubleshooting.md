@@ -155,15 +155,18 @@ The common causes:
 
 ## Auto-login does not work
 
-Check that the secret exists:
+Check that the secret exists and is not empty:
 
 ```sh
 sudo test -s /run/secrets/mac-login-password && echo present
 ```
 
-If it is empty, add it with `sops secrets/secrets.yaml` and rebuild amac. If it
-is present, confirm FileVault is off; auto-login cannot unlock an encrypted
-volume.
+If it is empty, the Mac bootstrap prompts for it when run without `--yes` and
+stores it after the first successful `sudo`. Under `--yes` it prints the
+`sops set` command instead. If it is present, confirm FileVault is off;
+auto-login cannot unlock an encrypted volume. The same value is the Mac's
+`sudo` password, so a mismatch stops the bootstrap at its first privileged
+step.
 
 ## The lid closes and the Mac sleeps
 

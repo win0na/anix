@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Simulate the reboot request. Refuse it unless the builder key is already in
+# the Mac's authorized_keys, so the key-before-reboot order is enforced.
+set -u
+sys=${ANIX_E2E_MAC_SYSTEM:?}
+state=$sys/anix-e2e
+mkdir -p "$state"
+printf '%s\n' "$*" >>"$state/shutdown.log"
+if ! grep -q 'anix-builder' "${ANIX_E2E_MAC_HOME:?}/.ssh/authorized_keys" 2>/dev/null; then
+  echo "shutdown stub: the builder key is not authorized" >&2
+  exit 9
+fi
+touch "$state/key-before-reboot"
+touch "$state/reboot-pending"
+exit 0

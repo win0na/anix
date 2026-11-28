@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Record launchctl calls; enabling Screen Sharing always succeeds here.
+set -u
+state=${ANIX_E2E_MAC_SYSTEM:?}/anix-e2e
+mkdir -p "$state"
+printf '%s\n' "$*" >>"$state/launchctl.log"
+exit 0

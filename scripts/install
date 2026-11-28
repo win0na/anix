@@ -27,6 +27,7 @@ Options:
                      other scripts.
   --anix-user NAME   Linux login for anix. Defaults to $USER.
   --mac-user NAME    macOS short name for amac. Defaults to amac.
+  --mac-host HOST    Mac Tailscale/MagicDNS name for amac. Defaults to amac.
   --yes              Accept defaults. Never unregisters Ubuntu.
   --dry-run          Print the plan without changing anything.
   --no-pull          Do not pull an existing checkout.
@@ -140,6 +141,7 @@ ensure_nix() {
 repo_url="${ANIX_REPO_URL:-}"
 anix_user=""
 mac_user=""
+mac_host=""
 assume_yes=0
 dry_run=0
 ensure_nix_only=0
@@ -153,6 +155,8 @@ while [[ $# -gt 0 ]]; do
     --anix-user=*) anix_user=${1#*=}; shift ;;
     --mac-user) [[ $# -ge 2 ]] || usage_error "--mac-user needs a name"; mac_user=$2; shift 2 ;;
     --mac-user=*) mac_user=${1#*=}; shift ;;
+    --mac-host) [[ $# -ge 2 ]] || usage_error "--mac-host needs a host"; mac_host=$2; shift 2 ;;
+    --mac-host=*) mac_host=${1#*=}; shift ;;
     -y|--yes) assume_yes=1; shift ;;
     --dry-run) dry_run=1; shift ;;
     --no-pull) no_pull=1; shift ;;
@@ -227,10 +231,19 @@ if [[ $(uname -s) == Linux ]]; then
     fi
   fi
   [[ -n $mac_user ]] || die "a macOS short name is required; run whoami on the Mac"
-  for name in "$anix_user" "$mac_user"; do
-    [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid username: $name"
+  if [[ -z $mac_host ]]; then
+    if [[ $assume_yes -eq 1 ]]; then
+      mac_host=amac
+    else
+      read -r -p "Mac Tailscale/MagicDNS name [amac]: " mac_host || true
+      mac_host=${mac_host:-amac}
+    fi
+  fi
+  for name in "$anix_user" "$mac_user" "$mac_host"; do
+    [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid username or host: $name"
   done
 fi
+[[ -z $mac_host || $mac_host =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid Mac host: $mac_host"
 
 if [[ $dry_run -eq 1 ]]; then
   if [[ -n $repo_root ]]; then
@@ -247,7 +260,7 @@ if [[ $dry_run -eq 1 ]]; then
     say "would run scripts/bootstrap --host anix"
   else
     say "would create keys and secrets with scripts/bootstrap --prepare"
-    say "would run scripts/provision --anix-user $anix_user --mac-user $mac_user"
+    say "would run scripts/provision --anix-user $anix_user --mac-user $mac_user --mac-host $mac_host"
   fi
   exit 0
 fi
@@ -305,7 +318,7 @@ case "$(uname -s)" in
     if [[ $assume_yes -eq 1 ]]; then prepare_args+=(--yes); fi
     say "creating keys and secrets"
     ./scripts/bootstrap "${prepare_args[@]}"
-    provision_args=(--anix-user "$anix_user" --mac-user "$mac_user")
+    provision_args=(--anix-user "$anix_user" --mac-user "$mac_user" --mac-host "$mac_host")
     if [[ $assume_yes -eq 1 ]]; then provision_args+=(--yes); fi
     say "starting the host install"
     exec ./scripts/provision "${provision_args[@]}"

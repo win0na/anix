@@ -124,9 +124,9 @@ the passphrase and an optional external server URL from
 `~/.config/apw/sync.env`. `scripts/install-apw` takes `--path DIR` to build a
 local checkout and `--force` to replace an existing install.
 
-`scripts/install` takes `--anix-user`, `--mac-user`, `--yes`, `--dry-run`,
-`--no-pull`, and `--ensure-nix`. `scripts/provision`, `scripts/bootstrap`, and
-`scripts/bootstrap-mac-remote` accept `--dry-run`. `scripts/provision` also
+`scripts/install` takes `--anix-user`, `--mac-user`, `--mac-host`, `--yes`,
+`--dry-run`, `--no-pull`, and `--ensure-nix`. `scripts/provision`,
+`scripts/bootstrap`, and `scripts/bootstrap-mac-remote` accept `--dry-run`. `scripts/provision` also
 takes `--anix-user`, `--mac-user`, `--distro`, `--projects-dir`, `--backup`,
 `--dir`, `--no-mac`, `--no-transfer`, `--skip-backup`, and `--yes`.
 `scripts/bootstrap` also takes `--host`, `--no-switch`, `--no-install`,
@@ -139,7 +139,8 @@ with the upstream installer when it is missing. `scripts/bootstrap
 
 `scripts/provision` also takes `--mac-host`, `--image-url`, `--image-sha`, and
 `--no-finalize`. `scripts/bootstrap-mac-remote` takes `--mac-host`,
-`--mac-user`, `--anix-user`, `--no-first-switch`, `--yes`, and `--dry-run`.
+`--mac-user`, `--anix-user`, `--disable-filevault`, `--no-first-switch`,
+`--yes`, and `--dry-run`.
 The NixOS NFS export and `scripts/rebuild` use the fixed names `anix` and
 `amac`; `--mac-host` changes only the Mac SSH target.
 
@@ -184,9 +185,13 @@ pmset -a disablesleep 1 sleep 0 hibernatemode 0 standby 0 autopoweroff 0 \
   womp 1 autorestart 1
 ```
 
-Auto-login reads `/run/secrets/mac-login-password` in a post-activation step
-ordered after sops, then calls `sysadminctl -autologin set`. It needs FileVault
-off; an encrypted volume cannot auto-login.
+`scripts/bootstrap-mac-remote` sets auto-login from `mac-login-password` after
+the FileVault step, and the post-activation step repeats it with
+`sysadminctl -autologin set`. When the value is empty, an interactive run
+prompts for it and stores it in sops after the first successful `sudo`;
+`--yes` never prompts or stores. The same value is the Mac's `sudo` password,
+so it is a root credential. Auto-login needs FileVault off; an encrypted
+volume cannot auto-login.
 
 ### Defaults
 
@@ -211,8 +216,8 @@ off; an encrypted volume cannot auto-login.
   as `Documents` and `Library`, the anix home itself, and `.` or `..` are
   rejected so the export and the Mac mount cannot cover a key directory or a
   system folder.
-- FileVault stays off so the Mac can auto-login and accept SSH after a reboot.
-  Anyone with physical access can read its keys.
+- The Mac bootstrap asks before it disables FileVault. Auto-login and SSH after
+  a reboot need it off; anyone with physical access can then read its keys.
 - File watchers on the Mac do not see changes made on anix over NFS reliably.
   Keep build outputs local.
 - The Windows install, the Mac TCC prompts, and the first `darwin-rebuild` run

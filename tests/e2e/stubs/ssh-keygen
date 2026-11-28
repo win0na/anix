@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# `ssh-keygen -A` in the Mac sudo phase writes the host keys into /etc/ssh as
+# root. Point it at the fake Mac system instead; every other call is the host
+# tool.
+set -u
+real_ssh_keygen() {
+  local dir
+  IFS=: read -r -a dirs <<<"$PATH"
+  for dir in "${dirs[@]}"; do
+    [[ $dir == "$ANIX_E2E_STUBS" ]] && continue
+    [[ -x $dir/ssh-keygen ]] && { printf '%s\n' "$dir/ssh-keygen"; return 0; }
+  done
+  return 1
+}
+
+if [[ ${1:-} == -A ]]; then
+  dir=${ANIX_E2E_MAC_SYSTEM:?}/etc/ssh
+  mkdir -p "$dir"
+  real=$(real_ssh_keygen) || exit 127
+  [[ -s $dir/ssh_host_ed25519_key ]] ||
+    "$real" -q -t ed25519 -N '' -f "$dir/ssh_host_ed25519_key"
+  exit 0
+fi
+
+real=$(real_ssh_keygen) || exit 127
+exec "$real" "$@"

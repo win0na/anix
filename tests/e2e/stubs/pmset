@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Log the request. Intel laptops reject disablesleep, which the bootstrap must
+# treat as a warning.
+set -u
+state=${ANIX_E2E_MAC_SYSTEM:?}/anix-e2e
+mkdir -p "$state"
+printf '%s\n' "$*" >>"$state/pmset.log"
+case " $* " in
+  *" disablesleep "*)
+    if [[ ${ANIX_E2E_PMSET_NO_DISABLESLEEP:-0} == 1 ]]; then
+      echo "pmset: disablesleep is not supported on this model" >&2
+      exit 1
+    fi
+    ;;
+esac
+exit 0

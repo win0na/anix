@@ -27,6 +27,10 @@ https://github.com/win0na/anix.git.
 .PARAMETER MacUser
 macOS account short name for amac. Written to users.nix before the bootstrap.
 
+.PARAMETER MacHost
+Mac Tailscale/MagicDNS name for amac. Default amac. Forwarded to the Mac
+bootstrap.
+
 .PARAMETER ProjectsDir
 Project root. A relative name stays under the anix home; an absolute path is
 used as-is. Written to users.nix before the first switch.
@@ -55,6 +59,7 @@ param(
   [string]$DistroName = "NixOS",
   [string]$AnixUser = "",
   [string]$MacUser = "",
+  [string]$MacHost = "",
   [string]$ProjectsDir = "",
   [string]$RepoUrl = "",
   [string]$ImageUrl = "https://github.com/nix-community/NixOS-WSL/releases/download/2605.7.2/nixos.wsl",
@@ -154,6 +159,19 @@ if ([string]::IsNullOrWhiteSpace($MacUser)) {
 }
 if ([string]::IsNullOrWhiteSpace($MacUser)) { throw "MacUser is empty" }
 if ($MacUser -notmatch '^[A-Za-z0-9._-]+$') { throw "MacUser has invalid characters: $MacUser" }
+
+if ([string]::IsNullOrWhiteSpace($MacHost)) {
+  if ($Yes) {
+    $MacHost = "amac"
+  } else {
+    $MacHost = Read-Host "Mac Tailscale/MagicDNS name [amac]"
+    if ([string]::IsNullOrWhiteSpace($MacHost)) { $MacHost = "amac" }
+  }
+}
+if ($MacHost -notmatch '^[A-Za-z0-9._-]+$') { throw "MacHost has invalid characters: $MacHost" }
+# Single-quote for the bash command line; the validation above already rejects
+# quotes, so this only keeps the forwarding safe if that rule changes.
+$MacHostQuoted = "'" + $MacHost.Replace("'", "'\''") + "'"
 
 if ([string]::IsNullOrWhiteSpace($ProjectsDir)) {
   if ($Yes) {
@@ -454,10 +472,10 @@ if (-not $NoBootstrap -and -not $NoClone) {
       throw "Tailscale is not running on Windows. Sign in to Tailscale, confirm the anix node is up, then rerun this script."
     }
     Write-Host "==> preparing the Mac"
-    $macArgs = ""
-    if ($Yes) { $macArgs = "--yes" }
+    $macArgs = "--mac-host $MacHostQuoted"
+    if ($Yes) { $macArgs += " --yes" }
     wsl -d $Distro -u $AnixUser --exec bash -lc "cd ~/.config/anix && exec ./scripts/bootstrap-mac-remote $macArgs"
-    if ($LASTEXITCODE -ne 0) { throw "the Mac bootstrap failed; read the message above (Remote Login, or 'wsl --shutdown' then rerun), then run: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/bootstrap-mac-remote'" }
+    if ($LASTEXITCODE -ne 0) { throw "the Mac bootstrap failed; read the message above (Remote Login, or 'wsl --shutdown' then rerun), then run: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/bootstrap-mac-remote $macArgs'" }
   }
   Write-Host ""
   Write-Host "Done. anix is running in $Distro."

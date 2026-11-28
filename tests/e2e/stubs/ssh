@@ -2,9 +2,17 @@
 # Minimal ssh to a fake Mac home. Options are skipped; the command runs on this
 # host with HOME set to the fake Mac home.
 set -u
+auth=key
 while (($#)); do
   case "$1" in
-    -o|-i|-p|-l|-F) shift 2 ;;
+    -o)
+      case "${2:-}" in
+        BatchMode=yes) auth=key ;;
+        BatchMode=no) auth=password ;;
+      esac
+      shift 2
+      ;;
+    -i|-p|-l|-F) shift 2 ;;
     -tt|-t|-T|-v) shift ;;
     -*) shift ;;
     *) break ;;
@@ -15,10 +23,33 @@ shift
 cmd=$*
 mac=${ANIX_E2E_MAC_HOME:?}
 msys=${ANIX_E2E_MAC_SYSTEM:?}
+state=$msys/anix-e2e
+
+if [[ ${ANIX_E2E_SSH_AUTH_FAIL:-0} == 1 ]]; then
+  [[ $auth == password ]] && echo "Permission denied (publickey,password)." >&2
+  exit 255
+fi
+
+# A shutdown stub leaves reboot-pending behind. Fail the next probes, then come
+# back and record that the Mac rebooted.
+if [[ -f $state/reboot-pending ]]; then
+  count=$(cat "$state/reboot-count" 2>/dev/null || echo 0)
+  count=$((count + 1))
+  printf '%s\n' "$count" >"$state/reboot-count"
+  if ((count <= ${ANIX_E2E_REBOOT_DOWN_PROBES:-2})); then
+    exit 255
+  fi
+  rm -f "$state/reboot-pending" "$state/reboot-count"
+  touch "$state/rebooted"
+fi
+
 case "$cmd" in
   true) exit 0 ;;
   "uname -m") echo arm64; exit 0 ;;
-  "xcode-select -p >/dev/null 2>&1") exit 0 ;;
+  "xcode-select -p >/dev/null 2>&1")
+    [[ ${ANIX_E2E_NO_CLT:-0} == 1 ]] && exit 1
+    exit 0
+    ;;
   "test -x /nix/var/nix/profiles/default/bin/nix") exit 0 ;;
   'test -e "$HOME/.config/anix/.git"') [[ -e $mac/.config/anix/.git ]]; exit ;;
   "cat /etc/ssh/ssh_host_ed25519_key.pub") cat "$msys/etc/ssh/ssh_host_ed25519_key.pub"; exit 0 ;;

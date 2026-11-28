@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Record auto-login the way sysadminctl does: /etc/kcpassword plus the
+# loginwindow preference. A secure token is on unless the test disables it.
+set -u
+sys=${ANIX_E2E_MAC_SYSTEM:?}
+state=$sys/anix-e2e
+mkdir -p "$state" "$sys/etc"
+
+if [[ ${1:-} == -secureTokenStatus ]]; then
+  user=${2:-}
+  if [[ ${ANIX_E2E_SECURE_TOKEN:-enabled} == enabled ]]; then
+    printf 'Secure token is ENABLED for user %s\n' "$user"
+  else
+    printf 'Secure token is DISABLED for user %s\n' "$user"
+  fi
+  exit 0
+fi
+
+if [[ ${1:-} == -autologin ]]; then
+  shift
+  [[ ${1:-} == set ]] && shift
+  user=
+  password=
+  while (($#)); do
+    case "$1" in
+      -userName)
+        user=${2:-}
+        shift 2
+        ;;
+      -password)
+        shift
+        if [[ ${1:-} == - ]]; then
+          password=$(cat)
+        else
+          password=${1:-}
+        fi
+        (($#)) && shift
+        ;;
+      *) shift ;;
+    esac
+  done
+  [[ -n $user ]] || { echo "sysadminctl stub: missing -userName" >&2; exit 2; }
+  [[ -n $password ]] || { echo "sysadminctl stub: empty password on stdin" >&2; exit 2; }
+  printf '%s' "$password" >"$sys/etc/kcpassword"
+  chmod 600 "$sys/etc/kcpassword"
+  printf '%s\n' "$user" >"$state/autologin-user"
+  printf 'setAutoLoginWithPassword\n'
+  exit 0
+fi
+
+exit 0

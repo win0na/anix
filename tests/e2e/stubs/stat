@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# The Mac bootstrap reads /dev/console and /etc/kcpassword with stat. Answer
+# from the case state; pass everything else to the host stat.
+set -u
+sys=${ANIX_E2E_MAC_SYSTEM:?}
+state=$sys/anix-e2e
+case "$*" in
+  "-f%u /dev/console")
+    if [[ -f $state/rebooted && -n ${ANIX_E2E_CONSOLE_UID_AFTER_REBOOT:-} ]]; then
+      printf '%s\n' "$ANIX_E2E_CONSOLE_UID_AFTER_REBOOT"
+    else
+      printf '%s\n' "${ANIX_E2E_CONSOLE_UID:-${ANIX_E2E_MAC_UID:-1000}}"
+    fi
+    exit 0
+    ;;
+  "-f%z /etc/kcpassword")
+    file=$sys/etc/kcpassword
+    if [[ -e $file ]]; then
+      wc -c <"$file" | tr -d '[:space:]'
+    else
+      printf '0\n'
+    fi
+    exit 0
+    ;;
+esac
+IFS=: read -r -a dirs <<<"$PATH"
+for dir in "${dirs[@]}"; do
+  [[ $dir == "$ANIX_E2E_STUBS" ]] && continue
+  if [[ -x $dir/stat ]]; then
+    exec "$dir/stat" "$@"
+  fi
+done
+echo "stat stub: host stat not found" >&2
+exit 127

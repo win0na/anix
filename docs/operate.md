@@ -168,8 +168,8 @@ mount is for Finder and other local tools, not for the editor.
 ## Power
 
 The Mac runs with the lid closed: `pmset` disables sleep and hibernation,
-enables wake on network, and restarts after a power failure. FileVault stays
-off so auto-login can start it after a reboot.
+enables wake on network, and restarts after a power failure. The Mac bootstrap
+asks before it disables FileVault; auto-login needs it off.
 
 ## Cache
 

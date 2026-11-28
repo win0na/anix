@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# Turn the Mac's built-in Screen Sharing on or off over SSH.
+#
+# The Mac runs remotely, so the only way to reach its desktop is the Screen
+# Sharing service that macOS ships with. Rootshell's Screen Sharing client talks
+# to it directly over the tailnet; nothing else needs installing on the Mac.
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib/common.sh
+# shellcheck disable=SC1091
+. "$script_dir/lib/common.sh"
+# shellcheck source=lib/config.sh
+# shellcheck disable=SC1091
+. "$script_dir/lib/config.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: mac-screen-sharing [options]
+
+Inspect or change the Screen Sharing service on the Mac. The service is what
+Rootshell's Screen Sharing client connects to; the Mac needs no extra software.
+
+Options:
+  --host HOST    Tailscale or MagicDNS name. Default amac.
+  --user USER    Mac login. Default from users.nix.
+  --key PATH     SSH identity. Default: the first of ~/.ssh/mac-builder,
+                 ~/.ssh/imc_mac, or the ssh config that logs in.
+  --check        Report state only. This is the default.
+  --enable       Enable Screen Sharing. Asks for the Mac admin password.
+  --disable      Stop and disable Screen Sharing.
+  -y, --yes      Skip the confirmation prompt.
+  -h, --help     Show this help and exit.
+
+Environment:
+  MAC_HOST       Same as --host.
+  MAC_USER       Same as --user.
+EOF
+}
+
+host=${MAC_HOST:-amac}
+user=${MAC_USER:-}
+key=
+action=check
+# Read by ask() in lib/common.sh.
+# shellcheck disable=SC2034
+assume_yes=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --host) [[ $# -ge 2 ]] || die "--host needs a value"; host=$2; shift 2 ;;
+    --host=*) host=${1#*=}; shift ;;
+    --user) [[ $# -ge 2 ]] || die "--user needs a value"; user=$2; shift 2 ;;
+    --user=*) user=${1#*=}; shift ;;
+    --key) [[ $# -ge 2 ]] || die "--key needs a value"; key=$2; shift 2 ;;
+    --key=*) key=${1#*=}; shift ;;
+    --check) action=check; shift ;;
+    --enable) action=enable; shift ;;
+    --disable) action=disable; shift ;;
+    -y|--yes) export assume_yes=1; shift ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+
+repo_root=$(git -C "$script_dir/.." rev-parse --show-toplevel 2>/dev/null || true)
+if [[ -z $user && -n $repo_root ]]; then
+  user=$(anix_value_from_users amac "$repo_root/users.nix")
+fi
+user=${user:-winona}
+
+for name in "$host" "$user"; do
+  [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid host or user: $name"
+done
+
+# Pick an identity that actually logs in. A fresh Mac only trusts the key that
+# was installed by hand, while an already bootstrapped one trusts the builder
+# key that home-manager installs.
+ssh_args=(-o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new -o BatchMode=yes)
+candidates=()
+if [[ -n $key ]]; then
+  candidates+=("$key")
+else
+  for candidate in "$HOME/.ssh/mac-builder" "$HOME/.ssh/imc_mac"; do
+    [[ -r $candidate ]] && candidates+=("$candidate")
+  done
+  candidates+=("")
+fi
+
+selected=
+found=0
+for candidate in "${candidates[@]}"; do
+  args=("${ssh_args[@]}")
+  [[ -n $candidate ]] && args+=(-i "$candidate")
+  if ssh "${args[@]}" "$user@$host" true 2>/dev/null; then
+    selected=$candidate
+    found=1
+    break
+  fi
+done
+((found)) || die "could not log in to $user@$host with ${candidates[*]:-the ssh config}"
+ssh_cmd=(ssh -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new "$user@$host")
+[[ -n $selected ]] && ssh_cmd+=(-i "$selected")
+
+port_open() {
+  local target=$1
+  timeout 5 bash -c "exec 3<>/dev/tcp/$target/5900" 2>/dev/null
+}
+
+remote_state() {
+  "${ssh_cmd[@]}" bash -s <<'EOS'
+printf 'system   macOS %s (%s)\n' "$(sw_vers -productVersion)" "$(sysctl -n hw.model)"
+if launchctl print system/com.apple.screensharing >/dev/null 2>&1; then
+  printf 'service  loaded\n'
+else
+  printf 'service  not loaded\n'
+fi
+if /usr/bin/nc -z 127.0.0.1 5900 2>/dev/null; then
+  printf 'address  127.0.0.1:5900 listening\n'
+else
+  printf 'address  127.0.0.1:5900 closed\n'
+fi
+printf 'filevault %s\n' "$(fdesetup status 2>/dev/null | head -1)"
+printf 'power    %s\n' "$(pmset -g batt | head -1 | sed 's/^ *//')"
+sixty=$(/usr/sbin/system_profiler SPDisplaysDataType 2>/dev/null | grep -c 'Online: Yes')
+printf 'displays %s online\n' "${sixty:-0}"
+EOS
+}
+
+check() {
+  say "Checking $user@$host"
+  remote_state || die "could not read the Mac state over SSH"
+  if port_open "$host"; then
+    say "Reachable: $host:5900 is open"
+  else
+    say "Unreachable: $host:5900 is closed from here"
+  fi
+  cat <<EOF
+
+Rootshell on iOS:
+  New connection > Screen Sharing
+  Host      $host
+  User      $user
+  Password  the macOS login password
+  Mode      High Performance, falling back to Standard
+EOF
+}
+
+enable() {
+  [[ -t 0 ]] || die "--enable needs a terminal for the sudo password"
+  say "Enabling Screen Sharing on $host"
+  if ! ask "Run the privileged commands on $host now?" y; then
+    die "cancelled"
+  fi
+  "${ssh_cmd[@]}" -t 'set -e
+    sudo launchctl enable system/com.apple.screensharing
+    sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true
+    sudo launchctl kickstart -k system/com.apple.screensharing 2>/dev/null || true' ||
+    die "the privileged commands failed"
+  for _ in $(seq 1 10); do
+    if "${ssh_cmd[@]}" '/usr/bin/nc -z 127.0.0.1 5900' 2>/dev/null; then
+      say "Screen Sharing is listening on port 5900"
+      check
+      return 0
+    fi
+    sleep 1
+  done
+  warn "port 5900 did not open; the launchctl method was refused"
+  cat <<'EOF' >&2
+
+Enable Remote Management instead. It grants every local account control of the
+screen, so run it only if the launchctl method is unavailable:
+
+  sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+    -activate -configure -access -on -restart -agent -privs -all -allowAccessFor -allUsers
+EOF
+  exit 1
+}
+
+disable() {
+  [[ -t 0 ]] || die "--disable needs a terminal for the sudo password"
+  say "Disabling Screen Sharing on $host"
+  if ! ask "Stop Screen Sharing on $host?" y; then
+    die "cancelled"
+  fi
+  "${ssh_cmd[@]}" -t 'set -e
+    sudo launchctl bootout system/com.apple.screensharing 2>/dev/null || true
+    sudo launchctl disable system/com.apple.screensharing' ||
+    die "the privileged commands failed"
+  say "Screen Sharing is off"
+}
+
+case "$action" in
+  check) check ;;
+  enable) enable ;;
+  disable) disable ;;
+esac

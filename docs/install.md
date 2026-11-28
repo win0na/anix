@@ -26,8 +26,9 @@ and be under `/home/<anix-user>` or `/mnt/<name>`. A Windows drive under
 
 Two limits apply before the first switch. nixpkgs 26.05 is the last release
 that builds for `x86_64-darwin`, so an Intel Mac stops receiving Nix security
-updates on 2026-12-31. The installer warns when it detects one. FileVault stays
-off so the Mac can auto-login and accept SSH after a reboot.
+updates on 2026-12-31. The installer warns when it detects one. The Mac
+bootstrap asks before it disables FileVault; auto-login and SSH after a reboot
+need it off.
 
 ## Fork the repository
 
@@ -57,8 +58,9 @@ It then installs Nix, clones the fork to `~/.config/anix`, and runs
 1. Asks whether to generate the personal age key, the Mac builder key, and
    `secrets/secrets.yaml`. Answer yes on a first run.
 2. Asks for the Cachix token. Leave it blank to skip the cache.
-3. Asks for the Mac login password, used for auto-login. Leave it blank to
-   disable auto-login instead of storing a password.
+3. Asks for the Mac login password, used for `sudo` and auto-login. Leave it
+   blank to skip storing it now; the Mac bootstrap prompts for it when run
+   without `--yes`, and stops under `--yes`.
 4. Confirms each key and recipient update.
 5. Offers an offline recovery key, and if you create one it offers to commit
    and to push; the path defaults to

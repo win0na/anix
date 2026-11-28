@@ -131,6 +131,7 @@ sets the optional pre-push hook to the same command.
 - [Install](docs/install.md): the full walkthrough, flags, and manual steps.
 - [Secrets](docs/secrets.md): keys, recipients, rotation, recovery.
 - [Operate](docs/operate.md): rebuild, update, backups, NFS, and tunnel.
+- [Remote desktop](docs/remote-desktop.md): reach the Mac's screen over the tailnet.
 - [Reference](docs/reference.md): hosts, paths, ports, commands, limits.
 - [Herdr](docs/herdr.md): the editor stack.
 - [Troubleshooting](docs/troubleshooting.md): symptoms and fixes.
