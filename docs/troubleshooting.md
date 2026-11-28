@@ -1,11 +1,9 @@
 # Troubleshooting
 
-Symptoms the scripts can stop on, and the step that resolves each one. Run the
-matching `scripts/smoke` first when both hosts are already installed.
+The failures you are most likely to see, with the message and the next action.
+Run the matching `scripts/smoke` first when both hosts are installed.
 
-## Windows setup stops
-
-**`WSL <version> is older than 2.4.4`**
+## `WSL <version> is older than 2.4.4`
 
 ```powershell
 wsl --update
@@ -13,32 +11,30 @@ wsl --update
 
 Rerun the helper block.
 
-**The helper installed WSL and stopped**
+## The helper installed WSL and stopped
 
 Reboot Windows, then run the same block again. The helper resumes at the
 NixOS-WSL import.
 
-**`Tailscale is not running on Windows`**
+## `Tailscale is not running on Windows`
 
 Start Tailscale, sign in, confirm the anix node is up, then rerun the helper.
 
-**`the first NixOS switch failed`**
+## `the first NixOS switch failed`
 
 Read the error above it, fix that, then rerun the helper. The distribution and
 `users.nix` are already in place.
 
-**`the new distribution did not start as <ANIX_USER>`**
+## `the new distribution did not start as <ANIX_USER>`
 
-Rerun the helper. The import completed, so it skips the first switch and
-retries the login check.
+Rerun the helper. The import completed, so it skips the first switch and retries
+the login check.
 
-## Ubuntu setup stops
-
-**`WSL_DISTRO_NAME is not set`**
+## `WSL_DISTRO_NAME is not set`
 
 Open a new Ubuntu WSL shell and rerun `scripts/install` or `scripts/provision`.
 
-**`cannot decrypt secrets/secrets.yaml with the personal age key`**
+## `cannot decrypt secrets/secrets.yaml with the personal age key`
 
 Confirm Nix starts:
 
@@ -46,25 +42,25 @@ Confirm Nix starts:
 nix --version
 ```
 
-Then confirm `~/.config/sops/age/keys.txt` is the key named in `.sops.yaml` as
-`personal`. A restored backup key that does not match that recipient cannot
+Then confirm `~/.config/sops/age/keys.txt` is the key named `personal` in
+`.sops.yaml`. A restored backup key that does not match that recipient cannot
 decrypt the file.
 
-**`missing ~/.ssh/mac-builder` or a zero-byte key**
+## `missing ~/.ssh/mac-builder` or a zero-byte key
 
 ```sh
 scripts/bootstrap --prepare
 ```
 
-The command is safe to rerun and leaves existing keys alone.
+Safe to rerun; existing keys are left alone.
 
-**`invalid project directory`**
+## `invalid project directory`
 
 Use letters, digits, dot, underscore, dash, and slash only. No hidden segment,
 no `..`, no trailing slash. An absolute root must stay under the anix home or
 `/mnt/<name>`, and not under `/mnt/wsl` or `/mnt/wslg`.
 
-**A project transfer failed**
+## A project transfer failed
 
 Rerun `scripts/provision` with the same arguments. It stages the transfer and
 keeps the earlier Ubuntu distribution until both hosts pass.
@@ -77,9 +73,7 @@ scripts/install --ensure-nix
 
 Open a new shell if `nix` is still not on `PATH`.
 
-## Mac SSH is refused
-
-**`SSH authentication was refused` or `the builder key is not authorized`**
+## `SSH authentication was refused` or `the builder key is not authorized`
 
 The builder key was not installed and `mac-login-password` was refused. Rerun
 without `--yes` to be prompted, or store the password:
@@ -90,18 +84,16 @@ printf '%s' '<MAC_PASSWORD>' | jq -Rs . | SOPS_AGE_KEY_FILE="$HOME/.config/sops/
 
 Then rerun `scripts/bootstrap-mac-remote`.
 
-**`sudo rejected mac-login-password`**
+## `sudo rejected mac-login-password`
 
 The stored value is not the Mac login password. Replace it with the command
-above. Storage waits for `sudo` to accept the value, so a wrong password is
-never persisted by the script.
+above. Storage waits for `sudo` to accept the value, so the script never
+persists a wrong password.
 
-## Screen Sharing does not answer
-
-**`Screen Sharing did not answer on <MAC_HOST>:5900`**
+## `Screen Sharing did not answer on <MAC_HOST>:5900`
 
 Check System Settings > General > Sharing > Screen Sharing on the Mac, then run
-the three `launchctl` commands the script prints and rerun. From anix:
+the `launchctl` commands the script prints and rerun. From anix:
 
 ```sh
 scripts/mac-screen-sharing --check
@@ -110,9 +102,7 @@ scripts/mac-screen-sharing --enable
 
 `--enable` asks for the Mac admin password on a terminal.
 
-## Command Line Tools are missing
-
-**`the Command Line Tools are missing on the Mac`**
+## `the Command Line Tools are missing on the Mac`
 
 Connect with Screen Sharing and run on the Mac:
 
@@ -123,9 +113,7 @@ xcode-select --install
 Finish the installer, then rerun `scripts/bootstrap-mac-remote`. Nix needs the
 compiler tools before it can install.
 
-## FileVault does not decrypt
-
-**`fdesetup could not start FileVault decryption`**
+## `fdesetup could not start FileVault decryption`
 
 Data Protection asked root for the FileVault password, which the script cannot
 enter. Connect with Screen Sharing and run on the Mac:
@@ -137,23 +125,21 @@ sudo fdesetup disable
 Enter the FileVault password at the prompt. Decryption continues if SSH drops;
 rerun the script and it skips the consent question.
 
-## Auto-login does not start
-
-**`the Mac is at the login window and auto-login is not verified`**
+## `the Mac is at the login window and auto-login is not verified`
 
 Do not reboot. Connect with Screen Sharing, log in as `<MAC_USER>`, confirm
 FileVault is off and the user has a secure token, then rerun the script.
 
-**`auto-login did not start <MAC_USER> after the reboot`**
+## `auto-login did not start <MAC_USER> after the reboot`
 
 The same fix applies. FileVault on, a missing secure token, or a password that
 does not match `/etc/kcpassword` all prevent auto-login.
 
-**`uid <n> is logged in at the console, not <MAC_USER>`**
+## `uid <n> is logged in at the console, not <MAC_USER>`
 
 Log the other user out, log in as `<MAC_USER>`, then rerun.
 
-**`the Mac did not come back over SSH`**
+## `the Mac did not come back over SSH`
 
 Connect with Screen Sharing, confirm the Mac booted and is on the tailnet, then
 rerun. The script does not retry a dead host indefinitely.
@@ -198,9 +184,7 @@ anix user:
 VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github
 ```
 
-## Secrets cannot be read
-
-**`the amac recipient is missing from secrets/secrets.yaml`**
+## `the amac recipient is missing from secrets/secrets.yaml`
 
 ```sh
 sops updatekeys -y secrets/secrets.yaml
@@ -210,7 +194,7 @@ Then rebuild the host that reads the secret. Confirm the recipient line in
 `.sops.yaml` matches `ssh-to-age < /etc/ssh/ssh_host_ed25519_key.pub` on that
 host.
 
-**A secret is missing at runtime**
+## A secret is missing at runtime
 
 Declare it under `sops.secrets` in the host's `sops.nix`, add the value to
 `secrets/secrets.yaml`, and rebuild.

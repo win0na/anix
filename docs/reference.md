@@ -1,9 +1,9 @@
 # Reference
 
-Names, inputs, flags, paths, and limits. Commands in this page run from the
-repository checkout unless a row says otherwise.
+Names, commands, files, ports, and limits. Commands run from the repository
+checkout unless a row says otherwise.
 
-## Names and defaults
+## Names
 
 | Name | Meaning | Default |
 | --- | --- | --- |
@@ -13,9 +13,9 @@ repository checkout unless a row says otherwise.
 | `<MAC_HOST>` | Mac Tailscale or MagicDNS name | `amac` |
 | `<REPO_URL>` | clone URL of your fork | `ANIX_REPO_URL` or asked |
 
-`anix` and `amac` are the configured hostnames in `hosts/`. `--mac-host` and
-`-MacHost` change only the SSH and Tailscale target; they do not rename the
-host or add an entry to `users.nix`.
+`anix` and `amac` are the hostnames in `hosts/`. `--mac-host` and `-MacHost`
+change only the SSH and Tailscale target; they do not rename a host or add an
+entry to `users.nix`.
 
 ## Hosts
 
@@ -28,7 +28,7 @@ host or add an entry to `users.nix`.
 `scripts/rebuild amac` selects the attribute that matches the Mac's
 architecture.
 
-## Flake inputs
+## Inputs
 
 | Input | Follows | Used for |
 | --- | --- | --- |
@@ -44,117 +44,219 @@ architecture.
 | `herdr-src` | `rootshell-v0.1.10` | Herdr, sidebar, and plugins |
 | `rust-overlay` | `nixpkgs` | Rust tools |
 
-## Scripts
+## Commands
 
-| Script | Purpose |
-| --- | --- |
-| `scripts/install` | Front door: install Nix, clone the fork, start the host install. |
-| `scripts/provision` | Install NixOS-WSL beside Ubuntu, transfer keys and projects. |
-| `scripts/bootstrap` | First run on one host: keys, secrets, switch. |
-| `scripts/bootstrap-mac-remote` | Prepare the Mac over SSH and start its first switch. |
-| `scripts/bootstrap-windows.ps1` | Set up WSL and NixOS-WSL from PowerShell. |
-| `scripts/rebuild` | Switch one host configuration. |
-| `scripts/smoke` | Read-only checks on a live host. |
-| `scripts/ios` | Build and install an iOS app through the Mac. |
-| `scripts/mac-screen-sharing` | Check, enable, or disable Screen Sharing. |
-| `scripts/mount-src` | Mount the NFS export on the Mac. |
-| `scripts/migrate-projects.sh` | Move home projects into the project root. |
-| `scripts/check.sh` | Validate the repository without installing. |
-| `scripts/apw` | Apple Passwords adapter. |
-| `scripts/install-apw` | Build and install apw on Linux. |
-| `scripts/herdr-action` | Run a Herdr action from a Rootshel profile. |
-| `scripts/herdr-ide` | Build the IDE pane layout in Herdr. |
-| `scripts/ttt-handoff` | Open a file on the Mac at the current line. |
-| `scripts/install-hooks` | Point git at `.githooks`. |
+### scripts/install
 
-## Flags
+```sh
+scripts/install [--ensure-nix] [--anix-user NAME] [--mac-user NAME]
+                [--mac-host HOST] [--yes] [--dry-run] [--no-pull] [REPO_URL]
+```
 
-`scripts/install`:
+Front door: installs Nix, clones the fork, and starts the host install.
 
 | Flag | Effect |
 | --- | --- |
-| `--ensure-nix` | Install Nix when missing, then exit. |
-| `--anix-user NAME` | Set `<ANIX_USER>`. |
-| `--mac-user NAME` | Set `<MAC_USER>`. |
-| `--mac-host HOST` | Set `<MAC_HOST>`. |
-| `--yes` | Accept defaults. Never unregisters Ubuntu. |
-| `--dry-run` | Print the plan without changing anything. |
-| `--no-pull` | Do not pull an existing checkout. |
+| `--ensure-nix` | Install Nix when missing, then exit |
+| `--anix-user NAME` | Set `<ANIX_USER>` |
+| `--mac-user NAME` | Set `<MAC_USER>` |
+| `--mac-host HOST` | Set `<MAC_HOST>` |
+| `--yes` | Accept defaults; never unregisters Ubuntu |
+| `--dry-run` | Print the plan without changing anything |
+| `--no-pull` | Do not pull an existing checkout |
 
-`scripts/provision`:
+### scripts/provision
 
-| Flag | Effect |
-| --- | --- |
-| `--distro NAME` | New WSL distribution name. Default `NixOS`. |
-| `--anix-user`, `--mac-user` | Write both logins to `users.nix`. |
-| `--projects-dir DIR` | Set `<PROJECT_DIR>`. |
-| `--mac-host HOST` | Set `<MAC_HOST>`. |
-| `--dir PATH` | Transfer another directory. Repeatable. |
-| `--backup PATH` | Windows path for the Ubuntu export. |
-| `--image-url`, `--image-sha` | Override the pinned NixOS-WSL image. |
-| `--no-transfer` | Skip the project checklist. Keys and the checkout still move. |
-| `--no-mac` | Stop after the anix bootstrap. |
-| `--no-finalize` | Do not offer to unregister Ubuntu. |
-| `--skip-backup` | Skip the Ubuntu export. |
-| `--dry-run` | Print the plan without changing the host. |
-| `--yes` | Accept defaults. Never unregisters Ubuntu. |
+```sh
+scripts/provision [--distro NAME] [--anix-user USER] [--mac-user USER]
+                  [--projects-dir DIR] [--mac-host HOST] [--dir PATH]
+                  [--backup PATH] [--image-url URL] [--image-sha SHA]
+                  [--no-transfer] [--no-mac] [--no-finalize] [--skip-backup]
+                  [--yes] [--dry-run]
+```
 
-`scripts/bootstrap`:
+Installs NixOS-WSL beside Ubuntu and transfers data into it.
 
 | Flag | Effect |
 | --- | --- |
-| `--host anix\|amac` | Select the host. Default detects the OS. |
-| `--yes` | Accept prompts and defaults. |
-| `--dry-run` | Print actions only. |
-| `--no-switch` | Configure keys and secrets, skip the switch. |
-| `--prepare` | Create the personal key, builder key, and secrets. |
-| `--no-install` | Never install Nix. |
-| `--force-ssh` | Allow the first Mac switch over SSH. |
-| `--repo URL` | Set the clone URL used in messages. |
+| `--distro NAME` | New WSL distribution name; default `NixOS` |
+| `--anix-user`, `--mac-user` | Write both logins to `users.nix` |
+| `--projects-dir DIR` | Set `<PROJECT_DIR>` |
+| `--mac-host HOST` | Set `<MAC_HOST>` |
+| `--dir PATH` | Transfer another directory; repeatable |
+| `--backup PATH` | Windows path for the Ubuntu export |
+| `--image-url`, `--image-sha` | Override the pinned NixOS-WSL image |
+| `--no-transfer` | Skip the project checklist; keys and the checkout still move |
+| `--no-mac` | Stop after the anix bootstrap |
+| `--no-finalize` | Do not offer to unregister Ubuntu |
+| `--skip-backup` | Skip the Ubuntu export |
+| `--dry-run` | Print the plan without changing the host |
+| `--yes` | Accept defaults; never unregisters Ubuntu |
 
-`scripts/bootstrap-mac-remote`:
+### scripts/bootstrap
+
+```sh
+scripts/bootstrap [--host anix|amac] [--prepare] [--no-switch]
+                  [--no-install] [--force-ssh] [--repo URL] [--yes]
+                  [--dry-run]
+```
+
+First run on one host: keys, secrets, and the switch.
 
 | Flag | Effect |
 | --- | --- |
-| `--mac-host HOST` | Set `<MAC_HOST>`. |
-| `--mac-user`, `--anix-user` | Override the values from `users.nix`. |
-| `--disable-filevault` | Opt in to decryption. Interactive runs still ask. |
-| `--yes` | Accept prompts. Never disables FileVault or removes anything. |
-| `--dry-run` | Print actions only. |
-| `--no-first-switch` | Stop before the first `darwin-rebuild`. |
+| `--host anix\|amac` | Select the host; default detects the OS |
+| `--prepare` | Create the personal key, builder key, and secrets |
+| `--no-switch` | Configure keys and secrets, skip the switch |
+| `--no-install` | Never install Nix |
+| `--force-ssh` | Allow the first Mac switch over SSH; not recommended |
+| `--repo URL` | Clone URL used in messages |
+| `--yes` | Accept prompts and defaults |
+| `--dry-run` | Print actions only |
 
-`scripts/ios` takes `<PROJECT> <SCHEME> [DEVICE_UDID]`, plus `--build-only`
-and `--configuration NAME` (default `Release`).
+`--install-nix` is deprecated; Nix is installed when it is missing.
 
-`scripts/apw` takes `available`, `secret exists|get|set|delete|verify`,
-`backup check [NAME]`, `version`, and `--self-test`. Exit codes are 0 success,
-1 mismatch, 2 usage, 3 absent, 5 unavailable.
+### scripts/bootstrap-mac-remote
 
-`scripts/install-apw` takes `--path DIR` and `--force`.
+```sh
+scripts/bootstrap-mac-remote [--mac-host HOST] [--mac-user USER]
+                             [--anix-user USER] [--disable-filevault]
+                             [--no-first-switch] [--yes] [--dry-run]
+```
 
-`scripts/mac-screen-sharing` takes `--host`, `--user`, `--key`, `--check`
-(default), `--enable`, `--disable`, and `--yes`.
+Prepares the Mac over SSH from anix.
 
-`scripts/migrate-projects.sh` takes `--dry-run` and optional names.
-`scripts/rebuild` and `scripts/smoke` take an optional `anix` or `amac`.
+| Flag | Effect |
+| --- | --- |
+| `--mac-host HOST` | Set `<MAC_HOST>` |
+| `--mac-user`, `--anix-user` | Override the values from `users.nix` |
+| `--disable-filevault` | Opt in to decryption; interactive runs still ask |
+| `--no-first-switch` | Stop before the first `darwin-rebuild` |
+| `--yes` | Accept prompts; never disables FileVault or removes anything |
+| `--dry-run` | Print actions only |
+
+### scripts/bootstrap-windows.ps1
+
+```powershell
+bootstrap-windows.ps1 [-RepoUrl URL] [-AnixUser NAME] [-MacUser NAME]
+    [-MacHost HOST] [-ProjectsDir DIR] [-DistroName NAME] [-Yes]
+```
+
+Sets up WSL and NixOS-WSL from an elevated PowerShell.
+
+| Option | Effect |
+| --- | --- |
+| `-RepoUrl`, `-AnixUser`, `-MacUser`, `-MacHost`, `-ProjectsDir` | Write `users.nix` values |
+| `-DistroName NAME` | New distribution name; default `NixOS` |
+| `-Yes` | Accept defaults |
+| `-SkipWslUpdate`, `-SkipFirewall` | Skip that step |
+| `-NoShutdown` | Leave running WSL distributions alone |
+| `-NoFirstSwitch`, `-NoClone`, `-NoBootstrap`, `-NoMac`, `-NoTask` | Stop before that step |
+| `-ImageUrl`, `-ImageSha256`, `-ImagePath` | Override the pinned image |
+| `-Location PATH`, `-NetworkingMode MODE` | WSL install location and networking mode |
+
+### scripts/rebuild and scripts/smoke
+
+```sh
+scripts/rebuild [anix|amac]
+scripts/smoke [anix|amac]
+```
+
+`rebuild` switches one host; `smoke` runs read-only checks and prints one line
+per check.
+
+### scripts/ios
+
+```sh
+scripts/ios <PROJECT> <SCHEME> [DEVICE_UDID] [--build-only]
+            [--configuration NAME]
+```
+
+Builds and installs through the Mac; `--configuration` defaults to `Release`.
+
+### scripts/apw
+
+```sh
+scripts/apw available
+scripts/apw secret exists|get|delete|verify NAME
+scripts/apw secret set NAME --stdin
+scripts/apw backup check [NAME]
+scripts/apw version
+scripts/apw --self-test
+```
+
+Exit codes are 0 success, 1 mismatch, 2 usage, 3 absent, 5 unavailable.
+
+### scripts/install-apw
+
+```sh
+scripts/install-apw [--path DIR] [--force]
+```
+
+Builds apw and installs it to `~/.local/bin`. `--path` uses a local checkout;
+`--force` replaces an existing install.
+
+### scripts/mac-screen-sharing
+
+```sh
+scripts/mac-screen-sharing [--host HOST] [--user USER] [--key PATH]
+                           [--check|--enable|--disable] [--yes]
+```
+
+`--check` is the default; `--enable` asks for the Mac admin password.
+
+### scripts/migrate-projects.sh
+
+```sh
+scripts/migrate-projects.sh [--dry-run] [name...]
+```
+
+Moves projects from the home directory into the project root and leaves a
+symlink at the old path. No names lists candidates and exits 1.
+
+### scripts/herdr-action
+
+```sh
+scripts/herdr-action ide|bar|sidebar|ttt
+```
+
+Runs one Herdr workflow from outside a pane, for a Rootshel profile shortcut.
+
+### scripts/herdr-ide and scripts/ttt-handoff
+
+```sh
+scripts/herdr-ide
+scripts/ttt-handoff vscode <path> [line] [col]
+```
+
+`herdr-ide` builds the IDE layout. `ttt-handoff` opens a project file on the Mac
+at that line through VS Code.
+
+### scripts/install-hooks
+
+```sh
+scripts/install-hooks
+```
+
+Points git at `.githooks`.
 
 ## Environment
 
 | Variable | Set by | Effect |
 | --- | --- | --- |
-| `ANIX_PROJECTS_DIR` | Home Manager | Project root. |
-| `ANIX_SRC_ROOT` | Home Manager | Absolute project root; the Mac mount. |
-| `ANIX_MAC_USER`, `ANIX_MAC_HOME` | Home Manager on anix | Mac login and home for handoff. |
-| `ANIX_NFS_HOST` | launchd | NFS server. Default `anix`. |
-| `ANIX_MOUNT_POINT` | launchd | Override the mount path. |
-| `ANIX_REPO_URL` | caller | Default clone URL for the installers. |
-| `ANIX_APW_SECRET` | caller | Default apw backup name. |
-| `APW_MODE` | caller | `auto`, `off`, or `required`. |
-| `APW_BIN` | caller | Use a specific apw binary. |
-| `MAC_HOST`, `MAC_USER` | caller | Defaults for `mac-screen-sharing`. |
-| `HERDR_BIN_PATH` | caller | Herdr binary for the action scripts. |
-| `HERDR_PANE_ID`, `HERDR_SESSION` | Herdr | Pane and session targets. |
-| `SOPS_AGE_KEY_FILE` | Home Manager | Personal age key path. |
+| `ANIX_PROJECTS_DIR` | Home Manager | Project root |
+| `ANIX_SRC_ROOT` | Home Manager | Absolute project root; the Mac mount |
+| `ANIX_MAC_USER`, `ANIX_MAC_HOME` | Home Manager on anix | Mac login and home for handoff |
+| `ANIX_NFS_HOST` | launchd | NFS server; default `anix` |
+| `ANIX_MOUNT_POINT` | launchd | Override the mount path |
+| `ANIX_REPO_URL` | caller | Default clone URL for the installers |
+| `ANIX_APW_SECRET` | caller | Default apw backup name |
+| `APW_MODE` | caller | `auto`, `off`, or `required` |
+| `APW_BIN` | caller | Use a specific apw binary |
+| `MAC_HOST`, `MAC_USER` | caller | Defaults for `mac-screen-sharing` |
+| `HERDR_BIN_PATH` | caller | Herdr binary for the action scripts |
+| `HERDR_PANE_ID`, `HERDR_SESSION` | Herdr | Pane and session targets |
+| `SOPS_AGE_KEY_FILE` | Home Manager | Personal age key path |
 
 ## Paths
 
@@ -185,8 +287,8 @@ and `--configuration NAME` (default `Release`).
 | 61000-61999 | UDP | tsshd on anix |
 | 8787 | TCP, localhost | Headroom proxy on anix |
 
-anix accepts TCP 22 and 2049 and the UDP range from `100.64.0.0/10` only.
-NFSv3 is disabled.
+anix accepts TCP 22 and 2049 and the UDP range from `100.64.0.0/10` only. NFSv3
+is disabled.
 
 ## Secrets
 
@@ -199,15 +301,14 @@ NFSv3 is disabled.
 Recipients live in `.sops.yaml`: `personal`, `anix`, `amac`, and an optional
 `recovery`.
 
-## Mac packages
+## Packages
 
 Nix provides the shared toolchain. Homebrew installs `xcodes`, the casks
 `ghostty`, `macs-fan-control`, `stats`, and `visual-studio-code`, and the VS
 Code extensions in `home/default/editors/extensions.txt`.
 
 On Intel, activation installs MacPorts 2.12.7 and builds a Homebrew-shaped
-`Cellar` and `opt` tree under `/opt/local`, so tools that expect Homebrew paths
-can use ports.
+`Cellar` and `opt` tree under `/opt/local`.
 
 ## Versions
 
