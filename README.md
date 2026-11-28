@@ -25,8 +25,8 @@ configuration, one project tree over NFS, and one encrypted secrets file.
 The installer adds Nix and the other tools. Two limits matter before you start.
 nixpkgs 26.05 is the last release that builds `x86_64-darwin`, so an Intel Mac
 stops receiving Nix security updates on 2026-12-31. The installer prints a
-warning when it detects one. FileVault stays off so the Mac can auto-login and
-accept SSH after a reboot.
+warning when it detects one. The Mac phase can disable FileVault after asking;
+auto-login and SSH after a reboot need it off.
 
 On packages, the two Macs differ: Apple silicon uses Homebrew, and Intel uses
 MacPorts with a `brew` shim, so scripts that call `brew` keep working. Casks
@@ -55,10 +55,11 @@ Run this in your existing Ubuntu distribution:
 bash <(curl -fsSL https://raw.githubusercontent.com/win0na/anix/main/scripts/install)
 ```
 
-The installer asks for your fork URL, the Linux username, and the macOS short
-name. It installs Nix, clones the fork to `~/.config/anix`, creates the age and
-builder keys, and starts `scripts/provision`. Approve the Windows UAC prompt,
-and enable Remote Login on the Mac when the script asks.
+The installer asks for your fork URL, the Linux username, the macOS short name,
+and the Mac host. It installs Nix, clones the fork to `~/.config/anix`, creates
+the age and builder keys, and starts `scripts/provision`. Approve the Windows
+UAC prompt, and enable Remote Login on the Mac when the script asks. The Mac
+phase enables Screen Sharing itself.
 
 The project root defaults to `~/src`. To keep projects in `~/code` or an
 absolute path under the anix home or `/mnt`, set `projectsDir` in `users.nix`;
@@ -73,8 +74,8 @@ irm https://raw.githubusercontent.com/win0na/anix/main/scripts/bootstrap-windows
 powershell -ExecutionPolicy Bypass -File "$env:TEMP\anix-bootstrap.ps1"
 ```
 
-The helper asks for the fork URL, the Linux username, the macOS short name, and
-the project root. It installs WSL if it is missing, opens TCP 2049, installs the
+The helper asks for the fork URL, the Linux username, the macOS short name, the
+Mac host, and the project root. It installs WSL if it is missing, opens TCP 2049, installs the
 pinned NixOS-WSL image, runs the first switch, clones your fork, runs the anix
 bootstrap, and prepares the Mac. Reboot first if it installs WSL.
 
@@ -89,7 +90,9 @@ from anix:
 ~/.config/anix/scripts/bootstrap-mac-remote
 ```
 
-Approve the Terminal and App Management prompts when they appear on the Mac.
+The script enables Screen Sharing, keeps the Mac awake, asks before it disables
+FileVault, and sets auto-login from the sops password. Approve the Terminal
+sudo and App Management prompts through Screen Sharing.
 
 ## Keys and secrets
 
@@ -101,6 +104,9 @@ an offline recovery key; copy the personal key to a password manager before the
 first switch. On anix, `scripts/install-apw` provides apw, `scripts/apw backup
 check` checks the copy and compares it with the local key when that file is
 present, and `--prepare` saves or restores it.
+
+The Mac phase asks for the Mac login password when `mac-login-password` is
+empty and stores it in `secrets/secrets.yaml` after `sudo` accepts it.
 
 The bootstrap commits `.sops.yaml` (public recipients only), `secrets/secrets.yaml`,
 and the values it writes to `home/default/amac.nix` and `users.nix`. You push

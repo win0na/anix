@@ -16,6 +16,9 @@ without standing in front of it.
 
 ## Enable Screen Sharing
 
+`scripts/bootstrap-mac-remote` enables this service as part of the Mac
+install. Use this section when you want to turn it on separately.
+
 From a checkout on anix, or any host that reaches `amac`:
 
 ```sh
@@ -37,6 +40,9 @@ system   macOS 26.7.3 (MacBookPro16,1)
 service  loaded
 address  127.0.0.1:5900 listening
 ```
+
+`--host`, `--user`, and `--key` point the script at another Mac or SSH
+identity.
 
 If port 5900 stays closed, the script prints the Remote Management variant.
 It grants every local account control of the screen, so use it only when the

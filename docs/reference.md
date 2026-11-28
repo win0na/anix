@@ -96,14 +96,15 @@ code tunnel needs no inbound rule.
 | Command | What it does |
 | --- | --- |
 | `scripts/install [REPO_URL]` | Install Nix, clone the fork, create keys and secrets, then run the host install. |
-| `scripts/bootstrap-windows.ps1` | Install WSL and NixOS-WSL from Windows, then run the anix bootstrap. |
+| `scripts/bootstrap-windows.ps1` | Install WSL and NixOS-WSL from Windows, run the anix bootstrap, then prepare the Mac. |
 | `scripts/rebuild [anix\|amac]` | Switch the named host; with no target, pick from the OS. |
 | `scripts/check.sh` | Evaluate all hosts, parse the Windows helper with pwsh, run the activation, Rust, Node, and apw checks, then shellcheck and typos. |
 | `scripts/smoke [anix\|amac]` | Read-only checks for the live host: services, secrets, SSH, brew/MacPorts, and the NFS mount. |
 | `scripts/provision` | Replace an Ubuntu WSL with NixOS-WSL, transfer data, bootstrap both hosts. |
 | `scripts/bootstrap --prepare` | Create keys and secrets on any host, without switching. |
 | `scripts/bootstrap --host anix` | Finish the anix side and switch. |
-| `scripts/bootstrap-mac-remote` | Prepare the Mac over SSH and start its first switch. |
+| `scripts/bootstrap-mac-remote` | Prepare the Mac over SSH: Screen Sharing, FileVault, auto-login, first switch. |
+| `scripts/mac-screen-sharing` | Enable, disable, or check Screen Sharing on the Mac. |
 | `sudo scripts/mount-src` | Mount the NFS export on the Mac. |
 | `scripts/ios <project> <scheme> <udid>` | Build an iOS app on the Mac and install it; `--build-only` skips the device. |
 | `scripts/install-herdr-plugins.sh` | Link the first-party sidebar plugin and list the set. |
@@ -126,9 +127,10 @@ local checkout and `--force` to replace an existing install.
 
 `scripts/install` takes `--anix-user`, `--mac-user`, `--mac-host`, `--yes`,
 `--dry-run`, `--no-pull`, and `--ensure-nix`. `scripts/provision`,
-`scripts/bootstrap`, and `scripts/bootstrap-mac-remote` accept `--dry-run`. `scripts/provision` also
-takes `--anix-user`, `--mac-user`, `--distro`, `--projects-dir`, `--backup`,
-`--dir`, `--no-mac`, `--no-transfer`, `--skip-backup`, and `--yes`.
+`scripts/bootstrap`, and `scripts/bootstrap-mac-remote` accept `--dry-run`.
+`scripts/provision` also takes `--anix-user`, `--mac-user`, `--distro`,
+`--projects-dir`, `--backup`, `--dir`, `--no-mac`, `--no-transfer`,
+`--skip-backup`, and `--yes`.
 `scripts/bootstrap` also takes `--host`, `--no-switch`, `--no-install`,
 `--force-ssh`, `--prepare`, and `--repo`. Most scripts print `--help`;
 `scripts/ttt-handoff` takes its arguments directly.

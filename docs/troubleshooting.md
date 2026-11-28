@@ -137,6 +137,23 @@ secret. If it is
 missing, sops did not activate; check that the amac host key is a recipient in
 `.sops.yaml`.
 
+## The Mac bootstrap stops before the first switch
+
+- `SSH authentication was refused`: the builder key is not authorized and
+  `mac-login-password` was refused. Rerun without `--yes` to be prompted, or
+  set the value with the `sops set` command the script prints.
+- `Screen Sharing did not answer`: check **System Settings > General >
+  Sharing > Screen Sharing** on the Mac. The script prints the `launchctl`
+  commands and retries once; `scripts/mac-screen-sharing --check` reports 5900.
+- `The Command Line Tools are missing`: connect through Screen Sharing, run
+  `xcode-select --install` on the Mac, finish the installer, then rerun.
+- `fdesetup could not start FileVault decryption`: connect through Screen
+  Sharing, run `sudo fdesetup disable`, enter the FileVault password at the
+  prompt, then rerun. Decryption continues if the SSH session drops.
+- `the Mac is at the login window`: auto-login was not verified, so the script
+  did not reboot. Connect through Screen Sharing, log in as the Mac user, and
+  rerun. Confirm FileVault is off and the user has a secure token.
+
 ## First Mac switch fails
 
 Read the log on the Mac:
@@ -148,6 +165,7 @@ less ~/anix-first-switch/first-switch.log
 The common causes:
 
 - The switch ran over SSH. Run `first-switch.command` from Terminal.app.
+- The Terminal sudo prompt was cancelled. Run the command again from Terminal.
 - App Management blocked Terminal. Approve it in System Settings > Privacy &
   Security > App Management.
 - `/etc/nix/nix.conf`, `/etc/bashrc`, or `/etc/zshrc` already exist and

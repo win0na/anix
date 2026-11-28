@@ -51,6 +51,7 @@ The installer asks for:
 1. Your fork URL. Create one at the link above, then paste it here.
 2. The Linux username for anix. The default is `$USER`.
 3. The macOS short name for amac. Run `whoami` on the Mac if you are unsure.
+4. The Mac host name. Default `amac`; change it if Tailscale uses another name.
 
 It then installs Nix, clones the fork to `~/.config/anix`, and runs
 `scripts/bootstrap --prepare`, which:
@@ -101,13 +102,14 @@ PowerShell once the Mac is configured. Ubuntu is also kept when `.sops.yaml`
 has no recovery recipient.
 
 Approve the Windows UAC prompt when it appears. Enable Remote Login on the Mac
-when the Mac phase starts.
+when the Mac phase starts; the phase enables Screen Sharing itself and asks
+before it disables FileVault.
 
 ## Path B: fresh Windows
 
 Use this when there is no Ubuntu WSL worth keeping. Create your fork, then run
 this block in an elevated PowerShell. It needs no edits; the helper asks for
-your fork URL, both usernames, and the project root.
+your fork URL, both usernames, the Mac host, and the project root.
 
 ```powershell
 irm https://raw.githubusercontent.com/win0na/anix/main/scripts/bootstrap-windows.ps1 -OutFile "$env:TEMP\anix-bootstrap.ps1"
@@ -124,11 +126,13 @@ The helper:
    `users.nix`, runs the first switch, and clones your fork to `~/.config/anix`.
 5. Registers the `anix-wsl` logon task and runs `scripts/bootstrap --host
    anix` inside the new distribution.
-6. Runs `scripts/bootstrap-mac-remote` to prepare the Mac.
+6. Runs `scripts/bootstrap-mac-remote` to prepare the Mac: Screen Sharing,
+   power, FileVault with consent, and auto-login.
 
 The bootstrap creates the keys and secrets, adds the anix host key as a sops
 recipient, switches, and prompts for the GitHub device login used by the VS
-Code tunnel. The Mac phase asks for **Remote Login** to be enabled.
+Code tunnel. The Mac phase asks for **Remote Login** to be enabled and prompts
+for the Mac login password when `mac-login-password` is empty.
 
 If you changed the WSL memory, CPU, or networking settings in `.wslconfig`, run
 `wsl --shutdown` in PowerShell and start the distribution again.
@@ -148,7 +152,7 @@ The installer runs this phase at the end of both the
 NFS gate, or to retry, do this from anix after the anix bootstrap succeeds.
 
 1. On the Mac, open **System Settings > General > Sharing** and enable
-   **Remote Login**.
+   **Remote Login**. This is the only Mac-side prerequisite.
 2. Confirm Tailscale is signed in and `amac` resolves.
 3. From anix:
 
@@ -156,12 +160,14 @@ NFS gate, or to retry, do this from anix after the anix bootstrap succeeds.
    ~/.config/anix/scripts/bootstrap-mac-remote
    ```
 
-   The script waits for SSH, installs Nix if it is missing, copies the checkout
-   to `~/.config/anix`, generates the Mac host key, adds it as the amac sops
-   recipient, and writes `~/anix-first-switch/first-switch.command`.
+   The script waits for SSH, authorizes the builder key, enables Screen
+   Sharing, keeps the Mac awake, installs Nix if it is missing, copies the
+   checkout to `~/.config/anix`, generates the Mac host key, adds it as the
+   amac sops recipient, disables FileVault after asking, sets auto-login, and
+   writes `~/anix-first-switch/first-switch.command`.
 
-4. Approve the Terminal and App Management prompts on the Mac. The first
-   `darwin-rebuild` runs inside Terminal, not over SSH.
+4. Approve the Terminal sudo and App Management prompts through Screen
+   Sharing. The first `darwin-rebuild` runs inside Terminal, not over SSH.
 
 If Terminal does not open, the script prints the command to run on the Mac. The
 first switch moves the Nix installer's `/etc/nix/nix.conf`, `/etc/bashrc`, and
@@ -185,10 +191,10 @@ the commands above.
 | Fork the repository | GitHub | Your keys, usernames, and secrets live in your copy. |
 | Approve UAC | Windows | Installing WSL and the NixOS image needs elevation. |
 | Reboot Windows | Windows | The WSL optional component needs it after a fresh install. |
-| Approve the Command Line Tools installer | macOS | Nix needs the compiler tools. |
+| Approve the Command Line Tools installer | macOS | Nix needs the compiler tools; use Screen Sharing for the prompt. |
 | Sign in to Tailscale | Windows and macOS | MagicDNS and the NFS route depend on it. |
 | Enable Remote Login | macOS | `bootstrap-mac-remote` reaches the Mac over SSH. |
-| Approve Terminal and App Management | macOS | The first `darwin-rebuild` touches protected paths. |
+| Approve the Terminal sudo and App Management | macOS | The first `darwin-rebuild` touches protected paths. |
 | Install Xcode | macOS | Xcode needs an Apple ID and 2FA. |
 | Sign in to apw | anix | Optional: backs up the personal age key in Apple Passwords. |
 
@@ -200,7 +206,8 @@ the commands above.
 | --- | --- |
 | `REPO_URL` | Fork URL as the first positional argument. |
 | `--anix-user NAME` | Linux login. Default `$USER`. |
-| `--mac-user NAME` | macOS short name. Default `amac`. |
+| `--mac-user NAME` | macOS short name. Asked for; `--yes` uses `amac`. |
+| `--mac-host HOST` | Mac Tailscale/MagicDNS name. Default `amac`. |
 | `--yes` | Accept defaults. It still never unregisters Ubuntu. |
 | `--dry-run` | Print the plan and change nothing. |
 | `--no-pull` | Do not pull an existing checkout. |
