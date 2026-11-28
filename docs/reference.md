@@ -101,7 +101,8 @@ scripts/bootstrap [--host anix|amac] [--prepare] [--no-switch]
                   [--dry-run]
 ```
 
-First run on one host: keys, secrets, and the switch.
+First run on one host: keys, secrets, and the switch. On anix it also installs
+apw and offers the Apple Passwords sign-in.
 
 | Flag | Effect |
 | --- | --- |
@@ -193,8 +194,8 @@ Exit codes are 0 success, 1 mismatch, 2 usage, 3 absent, 5 unavailable.
 scripts/install-apw [--path DIR] [--force]
 ```
 
-Builds apw and installs it to `~/.local/bin`. `--path` uses a local checkout;
-`--force` replaces an existing install.
+Builds apw and installs it to `~/.local/bin`. The anix bootstrap runs it.
+`--path` uses a local checkout; `--force` replaces an existing install.
 
 ### scripts/mac-screen-sharing
 
@@ -251,7 +252,7 @@ Points git at `.githooks`.
 | `ANIX_MOUNT_POINT` | launchd | Override the mount path |
 | `ANIX_REPO_URL` | caller | Default clone URL for the installers |
 | `ANIX_APW_SECRET` | caller | Default apw backup name |
-| `APW_MODE` | caller | `auto`, `off`, or `required` |
+| `APW_MODE` | caller | `off` skips install and sign-in; `required` stops on failure |
 | `APW_BIN` | caller | Use a specific apw binary |
 | `MAC_HOST`, `MAC_USER` | caller | Defaults for `mac-screen-sharing` |
 | `HERDR_BIN_PATH` | caller | Herdr binary for the action scripts |

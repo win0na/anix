@@ -30,7 +30,9 @@ Options:
   -h, --help        Show this help and exit.
 
 The script is idempotent. It never deletes a distribution, never force-pushes,
-and never pushes without a prompt. With --yes it commits without asking.
+and never pushes without a prompt. With --yes it commits without asking. On
+anix it installs apw, then offers the Apple Passwords sign-in; --yes installs
+but never signs in.
 EOF
 }
 
@@ -387,6 +389,121 @@ save_personal_key_to_apw() {
   printf '%s\n' "$value" | "$repo_root/scripts/apw" secret set "$apw_secret_name" --stdin
 }
 
+# Print the executable the adapter would use, if it starts.
+apw_binary() {
+  local candidate
+  if [[ -n ${APW_BIN:-} ]]; then
+    if [[ -x $APW_BIN ]] && "$APW_BIN" --version >/dev/null 2>&1; then
+      printf '%s\n' "$APW_BIN"
+      return 0
+    fi
+    return 1
+  fi
+  for candidate in \
+    "$HOME/.local/bin/apw" \
+    "$(command -v apw 2>/dev/null || true)" \
+    "$HOME/.cargo/bin/apw" \
+    /usr/local/bin/apw; do
+    [[ -n $candidate && -x $candidate ]] || continue
+    if "$candidate" --version >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+apw_required() {
+  [[ ${APW_MODE:-auto} == required ]]
+}
+
+# Do not let a locked snapshot prompt for a passphrase in an unattended run.
+apw_sync() {
+  local bin=$1
+  if [[ ${assume_yes:-0} -eq 1 || ! -t 0 ]]; then
+    "$bin" sync </dev/null
+  else
+    "$bin" sync
+  fi
+}
+
+# Install apw before the personal key is created, so a rerun can restore a lost
+# key from Apple Passwords. A new key is backed up after the post-install
+# sign-in.
+ensure_apw() {
+  [[ ${APW_MODE:-auto} == off ]] && return 0
+  "$repo_root/scripts/apw" version >/dev/null 2>&1 && return 0
+  if [[ $dry_run -eq 1 ]]; then
+    say "would install apw with scripts/install-apw"
+    return 0
+  fi
+  say "Installing apw"
+  if "$repo_root/scripts/install-apw"; then
+    return 0
+  fi
+  if apw_required; then
+    die "apw install failed; run scripts/install-apw and rerun"
+  fi
+  warn "apw install failed; continuing without Apple Passwords"
+}
+
+# Runs after the switch. The escrow passcode cannot be supplied unattended, so
+# --yes and non-terminal runs install apw but print the sign-in commands.
+apw_post_install() {
+  [[ ${APW_MODE:-auto} == off ]] && return 0
+  local bin
+  bin=$(apw_binary) || return 0
+  load_apw_env
+
+  if apw_available; then
+    say "Syncing Apple Passwords"
+    if ! apw_sync "$bin"; then
+      if apw_required; then
+        die "apw sync failed; run apw sync when the network returns"
+      fi
+      warn "apw sync failed; run apw sync when the network returns"
+      return 0
+    fi
+  else
+    if [[ $assume_yes -eq 1 ]] || ! [[ -t 0 && -t 1 ]]; then
+      if apw_required; then
+        die "APW_MODE=required but the sign-in needs a terminal; run apw login, then apw sync"
+      fi
+      printf '  run `apw login`, then `apw sync`, to keep the personal age key in Apple Passwords.\n'
+      return 0
+    fi
+    if ! ask "Sign in to Apple Passwords now? It asks for the Apple ID password, a 2FA code, and the escrow passcode." y; then
+      printf '  run `apw login`, then `apw sync`, to keep the personal age key in Apple Passwords.\n'
+      return 0
+    fi
+    if ! "$bin" login; then
+      if apw_required; then
+        die "apw login failed; run apw login and rerun"
+      fi
+      warn "apw login did not finish; run apw login when you are ready"
+      return 0
+    fi
+    if ! apw_sync "$bin"; then
+      if apw_required; then
+        die "apw sync failed; run apw sync when the network returns"
+      fi
+      warn "apw sync failed; run apw sync when the network returns"
+      return 0
+    fi
+  fi
+
+  if "$repo_root/scripts/apw" secret exists "$apw_secret_name" >/dev/null 2>&1; then
+    return 0
+  fi
+  if save_personal_key_to_apw; then
+    say "saved the personal age key to Apple Passwords as $apw_secret_name"
+  elif apw_required; then
+    die "could not back up the personal age key to Apple Passwords"
+  else
+    warn "could not back up the personal age key to Apple Passwords"
+  fi
+}
+
 ensure_personal_key() {
   personal_key="$HOME/.config/sops/age/keys.txt"
   export SOPS_AGE_KEY_FILE="$personal_key"
@@ -411,7 +528,7 @@ ensure_personal_key() {
         fi
       fi
     elif [[ ${APW_MODE:-auto} == required ]]; then
-      die "APW_MODE=required but apw cannot read the snapshot; run scripts/install-apw and apw login"
+      die "APW_MODE=required but apw cannot read the snapshot; run apw login"
     fi
     if [[ ! -s $personal_key ]]; then
       if [[ -s "$repo_root/secrets/secrets.yaml" ]]; then
@@ -1008,6 +1125,7 @@ post_mac() {
 bootstrap_anix() {
   require_anix
   checkout_notes
+  ensure_apw
   ensure_personal_key
   ensure_builder_key
   ensure_secrets
@@ -1043,6 +1161,7 @@ bootstrap_anix() {
     fi
     install_herdr
   fi
+  apw_post_install
 }
 
 bootstrap_mac() {
@@ -1079,12 +1198,8 @@ prepare_next_steps() {
       printf '  clone the repository on anix, then run scripts/bootstrap-mac-remote from that checkout.\n'
       ;;
     *)
-      if [[ "$(uname -s)" == Linux ]]; then
-        if "$repo_root/scripts/apw" version >/dev/null 2>&1; then
-          printf '  optional: run `apw login` and scripts/apw backup check to keep the personal age key in Apple Passwords.\n'
-        elif [[ ${APW_MODE:-auto} != off ]]; then
-          printf '  optional: run scripts/install-apw, then `apw login`, to keep the personal age key in Apple Passwords.\n'
-        fi
+      if [[ "$(uname -s)" == Linux && ${APW_MODE:-auto} != off ]]; then
+        printf '  the anix bootstrap installs apw and offers the Apple Passwords sign-in.\n'
       fi
       printf '  run scripts/provision, or on NixOS run scripts/bootstrap --host anix.\n'
       ;;

@@ -208,6 +208,19 @@ herdr plugin link
 Reopen Herdr. Activation links the patched sidebar on every switch and prints
 this command when the link fails.
 
+## `smoke anix` fails the Apple Passwords backup
+
+A `--yes` run, or one without a terminal, installs apw but skips the sign-in.
+Run:
+
+```sh
+apw login
+apw sync
+```
+
+Then check the backup with `scripts/apw backup check`. If apw is missing
+entirely, run `scripts/install-apw` first.
+
 ## Check the repository
 
 After changing scripts or Nix files:

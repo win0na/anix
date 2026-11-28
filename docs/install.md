@@ -109,8 +109,10 @@ scripts/smoke amac
 scripts/smoke anix
 ```
 
-`amac` should end with `smoke: ok`. `anix` also checks apw, which is optional,
-so it reports one failure until `scripts/install-apw`. Sign in to Xcode with an
-Apple ID and select a team for iOS builds.
+`amac` should end with `smoke: ok`. `anix` also checks the Apple Passwords
+backup, so it reports one failure until `apw login` finishes. The bootstrap
+installs apw and offers the sign-in at the end; if that step was skipped, run
+`apw login` and `apw sync`. Sign in to Xcode with an Apple ID and select a team
+for iOS builds.
 
 If a step stops, see [Troubleshooting](troubleshooting.md).

@@ -135,10 +135,11 @@ the settings and keybindings from the same repository.
 
 ## Apple Passwords
 
-Optional, Linux only. `scripts/install-apw` builds apw and installs it to
-`~/.local/bin`; `--path DIR` uses a local checkout and `--force` replaces an
-existing install. The binary needs `glibc`, `libdbus-1`, `libgcc_s`, and
-`libsystemd` at runtime.
+Linux only, installed by the anix bootstrap. It builds apw with
+`scripts/install-apw` before it creates the personal key, then offers `apw
+login` and `apw sync` after the switch and backs up the key. `--path DIR`
+installs from a local checkout, and `--force` rebuilds an existing install.
+The binary needs `glibc`, `libdbus-1`, `libgcc_s`, and `libsystemd` at runtime.
 
 ```sh
 scripts/apw available
@@ -146,9 +147,10 @@ scripts/apw backup check
 scripts/apw secret get <NAME>
 ```
 
-`APW_MODE=off` disables the adapter, `APW_MODE=required` stops the bootstrap
-when apw is unavailable, and `APW_BIN` selects another binary. The default
-backup name is `anix-sops-age-key`.
+`APW_MODE=off` skips both the install and the sign-in, `APW_MODE=required`
+stops the bootstrap when apw is unavailable or the sign-in cannot run, and
+`APW_BIN` selects another binary. The default backup name is
+`anix-sops-age-key`.
 
 ## Smoke
 
