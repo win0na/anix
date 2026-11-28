@@ -28,7 +28,12 @@ Options:
   --anix-user NAME   Linux login for anix. Defaults to $USER.
   --mac-user NAME    macOS short name for amac. Defaults to amac.
   --mac-host HOST    Mac Tailscale/MagicDNS name for amac. Defaults to amac.
+  --projects-dir DIR Shared project root. Defaults to the value in users.nix.
+  --mac              On NixOS, prepare the Mac after the anix bootstrap.
+  --no-switch        On NixOS, skip the rebuild; used by the Ubuntu handoff.
   --yes              Accept defaults. Never unregisters Ubuntu.
+  --skip-backup      On Ubuntu WSL, provision without exporting the distribution.
+  --no-finalize      On Ubuntu WSL, keep Ubuntu and do not offer to unregister it.
   --dry-run          Print the plan without changing anything.
   --no-pull          Do not pull an existing checkout.
   -h, --help         Show this help.
@@ -142,10 +147,15 @@ repo_url="${ANIX_REPO_URL:-}"
 anix_user=""
 mac_user=""
 mac_host=""
+projects_dir=""
+prepare_mac=0
+no_switch=0
 assume_yes=0
 dry_run=0
 ensure_nix_only=0
 no_pull=0
+skip_backup=0
+no_finalize=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -157,7 +167,13 @@ while [[ $# -gt 0 ]]; do
     --mac-user=*) mac_user=${1#*=}; shift ;;
     --mac-host) [[ $# -ge 2 ]] || usage_error "--mac-host needs a host"; mac_host=$2; shift 2 ;;
     --mac-host=*) mac_host=${1#*=}; shift ;;
+    --projects-dir) [[ $# -ge 2 && -n $2 ]] || usage_error "--projects-dir needs a path"; projects_dir=$2; shift 2 ;;
+    --projects-dir=*) [[ -n ${1#*=} ]] || usage_error "--projects-dir needs a path"; projects_dir=${1#*=}; shift ;;
+    --mac) prepare_mac=1; shift ;;
+    --no-switch) no_switch=1; shift ;;
     -y|--yes) assume_yes=1; shift ;;
+    --skip-backup) skip_backup=1; shift ;;
+    --no-finalize) no_finalize=1; shift ;;
     --dry-run) dry_run=1; shift ;;
     --no-pull) no_pull=1; shift ;;
     --)
@@ -244,6 +260,13 @@ if [[ $(uname -s) == Linux ]]; then
   done
 fi
 [[ -z $mac_host || $mac_host =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid Mac host: $mac_host"
+if [[ -n $projects_dir ]]; then
+  projects_dir=${projects_dir%/}
+  [[ $projects_dir =~ ^[A-Za-z0-9._/-]+$ ]] || die "invalid project directory: $projects_dir"
+  [[ $projects_dir != *..* ]] || die "project directory must not contain .."
+  [[ $projects_dir != "/" && $projects_dir != "." ]] ||
+    die "project directory must be a directory name or an absolute path"
+fi
 
 if [[ $dry_run -eq 1 ]]; then
   if [[ -n $repo_root ]]; then
@@ -257,10 +280,20 @@ if [[ $dry_run -eq 1 ]]; then
   if [[ $(uname -s) == Darwin ]]; then
     say "would run scripts/bootstrap --host amac"
   elif [[ -e /etc/NIXOS ]]; then
-    say "would run scripts/bootstrap --host anix"
+    say "would write users.nix and run scripts/bootstrap --host anix"
+    [[ $no_switch -eq 1 ]] && say "would skip the rebuild"
+    [[ $prepare_mac -eq 1 ]] && say "would prepare the Mac"
   else
     say "would create keys and secrets with scripts/bootstrap --prepare"
-    say "would run scripts/provision --anix-user $anix_user --mac-user $mac_user --mac-host $mac_host"
+    dry_provision=(--anix-user "$anix_user" --mac-user "$mac_user" --mac-host "$mac_host")
+    [[ -n $projects_dir ]] && dry_provision+=(--projects-dir "$projects_dir")
+    [[ $skip_backup -eq 1 ]] && dry_provision+=(--skip-backup)
+    [[ $no_finalize -eq 1 ]] && dry_provision+=(--no-finalize)
+    [[ $assume_yes -eq 1 ]] && dry_provision+=(--yes)
+    [[ $no_finalize -eq 1 ]] && dry_provision+=(--no-finalize)
+    printf 'would run scripts/provision'
+    printf ' %q' "${dry_provision[@]}"
+    printf '\n'
   fi
   exit 0
 fi
@@ -299,8 +332,37 @@ if [[ ! -e .git ]]; then
   die "not a git checkout: $repo_root"
 fi
 
+# shellcheck source=lib/config.sh
+# shellcheck disable=SC1091
+. "$repo_root/scripts/lib/config.sh"
+if [[ -n $projects_dir ]]; then
+  anix_check_projects_dir "$projects_dir" "/home/$anix_user" ||
+    die "invalid project directory: $projects_dir"
+fi
+
+# Keep users.nix in step with the flags. The repository may ship a template.
+write_users_nix() {
+  local file="$repo_root/users.nix" current current_dir content
+  current=$(cat "$file" 2>/dev/null || true)
+  current_dir=$(printf '%s\n' "$current" | awk -F'"' '/projectsDir/ { print $2; exit }')
+  [[ -n $projects_dir ]] || projects_dir=${current_dir:-src}
+  anix_check_projects_dir "$projects_dir" "/home/$anix_user" ||
+    die "invalid project directory: $projects_dir"
+  content=$(printf '{\n  anix = "%s";\n  amac = "%s";\n  projectsDir = "%s";\n}' \
+    "$anix_user" "$mac_user" "$projects_dir")
+  if [[ $current == "$content" ]]; then
+    return 0
+  fi
+  printf '%s\n' "$content" >"$file"
+  git -C "$repo_root" add users.nix
+  git -C "$repo_root" -c user.name=anix-bootstrap -c user.email=anix-bootstrap@localhost \
+    commit -m "bootstrap: set the host usernames and project root" -- users.nix >/dev/null 2>&1 || true
+}
+
 case "$(uname -s)" in
   Darwin)
+    [[ $prepare_mac -eq 1 ]] && warn "--mac applies to NixOS; ignoring"
+    [[ -n $projects_dir ]] && warn "--projects-dir applies to Linux; ignoring"
     args=(--host amac)
     if [[ $assume_yes -eq 1 ]]; then args+=(--yes); fi
     say "starting the Mac bootstrap"
@@ -308,10 +370,19 @@ case "$(uname -s)" in
     ;;
   Linux)
     if [[ -e /etc/NIXOS ]]; then
+      write_users_nix
       args=(--host anix)
+      [[ $no_switch -eq 1 ]] && args+=(--no-switch)
       if [[ $assume_yes -eq 1 ]]; then args+=(--yes); fi
       say "starting the anix bootstrap"
-      exec ./scripts/bootstrap "${args[@]}"
+      ./scripts/bootstrap "${args[@]}" || exit $?
+      if [[ $prepare_mac -eq 1 ]]; then
+        mac_args=(--mac-host "$mac_host" --mac-user "$mac_user" --anix-user "$anix_user")
+        if [[ $assume_yes -eq 1 ]]; then mac_args+=(--yes); fi
+        say "starting the Mac bootstrap"
+        ./scripts/bootstrap-mac-remote "${mac_args[@]}" || exit $?
+      fi
+      exit 0
     fi
     [[ -n ${WSL_DISTRO_NAME:-} ]] || die "WSL_DISTRO_NAME is not set; open a new Ubuntu WSL shell and rerun"
     prepare_args=(--prepare)
@@ -319,6 +390,9 @@ case "$(uname -s)" in
     say "creating keys and secrets"
     ./scripts/bootstrap "${prepare_args[@]}"
     provision_args=(--anix-user "$anix_user" --mac-user "$mac_user" --mac-host "$mac_host")
+    [[ -n $projects_dir ]] && provision_args+=(--projects-dir "$projects_dir")
+    [[ $skip_backup -eq 1 ]] && provision_args+=(--skip-backup)
+    [[ $no_finalize -eq 1 ]] && provision_args+=(--no-finalize)
     if [[ $assume_yes -eq 1 ]]; then provision_args+=(--yes); fi
     say "starting the host install"
     exec ./scripts/provision "${provision_args[@]}"

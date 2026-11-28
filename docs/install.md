@@ -49,13 +49,31 @@ and `<PROJECT_DIR>`, then:
 1. Installs WSL when missing. If it installs WSL, reboot and rerun.
 2. Updates WSL, writes `.wslconfig`, and opens TCP 2049.
 3. Downloads NixOS-WSL 2605.7.2 and verifies its SHA-256.
-4. Imports the distribution as `NixOS`, writes `users.nix`, and runs the first
-   boot switch.
-5. Clones your fork to `~/.config/anix` and registers the logon task.
-6. Runs `scripts/bootstrap --host anix`.
-7. Runs `scripts/bootstrap-mac-remote` against the Mac.
+4. Imports the distribution as `NixOS`, writes a temporary `users.nix` into the
+   first-switch checkout, and boots it.
+5. Clones your fork to `~/.config/anix`, adds any Windows user
+   `~/.ssh/*.pub` keys to `authorized_keys`, and registers the logon task.
+6. Starts `scripts/install` in a tmux session on anix. It writes the tracked
+   `users.nix`, runs the anix bootstrap, then the Mac phase.
+7. Prints the SSH command and the local attach command.
 
-Approve the UAC prompt. Enable Remote Login on the Mac before step 7.
+Approve the UAC prompt. Enable Remote Login on the Mac before the Mac phase.
+
+From any device on the tailnet:
+
+```sh
+ssh <ANIX_USER>@anix
+tmux attach -t anix-install
+```
+
+If SSH is refused, attach locally:
+
+```powershell
+wsl -d NixOS -u <ANIX_USER> tmux attach -t anix-install
+```
+
+The prompts run there, and the session survives a disconnect. With `-Yes`, the
+helper runs `scripts/install` in the PowerShell window without prompts.
 
 ## Ubuntu WSL
 
@@ -73,7 +91,29 @@ It installs Nix, clones the fork to `~/.config/anix`, runs `scripts/bootstrap
 3. Transfers the keys and the project directories you select.
 4. Runs the anix bootstrap and switch.
 5. Prepares the Mac.
-6. Offers to unregister Ubuntu; `--yes` never does.
+
+When the WSL kernel has not loaded `nfsd` yet, provision opens a PowerShell
+window that restarts WSL, waits for anix, and starts `scripts/install --mac
+--no-switch` in a tmux session. That run finishes the anix bootstrap and
+prepares the Mac without a second rebuild. The restart stops every WSL
+distribution, and the Ubuntu terminal closes.
+
+Reconnect from any device on the tailnet:
+
+```sh
+ssh <ANIX_USER>@anix
+tmux attach -t anix-install
+```
+
+Or attach locally:
+
+```powershell
+wsl -d NixOS -u <ANIX_USER> tmux attach -t anix-install
+```
+
+Ubuntu stays installed. After the Mac phase passes, remove it with
+`wsl.exe --unregister Ubuntu`. Provision offers to unregister Ubuntu only when
+the Mac phase runs in the same pass, and `--yes` never does.
 
 NixOS and macOS hosts skip provision. `scripts/install` runs
 `scripts/bootstrap --host anix` or `--host amac` there.

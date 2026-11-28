@@ -482,6 +482,67 @@ if [[ $do_mac -eq 1 ]]; then
   if [[ $dry_run -eq 1 ]]; then
     say "would check that nfs-server is running, then run scripts/bootstrap-mac-remote inside $distro"
   elif ! wsl.exe -d "$distro" -u root --exec bash -lc 'grep -qw nfsd /proc/filesystems && systemctl is-active --quiet nfs-server' >/dev/null 2>&1; then
+    # The 6.6 WSL kernel builds nfsd as a module, and WSL loads modules only
+    # when the VM starts. Hand the restart and both bootstraps to a Windows
+    # window, because wsl --shutdown would kill this Ubuntu process.
+    launch_continuation() {
+      local cont="$win_stage/anix-continue.ps1" launch="$win_stage/anix-continue-launch.ps1"
+      local win_cont win_launch
+      cat > "$cont" <<EOF
+\$ErrorActionPreference = "Stop"
+Write-Host "==> Restarting WSL"
+wsl.exe --shutdown
+Start-Sleep -Seconds 5
+Write-Host "==> Waiting for anix"
+wsl.exe -d $distro -u $anix_user bash -lc 'systemctl is-system-running --wait >/dev/null 2>&1 || true; for i in \$(seq 1 60); do systemctl is-active --quiet sshd && exit 0; sleep 2; done; exit 1'
+if (\$LASTEXITCODE -ne 0) {
+  Write-Host "anix did not finish starting. Check: wsl -d $distro"
+  Read-Host "Press Enter to close"
+  exit \$LASTEXITCODE
+}
+wsl.exe -d $distro -u $anix_user bash -lc 'systemctl is-active --quiet nfs-server'
+if (\$LASTEXITCODE -ne 0) {
+  Write-Host "warning: nfs-server is not active yet; the Mac phase may stop"
+}
+Write-Host "==> Starting the remaining install in tmux"
+wsl.exe -d $distro -u $anix_user bash -lc 'cd ~/.config/anix && if tmux has-session -t anix-install 2>/dev/null; then echo "anix-install already exists; attach with: tmux attach -t anix-install"; else tmux new-session -d -s anix-install -c "$HOME/.config/anix" "./scripts/install --anix-user $anix_user --mac-user $mac_user --mac-host $mac_host --mac --no-switch; rc=\\\$?; echo; echo \"install exited \\\$rc\"; exec bash -l"; fi'
+if (\$LASTEXITCODE -ne 0) {
+  Write-Host "Could not start the tmux session."
+  Read-Host "Press Enter to close"
+  exit \$LASTEXITCODE
+}
+Write-Host ""
+Write-Host "anix is ready. From any SSH client:"
+Write-Host "  ssh $anix_user@anix"
+Write-Host "  tmux attach -t anix-install"
+Write-Host ""
+Write-Host "Or locally:"
+Write-Host "  wsl -d $distro -u $anix_user tmux attach -t anix-install"
+Write-Host ""
+Write-Host "Ubuntu stays installed. Remove it after the Mac phase with:"
+Write-Host "  wsl.exe --unregister $WSL_DISTRO_NAME"
+Write-Host ""
+Read-Host "Press Enter to close this window"
+EOF
+      win_cont=$(wslpath -w "$cont")
+      win_cont_quoted=$(printf '%s' "$win_cont" | sed "s/'/''/g")
+      cat > "$launch" <<EOF
+Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-NoExit','-File','"$win_cont_quoted"')
+EOF
+      win_launch=$(wslpath -w "$launch")
+      powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$win_launch" || return 1
+      say "A new PowerShell window is restarting WSL, waiting for anix, and starting the remaining install in tmux"
+      say "This Ubuntu terminal closes in a few seconds"
+      say "Then from any SSH client: ssh $anix_user@anix, then tmux attach -t anix-install"
+      say "Or locally: wsl -d $distro -u $anix_user tmux attach -t anix-install"
+      say "Ubuntu stays installed; remove it after the Mac phase with: wsl.exe --unregister $WSL_DISTRO_NAME"
+      exit 0
+    }
+
+    if [[ $assume_yes -eq 0 && -t 0 ]]; then
+      launch_continuation || warn "could not open the continuation window; run the remaining steps manually"
+    fi
+
     if wsl.exe -d "$distro" -u root --exec bash -lc 'grep -qw nfsd /proc/filesystems' >/dev/null 2>&1; then
       say "nfsd is loaded but nfs-server is not running"
       say "Start it inside $distro, then rerun the Mac phase:"
@@ -491,8 +552,6 @@ if [[ $do_mac -eq 1 ]]; then
       say "Ubuntu stays installed; nothing was unregistered"
       do_mac=0
     else
-      # The 6.6 WSL kernel builds nfsd as a module, and WSL loads modules only
-      # when the VM starts. The Mac mount cannot work before that restart.
       say "The Mac phase needs the NFS export, which is not running yet"
       say "The WSL kernel loads nfsd when the VM starts; .wslconfig already asks for it"
       say "From Windows PowerShell:"

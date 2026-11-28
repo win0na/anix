@@ -154,6 +154,18 @@ rerun. The script does not retry a dead host indefinitely.
 
 The bootstrap retries the switch once after the App Management prompt.
 
+## `Permission denied (publickey)` when attaching to anix
+
+The anix sshd accepts keys only. On a fresh Windows install the helper adds
+`%USERPROFILE%\.ssh\*.pub` to `authorized_keys`; if no key was there, attach
+locally:
+
+```powershell
+wsl -d NixOS -u <ANIX_USER> tmux attach -t anix-install
+```
+
+Then add your public key to `~/.ssh/authorized_keys` on anix and retry.
+
 ## The NFS mount is missing
 
 On the Mac:

@@ -9,7 +9,7 @@ and verifies the NixOS-WSL image, installs it, runs the first switch, and
 registers the logon task. It never unregisters or deletes a distribution.
 If the NixOS distribution already exists, the install step is skipped and the
 remaining steps run again. Unless NoBootstrap is set, the helper finishes by
-running the anix bootstrap inside the new distribution.
+running scripts/install inside the new distribution.
 
 .PARAMETER Yes
 Accept the prompts.
@@ -25,21 +25,21 @@ Git URL of the anix fork to clone. Default $env:ANIX_REPO_URL, then
 https://github.com/win0na/anix.git.
 
 .PARAMETER MacUser
-macOS account short name for amac. Written to users.nix before the bootstrap.
+macOS account short name for amac. Passed to scripts/install.
 
 .PARAMETER MacHost
-Mac Tailscale/MagicDNS name for amac. Default amac. Forwarded to the Mac
-bootstrap.
+Mac Tailscale/MagicDNS name for amac. Default amac. Passed to scripts/install
+for the Mac phase.
 
 .PARAMETER ProjectsDir
 Project root. A relative name stays under the anix home; an absolute path is
-used as-is. Written to users.nix before the first switch.
+used as-is. Passed to scripts/install, which writes users.nix.
 
 .PARAMETER NoBootstrap
-Stop after the clone. Do not run scripts/bootstrap inside the new distribution.
+Stop after the clone. Do not run scripts/install inside the new distribution.
 
 .PARAMETER NoMac
-Do not run scripts/bootstrap-mac-remote after the anix bootstrap.
+Do not run the Mac phase.
 
 .PARAMETER NetworkingMode
 WSL networking mode written to .wslconfig. Default mirrored. Use nat on
@@ -66,6 +66,7 @@ param(
   [string]$ImageSha256 = "e7180ad555fdcb8e1e057e2ef056de467603a5e502ff8531053738371be3f6b9",
   [string]$ImagePath = "",
   [string]$Location = "",
+  [string]$Memory = "24GB",
   [ValidateSet("mirrored", "nat")]
   [string]$NetworkingMode = "mirrored"
 )
@@ -169,9 +170,6 @@ if ([string]::IsNullOrWhiteSpace($MacHost)) {
   }
 }
 if ($MacHost -notmatch '^[A-Za-z0-9._-]+$') { throw "MacHost has invalid characters: $MacHost" }
-# Single-quote for the bash command line; the validation above already rejects
-# quotes, so this only keeps the forwarding safe if that rule changes.
-$MacHostQuoted = "'" + $MacHost.Replace("'", "'\''") + "'"
 
 if ([string]::IsNullOrWhiteSpace($ProjectsDir)) {
   if ($Yes) {
@@ -190,6 +188,9 @@ if ($ProjectsDir -notmatch '^[A-Za-z0-9._/-]+$' -or $ProjectsDir -eq "/" -or $Pr
 }
 if ($ProjectsDir.Contains("//")) {
   throw "ProjectsDir must not contain empty segments: $ProjectsDir"
+}
+if ($Memory -notmatch '^\d+(MB|GB)$') {
+  throw "Memory must look like 24GB or 4096MB: $Memory"
 }
 $projectSegments = $ProjectsDir.TrimStart("/") -split "/"
 $protected = @("applications","desktop","documents","downloads","library","movies","music","pictures","public","system","users")
@@ -270,7 +271,7 @@ $processorCount = [Math]::Min(8, [Environment]::ProcessorCount)
 $wslconfig = Join-Path $env:UserProfile ".wslconfig"
 $content = @"
 [wsl2]
-memory=16GB
+memory=$Memory
 processors=$processorCount
 swap=8GB
 networkingMode=$NetworkingMode
@@ -425,26 +426,26 @@ if (-not $NoClone) {
   Write-Host "==> clone the repository for $AnixUser"
   wsl -d $Distro -u $AnixUser --exec bash -lc "set -euo pipefail; mkdir -p ~/.config; if [ ! -d ~/.config/anix/.git ]; then git clone $RepoQuoted ~/.config/anix; fi"
   if ($LASTEXITCODE -ne 0) { throw "git clone failed for $RepoUrl; check the URL and your access, then rerun this script." }
-  $usersScript = @'
+
+  # The fresh-Windows path has no authorized_keys transfer. Add the Windows
+  # user's public keys so the advertised SSH attach works.
+  $pubKeys = @(Get-ChildItem "$env:USERPROFILE\.ssh\*.pub" -ErrorAction SilentlyContinue)
+  if ($pubKeys.Count -gt 0) {
+    $keys = ($pubKeys | ForEach-Object { (Get-Content -Raw $_.FullName).Trim() }) -join "`n"
+    $blob = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($keys + "`n"))
+    $authorize = @"
 set -euo pipefail
-f="$HOME/.config/anix/users.nix"
-need=0
-if [ ! -f "$f" ]; then
-  need=1
-elif ! grep -q 'anix = "__ANIX__"' "$f"; then
-  need=1
-elif ! grep -q "amac = \"__MAC__\"" "$f"; then
-  need=1
-elif ! grep -q 'projectsDir = "__DIR__"' "$f"; then
-  need=1
-fi
-if [ "$need" -eq 1 ]; then
-  printf '{\n  anix = "%s";\n  amac = "%s";\n  projectsDir = "%s";\n}\n' '__ANIX__' '__MAC__' '__DIR__' > "$f"
-fi
-'@
-  $usersScript = $usersScript.Replace("__ANIX__", $AnixUser).Replace("__MAC__", $MacUser).Replace("__DIR__", $ProjectsDir)
-  $usersCode = Invoke-WslScript -Distribution $Distro -User $AnixUser -Script $usersScript
-  if ($usersCode -ne 0) { throw "could not write users.nix in ~/.config/anix; rerun this script." }
+mkdir -p ~/.ssh
+chmod 700 ~/.ssh
+touch ~/.ssh/authorized_keys
+chmod 600 ~/.ssh/authorized_keys
+printf '%s' '$blob' | base64 -d >> ~/.ssh/authorized_keys
+"@
+    $code = Invoke-WslScript -Distribution $Distro -User $AnixUser -Script $authorize
+    if ($code -ne 0) { Write-Warning "could not add the Windows SSH keys to authorized_keys" }
+  } else {
+    Write-Warning "No Windows SSH keys found; use the local tmux attach command, or add a key to anix."
+  }
 }
 
 if (-not $NoTask) {
@@ -460,29 +461,52 @@ if (-not $NoTask) {
 }
 
 if (-not $NoBootstrap -and -not $NoClone) {
-  Write-Host "==> running the anix bootstrap"
-  $bootstrapArgs = "--host anix"
-  if ($Yes) { $bootstrapArgs += " --yes" }
-  wsl -d $Distro -u $AnixUser --exec bash -lc "cd ~/.config/anix && exec ./scripts/bootstrap $bootstrapArgs"
-  if ($LASTEXITCODE -ne 0) { throw "the anix bootstrap failed; rerun: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/bootstrap --host anix'" }
-
   if (-not $NoMac) {
     $tailscale = Get-Service -Name "Tailscale" -ErrorAction SilentlyContinue
     if (-not $tailscale -or $tailscale.Status -ne "Running") {
       throw "Tailscale is not running on Windows. Sign in to Tailscale, confirm the anix node is up, then rerun this script."
     }
-    Write-Host "==> preparing the Mac"
-    $macArgs = "--mac-host $MacHostQuoted"
-    if ($Yes) { $macArgs += " --yes" }
-    wsl -d $Distro -u $AnixUser --exec bash -lc "cd ~/.config/anix && exec ./scripts/bootstrap-mac-remote $macArgs"
-    if ($LASTEXITCODE -ne 0) { throw "the Mac bootstrap failed; read the message above (Remote Login, or 'wsl --shutdown' then rerun), then run: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/bootstrap-mac-remote $macArgs'" }
+  }
+
+  $installCommand = "--anix-user $AnixUser --mac-user $MacUser --mac-host $MacHost --projects-dir $ProjectsDir"
+  if (-not $NoMac) { $installCommand += " --mac" }
+
+  if ($Yes) {
+    Write-Host "==> running scripts/install"
+    wsl -d $Distro -u $AnixUser --exec bash -lc "cd ~/.config/anix && exec ./scripts/install $installCommand --yes"
+    if ($LASTEXITCODE -ne 0) { throw "scripts/install failed; rerun: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/install $installCommand'" }
+  } else {
+    $tmuxScript = @'
+set -euo pipefail
+cd "$HOME/.config/anix"
+if tmux has-session -t anix-install 2>/dev/null; then
+  echo "anix-install already exists; attach with: tmux attach -t anix-install"
+  exit 0
+fi
+tmux new-session -d -s anix-install -c "$HOME/.config/anix" './scripts/install __ARGS__; rc=$?; echo; echo "install exited $rc"; exec bash -l'
+'@
+    $tmuxScript = $tmuxScript.Replace("__ARGS__", $installCommand)
+    Write-Host "==> starting scripts/install in tmux"
+    $code = Invoke-WslScript -Distribution $Distro -User $AnixUser -Script $tmuxScript
+    if ($code -ne 0) {
+      throw "could not start the tmux session; rerun: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/install $installCommand'"
+    }
+    Write-Host ""
+    Write-Host "anix is ready. From any SSH client:"
+    Write-Host "  ssh $AnixUser@anix"
+    Write-Host "  tmux attach -t anix-install"
+    Write-Host ""
+    Write-Host "Or locally:"
+    Write-Host "  wsl -d $Distro -u $AnixUser tmux attach -t anix-install"
   }
   Write-Host ""
   Write-Host "Done. anix is running in $Distro."
 } elseif ($NoBootstrap) {
+  $nextArgs = "--anix-user $AnixUser --mac-user $MacUser --mac-host $MacHost --projects-dir $ProjectsDir"
+  if (-not $NoMac) { $nextArgs += " --mac" }
   Write-Host ""
   Write-Host "Windows is ready. The distribution and checkout are in place."
-  Write-Host "Next: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/bootstrap --host anix'"
+  Write-Host "Next: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/install $nextArgs'"
 } else {
   Write-Host ""
   Write-Host "Windows is ready; the caller continues the bootstrap."

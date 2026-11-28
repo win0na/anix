@@ -50,7 +50,9 @@ architecture.
 
 ```sh
 scripts/install [--ensure-nix] [--anix-user NAME] [--mac-user NAME]
-                [--mac-host HOST] [--yes] [--dry-run] [--no-pull] [REPO_URL]
+                [--mac-host HOST] [--projects-dir DIR] [--mac]
+                [--no-switch] [--yes] [--skip-backup] [--no-finalize]
+                [--dry-run] [--no-pull] [REPO_URL]
 ```
 
 Front door: installs Nix, clones the fork, and starts the host install.
@@ -61,7 +63,12 @@ Front door: installs Nix, clones the fork, and starts the host install.
 | `--anix-user NAME` | Set `<ANIX_USER>` |
 | `--mac-user NAME` | Set `<MAC_USER>` |
 | `--mac-host HOST` | Set `<MAC_HOST>` |
+| `--projects-dir DIR` | Set `<PROJECT_DIR>` in `users.nix` |
+| `--mac` | On NixOS, prepare the Mac after the anix bootstrap |
+| `--no-switch` | On NixOS, skip the rebuild; the Ubuntu handoff uses it |
 | `--yes` | Accept defaults; never unregisters Ubuntu |
+| `--skip-backup` | On Ubuntu WSL, provision without exporting the distribution |
+| `--no-finalize` | On Ubuntu WSL, keep Ubuntu and do not offer to unregister it |
 | `--dry-run` | Print the plan without changing anything |
 | `--no-pull` | Do not pull an existing checkout |
 
@@ -147,7 +154,7 @@ Sets up WSL and NixOS-WSL from an elevated PowerShell.
 
 | Option | Effect |
 | --- | --- |
-| `-RepoUrl`, `-AnixUser`, `-MacUser`, `-MacHost`, `-ProjectsDir` | Write `users.nix` values |
+| `-RepoUrl`, `-AnixUser`, `-MacUser`, `-MacHost`, `-ProjectsDir` | Pass the host and project values to `scripts/install` |
 | `-DistroName NAME` | New distribution name; default `NixOS` |
 | `-Yes` | Accept defaults |
 | `-SkipWslUpdate`, `-SkipFirewall` | Skip that step |
@@ -155,6 +162,11 @@ Sets up WSL and NixOS-WSL from an elevated PowerShell.
 | `-NoFirstSwitch`, `-NoClone`, `-NoBootstrap`, `-NoMac`, `-NoTask` | Stop before that step |
 | `-ImageUrl`, `-ImageSha256`, `-ImagePath` | Override the pinned image |
 | `-Location PATH`, `-NetworkingMode MODE` | WSL install location and networking mode |
+| `-Memory SIZE` | `.wslconfig` memory; default `24GB` |
+
+Interactive runs start `scripts/install` in a tmux session on anix and print the
+SSH and local attach commands. `-Yes` runs it in the PowerShell window. The
+helper adds `%USERPROFILE%\.ssh\*.pub` to `authorized_keys` when it clones.
 
 ### scripts/rebuild and scripts/smoke
 

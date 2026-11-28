@@ -877,8 +877,8 @@ commit_secrets() {
   if [[ -e .sops.yaml ]]; then
     paths=(.sops.yaml "${paths[@]}")
   fi
-  # The Windows helper writes users.nix itself, so this is the only place that
-  # records the usernames in git on that path.
+  # scripts/install writes users.nix on the Windows path; record it here when
+  # install left it uncommitted.
   if [[ -e users.nix ]] &&
     { ! git diff --quiet -- users.nix || ! git ls-files --error-unmatch users.nix >/dev/null 2>&1; }; then
     paths+=(users.nix)

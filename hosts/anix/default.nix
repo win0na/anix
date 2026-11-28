@@ -88,6 +88,7 @@ in
     shellcheck
     sops
     ssh-to-age
+    tmux
     ttt
     tsshd
     typos
