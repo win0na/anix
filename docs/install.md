@@ -132,7 +132,8 @@ The helper:
 The bootstrap creates the keys and secrets, adds the anix host key as a sops
 recipient, switches, and prompts for the GitHub device login used by the VS
 Code tunnel. The Mac phase asks for **Remote Login** to be enabled and prompts
-for the Mac login password when `mac-login-password` is empty.
+for the Mac login password when `mac-login-password` is empty. Pass `-MacHost`
+to the helper when the Mac's Tailscale name is not `amac`.
 
 If you changed the WSL memory, CPU, or networking settings in `.wslconfig`, run
 `wsl --shutdown` in PowerShell and start the distribution again.
@@ -161,10 +162,11 @@ NFS gate, or to retry, do this from anix after the anix bootstrap succeeds.
    ```
 
    The script waits for SSH, authorizes the builder key, enables Screen
-   Sharing, keeps the Mac awake, installs Nix if it is missing, copies the
-   checkout to `~/.config/anix`, generates the Mac host key, adds it as the
-   amac sops recipient, disables FileVault after asking, sets auto-login, and
-   writes `~/anix-first-switch/first-switch.command`.
+   Sharing, keeps the Mac awake, checks the Command Line Tools, installs Nix
+   if it is missing, copies the checkout to `~/.config/anix`, generates the
+   Mac host key, adds it as the amac sops recipient, disables FileVault after
+   asking, sets auto-login, and writes
+   `~/anix-first-switch/first-switch.command`.
 
 4. Approve the Terminal sudo and App Management prompts through Screen
    Sharing. The first `darwin-rebuild` runs inside Terminal, not over SSH.
