@@ -563,7 +563,7 @@ fn reason(output: &Output) -> Option<&str> {
 fn self_test(ui: &Ui) -> Result<u8> {
     let dir = TempDir::new("apw-selftest")?;
     let fake = dir.path.join("apw");
-    fs::write(&fake, FAKE_VERSION)?;
+    fs::write(&fake, fake_version())?;
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))?;
 
     let found = {
@@ -590,7 +590,23 @@ fn self_test(ui: &Ui) -> Result<u8> {
     Ok(OK)
 }
 
-const FAKE_VERSION: &str = "#!/bin/sh\nprintf 'apw 9.9.9-test\\n'\n";
+fn shell() -> PathBuf {
+    if let Some(path) = env::var_os("PATH") {
+        for dir in env::split_paths(&path) {
+            let candidate = dir.join("sh");
+            if executable(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("/bin/sh")
+}
+
+/// A Nix build sandbox has no /bin/sh, so the shebang must point at the
+/// interpreter this process can actually find.
+fn fake_version() -> String {
+    format!("#!{}\nprintf 'apw 9.9.9-test\\n'\n", shell().display())
+}
 
 struct TempDir {
     path: PathBuf,
@@ -640,7 +656,12 @@ impl Drop for EnvGuard {
 mod tests {
     use super::*;
 
-    const FAKE_LOOKUP: &str = "#!/bin/sh\ncase \"$2\" in\n  absent) exit 3 ;;\n  duplicate) printf 'one\\ntwo\\n' ;;\n  empty) exit 0 ;;\n  *) printf 'secret\\n' ;;\nesac\n";
+    fn fake_lookup() -> String {
+        format!(
+            "#!{}\ncase \"$2\" in\n  absent) exit 3 ;;\n  duplicate) printf 'one\\ntwo\\n' ;;\n  empty) exit 0 ;;\n  *) printf 'secret\\n' ;;\nesac\n",
+            shell().display()
+        )
+    }
 
     fn tempdir() -> TempDir {
         TempDir::new("apw-test").unwrap()
@@ -688,10 +709,10 @@ mod tests {
     #[test]
     fn a_candidate_counts_only_when_it_reports_a_version() {
         let dir = tempdir();
-        let good = fake(&dir, "apw", FAKE_VERSION);
-        let bad = fake(&dir, "bad", "#!/bin/sh\nexit 1\n");
+        let good = fake(&dir, "apw", &fake_version());
+        let bad = fake(&dir, "bad", &format!("#!{}\nexit 1\n", shell().display()));
         let plain = dir.path.join("plain");
-        fs::write(&plain, FAKE_VERSION).unwrap();
+        fs::write(&plain, fake_version()).unwrap();
 
         assert!(starts(&good));
         assert_eq!(version_of(&good).as_deref(), Some("apw 9.9.9-test"));
@@ -703,7 +724,7 @@ mod tests {
     #[test]
     fn lookups_map_the_adapter_statuses() {
         let dir = tempdir();
-        let bin = fake(&dir, "apw", FAKE_LOOKUP);
+        let bin = fake(&dir, "apw", &fake_lookup());
         let program = bin.to_string_lossy().into_owned();
         let ui = Ui::new(true, false);
 
