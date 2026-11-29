@@ -1,8 +1,8 @@
 # Install
 
 Installs anix on Windows, Ubuntu WSL, NixOS, or macOS, locally or over SSH.
-Needs Ubuntu 26.04 on WSL2, Windows 11 with WSL2, NixOS, or macOS 26;
-administrator rights on Windows; 5 GB of disk. Nix is not required.
+Needs Ubuntu 26.04 on WSL2, Windows 11 with WSL2, NixOS, or macOS 26, plus
+administrator rights on Windows and 5 GB of disk. Nix is not required.
 
 ## Local
 
