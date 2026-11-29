@@ -159,12 +159,13 @@ fn uid() -> u32 {
 }
 
 fn is_wsl2() -> bool {
-    fs::read_to_string("/proc/version")
-        .map(|text| {
-            text.to_ascii_lowercase()
-                .contains("microsoft-standard-wsl2")
-        })
-        .unwrap_or(false)
+    env::var_os("WSL_DISTRO_NAME").is_some()
+        || fs::read_to_string("/proc/version")
+            .map(|text| {
+                text.to_ascii_lowercase()
+                    .contains("microsoft-standard-wsl2")
+            })
+            .unwrap_or(false)
 }
 
 fn checkout_root(ui: &Ui) -> Result<PathBuf> {
