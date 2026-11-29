@@ -51,7 +51,7 @@ jobs:
       - name: Install over SSH without a pty
         run: |
           ssh -o StrictHostKeyChecking=no -o BatchMode=yes -i ~/.ssh/anix_ci localhost \
-            "cd '$GITHUB_WORKSPACE' && ./tests/e2e/run.sh --print-output-on-failure ssh-install.bats"
+            "cd '$GITHUB_WORKSPACE' && ./tests/e2e/run.sh --print-output-on-failure tests/e2e/ssh-install.bats"
 
   macos:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
