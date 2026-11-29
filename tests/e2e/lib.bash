@@ -118,12 +118,10 @@ export ANIX_E2E_MAC_UID=${ANIX_E2E_MAC_UID:-${UID:-1000}}
 # Set a scalar in the encrypted secrets file. The value is a JSON string; the
 # tests use it for empty and non-empty passwords.
 e2e_set_secret() {
-  local path=$1 value=$2 file
-  for file in secrets/secrets.yaml local/secrets/secrets.yaml; do
-    printf '"%s"' "$value" |
-      SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" \
-        sops set --value-stdin "$(e2e_repo)/$file" "$path"
-  done
+  local path=$1 value=$2
+  printf '"%s"' "$value" |
+    SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" \
+      sops set --value-stdin "$(e2e_repo)/local/secrets/secrets.yaml" "$path"
 }
 : "${ANIX_E2E_SOURCE:=$(cd "$ANIX_E2E_TESTS/../.." && pwd)}"
 export ANIX_E2E_SOURCE
