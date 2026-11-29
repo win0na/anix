@@ -16,8 +16,10 @@ jobs:
         include:
           - os: ubuntu-24.04
             system: x86_64-linux
-          - os: macos-14
+          - os: macos-15
             system: aarch64-darwin
+          - os: macos-15-intel
+            system: x86_64-darwin
     runs-on: ${{ matrix.os }}
     env:
       # Secrets cannot be read in an if, so expose the token to the job and
