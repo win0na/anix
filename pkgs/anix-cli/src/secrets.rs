@@ -39,6 +39,9 @@ pub fn host_key_pub() -> PathBuf {
     PathBuf::from("/etc/ssh/ssh_host_ed25519_key.pub")
 }
 
+/// sops-nix declares these keys on both hosts.
+const REQUIRED_KEYS: [&str; 3] = ["mac-builder-key", "cachix-token", "mac-login-password"];
+
 /// Key and secret handling for one checkout.
 pub struct Secrets<'a> {
     pub nix: &'a Nix<'a>,
@@ -424,7 +427,8 @@ impl<'a> Secrets<'a> {
             let public = self.age_pub(&personal)?;
             let parent = file.parent().context("no parent for the secrets file")?;
             fs::create_dir_all(parent)?;
-            let tmp = parent.join("secrets.yaml.plain");
+            // sops picks the format from the extension; a .plain name stores binary.
+    let tmp = parent.join("secrets.plain.yaml");
             write_text(&tmp, &yaml)?;
             let output = self.sops(&["encrypt", "--age", &public, &tmp.display().to_string()])?;
             let _ = fs::remove_file(&tmp);
@@ -439,6 +443,7 @@ impl<'a> Secrets<'a> {
                 "wrote {}; it is gitignored, back it up with anix apw",
                 file.display()
             ));
+            self.check_keys()?;
             return Ok(());
         }
 
@@ -499,6 +504,47 @@ impl<'a> Secrets<'a> {
                     "mac-login-password is still empty; the Mac install prompts for it without --yes",
                 );
             }
+        }
+        self.check_keys()?;
+        Ok(())
+    }
+
+    /// Decrypt once and confirm every declared key is present. sops-nix fails
+    /// the switch with "the key cannot be found" otherwise, without saying why.
+    pub fn check_keys(&self) -> Result<()> {
+        let output = self.sops(&["decrypt", &self.file().display().to_string()])?;
+        if !output.success() {
+            bail!("cannot decrypt {}", self.file().display());
+        }
+        let mut found = Vec::new();
+        for line in output.stdout.lines() {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                continue;
+            }
+            let Some((key, _)) = line.split_once(':') else {
+                continue;
+            };
+            if key.is_empty() || key == "sops" {
+                continue;
+            }
+            if key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            {
+                found.push(key.to_string());
+            }
+        }
+        let missing: Vec<&str> = REQUIRED_KEYS
+            .iter()
+            .copied()
+            .filter(|key| !found.iter().any(|value| value == key))
+            .collect();
+        if !missing.is_empty() {
+            bail!(
+                "{} is missing {}; sops-nix would fail the switch",
+                self.file().display(),
+                missing.join(", ")
+            );
         }
         Ok(())
     }
