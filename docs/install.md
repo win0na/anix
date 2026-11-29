@@ -61,7 +61,7 @@ The helper writes `%LOCALAPPDATA%\anix\windows-ready.json` once WSL, the
 firewall, and the distribution are ready. A later Ubuntu run skips the elevated
 helper when it sees that marker.
 
-Approve the UAC prompt. Enable Remote Login on the Mac before the Mac phase.
+Enable Remote Login on the Mac before the Mac phase.
 
 From any device on the tailnet:
 
