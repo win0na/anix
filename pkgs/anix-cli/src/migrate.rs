@@ -46,7 +46,8 @@ pub fn run(ui: &Ui, mode: Flow) -> Result<u8> {
         ui.note("restart the distro from an elevated PowerShell, then reconnect:");
         ui.note("  wsl --shutdown");
         ui.note(&format!("  wsl -d {source}"));
-        ui.note("or install gsudo, open `gsudo -n shell`, and start it there");
+        ui.note("or cache one elevation at the machine (gsudo cache on), then:");
+        ui.note(&format!("  gsudo wsl -d {source}"));
         return Ok(1);
     }
     nix::require(ui)?;
@@ -135,7 +136,7 @@ pub fn run(ui: &Ui, mode: Flow) -> Result<u8> {
     if mode == Flow::Migrate {
         transfer_projects(ui, &cfg)?;
     } else {
-        ui.note("projects are not copied; add them to the new distro yourself");
+        ui.note("projects were not copied; add them to the new distro yourself");
     }
     start_install(ui, &cfg, ui.assume_yes)?;
 
@@ -148,7 +149,9 @@ pub fn run(ui: &Ui, mode: Flow) -> Result<u8> {
         "attach with: wsl -d {DISTRO} -u {} --exec tmux attach -t anix-install",
         cfg.anix
     ));
-    ui.note("Ubuntu is kept; unregister it from Windows once the install finishes.");
+    ui.note("Ubuntu is kept. Unregistering it deletes everything inside it, including");
+    ui.note("the projects above; copy them into NixOS before you run:");
+    ui.note("  wsl.exe --unregister Ubuntu");
     Ok(0)
 }
 

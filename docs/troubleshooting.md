@@ -15,15 +15,20 @@ wsl --shutdown
 wsl -d Ubuntu
 ```
 
-Or start it under gsudo (`gsudo -n wsl -d Ubuntu`), then reconnect over SSH.
+Or, from an SSH session with a cached elevation (`gsudo cache on` at the machine first), start it under gsudo:
+
+```sh
+gsudo wsl -d Ubuntu
+```
 
 ## bootstrap-windows.ps1 needs administrator rights
 
-The script prints the elevated command and exits 1 when SSH cannot show UAC. Install gsudo and let the script restart itself:
+The script prints the elevated command and exits 1 when SSH cannot show UAC. Cache one elevation at the machine, then let the script restart itself:
 
 ```powershell
 choco install gsudo -y
-gsudo --install
+gsudo config CacheDuration 03:00:00
+gsudo cache on
 ```
 
 ## No terminal for the config prompts

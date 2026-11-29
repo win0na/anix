@@ -27,31 +27,63 @@ jobs:
       - name: Install pipeline against a stubbed Windows/WSL/Mac boundary
         run: ./tests/e2e/run.sh tests/e2e/*.bats --print-output-on-failure
 
-  ubuntu-ssh:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+  ubuntu:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-            extra-substituters = https://${{ vars.CACHIX_CACHE || 'anix' }}.cachix.org
-            extra-trusted-public-keys = ${{ vars.CACHIX_PUBLIC_KEY || 'anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k=' }}
-      - name: Start sshd on localhost
+      - uses: ./.github/actions/ubuntu-wsl
+      - name: Install from the Ubuntu console
+        shell: pwsh
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq openssh-server
-          sudo systemctl start ssh
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/anix_ci
-          cat ~/.ssh/anix_ci.pub >> ~/.ssh/authorized_keys
-          chmod 600 ~/.ssh/authorized_keys
+          $ErrorActionPreference = 'Stop'
+          $inner = @'
+          set -euo pipefail
+          curl -fsSL "https://raw.githubusercontent.com/win0na/anix/__SHA__/scripts/install" -o /tmp/install.sh
+          exec script -qec 'bash /tmp/install.sh' /dev/null
+          '@
+          $inner = $inner.Replace('__SHA__', $env:GITHUB_SHA)
+          $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($inner))
+          # Four config prompts take their defaults, then "n" to the Mac offer.
+          $answers = ("`n" * 12) + "n`n"
+          $answers | wsl -d Ubuntu -u winona --exec bash -lc "echo $encoded | base64 -d > /tmp/anix-step.sh && exec bash /tmp/anix-step.sh"
+          if ($LASTEXITCODE -ne 0) { throw "the console install failed with $LASTEXITCODE" }
+      - name: Check the migrated distro
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && tmux has-session -t anix-install'
+          if ($LASTEXITCODE -ne 0) { throw "the fresh install did not reach the NixOS distro" }
+
+  ubuntu-ssh:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/ubuntu-wsl
       - name: Install over SSH without a pty
+        shell: pwsh
         run: |
-          ssh -o StrictHostKeyChecking=no -o BatchMode=yes -i ~/.ssh/anix_ci localhost \
-            "cd '$GITHUB_WORKSPACE' && ./tests/e2e/run.sh --print-output-on-failure tests/e2e/ssh-install.bats"
+          $ErrorActionPreference = 'Stop'
+          wsl -d Ubuntu -u winona --exec bash -lc 'mkdir -p ~/.config && git clone --depth 1 https://github.com/win0na/anix.git ~/.config/anix'
+          if ($LASTEXITCODE -ne 0) { throw "git clone in the Ubuntu distro failed" }
+          $inner = @'
+          set -euo pipefail
+          /usr/sbin/sshd
+          sleep 2
+          su - winona -c "cd ~/.config/anix && ssh -o StrictHostKeyChecking=no -o BatchMode=yes -i ~/.ssh/id_ed25519 localhost 'export PATH=/mnt/c/Windows/System32:/mnt/c/Windows/System32/WindowsPowerShell/v1.0:\$PATH; cd ~/.config/anix && exec ./scripts/install --yes'"
+          '@
+          $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($inner))
+          wsl -d Ubuntu -u root --exec bash -lc "echo $encoded | base64 -d > /tmp/anix-step.sh && exec bash /tmp/anix-step.sh"
+          if ($LASTEXITCODE -ne 0) { throw "the SSH install failed with $LASTEXITCODE" }
+      - name: Check the migrated distro
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && tmux has-session -t anix-install'
+          if ($LASTEXITCODE -ne 0) { throw "the fresh install did not reach the NixOS distro" }
 
   macos:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -72,20 +104,46 @@ jobs:
       - name: Adapter self-test
         run: nix run .#anix -- apw self-test
 
-  windows-wsl:
+  windows:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
-      - name: Enable sshd and gsudo
+      - name: Install from an elevated console
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          if (-not $admin) { throw "the runner is not elevated; the console job needs an administrator token" }
+          $repo = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\scripts\bootstrap-windows.ps1" -Yes -SkipWslUpdate -NoShutdown -NoMac -SkipFirewall -DistroName NixOS -AnixUser winona -MacUser winona -ProjectsDir src -NetworkingMode nat -RepoUrl $repo
+          if ($LASTEXITCODE -ne 0) { throw "the console bootstrap failed with $LASTEXITCODE" }
+      - name: Check the installed host
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && ./scripts/check.sh'
+          if ($LASTEXITCODE -ne 0) { throw "check.sh failed in the new distro with $LASTEXITCODE" }
+
+  windows-ssh:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable sshd and the gsudo cache
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           choco install gsudo -y --no-progress
           if ($LASTEXITCODE -ne 0) { throw "choco install gsudo failed" }
-          gsudo --install
-          if ($LASTEXITCODE -ne 0) { throw "gsudo --install failed" }
+
+          # gsudo cannot show UAC from an SSH session. Cache one elevation here,
+          # in the elevated runner, so the SSH child reuses it.
+          gsudo config CacheDuration 03:00:00
+          gsudo cache on
+          if ($LASTEXITCODE -ne 0) { throw "gsudo cache on failed with $LASTEXITCODE" }
 
           Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null
           Set-Service sshd -StartupType Automatic
@@ -93,8 +151,11 @@ jobs:
 
           $key = Join-Path $env:USERPROFILE '.ssh\anix_ci'
           New-Item -ItemType Directory -Force -Path (Split-Path $key) | Out-Null
-          ssh-keygen -q -t ed25519 -N '""' -f $key
+          $keygen = Start-Process -FilePath 'ssh-keygen.exe' -ArgumentList @('-q', '-t', 'ed25519', '-N', '""', '-f', $key) -Wait -NoNewWindow -PassThru
+          if ($keygen.ExitCode -ne 0) { throw "ssh-keygen failed with $($keygen.ExitCode)" }
+
           $adminKeys = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
+          New-Item -ItemType Directory -Force -Path (Split-Path $adminKeys) | Out-Null
           Get-Content "$key.pub" | Add-Content $adminKeys
           icacls $adminKeys /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
           Add-Content -Path $env:GITHUB_ENV -Value "ANIX_CI_KEY=$key"
@@ -108,14 +169,15 @@ jobs:
             "-Yes -SkipWslUpdate -NoShutdown -NoMac -SkipFirewall -DistroName NixOS " +
             "-AnixUser winona -MacUser winona -ProjectsDir src -NetworkingMode nat " +
             "-RepoUrl `"$repo`""
-          # No pty, no admin token: the script must restart itself under gsudo.
+          # No pty, no administrator token: the script must restart under gsudo.
           ssh -i $env:ANIX_CI_KEY -o StrictHostKeyChecking=no -o BatchMode=yes runneradmin@localhost $command
           if ($LASTEXITCODE -ne 0) { throw "the SSH bootstrap failed with $LASTEXITCODE" }
       - name: Check the installed host
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && git log -1 --oneline && ./scripts/check.sh'
+          wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && ./scripts/check.sh'
+          if ($LASTEXITCODE -ne 0) { throw "check.sh failed in the new distro with $LASTEXITCODE" }
       - name: Show the Windows helper log
         if: failure()
         shell: pwsh

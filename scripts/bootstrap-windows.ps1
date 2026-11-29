@@ -11,9 +11,9 @@ If the NixOS distribution already exists, the install step is skipped and the
 remaining steps run again. Unless NoBootstrap is set, the helper finishes by
 running scripts/install inside the new distribution.
 
-Administrator rights are a prerequisite. Run it from an elevated PowerShell,
-or over SSH with gsudo installed and its service registered (`gsudo --install`);
-the script restarts itself under gsudo when it is not elevated.
+Administrator rights are a prerequisite. Run it from an elevated PowerShell, or
+over SSH after caching one elevation with `gsudo cache on`; the script restarts
+itself under gsudo when it is not elevated and a cache is live.
 
 Over SSH, -NoShutdown is implied, prompts require -Yes or a console, and the
 installer is attached in the current session instead of printed as a command.
@@ -100,7 +100,8 @@ function Stop-Log {
 # Printing a generated private key must not reach the transcript file. Pair
 # these around the print so the log resumes on the same path.
 function Suspend-Log {
-  if ($logPath) { try { Stop-Transcript | Out-Null } catch { } }
+  if (-not $logPath) { return $true }
+  try { Stop-Transcript | Out-Null; return $true } catch { return $false }
 }
 function Resume-Log {
   if ($logPath) { try { Start-Transcript -Path $logPath -Append | Out-Null } catch { } }
@@ -161,14 +162,16 @@ function Invoke-WslScript {
 if (-not (Test-Admin)) {
   $gsudo = Get-Command gsudo -ErrorAction SilentlyContinue
   if ($gsudo) {
-    Write-Host "==> not elevated; restarting under gsudo"
-    $scriptPath = $PSCommandPath
-    if ([string]::IsNullOrWhiteSpace($scriptPath)) {
-      # Piped through `irm | iex`: write the running text so the elevated
-      # child runs this exact version, not whatever main holds later.
-      $scriptPath = Join-Path $env:TEMP "anix-bootstrap-elevated.ps1"
-      Set-Content -Path $scriptPath -Value $MyInvocation.MyCommand.ScriptBlock.ToString() -Encoding UTF8
+    if ([string]::IsNullOrWhiteSpace($PSCommandPath)) {
+      Stop-Log
+      Write-Host ""
+      Write-Host "This was piped, so it cannot restart itself elevated."
+      Write-Host "Save it and run the file instead:"
+      Write-Host "  irm https://raw.githubusercontent.com/win0na/anix/main/scripts/bootstrap-windows.ps1 -OutFile `$env:TEMP\anix.ps1"
+      Write-Host "  gsudo -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File `$env:TEMP\anix.ps1"
+      exit 1
     }
+    Write-Host "==> not elevated; restarting under gsudo"
     $forward = @()
     foreach ($name in $PSBoundParameters.Keys) {
       $value = $PSBoundParameters[$name]
@@ -178,8 +181,10 @@ if (-not (Test-Admin)) {
         $forward += @("-$name", [string]$value)
       }
     }
+    if ($Remote -and $forward -notcontains "-NoShutdown") { $forward += "-NoShutdown" }
     Stop-Log
-    & gsudo -n -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptPath @forward
+    # No -n: gsudo must run in this console and wait, so the exit code is real.
+    & gsudo -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @forward
     exit $LASTEXITCODE
   }
 
@@ -190,9 +195,9 @@ if (-not (Test-Admin)) {
   Write-Host "Run it once at the machine in an elevated PowerShell:"
   Write-Host "  irm https://raw.githubusercontent.com/win0na/anix/main/scripts/bootstrap-windows.ps1 | iex"
   Write-Host ""
-  Write-Host "Or install gsudo and let it elevate itself over SSH:"
+  Write-Host "Or cache one elevation, then run it from an SSH session:"
   Write-Host "  choco install gsudo -y"
-  Write-Host "  gsudo --install"
+  Write-Host "  gsudo cache on"
   exit 1
 }
 
@@ -492,23 +497,29 @@ if (-not $NoClone) {
   Write-Host "==> clone the repository for $AnixUser"
   wsl -d $Distro -u $AnixUser --exec bash -lc "set -euo pipefail; mkdir -p ~/.config; if [ ! -d ~/.config/anix/.git ]; then git clone $RepoQuoted ~/.config/anix; fi"
   if ($LASTEXITCODE -ne 0) { throw "git clone failed for $RepoUrl; check the URL and your access, then rerun this script." }
+}
 
-  # The fresh-Windows path has no authorized_keys transfer. Authorize the
-  # Windows user's public keys so the advertised SSH attach works, and when
-  # there are none, generate a client key and hand it over once.
-  $sshDir = Join-Path $env:USERPROFILE ".ssh"
-  $pubKeys = @(Get-ChildItem "$sshDir\*.pub" -ErrorAction SilentlyContinue)
-  $generated = $false
-  $clientKey = ""
-  if ($pubKeys.Count -eq 0) {
+# The fresh path has no authorized_keys transfer. Authorize the Windows user's
+# public keys so the advertised SSH attach works, and when there are none,
+# generate a client key and hand it over once.
+$sshDir = Join-Path $env:USERPROFILE ".ssh"
+$pubKeys = @(Get-ChildItem "$sshDir\*.pub" -ErrorAction SilentlyContinue)
+$generated = $false
+$clientKey = ""
+if ($pubKeys.Count -eq 0) {
     Write-Host "==> no Windows SSH key; generating one for anix"
     New-Item -ItemType Directory -Force -Path $sshDir | Out-Null
     $clientKey = Join-Path $sshDir "anix_client"
     $sshKeygen = Join-Path $env:SystemRoot "System32\OpenSSH\ssh-keygen.exe"
     if (-not (Test-Path $sshKeygen)) { $sshKeygen = "ssh-keygen.exe" }
-    # '""' is an empty passphrase; a bare empty argument makes ssh-keygen prompt.
-    & $sshKeygen -q -t ed25519 -N '""' -C "anix@$env:COMPUTERNAME" -f $clientKey
-    if ($LASTEXITCODE -ne 0) { throw "could not generate $clientKey" }
+    if (Test-Path $clientKey) { Remove-Item $clientKey -Force }
+    # ArgumentList is joined without PowerShell escaping, so the CRT sees -N ""
+    # in both Windows PowerShell and pwsh. Quoting the paths keeps a profile
+    # with a space in it intact.
+    $keygen = Start-Process -FilePath $sshKeygen -Wait -NoNewWindow -PassThru -ArgumentList @(
+      '-q', '-t', 'ed25519', '-N', '""', '-C', "`"anix@$env:COMPUTERNAME`"", '-f', "`"$clientKey`""
+    )
+    if ($keygen.ExitCode -ne 0) { throw "could not generate $clientKey" }
     $pubKeys = @(Get-Item "$clientKey.pub")
     $generated = $true
   }
@@ -526,17 +537,22 @@ printf '%s' '$blob' | base64 -d >> ~/.ssh/authorized_keys
   if ($code -ne 0) { Write-Warning "could not add the Windows SSH keys to authorized_keys" }
 
   if ($generated) {
-    Suspend-Log
-    Write-Host ""
-    Write-Host "No SSH key was found on Windows. Save this one on your client as"
-    Write-Host "~/.ssh/anix_client and set its mode to 600:"
-    Write-Host ""
-    Get-Content -Raw $clientKey | Write-Host
-    Write-Host "Then connect with: ssh -i ~/.ssh/anix_client $AnixUser@$Distro"
-    Write-Host ""
-    Resume-Log
+    if (-not $HasConsole -or $Remote) {
+      Write-Host "==> client key: $clientKey"
+      Write-Host "    read it at the machine; it is not printed over SSH"
+    } elseif (Suspend-Log) {
+      Write-Host ""
+      Write-Host "No SSH key was found on Windows. Save this one on your client as"
+      Write-Host "~/.ssh/anix_client and set its mode to 600:"
+      Write-Host ""
+      Get-Content -Raw $clientKey | Write-Host
+      Write-Host "Then connect with: ssh -i ~/.ssh/anix_client $AnixUser@$Distro"
+      Write-Host ""
+      Resume-Log
+    } else {
+      Write-Host "==> could not pause the transcript; read the key from $clientKey"
+    }
   }
-}
 
 if (-not $NoTask) {
   $taskName = "anix-wsl"

@@ -1,0 +1,54 @@
+name: ubuntu-wsl
+description: Import a real Ubuntu distribution under WSL2 and prepare a user
+
+inputs:
+  distro:
+    description: WSL distribution name
+    default: Ubuntu
+  user:
+    description: Linux user to create
+    default: winona
+
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $distro = '${{ inputs.distro }}'
+        $user = '${{ inputs.user }}'
+        $rootfs = Join-Path $env:RUNNER_TEMP 'ubuntu-base.tar.gz'
+        $location = Join-Path $env:RUNNER_TEMP "wsl\$distro"
+
+        New-Item -ItemType Directory -Force -Path $location | Out-Null
+        if (-not (Test-Path $rootfs)) {
+          Invoke-WebRequest -Uri 'https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-amd64.tar.gz' -OutFile $rootfs
+        }
+        $hash = (Get-FileHash $rootfs -Algorithm SHA256).Hash.ToLower()
+        if ($hash -ne '6bc2cde3930ad088b3bb46fa45279e96d25bc3810f209850ecbe4722711874f9') {
+          throw "ubuntu base checksum mismatch: $hash"
+        }
+
+        wsl --import $distro $location $rootfs --version 2
+        if ($LASTEXITCODE -ne 0) { throw "wsl --import $distro failed with $LASTEXITCODE" }
+
+        $setup = @"
+        set -euo pipefail
+        id -u $user >/dev/null 2>&1 || useradd -m -s /bin/bash -G sudo $user
+        echo '$user ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/$user
+        chmod 440 /etc/sudoers.d/$user
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo git curl xz-utils util-linux ca-certificates openssh-server
+        mkdir -p /home/$user/.ssh /run/sshd
+        ssh-keygen -A
+        ssh-keygen -q -t ed25519 -N '' -f /home/$user/.ssh/id_ed25519
+        cat /home/$user/.ssh/id_ed25519.pub >> /home/$user/.ssh/authorized_keys
+        chmod 700 /home/$user/.ssh
+        chmod 600 /home/$user/.ssh/authorized_keys
+        chown -R ${user}:${user} /home/$user/.ssh
+        "@
+
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($setup))
+        # Write the script to a file so the WSL process stdin stays the caller's.
+        wsl -d $distro -u root --exec bash -lc "echo $encoded | base64 -d > /tmp/anix-step.sh && exec bash /tmp/anix-step.sh"
+        if ($LASTEXITCODE -ne 0) { throw "Ubuntu setup failed with $LASTEXITCODE" }

@@ -38,20 +38,22 @@ After the NixOS switch it offers to prepare the Mac. Answer yes to run `anix mac
 
 The one-line commands are the same. What changes is who can answer a prompt.
 
-**Windows.** SSH sessions run with a filtered token and cannot show the UAC prompt. Either run the one-liner once in an elevated PowerShell at the machine, or install gsudo so the script can restart itself:
+**Windows.** An SSH session gets a filtered token and cannot answer the UAC prompt, and gsudo cannot show UAC there either. Cache one elevation at the machine, then the script can restart itself over SSH:
 
 ```powershell
 choco install gsudo -y
-gsudo --install
+gsudo config CacheDuration 03:00:00
+gsudo cache on
 ```
 
-Then run it over SSH:
+Save the script and run it with `-Yes`, because an SSH session cannot answer the confirmation prompts:
 
 ```powershell
-irm https://raw.githubusercontent.com/win0na/anix/main/scripts/bootstrap-windows.ps1 | iex
+iwr https://raw.githubusercontent.com/win0na/anix/main/scripts/bootstrap-windows.ps1 -OutFile "$env:TEMP\anix.ps1"
+& "$env:TEMP\anix.ps1" -Yes
 ```
 
-Without gsudo the script exits with the two commands above and changes nothing. With gsudo it restarts itself elevated in the same session.
+Without a live cache the script prints the elevated command and exits 1.
 
 **Ubuntu WSL.** The import and the firewall rule use Windows interop, so the distro must already be running elevated. From Windows, in an elevated PowerShell:
 
