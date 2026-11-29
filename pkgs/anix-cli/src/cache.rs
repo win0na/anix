@@ -21,7 +21,7 @@ fn push(ui: &Ui) -> Result<u8> {
 
     let nix = Nix::new(ui, &root, crate::probe::host(std::env::consts::OS));
     let secrets = Secrets::new(&nix);
-    let token = secrets.get("cachix-token").unwrap_or_default();
+    let mut token = secrets.get("cachix-token").unwrap_or_default();
     if token.trim().is_empty() {
         if ui.dry_run {
             ui.warn(&format!(
@@ -29,10 +29,13 @@ fn push(ui: &Ui) -> Result<u8> {
                 secrets.file().display()
             ));
         } else {
-            bail!(
-                "cachix-token is empty in {}; write it there first, then rerun",
-                secrets.file().display()
-            );
+            let entered = ui.ask_secret("Cachix auth token:")?;
+            if entered.trim().is_empty() {
+                bail!("no token given; run anix cache push again when you have one");
+            }
+            secrets.set_value("cachix-token", entered.trim())?;
+            ui.info(&format!("stored in {}", secrets.file().display()));
+            token = entered.trim().to_string();
         }
     }
 
