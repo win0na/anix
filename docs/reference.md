@@ -175,11 +175,13 @@ Interactive runs start `scripts/install` in a tmux session on anix and print the
 SSH and local attach commands. `-Yes` runs it in the PowerShell window. The
 helper adds `%USERPROFILE%\.ssh\*.pub` to `authorized_keys` when it clones.
 
-Once WSL, the firewall, and the distribution are ready, the helper writes
-`%LOCALAPPDATA%\anix\windows-ready.json`. Provision skips the elevated helper
-when it finds that marker. `-PrepareOnly` writes the marker and stops before
-the first switch, the clone, and the install. Pass `-AnixUser` when the Linux
-login differs from the Windows username; the logon task uses it.
+The helper writes `%LOCALAPPDATA%\anix\windows-ready.json` after it installs
+WSL, writes `.wslconfig`, opens TCP 2049, and imports the NixOS image. The
+marker means the Windows prerequisites are done, not that anix is installed.
+Provision skips the elevated helper when the marker exists and `NixOS` is
+present. `-PrepareOnly` writes the marker and stops before the first switch,
+the clone, and the install. Pass `-AnixUser` when the Linux login differs from
+the Windows username; the logon task uses it.
 
 ### scripts/rebuild and scripts/smoke
 

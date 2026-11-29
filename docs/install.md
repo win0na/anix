@@ -57,10 +57,6 @@ and `<PROJECT_DIR>`, then:
    `users.nix`, runs the anix bootstrap, then the Mac phase.
 7. Prints the SSH command and the local attach command.
 
-The helper writes `%LOCALAPPDATA%\anix\windows-ready.json` once WSL, the
-firewall, and the distribution are ready. A later Ubuntu run skips the elevated
-helper when it sees that marker.
-
 Enable Remote Login on the Mac before the Mac phase.
 
 From any device on the tailnet:
@@ -97,6 +93,14 @@ It installs Nix, clones the fork to `~/.config/anix`, runs `scripts/bootstrap
 4. Transfers the keys and the project directories you select.
 5. Runs the anix bootstrap and switch.
 6. Prepares the Mac.
+
+If an earlier run already prepared Windows, provision skips the elevated
+helper. The helper records that state in
+`%LOCALAPPDATA%\anix\windows-ready.json` after WSL is installed, `.wslconfig`
+is written, TCP 2049 is open, and the NixOS image is imported. The marker only
+avoids a second UAC prompt; it does not skip the first switch, the transfer, or
+the anix bootstrap. Provision ignores the marker if the `NixOS` distribution is
+missing.
 
 When the WSL kernel has not loaded `nfsd` yet, provision registers a one-shot
 task named `anix-continue` and starts it. The task restarts WSL, waits for anix,
