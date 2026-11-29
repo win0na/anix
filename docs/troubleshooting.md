@@ -9,9 +9,10 @@ to `PATH`.
 
 ## Windows interop is not elevated
 
-`anix: Windows interop is not elevated`. Run `anix interop` for the state and
-the fix. From an elevated PowerShell run `wsl --shutdown`, then
-`wsl -d Ubuntu`. With a cached elevation, `gsudo wsl -d Ubuntu` works over SSH.
+`anix: Windows interop is not elevated`. Run `anix interop`; `--fix` caches
+one elevation and restarts the distro. From an elevated PowerShell run
+`wsl --shutdown`, then `wsl -d Ubuntu`. With a cached elevation,
+`gsudo wsl -d Ubuntu` works over SSH.
 
 ## The Windows helper needs administrator rights
 

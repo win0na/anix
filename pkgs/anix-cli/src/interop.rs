@@ -89,12 +89,16 @@ fn evaluate(ui: &Ui, fix: bool) -> Result<u8> {
         Some(windows) => {
             ui.fail(&summary(&windows));
             ui.note("Windows interop runs, but SSH cannot raise UAC");
-            ui.note("on Windows, open PowerShell as Administrator and run:");
-            ui.note("  wsl --shutdown");
-            ui.note(&format!("  wsl -d {}", distro()));
-            ui.note("or cache one elevation at the machine (gsudo cache on), then:");
-            ui.note(&format!("  gsudo wsl -d {}", distro()));
-            ui.note("reconnect and run: anix interop");
+            if fix {
+                fix_elevation(ui)?;
+            } else {
+                ui.note("on Windows, open PowerShell as Administrator and run:");
+                ui.note("  wsl --shutdown");
+                ui.note(&format!("  wsl -d {}", distro()));
+                ui.note("or cache one elevation at the machine (gsudo cache on), then:");
+                ui.note(&format!("  gsudo wsl -d {}", distro()));
+                ui.note("or run: anix interop --fix");
+            }
             Ok(3)
         }
         None => {
@@ -112,6 +116,64 @@ fn evaluate(ui: &Ui, fix: bool) -> Result<u8> {
             Ok(1)
         }
     }
+}
+
+/// Cache one Windows elevation and restart the distro under gsudo.
+///
+/// A local console can answer the UAC prompt; SSH cannot, so there the command
+/// explains the one-time cache and automates the restart after it.
+fn fix_elevation(ui: &Ui) -> Result<()> {
+    let remote =
+        env::var_os("SSH_CONNECTION").is_some() || env::var_os("SSH_TTY").is_some();
+    let gsudo = ui
+        .capture("gsudo.exe", &["--version"])
+        .map(|output| output.success())
+        .unwrap_or(false);
+    if !gsudo {
+        ui.note("gsudo is not installed on Windows");
+        ui.note("at the machine: winget install gerardog.gsudo");
+        ui.note("then run `gsudo cache on`, and rerun: anix interop --fix");
+        return Ok(());
+    }
+    if remote {
+        ui.note("UAC cannot be shown over SSH");
+        ui.note("at the machine, run `gsudo cache on` once");
+        ui.note("then rerun `anix interop --fix`; it restarts the distro under gsudo");
+        return Ok(());
+    }
+    let cached = ui.run("gsudo.exe", &["cache", "on"])?;
+    if !cached.ok() {
+        ui.note("gsudo could not cache an elevation; run `gsudo cache on` at the machine");
+        return Ok(());
+    }
+    if !ui.ask(
+        "restart the distro under gsudo? every WSL session ends",
+        true,
+    )? {
+        return Ok(());
+    }
+    let script = format!(
+        "Start-Sleep 2; wsl.exe --shutdown; wsl.exe -d {}",
+        distro()
+    );
+    let ran = ui.run(
+        "gsudo.exe",
+        &[
+            "-n",
+            "--",
+            "powershell.exe",
+            "-NoProfile",
+            "-Command",
+            &script,
+        ],
+    )?;
+    if ran.ok() {
+        ui.ok("restarting under gsudo; reconnect, then rerun anix interop");
+    } else {
+        ui.note("could not start the elevated restart; at the machine run:");
+        ui.note(&format!("  gsudo wsl -d {}", distro()));
+    }
+    Ok(())
 }
 
 fn apply_fix(ui: &Ui) -> Result<()> {

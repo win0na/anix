@@ -52,7 +52,8 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct InteropArgs {
-    /// Write the `[interop]` block to `.wslconfig` when interop is off.
+    /// Write the `[interop]` block, or restart the distro under gsudo when the
+    /// Windows token is not elevated.
     #[arg(long)]
     pub fix: bool,
 }

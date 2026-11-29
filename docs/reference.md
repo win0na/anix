@@ -241,7 +241,7 @@ Check Windows interop and elevation, and print the fix (WSL)
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `--fix` |  | Write the `[interop]` block to `.wslconfig` when interop is off |
+| `--fix` |  | Write the `[interop]` block, or restart the distro under gsudo when the Windows token is not elevated |
 
 ### `anix rebuild`
 

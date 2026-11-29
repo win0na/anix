@@ -19,6 +19,12 @@ setup() {
   [[ $output == *"gsudo cache on"* ]]
 }
 
+@test "not elevated --fix names gsudo" {
+  run env -u SSH_CONNECTION -u SSH_TTY ANIX_E2E_ADMIN=False "$ANIX_CLI" interop --fix
+  [ "$status" -eq 3 ]
+  [[ $output == *"winget install gerardog.gsudo"* ]]
+}
+
 @test "interop off exits 1 and names the wslconfig block" {
   run env PATH=/usr/bin:/bin "$ANIX_CLI" interop
   [ "$status" -eq 1 ]
