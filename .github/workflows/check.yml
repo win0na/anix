@@ -17,5 +17,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            extra-substituters = https://${{ vars.CACHIX_CACHE || 'anix' }}.cachix.org
+            extra-trusted-public-keys = ${{ vars.CACHIX_PUBLIC_KEY || 'anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k=' }}
       - run: ./scripts/check.sh
       - run: nix flake check --no-build --all-systems --extra-experimental-features 'nix-command flakes'
