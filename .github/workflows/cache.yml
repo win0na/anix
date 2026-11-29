@@ -22,8 +22,6 @@ jobs:
             system: x86_64-darwin
     runs-on: ${{ matrix.os }}
     env:
-      # Secrets cannot be read in an if, so expose the token to the job and
-      # skip the push step while it is unset.
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
     steps:
       - uses: actions/checkout@v4
@@ -33,14 +31,13 @@ jobs:
             experimental-features = nix-command flakes
             extra-substituters = https://${{ vars.CACHIX_CACHE || 'anix' }}.cachix.org
             extra-trusted-public-keys = ${{ vars.CACHIX_PUBLIC_KEY || 'anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k=' }}
-      - uses: cachix/cachix-action@v15
-        if: env.CACHIX_AUTH_TOKEN != ''
-        with:
-          name: ${{ vars.CACHIX_CACHE }}
-          authToken: ${{ env.CACHIX_AUTH_TOKEN }}
-          push: true
-          # Only the CLI is published; the system closure is too large to cache.
-          pathsToPush: |
-            packages.${{ matrix.system }}.anix
       - name: Build
-        run: nix build --print-out-paths ".#packages.${{ matrix.system }}.anix"
+        run: nix build --print-out-paths ".#packages.${{ matrix.system }}.anix" > "$RUNNER_TEMP/anix-path"
+      - name: Push
+        if: env.CACHIX_AUTH_TOKEN != ''
+        env:
+          CACHIX_CACHE: ${{ vars.CACHIX_CACHE }}
+        # Cachix's own installer has no x86_64-darwin binary and falls back to
+        # nixpkgs unstable, which dropped Intel Macs. Take the CLI from the
+        # 26.05 branch the Intel host pins.
+        run: nix shell 'github:NixOS/nixpkgs/nixos-26.05#cachix' -c cachix push "$CACHIX_CACHE" "$(cat "$RUNNER_TEMP/anix-path")"
