@@ -10,14 +10,14 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$script_dir/lib/platform.sh"
 
 if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
-  echo "error: run scripts/provision as your user, not root" >&2
+  echo "error: run scripts/migrate as your user, not root" >&2
   echo "sudo puts the checkout, keys, and secrets under /root" >&2
   exit 1
 fi
 
 usage() {
   cat <<'EOF'
-Usage: scripts/provision [options]
+Usage: scripts/migrate [options]
 
 Run from the old Ubuntu WSL distribution. Installs Nix if it is missing, then
 installs a fresh NixOS-WSL distribution alongside Ubuntu, transfers the
@@ -221,7 +221,7 @@ export_ubuntu() {
 }
 
 if [[ $dry_run -eq 0 ]] && ! SOPS_AGE_KEY_FILE=$HOME/.config/sops/age/keys.txt sops_cmd decrypt "$repo_root/secrets/secrets.yaml" >/dev/null 2>&1; then
-  die "cannot decrypt secrets/secrets.yaml with the personal age key; if nix failed to start, run nix --version, fix that first, then rerun scripts/provision"
+  die "cannot decrypt secrets/secrets.yaml with the personal age key; if nix failed to start, run nix --version, fix that first, then rerun scripts/migrate"
 fi
 
 value_from_users() {
@@ -269,9 +269,9 @@ if [[ $anix_user != $(value_from_users anix) || $mac_user != $(value_from_users 
   projectsDir = "$projects_dir";
 }
 EOF
-      run git -C "$repo_root" add users.nix || die "could not stage users.nix; rerun scripts/provision"
+      run git -C "$repo_root" add users.nix || die "could not stage users.nix; rerun scripts/migrate"
       run git -C "$repo_root" -c user.name=anix-bootstrap -c user.email=anix-bootstrap@localhost commit -m "bootstrap: set the host usernames and project root" -- users.nix ||
-        die "could not commit users.nix; rerun scripts/provision"
+        die "could not commit users.nix; rerun scripts/migrate"
     fi
   else
     die "users.nix does not match the requested values; rerun with --yes or edit users.nix"
@@ -285,7 +285,7 @@ echo "  windows: writes .wslconfig, opens TCP 2049, imports the image"
 if [[ $do_backup -eq 1 ]]; then
   if [[ -z $backup ]]; then
     win_home=$(powershell.exe -NoProfile -Command '$env:USERPROFILE' | tr -d '\r\n') ||
-      die "powershell.exe failed; run this from WSL with Windows interop enabled, then rerun scripts/provision"
+      die "powershell.exe failed; run this from WSL with Windows interop enabled, then rerun scripts/migrate"
     [[ -n $win_home ]] || die "could not read the Windows user profile"
     backup="$win_home\\anix-ubuntu-backup.tar"
   fi
@@ -300,7 +300,7 @@ fi
 
 say "Installing NixOS-WSL alongside $WSL_DISTRO_NAME"
 win_temp=$(powershell.exe -NoProfile -Command '$env:TEMP' | tr -d '\r\n') ||
-  die "powershell.exe failed; run this from WSL with Windows interop enabled, then rerun scripts/provision"
+  die "powershell.exe failed; run this from WSL with Windows interop enabled, then rerun scripts/migrate"
 [[ -n $win_temp ]] || die "could not read the Windows temp directory"
 win_temp_unix=$(wslpath -u "$win_temp")
 win_stage="$win_temp_unix/anix"
@@ -315,7 +315,7 @@ win_log_unix="$win_temp_unix/anix/anix-bootstrap-windows.log"
 stage_cleanup() { rm -f "$win_stage/bootstrap-windows.ps1" "$win_stage/anix-elevate.ps1"; }
 trap stage_cleanup EXIT
 admin=$(powershell.exe -NoProfile -Command '([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)' | tr -d '\r\n') ||
-  die "powershell.exe failed; run this from WSL with Windows interop enabled, then rerun scripts/provision"
+  die "powershell.exe failed; run this from WSL with Windows interop enabled, then rerun scripts/migrate"
 helper_args=("-Yes" "-SkipWslUpdate" "-NoShutdown" "-NoFirstSwitch" "-NoClone" "-DistroName" "$distro" "-AnixUser" "$anix_user" "-MacUser" "$mac_user" "-MacHost" "$mac_host" "-ProjectsDir" "$projects_dir" "-ImageUrl" "$image_url" "-ImageSha256" "$image_sha")
 
 windows_prepared() {
@@ -362,7 +362,7 @@ else
     printf '  $ powershell.exe -File %q %s\n' "$win_helper" "${helper_args[*]}"
   elif [[ $admin == "True" ]]; then
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$win_helper" "${helper_args[@]}" ||
-      die "the Windows helper failed; read $win_log, then rerun scripts/provision"
+      die "the Windows helper failed; read $win_log, then rerun scripts/migrate"
   else
     wrapper="$win_stage/anix-elevate.ps1"
     {
@@ -382,9 +382,9 @@ else
     win_wrapper=$(wslpath -w "$wrapper")
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$win_wrapper" || {
       if [[ ! -s $win_log_unix ]]; then
-        die "the Windows helper did not start; approve the UAC prompt, then rerun scripts/provision"
+        die "the Windows helper did not start; approve the UAC prompt, then rerun scripts/migrate"
       fi
-      die "the Windows helper failed; read $win_log, then rerun scripts/provision"
+      die "the Windows helper failed; read $win_log, then rerun scripts/migrate"
     }
   fi
 fi
@@ -395,9 +395,9 @@ if [[ $dry_run -eq 0 ]]; then
   installed_distros=$(wsl.exe --list --quiet 2>/dev/null | tr -d '\0\r') || installed_distros=""
   if ! grep -qx "$distro" <<<"$installed_distros"; then
     if [[ ! -s $win_log_unix ]]; then
-      die "the Windows helper did not start; approve the UAC prompt, then rerun scripts/provision"
+      die "the Windows helper did not start; approve the UAC prompt, then rerun scripts/migrate"
     fi
-    die "the $distro distribution was not created; read $win_log, then rerun scripts/provision"
+    die "the $distro distribution was not created; read $win_log, then rerun scripts/migrate"
   fi
 fi
 
@@ -411,16 +411,16 @@ else
   say "Staging the repository for the first switch"
   if [[ $dry_run -eq 0 ]]; then
     tar -C "$repo_root" --exclude=.git -cf - . | wsl.exe -d "$distro" -u nixos --exec bash -lc 'set -euo pipefail; rm -rf /tmp/anix; mkdir -p /tmp/anix; tar -xf - -C /tmp/anix; rm -f /tmp/anix/secrets/secrets.yaml' ||
-      die "staging the repository for the first switch failed; rerun scripts/provision"
+      die "staging the repository for the first switch failed; rerun scripts/migrate"
   else
     echo "  $ tar -C $repo_root --exclude=.git -cf - . | wsl.exe -d $distro -u nixos --exec tar -xf - -C /tmp/anix"
   fi
   say "Running the first anix switch"
   run wsl.exe -d "$distro" -u nixos --exec bash -lc 'set -euo pipefail; export PATH=/nix/var/nix/profiles/default/bin:$PATH; sudo env PATH="$PATH" NIX_CONFIG="experimental-features = nix-command flakes" nixos-rebuild boot --flake /tmp/anix#anix' ||
-    die "the first anix switch failed; rerun scripts/provision"
+    die "the first anix switch failed; rerun scripts/migrate"
   run wsl.exe --terminate "$distro"
   run wsl.exe -d "$distro" -u "$anix_user" --exec true ||
-    die "the new distribution did not start as $anix_user; rerun scripts/provision"
+    die "the new distribution did not start as $anix_user; rerun scripts/migrate"
 fi
 
 if [[ $do_transfer -eq 1 ]]; then
@@ -466,16 +466,16 @@ else
   # and treating that as a finished checkout skips every later step.
   tar -C "$repo_root" -cf - . |
     wsl.exe -d "$distro" -u "$anix_user" --exec bash -lc 'set -euo pipefail; stage="$HOME/.config/anix.stage.$$"; trap "rm -rf \"$stage\"" EXIT; rm -rf "$stage"; mkdir -p "$stage" "$HOME/.config"; tar -xf - -C "$stage"; if [ -s "$HOME/.config/anix/.git/HEAD" ]; then rm -rf "$stage"; else rm -rf "$HOME/.config/anix"; mv "$stage" "$HOME/.config/anix"; fi' ||
-    die "copying the repository to $distro failed; rerun: scripts/provision ${original_args[*]:-}"
+    die "copying the repository to $distro failed; rerun: scripts/migrate ${original_args[*]:-}"
   # The target may already hold recipient commits. Update only users.nix.
   tar -C "$repo_root" -cf - users.nix |
     wsl.exe -d "$distro" -u "$anix_user" --exec bash -lc 'set -euo pipefail; tar -xf - -C "$HOME/.config/anix"' ||
-    die "writing users.nix in $distro failed; rerun: scripts/provision ${original_args[*]:-}"
+    die "writing users.nix in $distro failed; rerun: scripts/migrate ${original_args[*]:-}"
 fi
 
 key_files=(.config/sops/age/keys.txt .ssh/mac-builder)
 # The device authenticates to sshd with this key, and the new host disables
-# password logins, so provision must carry the file or SSH locks out.
+# password logins, so migrate must carry the file or SSH locks out.
 [[ -s $HOME/.ssh/authorized_keys ]] && key_files+=(.ssh/authorized_keys)
 
 say "Transferring keys and ${#selected[@]} project paths"
@@ -496,7 +496,7 @@ else
       if [ -e "$HOME/.ssh/authorized_keys" ]; then chmod 600 "$HOME/.ssh/authorized_keys"; fi
       chmod 600 "$HOME/.config/anix/secrets/secrets.yaml" 2>/dev/null || true
       [ -s "$HOME/.config/sops/age/keys.txt" ] && [ -s "$HOME/.ssh/mac-builder" ]
-    ' || die "transferring the keys to $distro failed; rerun: scripts/provision ${original_args[*]:-}"
+    ' || die "transferring the keys to $distro failed; rerun: scripts/migrate ${original_args[*]:-}"
   if (( ${#selected[@]} > 0 )); then
     tar -C "$HOME" \
       --exclude='*/target' --exclude='*/node_modules' --exclude='*/DerivedData' \
@@ -505,7 +505,7 @@ else
       --exclude='*/xcuserdata' --exclude='*.dSYM' \
       -cf - "${selected[@]}" |
       wsl.exe -d "$distro" -u "$anix_user" --exec bash -lc 'set -euo pipefail; tar -xf - --keep-newer-files -C "$HOME"' ||
-      die "transferring the project directories to $distro failed; rerun: scripts/provision ${original_args[*]:-}"
+      die "transferring the project directories to $distro failed; rerun: scripts/migrate ${original_args[*]:-}"
   fi
 fi
 
@@ -520,14 +520,14 @@ if [[ $dry_run -eq 1 ]]; then
   echo "  $ wsl.exe -d $distro -u $anix_user --exec bash -lc '$bootstrap_cmd'"
 else
   wsl.exe -d "$distro" -u "$anix_user" --exec bash -lc "$bootstrap_cmd" ||
-    die "the anix bootstrap in $distro failed; fix the reported step, then rerun: scripts/provision ${original_args[*]:-}"
+    die "the anix bootstrap in $distro failed; fix the reported step, then rerun: scripts/migrate ${original_args[*]:-}"
 fi
 
 if [[ $do_mac -eq 1 ]]; then
   mac_retry=(--mac-host "$mac_host" --mac-user "$mac_user" --anix-user "$anix_user")
   [[ $assume_yes -eq 1 ]] && mac_retry+=(--yes)
   if [[ $dry_run -eq 1 ]]; then
-    say "would check that nfs-server is running, then run scripts/bootstrap-mac-remote inside $distro"
+    say "would check that nfs-server is running, then run scripts/setup-remote-mac inside $distro"
   elif ! wsl.exe -d "$distro" -u root --exec bash -lc 'grep -qw nfsd /proc/filesystems && systemctl is-active --quiet nfs-server' >/dev/null 2>&1; then
     # The 6.6 WSL kernel builds nfsd as a module, and WSL loads modules only
     # when the VM starts. Hand the restart and both bootstraps to a Windows
@@ -592,7 +592,7 @@ EOF
     if wsl.exe -d "$distro" -u root --exec bash -lc 'grep -qw nfsd /proc/filesystems' >/dev/null 2>&1; then
       say "nfsd is loaded but nfs-server is not running"
       say "Start it inside $distro, then rerun the Mac phase:"
-      printf '  sudo systemctl start nfs-server\n  cd ~/.config/anix && scripts/bootstrap-mac-remote'
+      printf '  sudo systemctl start nfs-server\n  cd ~/.config/anix && scripts/setup-remote-mac'
       printf ' %q' "${mac_retry[@]}"
       printf '\n'
       say "Ubuntu stays installed; nothing was unregistered"
@@ -603,7 +603,7 @@ EOF
       say "From Windows PowerShell:"
       printf '  wsl --shutdown\n  wsl -d %s\n' "$distro"
       say "Then inside $distro:"
-      printf '  cd ~/.config/anix && scripts/bootstrap-mac-remote'
+      printf '  cd ~/.config/anix && scripts/setup-remote-mac'
       printf ' %q' "${mac_retry[@]}"
       printf '\n'
       say "Ubuntu stays installed; nothing was unregistered"
@@ -617,14 +617,14 @@ if [[ $do_mac -eq 1 ]]; then
   mac_args=(--mac-host "$mac_host" --mac-user "$mac_user" --anix-user "$anix_user")
   [[ $assume_yes -eq 1 ]] && mac_args+=(--yes)
   if [[ $dry_run -eq 1 ]]; then
-    say "would run scripts/bootstrap-mac-remote inside $distro"
+    say "would run scripts/setup-remote-mac inside $distro"
   else
-    mac_cmd='cd "$HOME/.config/anix" && exec ./scripts/bootstrap-mac-remote'
+    mac_cmd='cd "$HOME/.config/anix" && exec ./scripts/setup-remote-mac'
     for arg in "${mac_args[@]}"; do
       mac_cmd+=" $(printf '%q' "$arg")"
     done
     wsl.exe -d "$distro" -u "$anix_user" --exec bash -lc "$mac_cmd" ||
-      die "the Mac phase failed; rerun it inside $distro with: scripts/bootstrap-mac-remote ${mac_args[*]}"
+      die "the Mac phase failed; rerun it inside $distro with: scripts/setup-remote-mac ${mac_args[*]}"
   fi
 fi
 
@@ -657,7 +657,7 @@ if [[ $do_finalize -eq 1 && $do_mac -eq 1 ]]; then
     die "refusing to unregister the distribution this script is running in"
   fi
   [[ -n $backup ]] || backup=$(powershell.exe -NoProfile -Command '$env:USERPROFILE' | tr -d '\r\n') ||
-    die "powershell.exe failed; rerun scripts/provision --backup <windows path>"
+    die "powershell.exe failed; rerun scripts/migrate --backup <windows path>"
   [[ $backup == *.age || $backup == *.tar ]] || backup="$backup.tar"
   if [[ $dry_run -eq 1 ]]; then
     say "would export $WSL_DISTRO_NAME to an age-encrypted archive"
@@ -687,7 +687,7 @@ if [[ $do_finalize -eq 1 && $do_mac -eq 1 ]]; then
   fi
 fi
 
-say "Provision complete"
+say "Migration complete"
 echo "  anix: $distro, user $anix_user"
 echo "  amac: $mac_host, user $mac_user"
 echo "  Run future rebuilds with: scripts/rebuild"

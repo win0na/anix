@@ -1195,13 +1195,13 @@ prepare_next_steps() {
   printf '  secrets/secrets.yaml and users.nix are committed by the host bootstrap; push them from the checkout.\n'
   case "$(uname -s)" in
     Darwin)
-      printf '  clone the repository on anix, then run scripts/bootstrap-mac-remote from that checkout.\n'
+      printf '  clone the repository on anix, then run scripts/setup-remote-mac from that checkout.\n'
       ;;
     *)
       if [[ "$(uname -s)" == Linux && ${APW_MODE:-auto} != off ]]; then
         printf '  the anix bootstrap installs apw and offers the Apple Passwords sign-in.\n'
       fi
-      printf '  run scripts/provision, or on NixOS run scripts/bootstrap --host anix.\n'
+      printf '  run scripts/migrate, or on NixOS run scripts/bootstrap --host anix.\n'
       ;;
   esac
 }

@@ -40,7 +40,7 @@ Stop after the clone. Do not run scripts/install inside the new distribution.
 
 .PARAMETER PrepareOnly
 Install and configure WSL only. Implies NoFirstSwitch, NoClone, and NoBootstrap.
-Writes a readiness marker so scripts/provision skips this helper on the next run.
+Writes a readiness marker so scripts/migrate skips this helper on the next run.
 
 .PARAMETER NoMac
 Do not run the Mac phase.
@@ -138,7 +138,7 @@ if ($PrepareOnly) {
   $NoBootstrap = $true
 }
 
-# scripts/provision reads this marker to skip the elevated helper. The helper
+# scripts/migrate reads this marker to skip the elevated helper. The helper
 # writes it once Windows is ready, even if the first switch or the install
 # fails later.
 function Write-ReadyMarker {
@@ -381,7 +381,7 @@ if ($distroExists) {
   $needsFirstSwitch = ($LASTEXITCODE -ne 0)
   $ErrorActionPreference = $savedPreference
   if ($NoFirstSwitch) {
-    # provision always passes -NoFirstSwitch; it runs the switch itself, and a
+    # migrate always passes -NoFirstSwitch; it runs the switch itself, and a
     # rerun must not be blocked by the half-installed state it left behind.
     Write-Host "==> first switch skipped (NoFirstSwitch)"
     $needsFirstSwitch = $false

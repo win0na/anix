@@ -84,7 +84,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/<GITHUB_USER>/anix/main/scri
 ```
 
 It installs Nix, clones the fork to `~/.config/anix`, runs `scripts/bootstrap
---prepare`, then `scripts/provision`. Provision:
+--prepare`, then `scripts/migrate`. The migration:
 
 1. Runs the elevated Windows helper, unless the readiness marker or
    `--windows-ready` says Windows is prepared.
@@ -94,15 +94,15 @@ It installs Nix, clones the fork to `~/.config/anix`, runs `scripts/bootstrap
 5. Runs the anix bootstrap and switch.
 6. Prepares the Mac.
 
-If an earlier run already prepared Windows, provision skips the elevated
+If an earlier run already prepared Windows, the migration skips the elevated
 helper. The helper records that state in
 `%LOCALAPPDATA%\anix\windows-ready.json` after WSL is installed, `.wslconfig`
 is written, TCP 2049 is open, and the NixOS image is imported. The marker only
 avoids a second UAC prompt; it does not skip the first switch, the transfer, or
-the anix bootstrap. Provision ignores the marker if the `NixOS` distribution is
-missing.
+the anix bootstrap. The migration ignores the marker if the `NixOS`
+distribution is missing.
 
-When the WSL kernel has not loaded `nfsd` yet, provision registers a one-shot
+When the WSL kernel has not loaded `nfsd` yet, the migration registers a one-shot
 task named `anix-continue` and starts it. The task restarts WSL, waits for anix,
 and starts `scripts/install --mac --no-switch` in a tmux session. It runs
 hidden, survives the SSH disconnect, and logs to `%TEMP%\anix\anix-continue.log`.
@@ -122,7 +122,7 @@ Or attach locally:
 wsl -d NixOS -u <ANIX_USER> tmux attach -t anix-install
 ```
 
-UAC cannot be answered over SSH. When provision needs the Windows helper and
+UAC cannot be answered over SSH. When the migration needs the Windows helper and
 finds an SSH session without elevation, it stops before the prompt. Run the
 fresh Windows installer once from the desktop, or prepare Windows first:
 
@@ -135,10 +135,10 @@ needs no elevation. If a Windows desktop is open and you can approve UAC there,
 rerun with `--allow-uac` instead.
 
 Ubuntu stays installed. After the Mac phase passes, remove it with
-`wsl.exe --unregister Ubuntu`. Provision offers to unregister Ubuntu only when
+`wsl.exe --unregister Ubuntu`. The migration offers to unregister Ubuntu only when
 the Mac phase runs in the same pass, and `--yes` never does.
 
-NixOS and macOS hosts skip provision. `scripts/install` runs
+NixOS and macOS hosts skip the migration. `scripts/install` runs
 `scripts/bootstrap --host anix` or `--host amac` there.
 
 ## The Mac phase
@@ -146,7 +146,7 @@ NixOS and macOS hosts skip provision. `scripts/install` runs
 Remote Login is the only Mac prerequisite. Run on anix:
 
 ```sh
-cd ~/.config/anix && scripts/bootstrap-mac-remote
+cd ~/.config/anix && scripts/setup-remote-mac
 ```
 
 The script checks SSH and `mac-login-password`, authorizes the builder key,

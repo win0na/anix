@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Minimal powershell.exe: the environment queries provision reads, plus a stub
+# Minimal powershell.exe: the environment queries migrate reads, plus a stub
 # for scripts/bootstrap-windows.ps1 that registers the distribution.
 set -u
 cmd=""

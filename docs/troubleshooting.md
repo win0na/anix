@@ -32,7 +32,7 @@ the login check.
 
 ## `WSL_DISTRO_NAME is not set`
 
-Open a new Ubuntu WSL shell and rerun `scripts/install` or `scripts/provision`.
+Open a new Ubuntu WSL shell and rerun `scripts/install` or `scripts/migrate`.
 
 ## `cannot decrypt secrets/secrets.yaml with the personal age key`
 
@@ -62,7 +62,7 @@ no `..`, no trailing slash. An absolute root must stay under the anix home or
 
 ## A project transfer failed
 
-Rerun `scripts/provision` with the same arguments. It stages the transfer and
+Rerun `scripts/migrate` with the same arguments. It stages the transfer and
 keeps the earlier Ubuntu distribution until both hosts pass.
 
 ## Nix is missing
@@ -82,7 +82,7 @@ without `--yes` to be prompted, or store the password:
 printf '%s' '<MAC_PASSWORD>' | jq -Rs . | SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" sops set --value-stdin secrets/secrets.yaml '["mac-login-password"]'
 ```
 
-Then rerun `scripts/bootstrap-mac-remote`.
+Then rerun `scripts/setup-remote-mac`.
 
 ## `sudo rejected mac-login-password`
 
@@ -110,7 +110,7 @@ Connect with Screen Sharing and run on the Mac:
 xcode-select --install
 ```
 
-Finish the installer, then rerun `scripts/bootstrap-mac-remote`. Nix needs the
+Finish the installer, then rerun `scripts/setup-remote-mac`. Nix needs the
 compiler tools before it can install.
 
 ## `fdesetup could not start FileVault decryption`
@@ -176,12 +176,12 @@ powershell -ExecutionPolicy Bypass -File bootstrap-windows.ps1 -PrepareOnly -Yes
 ```
 
 Both write `%LOCALAPPDATA%\anix\windows-ready.json`. Rerun the Ubuntu command;
-provision skips the helper when the marker exists. If a Windows desktop is open
+the migration skips the helper when the marker exists. If a Windows desktop is open
 and you can approve the prompt there, rerun with `--allow-uac`.
 
 ## The `anix-continue` task did not run
 
-Provision registers a one-shot task to restart WSL when `nfsd` is missing. If
+The migration registers a one-shot task to restart WSL when `nfsd` is missing. If
 the reconnect command has no tmux session, read:
 
 ```text

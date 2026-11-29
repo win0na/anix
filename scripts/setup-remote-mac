@@ -8,7 +8,7 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 usage() {
   cat <<'EOF'
-Usage: scripts/bootstrap-mac-remote [options]
+Usage: scripts/setup-remote-mac [options]
 
 Run on anix after the anix bootstrap. Prepares a fresh Mac over SSH, adds its
 host key as a sops recipient, keeps it awake, and starts the first
@@ -237,7 +237,7 @@ if ! systemctl is-active --quiet nfs-server 2>/dev/null; then
     echo "  wsl --shutdown"
     echo "  wsl -d ${WSL_DISTRO_NAME:-NixOS}"
     say "then rerun"
-    echo "  cd ~/.config/anix && scripts/bootstrap-mac-remote"
+    echo "  cd ~/.config/anix && scripts/setup-remote-mac"
     exit 1
   fi
   warn "nfs-server is not running; start it, then rerun"

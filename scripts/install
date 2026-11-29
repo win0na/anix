@@ -32,7 +32,7 @@ Options:
   --mac              On NixOS, prepare the Mac after the anix bootstrap.
   --no-switch        On NixOS, skip the rebuild; used by the Ubuntu handoff.
   --yes              Accept defaults. Never unregisters Ubuntu.
-  --skip-backup      On Ubuntu WSL, provision without exporting the distribution.
+  --skip-backup      On Ubuntu WSL, migrate without exporting the distribution.
   --no-finalize      On Ubuntu WSL, keep Ubuntu and do not offer to unregister it.
   --windows-ready    On Ubuntu WSL, skip the Windows helper; NixOS is ready.
   --allow-uac        On Ubuntu WSL, show the UAC prompt from an SSH session.
@@ -291,15 +291,15 @@ if [[ $dry_run -eq 1 ]]; then
     [[ $prepare_mac -eq 1 ]] && say "would prepare the Mac"
   else
     say "would create keys and secrets with scripts/bootstrap --prepare"
-    dry_provision=(--anix-user "$anix_user" --mac-user "$mac_user" --mac-host "$mac_host")
-    [[ -n $projects_dir ]] && dry_provision+=(--projects-dir "$projects_dir")
-    [[ $skip_backup -eq 1 ]] && dry_provision+=(--skip-backup)
-    [[ $no_finalize -eq 1 ]] && dry_provision+=(--no-finalize)
-    [[ $windows_ready -eq 1 ]] && dry_provision+=(--windows-ready)
-    [[ $allow_uac -eq 1 ]] && dry_provision+=(--allow-uac)
-    [[ $assume_yes -eq 1 ]] && dry_provision+=(--yes)
-    printf 'would run scripts/provision'
-    printf ' %q' "${dry_provision[@]}"
+    dry_migrate=(--anix-user "$anix_user" --mac-user "$mac_user" --mac-host "$mac_host")
+    [[ -n $projects_dir ]] && dry_migrate+=(--projects-dir "$projects_dir")
+    [[ $skip_backup -eq 1 ]] && dry_migrate+=(--skip-backup)
+    [[ $no_finalize -eq 1 ]] && dry_migrate+=(--no-finalize)
+    [[ $windows_ready -eq 1 ]] && dry_migrate+=(--windows-ready)
+    [[ $allow_uac -eq 1 ]] && dry_migrate+=(--allow-uac)
+    [[ $assume_yes -eq 1 ]] && dry_migrate+=(--yes)
+    printf 'would run scripts/migrate'
+    printf ' %q' "${dry_migrate[@]}"
     printf '\n'
   fi
   exit 0
@@ -386,8 +386,8 @@ case "$(uname -s)" in
       if [[ $prepare_mac -eq 1 ]]; then
         mac_args=(--mac-host "$mac_host" --mac-user "$mac_user" --anix-user "$anix_user")
         if [[ $assume_yes -eq 1 ]]; then mac_args+=(--yes); fi
-        say "starting the Mac bootstrap"
-        ./scripts/bootstrap-mac-remote "${mac_args[@]}" || exit $?
+        say "starting the remote Mac setup"
+        ./scripts/setup-remote-mac "${mac_args[@]}" || exit $?
       fi
       exit 0
     fi
@@ -396,14 +396,14 @@ case "$(uname -s)" in
     if [[ $assume_yes -eq 1 ]]; then prepare_args+=(--yes); fi
     say "creating keys and secrets"
     ./scripts/bootstrap "${prepare_args[@]}"
-    provision_args=(--anix-user "$anix_user" --mac-user "$mac_user" --mac-host "$mac_host")
-    [[ -n $projects_dir ]] && provision_args+=(--projects-dir "$projects_dir")
-    [[ $skip_backup -eq 1 ]] && provision_args+=(--skip-backup)
-    [[ $no_finalize -eq 1 ]] && provision_args+=(--no-finalize)
-    [[ $windows_ready -eq 1 ]] && provision_args+=(--windows-ready)
-    [[ $allow_uac -eq 1 ]] && provision_args+=(--allow-uac)
-    if [[ $assume_yes -eq 1 ]]; then provision_args+=(--yes); fi
+    migrate_args=(--anix-user "$anix_user" --mac-user "$mac_user" --mac-host "$mac_host")
+    [[ -n $projects_dir ]] && migrate_args+=(--projects-dir "$projects_dir")
+    [[ $skip_backup -eq 1 ]] && migrate_args+=(--skip-backup)
+    [[ $no_finalize -eq 1 ]] && migrate_args+=(--no-finalize)
+    [[ $windows_ready -eq 1 ]] && migrate_args+=(--windows-ready)
+    [[ $allow_uac -eq 1 ]] && migrate_args+=(--allow-uac)
+    if [[ $assume_yes -eq 1 ]]; then migrate_args+=(--yes); fi
     say "starting the host install"
-    exec ./scripts/provision "${provision_args[@]}"
+    exec ./scripts/migrate "${migrate_args[@]}"
     ;;
 esac

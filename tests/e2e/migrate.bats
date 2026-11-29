@@ -9,8 +9,8 @@ teardown() {
   cd /
 }
 
-@test "provision installs anix and prepares the Mac" {
-  run "$fx/repo/scripts/provision" --yes
+@test "migrate installs anix and prepares the Mac" {
+  run "$fx/repo/scripts/migrate" --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 
   assert_nonempty "$fx/win/Users/e2e/anix-ubuntu-backup.tar.age"
@@ -36,14 +36,14 @@ teardown() {
   [[ ! -e $fx/wsl/distros/NixOS/.config ]]
 }
 
-@test "provision refuses to install the distribution it runs in" {
-  run env WSL_DISTRO_NAME=NixOS "$fx/repo/scripts/provision" --yes
+@test "migrate refuses to install the distribution it runs in" {
+  run env WSL_DISTRO_NAME=NixOS "$fx/repo/scripts/migrate" --yes
   [ "$status" -ne 0 ]
   assert_contains "$output" "refusing to run against NixOS"
 }
 
 @test "a missing nfsd stops the Mac phase and keeps Ubuntu" {
-  run env ANIX_E2E_NFSD=0 "$fx/repo/scripts/provision" --yes --no-transfer --skip-backup
+  run env ANIX_E2E_NFSD=0 "$fx/repo/scripts/migrate" --yes --no-transfer --skip-backup
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "needs the NFS export"
   [[ ! -e $fx/mac/.config/anix ]]
@@ -51,35 +51,35 @@ teardown() {
 }
 
 @test "a failed Ubuntu export stops before the install" {
-  run env ANIX_E2E_EXPORT=fail "$fx/repo/scripts/provision" --yes --no-mac
+  run env ANIX_E2E_EXPORT=fail "$fx/repo/scripts/migrate" --yes --no-mac
   [ "$status" -ne 0 ]
   assert_contains "$output" "backup cancelled"
   [[ ! -e $fx/wsl/distros/NixOS ]]
 }
 
 @test "skip-backup installs without an archive and keeps Ubuntu" {
-  run "$fx/repo/scripts/provision" --yes --no-mac --skip-backup
+  run "$fx/repo/scripts/migrate" --yes --no-mac --skip-backup
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   [[ ! -e $fx/win/Users/e2e/anix-ubuntu-backup.tar.age ]]
   [[ -d $fx/wsl/distros/Ubuntu ]]
 }
 
 @test "a second run skips the first switch and keeps the checkout" {
-  run "$fx/repo/scripts/provision" --yes --no-mac --skip-backup
+  run "$fx/repo/scripts/migrate" --yes --no-mac --skip-backup
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 
   local nixos
   nixos=$(e2e_distro_home NixOS)
   printf 'keep\n' >"$nixos/.config/anix/local-marker"
 
-  run "$fx/repo/scripts/provision" --yes --no-mac --skip-backup
+  run "$fx/repo/scripts/migrate" --yes --no-mac --skip-backup
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "already has"
   assert_file "$nixos/.config/anix/local-marker"
 }
 
-@test "bootstrap-mac-remote dry-run reads the checkout and keys" {
-  run "$fx/repo/scripts/bootstrap-mac-remote" --dry-run --yes
+@test "setup-remote-mac dry-run reads the checkout and keys" {
+  run "$fx/repo/scripts/setup-remote-mac" --dry-run --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "Dry run: Mac host amac, user"
 }

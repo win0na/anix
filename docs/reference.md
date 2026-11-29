@@ -70,22 +70,22 @@ Front door: installs Nix, clones the fork, and starts the host install.
 | `--yes` | Accept defaults; never unregisters Ubuntu |
 | `--windows-ready` | On Ubuntu WSL, skip the Windows helper; NixOS is ready |
 | `--allow-uac` | On Ubuntu WSL, show the UAC prompt from an SSH session |
-| `--skip-backup` | On Ubuntu WSL, provision without exporting the distribution |
+| `--skip-backup` | On Ubuntu WSL, migrate without exporting the distribution |
 | `--no-finalize` | On Ubuntu WSL, keep Ubuntu and do not offer to unregister it |
 | `--dry-run` | Print the plan without changing anything |
 | `--no-pull` | Do not pull an existing checkout |
 
-### scripts/provision
+### scripts/migrate
 
 ```sh
-scripts/provision [--distro NAME] [--anix-user USER] [--mac-user USER]
-                  [--projects-dir DIR] [--mac-host HOST] [--dir PATH]
-                  [--backup PATH] [--image-url URL] [--image-sha SHA]
-                  [--no-transfer] [--no-mac] [--no-finalize] [--windows-ready]
-                  [--allow-uac] [--skip-backup] [--yes] [--dry-run]
+scripts/migrate [--distro NAME] [--anix-user USER] [--mac-user USER]
+                [--projects-dir DIR] [--mac-host HOST] [--dir PATH]
+                [--backup PATH] [--image-url URL] [--image-sha SHA]
+                [--no-transfer] [--no-mac] [--no-finalize] [--windows-ready]
+                [--allow-uac] [--skip-backup] [--yes] [--dry-run]
 ```
 
-Installs NixOS-WSL beside Ubuntu and transfers data into it.
+Migrates an existing Ubuntu WSL install to NixOS-WSL and transfers data into it.
 
 | Flag | Effect |
 | --- | --- |
@@ -129,12 +129,12 @@ apw and offers the Apple Passwords sign-in.
 
 `--install-nix` is deprecated; Nix is installed when it is missing.
 
-### scripts/bootstrap-mac-remote
+### scripts/setup-remote-mac
 
 ```sh
-scripts/bootstrap-mac-remote [--mac-host HOST] [--mac-user USER]
-                             [--anix-user USER] [--disable-filevault]
-                             [--no-first-switch] [--yes] [--dry-run]
+scripts/setup-remote-mac [--mac-host HOST] [--mac-user USER]
+                         [--anix-user USER] [--disable-filevault]
+                         [--no-first-switch] [--yes] [--dry-run]
 ```
 
 Prepares the Mac over SSH from anix.
@@ -178,7 +178,7 @@ helper adds `%USERPROFILE%\.ssh\*.pub` to `authorized_keys` when it clones.
 The helper writes `%LOCALAPPDATA%\anix\windows-ready.json` after it installs
 WSL, writes `.wslconfig`, opens TCP 2049, and imports the NixOS image. The
 marker means the Windows prerequisites are done, not that anix is installed.
-Provision skips the elevated helper when the marker exists and `NixOS` is
+The migration skips the elevated helper when the marker exists and `NixOS` is
 present. `-PrepareOnly` writes the marker and stops before the first switch,
 the clone, and the install. Pass `-AnixUser` when the Linux login differs from
 the Windows username; the logon task uses it.
