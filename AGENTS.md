@@ -1,8 +1,8 @@
 # Working in anix
 
-anix configures a NixOS-WSL machine and a nix-darwin Mac from one flake. Read
-[README.md](README.md) for what it does and [docs/](docs/) for how to use it.
-This file covers changing the repository. Docs follow [docs/writing.md](docs/writing.md).
+Read [README.md](README.md) for what anix is and [docs/](docs/) for how to
+use it. This file covers changing the repository. Docs follow
+[docs/writing.md](docs/writing.md).
 
 ## Check before you commit
 
