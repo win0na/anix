@@ -7,6 +7,7 @@ use clap::{CommandFactory, Parser};
 
 mod apw;
 mod apw_install;
+mod cache;
 mod cli;
 mod commands;
 mod config;
@@ -92,6 +93,7 @@ fn run() -> Result<u8> {
             let (_root, config) = context()?;
             commands::projects(&ui, &config, &args.names, ui.dry_run)
         }
+        Command::Cache(args) => cache::run(&ui, args),
         Command::Ios(args) => {
             let (_root, config) = context()?;
             commands::ios(&ui, &config, args)

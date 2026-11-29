@@ -33,6 +33,7 @@ anix [OPTIONS] <COMMAND>
 | `anix rebuild` | Rebuild a host |
 | `anix mount-src` | Mount the anix project root over NFS (macOS) |
 | `anix projects` | Move home directories under the shared project root |
+| `anix cache` | Build the CLI and push it to the binary cache |
 | `anix ios` | Build and install an iOS app on the Mac |
 
 ### `anix version`
@@ -248,6 +249,18 @@ Move home directories under the shared project root
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `[names]` |  | Directory names under $HOME to move. Without them, list candidates |
+
+### `anix cache`
+
+Build the CLI and push it to the binary cache
+
+| Command | What it does |
+| --- | --- |
+| `anix cache push` | Build this system's CLI and push it to the cache |
+
+### `anix cache push`
+
+Build this system's CLI and push it to the cache
 
 ### `anix ios`
 

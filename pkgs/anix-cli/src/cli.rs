@@ -42,8 +42,22 @@ pub enum Command {
     MountSrc,
     /// Move home directories under the shared project root.
     Projects(ProjectsArgs),
+    /// Build the CLI and push it to the binary cache.
+    Cache(CacheArgs),
     /// Build and install an iOS app on the Mac.
     Ios(crate::commands::IosArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CacheArgs {
+    #[command(subcommand)]
+    pub command: CacheCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CacheCommand {
+    /// Build this system's CLI and push it to the cache.
+    Push,
 }
 
 #[derive(Debug, Args)]
