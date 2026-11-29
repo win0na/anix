@@ -57,6 +57,10 @@ and `<PROJECT_DIR>`, then:
    `users.nix`, runs the anix bootstrap, then the Mac phase.
 7. Prints the SSH command and the local attach command.
 
+The helper writes `%LOCALAPPDATA%\anix\windows-ready.json` once WSL, the
+firewall, and the distribution are ready. A later Ubuntu run skips the elevated
+helper when it sees that marker.
+
 Approve the UAC prompt. Enable Remote Login on the Mac before the Mac phase.
 
 From any device on the tailnet:
@@ -86,17 +90,20 @@ bash <(curl -fsSL https://raw.githubusercontent.com/<GITHUB_USER>/anix/main/scri
 It installs Nix, clones the fork to `~/.config/anix`, runs `scripts/bootstrap
 --prepare`, then `scripts/provision`. Provision:
 
-1. Exports Ubuntu to an age-encrypted archive, unless `--skip-backup`.
-2. Imports NixOS-WSL beside Ubuntu from the pinned image.
-3. Transfers the keys and the project directories you select.
-4. Runs the anix bootstrap and switch.
-5. Prepares the Mac.
+1. Runs the elevated Windows helper, unless the readiness marker or
+   `--windows-ready` says Windows is prepared.
+2. Exports Ubuntu to an age-encrypted archive, unless `--skip-backup`.
+3. Imports NixOS-WSL beside Ubuntu from the pinned image.
+4. Transfers the keys and the project directories you select.
+5. Runs the anix bootstrap and switch.
+6. Prepares the Mac.
 
-When the WSL kernel has not loaded `nfsd` yet, provision opens a PowerShell
-window that restarts WSL, waits for anix, and starts `scripts/install --mac
---no-switch` in a tmux session. That run finishes the anix bootstrap and
-prepares the Mac without a second rebuild. The restart stops every WSL
-distribution, and the Ubuntu terminal closes.
+When the WSL kernel has not loaded `nfsd` yet, provision registers a one-shot
+task named `anix-continue` and starts it. The task restarts WSL, waits for anix,
+and starts `scripts/install --mac --no-switch` in a tmux session. It runs
+hidden, survives the SSH disconnect, and logs to `%TEMP%\anix\anix-continue.log`.
+The restart stops every WSL distribution, and the terminal or SSH session drops.
+Reconnect in about a minute.
 
 Reconnect from any device on the tailnet:
 
@@ -110,6 +117,18 @@ Or attach locally:
 ```powershell
 wsl -d NixOS -u <ANIX_USER> tmux attach -t anix-install
 ```
+
+UAC cannot be answered over SSH. When provision needs the Windows helper and
+finds an SSH session without elevation, it stops before the prompt. Run the
+fresh Windows installer once from the desktop, or prepare Windows first:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File bootstrap-windows.ps1 -PrepareOnly -Yes
+```
+
+Then rerun the Ubuntu command. Both write the readiness marker, so the rerun
+needs no elevation. If a Windows desktop is open and you can approve UAC there,
+rerun with `--allow-uac` instead.
 
 Ubuntu stays installed. After the Mac phase passes, remove it with
 `wsl.exe --unregister Ubuntu`. Provision offers to unregister Ubuntu only when

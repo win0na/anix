@@ -52,7 +52,8 @@ architecture.
 scripts/install [--ensure-nix] [--anix-user NAME] [--mac-user NAME]
                 [--mac-host HOST] [--projects-dir DIR] [--mac]
                 [--no-switch] [--yes] [--skip-backup] [--no-finalize]
-                [--dry-run] [--no-pull] [REPO_URL]
+                [--windows-ready] [--allow-uac] [--dry-run] [--no-pull]
+                [REPO_URL]
 ```
 
 Front door: installs Nix, clones the fork, and starts the host install.
@@ -67,6 +68,8 @@ Front door: installs Nix, clones the fork, and starts the host install.
 | `--mac` | On NixOS, prepare the Mac after the anix bootstrap |
 | `--no-switch` | On NixOS, skip the rebuild; the Ubuntu handoff uses it |
 | `--yes` | Accept defaults; never unregisters Ubuntu |
+| `--windows-ready` | On Ubuntu WSL, skip the Windows helper; NixOS is ready |
+| `--allow-uac` | On Ubuntu WSL, show the UAC prompt from an SSH session |
 | `--skip-backup` | On Ubuntu WSL, provision without exporting the distribution |
 | `--no-finalize` | On Ubuntu WSL, keep Ubuntu and do not offer to unregister it |
 | `--dry-run` | Print the plan without changing anything |
@@ -78,8 +81,8 @@ Front door: installs Nix, clones the fork, and starts the host install.
 scripts/provision [--distro NAME] [--anix-user USER] [--mac-user USER]
                   [--projects-dir DIR] [--mac-host HOST] [--dir PATH]
                   [--backup PATH] [--image-url URL] [--image-sha SHA]
-                  [--no-transfer] [--no-mac] [--no-finalize] [--skip-backup]
-                  [--yes] [--dry-run]
+                  [--no-transfer] [--no-mac] [--no-finalize] [--windows-ready]
+                  [--allow-uac] [--skip-backup] [--yes] [--dry-run]
 ```
 
 Installs NixOS-WSL beside Ubuntu and transfers data into it.
@@ -96,6 +99,8 @@ Installs NixOS-WSL beside Ubuntu and transfers data into it.
 | `--no-transfer` | Skip the project checklist; keys and the checkout still move |
 | `--no-mac` | Stop after the anix bootstrap |
 | `--no-finalize` | Do not offer to unregister Ubuntu |
+| `--windows-ready` | Skip the Windows helper; NixOS and the firewall are ready |
+| `--allow-uac` | Show the UAC prompt even from SSH; approve it on the desktop |
 | `--skip-backup` | Skip the Ubuntu export |
 | `--dry-run` | Print the plan without changing the host |
 | `--yes` | Accept defaults; never unregisters Ubuntu |
@@ -147,7 +152,8 @@ Prepares the Mac over SSH from anix.
 
 ```powershell
 bootstrap-windows.ps1 [-RepoUrl URL] [-AnixUser NAME] [-MacUser NAME]
-    [-MacHost HOST] [-ProjectsDir DIR] [-DistroName NAME] [-Yes]
+    [-MacHost HOST] [-ProjectsDir DIR] [-DistroName NAME] [-PrepareOnly]
+    [-Yes]
 ```
 
 Sets up WSL and NixOS-WSL from an elevated PowerShell.
@@ -159,6 +165,7 @@ Sets up WSL and NixOS-WSL from an elevated PowerShell.
 | `-Yes` | Accept defaults |
 | `-SkipWslUpdate`, `-SkipFirewall` | Skip that step |
 | `-NoShutdown` | Leave running WSL distributions alone |
+| `-PrepareOnly` | Install and configure WSL, write the readiness marker, then stop |
 | `-NoFirstSwitch`, `-NoClone`, `-NoBootstrap`, `-NoMac`, `-NoTask` | Stop before that step |
 | `-ImageUrl`, `-ImageSha256`, `-ImagePath` | Override the pinned image |
 | `-Location PATH`, `-NetworkingMode MODE` | WSL install location and networking mode |
@@ -167,6 +174,11 @@ Sets up WSL and NixOS-WSL from an elevated PowerShell.
 Interactive runs start `scripts/install` in a tmux session on anix and print the
 SSH and local attach commands. `-Yes` runs it in the PowerShell window. The
 helper adds `%USERPROFILE%\.ssh\*.pub` to `authorized_keys` when it clones.
+
+Once WSL, the firewall, and the distribution are ready, the helper writes
+`%LOCALAPPDATA%\anix\windows-ready.json`. Provision skips the elevated helper
+when it finds that marker. `-PrepareOnly` writes the marker and stops before
+the first switch, the clone, and the install.
 
 ### scripts/rebuild and scripts/smoke
 

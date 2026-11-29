@@ -38,6 +38,10 @@ used as-is. Passed to scripts/install, which writes users.nix.
 .PARAMETER NoBootstrap
 Stop after the clone. Do not run scripts/install inside the new distribution.
 
+.PARAMETER PrepareOnly
+Install and configure WSL only. Implies NoFirstSwitch, NoClone, and NoBootstrap.
+Writes a readiness marker so scripts/provision skips this helper on the next run.
+
 .PARAMETER NoMac
 Do not run the Mac phase.
 
@@ -54,6 +58,7 @@ param(
   [switch]$NoFirstSwitch,
   [switch]$NoClone,
   [switch]$NoBootstrap,
+  [switch]$PrepareOnly,
   [switch]$NoMac,
   [switch]$NoTask,
   [string]$DistroName = "NixOS",
@@ -127,8 +132,40 @@ if (-not (Test-Admin)) {
   throw "Run this script from an elevated PowerShell (Run as administrator)."
 }
 
+if ($PrepareOnly) {
+  $NoFirstSwitch = $true
+  $NoClone = $true
+  $NoBootstrap = $true
+}
+
+# scripts/provision reads this marker to skip the elevated helper. The helper
+# writes it once Windows is ready, even if the first switch or the install
+# fails later.
+function Write-ReadyMarker {
+  if (-not $SkipFirewall -and
+    -not (Get-NetFirewallHyperVRule -Name "WSL-nfsd-2049" -ErrorAction SilentlyContinue)) {
+    Write-Warning "the nfsd firewall rule is missing; not writing the readiness marker"
+    return
+  }
+  $dir = Join-Path $env:LOCALAPPDATA "anix"
+  $path = Join-Path $dir "windows-ready.json"
+  try {
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    [ordered]@{
+      distro = $Distro
+      image = $ImageUrl
+      sha256 = $ImageSha256
+      networkingMode = $NetworkingMode
+      preparedAt = (Get-Date).ToString("o")
+    } | ConvertTo-Json | Set-Content -Path $path -Encoding UTF8
+    Write-Host "==> wrote $path"
+  } catch {
+    Write-Warning "could not write $path; the Ubuntu installer will run the Windows helper again"
+  }
+}
+
 if ([string]::IsNullOrWhiteSpace($RepoUrl)) { $RepoUrl = $env:ANIX_REPO_URL }
-if ([string]::IsNullOrWhiteSpace($RepoUrl)) {
+if ([string]::IsNullOrWhiteSpace($RepoUrl) -and -not $PrepareOnly) {
   if (-not $Yes) {
     while ([string]::IsNullOrWhiteSpace($RepoUrl)) {
       $RepoUrl = Read-Host "Fork URL (create one at https://github.com/win0na/anix/fork)"
@@ -401,6 +438,8 @@ if ($NoFirstSwitch -and $needsFirstSwitch) {
   $needsFirstSwitch = $false
 }
 
+Write-ReadyMarker
+
 if ($needsFirstSwitch) {
   Write-Host "==> first switch in $Distro"
   $firstSwitch = @'
@@ -502,11 +541,16 @@ tmux new-session -d -s anix-install -c "$HOME/.config/anix" './scripts/install _
   Write-Host ""
   Write-Host "Done. anix is running in $Distro."
 } elseif ($NoBootstrap) {
-  $nextArgs = "--anix-user $AnixUser --mac-user $MacUser --mac-host $MacHost --projects-dir $ProjectsDir"
-  if (-not $NoMac) { $nextArgs += " --mac" }
   Write-Host ""
-  Write-Host "Windows is ready. The distribution and checkout are in place."
-  Write-Host "Next: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/install $nextArgs'"
+  if ($PrepareOnly) {
+    Write-Host "Windows is prepared. $Distro is imported and TCP 2049 is open."
+    Write-Host "Run the anix installer from Ubuntu; it will skip this helper."
+  } else {
+    $nextArgs = "--anix-user $AnixUser --mac-user $MacUser --mac-host $MacHost --projects-dir $ProjectsDir"
+    if (-not $NoMac) { $nextArgs += " --mac" }
+    Write-Host "Windows is ready. The distribution and checkout are in place."
+    Write-Host "Next: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/install $nextArgs'"
+  }
 } else {
   Write-Host ""
   Write-Host "Windows is ready; the caller continues the bootstrap."

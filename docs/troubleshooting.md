@@ -166,6 +166,46 @@ wsl -d NixOS -u <ANIX_USER> tmux attach -t anix-install
 
 Then add your public key to `~/.ssh/authorized_keys` on anix and retry.
 
+## `the Windows helper needs elevation, and UAC cannot be answered over SSH`
+
+UAC is a local consent. Run the fresh Windows installer once from the desktop,
+or prepare Windows first:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File bootstrap-windows.ps1 -PrepareOnly -Yes
+```
+
+Both write `%LOCALAPPDATA%\anix\windows-ready.json`. Rerun the Ubuntu command;
+provision skips the helper when the marker exists. If a Windows desktop is open
+and you can approve the prompt there, rerun with `--allow-uac`.
+
+## The `anix-continue` task did not run
+
+Provision registers a one-shot task to restart WSL when `nfsd` is missing. If
+the reconnect command has no tmux session, read:
+
+```text
+%TEMP%\anix\anix-continue.log
+```
+
+Start the task by hand:
+
+```powershell
+schtasks /run /tn anix-continue
+```
+
+The task needs the Windows user logged on. If it is missing, restart WSL from
+PowerShell and run the Mac phase inside NixOS:
+
+```powershell
+wsl --shutdown
+wsl -d NixOS -u <ANIX_USER>
+```
+
+```sh
+cd ~/.config/anix && ./scripts/install --mac --no-switch
+```
+
 ## The NFS mount is missing
 
 On the Mac:

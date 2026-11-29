@@ -39,6 +39,8 @@ Options:
   --no-transfer       Skip the project checklist; keys and the repository still transfer.
   --no-mac            Stop after the anix bootstrap.
   --no-finalize       Do not offer to unregister Ubuntu.
+  --windows-ready     Skip the Windows helper; NixOS and the firewall are ready.
+  --allow-uac         Show the UAC prompt even from SSH; approve it on the desktop.
   --skip-backup       Do not export Ubuntu before installation.
   --dry-run           Print actions without changing the host.
   -y, --yes           Accept defaults; never unregisters Ubuntu.
@@ -65,6 +67,8 @@ do_transfer=1
 do_mac=1
 do_finalize=1
 do_backup=1
+windows_ready=0
+allow_uac=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -90,6 +94,8 @@ while [[ $# -gt 0 ]]; do
     --no-transfer) do_transfer=0; shift ;;
     --no-mac) do_mac=0; shift ;;
     --no-finalize) do_finalize=0; shift ;;
+    --windows-ready) windows_ready=1; shift ;;
+    --allow-uac) allow_uac=1; shift ;;
     --skip-backup) do_backup=0; shift ;;
     --dry-run) dry_run=1; shift ;;
     -y|--yes) assume_yes=1; shift ;;
@@ -310,36 +316,77 @@ stage_cleanup() { rm -f "$win_stage/bootstrap-windows.ps1" "$win_stage/anix-elev
 trap stage_cleanup EXIT
 admin=$(powershell.exe -NoProfile -Command '([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)' | tr -d '\r\n') ||
   die "powershell.exe failed; run this from WSL with Windows interop enabled, then rerun scripts/provision"
-helper_args=("-Yes" "-SkipWslUpdate" "-NoShutdown" "-NoFirstSwitch" "-NoClone" "-DistroName" "$distro" "-AnixUser" "$anix_user" "-ProjectsDir" "$projects_dir" "-ImageUrl" "$image_url" "-ImageSha256" "$image_sha")
+helper_args=("-Yes" "-SkipWslUpdate" "-NoShutdown" "-NoFirstSwitch" "-NoClone" "-DistroName" "$distro" "-AnixUser" "$anix_user" "-MacUser" "$mac_user" "-MacHost" "$mac_host" "-ProjectsDir" "$projects_dir" "-ImageUrl" "$image_url" "-ImageSha256" "$image_sha")
 
-if [[ $dry_run -eq 1 ]]; then
-  printf '  $ powershell.exe -File %q %s\n' "$win_helper" "${helper_args[*]}"
-elif [[ $admin == "True" ]]; then
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$win_helper" "${helper_args[@]}" ||
-    die "the Windows helper failed; read $win_log, then rerun scripts/provision"
+windows_prepared() {
+  local marker distros
+  marker=$(powershell.exe -NoProfile -Command 'Test-Path (Join-Path $env:LOCALAPPDATA "anix\windows-ready.json")' 2>/dev/null | tr -d '\r\n') || return 1
+  [[ $marker == "True" ]] || return 1
+  distros=$(wsl.exe --list --quiet 2>/dev/null | tr -d '\0\r') || return 1
+  grep -qx "$distro" <<<"$distros"
+}
+
+if [[ $windows_ready -eq 1 ]]; then
+  installed=$(wsl.exe --list --quiet 2>/dev/null | tr -d '\0\r') || installed=""
+  grep -qx "$distro" <<<"$installed" ||
+    die "--windows-ready was passed, but $distro does not exist; run bootstrap-windows.ps1 -PrepareOnly first"
+fi
+
+if [[ $windows_ready -eq 1 ]] || windows_prepared; then
+  windows_ready=1
+  if [[ $dry_run -eq 1 ]]; then
+    say "would skip the Windows helper; $distro is already prepared"
+  else
+    say "$distro is already prepared; skipping the Windows helper"
+  fi
 else
-  wrapper="$win_stage/anix-elevate.ps1"
-  {
-    echo '$ErrorActionPreference = "Stop"'
-    printf '$p = Start-Process -FilePath powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList @('
-    printf "'-NoProfile','-ExecutionPolicy','Bypass','-File','\"%s\"'" "$(printf '%s' "${win_helper//\'/\'\'}")"
-    for arg in "${helper_args[@]}"; do printf ",%s" "$(printf "'%s'" "${arg//\'/\'\'}")"; done
-    echo ')'
-    echo 'if ($p.ExitCode -ne 0) {'
-    echo '  Write-Host "The Windows helper failed with exit code $($p.ExitCode)."'
-    printf '%s\n' '  Write-Host "Log: $env:TEMP\anix\anix-bootstrap-windows.log"'
-    echo '  Read-Host "Press Enter to close" | Out-Null'
-    echo '}'
-    echo 'exit $p.ExitCode'
-  } > "$wrapper"
-  echo "  Approve the Windows UAC prompt to install $distro."
-  win_wrapper=$(wslpath -w "$wrapper")
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$win_wrapper" || {
-    if [[ ! -s $win_log_unix ]]; then
-      die "the Windows helper did not start; approve the UAC prompt, then rerun scripts/provision"
+  if [[ $dry_run -eq 0 && $admin != "True" && $allow_uac -eq 0 ]]; then
+    if [[ -n ${SSH_CONNECTION:-} || -n ${SSH_CLIENT:-} ]]; then
+      die "the Windows helper needs elevation, and UAC cannot be answered over SSH.
+  Prepare Windows once from the desktop, then rerun:
+    powershell -ExecutionPolicy Bypass -File bootstrap-windows.ps1 -PrepareOnly -Yes
+  If a Windows desktop is open and you can approve UAC, rerun with --allow-uac."
     fi
-    die "the Windows helper failed; read $win_log, then rerun scripts/provision"
-  }
+    session_id=$(powershell.exe -NoProfile -Command '(Get-Process -Id $PID).SessionId' 2>/dev/null | tr -d '\r\n') || session_id=""
+    if [[ $session_id == "0" ]]; then
+      die "no interactive Windows desktop is available for the UAC prompt.
+  Prepare Windows from the desktop, then rerun:
+    powershell -ExecutionPolicy Bypass -File bootstrap-windows.ps1 -PrepareOnly -Yes
+  Or rerun with --allow-uac if a desktop is available."
+    fi
+  fi
+  if [[ $allow_uac -eq 1 && $admin != "True" && $dry_run -eq 0 ]]; then
+    say "UAC appears on the Windows desktop; approve it there"
+  fi
+  if [[ $dry_run -eq 1 ]]; then
+    printf '  $ powershell.exe -File %q %s\n' "$win_helper" "${helper_args[*]}"
+  elif [[ $admin == "True" ]]; then
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$win_helper" "${helper_args[@]}" ||
+      die "the Windows helper failed; read $win_log, then rerun scripts/provision"
+  else
+    wrapper="$win_stage/anix-elevate.ps1"
+    {
+      echo '$ErrorActionPreference = "Stop"'
+      printf '$p = Start-Process -FilePath powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList @('
+      printf "'-NoProfile','-ExecutionPolicy','Bypass','-File','\"%s\"'" "$(printf '%s' "${win_helper//\'/\'\'}")"
+      for arg in "${helper_args[@]}"; do printf ",%s" "$(printf "'%s'" "${arg//\'/\'\'}")"; done
+      echo ')'
+      echo 'if ($p.ExitCode -ne 0) {'
+      echo '  Write-Host "The Windows helper failed with exit code $($p.ExitCode)."'
+      printf '%s\n' '  Write-Host "Log: $env:TEMP\anix\anix-bootstrap-windows.log"'
+      echo '  Read-Host "Press Enter to close" | Out-Null'
+      echo '}'
+      echo 'exit $p.ExitCode'
+    } > "$wrapper"
+    echo "  Approve the Windows UAC prompt to install $distro."
+    win_wrapper=$(wslpath -w "$wrapper")
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$win_wrapper" || {
+      if [[ ! -s $win_log_unix ]]; then
+        die "the Windows helper did not start; approve the UAC prompt, then rerun scripts/provision"
+      fi
+      die "the Windows helper failed; read $win_log, then rerun scripts/provision"
+    }
+  fi
 fi
 
 if [[ $dry_run -eq 0 ]]; then
@@ -486,55 +533,54 @@ if [[ $do_mac -eq 1 ]]; then
     # when the VM starts. Hand the restart and both bootstraps to a Windows
     # window, because wsl --shutdown would kill this Ubuntu process.
     launch_continuation() {
-      local cont="$win_stage/anix-continue.ps1" launch="$win_stage/anix-continue-launch.ps1"
-      local win_cont win_launch
+      local cont="$win_stage/anix-continue.ps1" task="$win_stage/anix-continue-task.ps1"
+      local win_cont win_task win_cont_log
+      win_cont_log="$win_temp\\anix\\anix-continue.log"
       cat > "$cont" <<EOF
 \$ErrorActionPreference = "Stop"
-Write-Host "==> Restarting WSL"
-wsl.exe --shutdown
-Start-Sleep -Seconds 5
-Write-Host "==> Waiting for anix"
-wsl.exe -d $distro -u $anix_user bash -lc 'systemctl is-system-running --wait >/dev/null 2>&1 || true; for i in \$(seq 1 60); do systemctl is-active --quiet sshd && exit 0; sleep 2; done; exit 1'
-if (\$LASTEXITCODE -ne 0) {
-  Write-Host "anix did not finish starting. Check: wsl -d $distro"
-  Read-Host "Press Enter to close"
-  exit \$LASTEXITCODE
+\$log = "$win_cont_log"
+try { Start-Transcript -Path \$log -Force | Out-Null } catch { }
+try {
+  # Let the Ubuntu side print the reconnect instructions and exit.
+  Start-Sleep -Seconds 15
+  Write-Host "==> Restarting WSL"
+  wsl.exe --shutdown
+  Start-Sleep -Seconds 5
+  Write-Host "==> Waiting for anix"
+  wsl.exe -d $distro -u $anix_user bash -lc 'systemctl is-system-running --wait >/dev/null 2>&1 || true; for i in \$(seq 1 60); do systemctl is-active --quiet sshd && exit 0; sleep 2; done; exit 1'
+  if (\$LASTEXITCODE -ne 0) { throw "anix did not finish starting" }
+  wsl.exe -d $distro -u $anix_user bash -lc 'systemctl is-active --quiet nfs-server'
+  if (\$LASTEXITCODE -ne 0) {
+    Write-Host "warning: nfs-server is not active yet; the Mac phase may stop"
+  }
+  Write-Host "==> Starting the remaining install in tmux"
+  wsl.exe -d $distro -u $anix_user bash -lc 'cd ~/.config/anix && if tmux has-session -t anix-install 2>/dev/null; then echo "anix-install already exists; attach with: tmux attach -t anix-install"; else tmux new-session -d -s anix-install -c "$HOME/.config/anix" "./scripts/install --anix-user $anix_user --mac-user $mac_user --mac-host $mac_host --mac --no-switch; rc=\\\$?; echo; echo \"install exited \\\$rc\"; exec bash -l"; fi'
+  if (\$LASTEXITCODE -ne 0) { throw "could not start the tmux session" }
+  Write-Host "anix is ready: ssh $anix_user@anix, then tmux attach -t anix-install"
+} catch {
+  Write-Host "ERROR: \$(\$_.Exception.Message)"
+  exit 1
+} finally {
+  try { Stop-Transcript | Out-Null } catch { }
 }
-wsl.exe -d $distro -u $anix_user bash -lc 'systemctl is-active --quiet nfs-server'
-if (\$LASTEXITCODE -ne 0) {
-  Write-Host "warning: nfs-server is not active yet; the Mac phase may stop"
-}
-Write-Host "==> Starting the remaining install in tmux"
-wsl.exe -d $distro -u $anix_user bash -lc 'cd ~/.config/anix && if tmux has-session -t anix-install 2>/dev/null; then echo "anix-install already exists; attach with: tmux attach -t anix-install"; else tmux new-session -d -s anix-install -c "$HOME/.config/anix" "./scripts/install --anix-user $anix_user --mac-user $mac_user --mac-host $mac_host --mac --no-switch; rc=\\\$?; echo; echo \"install exited \\\$rc\"; exec bash -l"; fi'
-if (\$LASTEXITCODE -ne 0) {
-  Write-Host "Could not start the tmux session."
-  Read-Host "Press Enter to close"
-  exit \$LASTEXITCODE
-}
-Write-Host ""
-Write-Host "anix is ready. From any SSH client:"
-Write-Host "  ssh $anix_user@anix"
-Write-Host "  tmux attach -t anix-install"
-Write-Host ""
-Write-Host "Or locally:"
-Write-Host "  wsl -d $distro -u $anix_user tmux attach -t anix-install"
-Write-Host ""
-Write-Host "Ubuntu stays installed. Remove it after the Mac phase with:"
-Write-Host "  wsl.exe --unregister $WSL_DISTRO_NAME"
-Write-Host ""
-Read-Host "Press Enter to close this window"
 EOF
       win_cont=$(wslpath -w "$cont")
-      win_cont_quoted=$(printf '%s' "$win_cont" | sed "s/'/''/g")
-      cat > "$launch" <<EOF
-Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-NoExit','-File','"$win_cont_quoted"')
+      cat > "$task" <<EOF
+\$ErrorActionPreference = "Stop"
+\$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \`"$win_cont\`""
+\$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1)
+\$principal = New-ScheduledTaskPrincipal -UserId "\$env:USERDOMAIN\\\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+\$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 2) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+Register-ScheduledTask -TaskName "anix-continue" -Action \$action -Trigger \$trigger -Principal \$principal -Settings \$settings -Force | Out-Null
+Start-ScheduledTask -TaskName "anix-continue"
 EOF
-      win_launch=$(wslpath -w "$launch")
-      powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$win_launch" || return 1
-      say "A new PowerShell window is restarting WSL, waiting for anix, and starting the remaining install in tmux"
-      say "This Ubuntu terminal closes in a few seconds"
-      say "Then from any SSH client: ssh $anix_user@anix, then tmux attach -t anix-install"
+      win_task=$(wslpath -w "$task")
+      powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$win_task" || return 1
+      say "The WSL VM restarts to load nfsd; the remaining install starts automatically in tmux"
+      say "Reconnect in about a minute: ssh $anix_user@anix"
+      say "Then: tmux attach -t anix-install"
       say "Or locally: wsl -d $distro -u $anix_user tmux attach -t anix-install"
+      say "Log: $win_cont_log"
       say "Ubuntu stays installed; remove it after the Mac phase with: wsl.exe --unregister $WSL_DISTRO_NAME"
       exit 0
     }
