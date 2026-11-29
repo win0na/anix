@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::{self, Config};
 use crate::gitops;
+use crate::interop;
 use crate::nix::{self, Nix};
 use crate::proc;
 use crate::secrets::Secrets;
@@ -23,7 +24,7 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     if os == "macos" {
         warn_intel(ui);
     } else if os == "linux" {
-        if !is_nixos() && !is_wsl2() {
+        if !is_nixos() && !crate::probe::is_wsl() {
             ui.fail("run this on WSL2, NixOS, or macOS");
             return Ok(1);
         }
@@ -34,6 +35,14 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
 
     if args.fresh && !(os == "linux" && !is_nixos()) {
         bail!("--fresh imports NixOS beside Ubuntu; it only applies inside Ubuntu WSL");
+    }
+
+    if os == "linux"
+        && !is_nixos()
+        && !ui.dry_run
+        && !matches!(interop::probe(), Some(ref windows) if windows.elevated)
+    {
+        return interop::check(ui);
     }
 
     let Some(root) = checkout_root(ui)? else {
@@ -83,16 +92,6 @@ fn current_uid() -> u32 {
 
 fn is_nixos() -> bool {
     Path::new("/etc/NIXOS").exists()
-}
-
-fn is_wsl2() -> bool {
-    env::var_os("WSL_DISTRO_NAME").is_some()
-        || fs::read_to_string("/proc/version")
-            .map(|text| {
-                text.to_ascii_lowercase()
-                    .contains("microsoft-standard-wsl2")
-            })
-            .unwrap_or(false)
 }
 
 fn warn_intel(ui: &Ui) {

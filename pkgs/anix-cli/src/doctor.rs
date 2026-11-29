@@ -126,6 +126,22 @@ fn inspect(facts: &Facts, loaded: &Loaded, requested: Option<Host>) -> Vec<Check
         );
     }
 
+    if facts.wsl {
+        match crate::interop::probe() {
+            Some(windows) if windows.elevated => {
+                checks.push(Check::ok("interop", crate::interop::summary(&windows)))
+            }
+            Some(windows) => checks.push(
+                Check::action("interop", crate::interop::summary(&windows))
+                    .fix("run anix interop for the restart steps"),
+            ),
+            None => checks.push(
+                Check::action("interop", "off; powershell.exe did not run")
+                    .fix("run anix interop --fix, then wsl --shutdown"),
+            ),
+        }
+    }
+
     match requested {
         Some(wanted) if wanted.name() != facts.host => checks.push(
             Check::warn(

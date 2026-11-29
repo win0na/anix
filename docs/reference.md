@@ -30,6 +30,7 @@ anix [OPTIONS] <COMMAND>
 | `anix herdr` | Herdr shortcuts, IDE layout, and plugins |
 | `anix ttt` | Open files in a Mac editor |
 | `anix doctor` | Check this machine and report what is missing |
+| `anix interop` | Check Windows interop and elevation, and print the fix (WSL) |
 | `anix rebuild` | Rebuild a host |
 | `anix mount-src` | Mount the anix project root over NFS (macOS) |
 | `anix projects` | Move home directories under the shared project root |
@@ -233,6 +234,14 @@ Check this machine and report what is missing
 | --- | --- | --- |
 | `[host]` |  | Machine to inspect. Defaults to the detected machine |
 | `--json` |  | Print machine-readable JSON |
+
+### `anix interop`
+
+Check Windows interop and elevation, and print the fix (WSL)
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--fix` |  | Write the `[interop]` block to `.wslconfig` when interop is off |
 
 ### `anix rebuild`
 

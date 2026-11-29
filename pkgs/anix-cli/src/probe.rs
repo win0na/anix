@@ -1,3 +1,4 @@
+use std::env;
 use std::fs;
 
 use serde::Serialize;
@@ -91,10 +92,15 @@ fn hostname() -> String {
     probe("hostname", &[]).unwrap_or_else(|| "unknown".to_string())
 }
 
-fn is_wsl() -> bool {
-    fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map(|text| text.to_ascii_lowercase().contains("microsoft"))
-        .unwrap_or(false)
+pub fn is_wsl() -> bool {
+    env::var_os("WSL_DISTRO_NAME").is_some()
+        || ["/proc/sys/kernel/osrelease", "/proc/version"]
+            .iter()
+            .any(|path| {
+                fs::read_to_string(path)
+                    .map(|text| text.to_ascii_lowercase().contains("microsoft"))
+                    .unwrap_or(false)
+            })
 }
 
 fn release(os: &str) -> Option<String> {

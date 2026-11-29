@@ -16,6 +16,7 @@ mod editor;
 mod gitops;
 mod help;
 mod install;
+mod interop;
 mod mac;
 mod migrate;
 mod nix;
@@ -58,6 +59,7 @@ fn run() -> Result<u8> {
             Ok(0)
         }
         Command::Doctor(args) => doctor::run(args),
+        Command::Interop(args) => interop::run(&ui, &args),
         Command::Install(args) => install::run(&ui, &args),
         Command::Mac(args) => match args.command {
             Some(cli::MacCommand::ScreenSharing(options)) => {

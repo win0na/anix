@@ -111,13 +111,15 @@ ensure_windows_admin() {
   answer=$(printf '%s' "$answer" | tr -d '\r\n\0')
   [[ $answer == True ]] && return 0
   [[ -n $answer ]] ||
-    die "could not query Windows; check that interop is enabled and powershell.exe runs"
+    die "could not query Windows; check that interop is enabled and powershell.exe runs
+  after the install, anix interop --fix writes the [interop] block"
   die "Windows interop is not elevated; restart the distro from an elevated PowerShell:
   wsl --shutdown
   wsl -d ${WSL_DISTRO_NAME:-Ubuntu}
 or, from an SSH session with a cached elevation, start it under gsudo:
   gsudo cache on   # once, at the machine
-  gsudo wsl -d ${WSL_DISTRO_NAME:-Ubuntu}"
+  gsudo wsl -d ${WSL_DISTRO_NAME:-Ubuntu}
+after the install, anix interop repeats this check"
 }
 
 case "${1:-}" in

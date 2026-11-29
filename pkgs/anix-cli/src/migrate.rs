@@ -6,6 +6,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::{self, Config};
 use crate::install;
+use crate::interop;
 use crate::nix::{self, Nix};
 use crate::proc::{self, Mode};
 use crate::secrets::{self, Secrets};
@@ -30,7 +31,7 @@ pub fn run(ui: &Ui, mode: Flow) -> Result<u8> {
         ui.fail("run as your user, not root");
         return Ok(1);
     }
-    if !is_wsl2() {
+    if !crate::probe::is_wsl() {
         ui.fail("anix migrate runs inside Ubuntu WSL2");
         return Ok(1);
     }
@@ -38,18 +39,13 @@ pub fn run(ui: &Ui, mode: Flow) -> Result<u8> {
         ui.fail("already inside NixOS; run anix install instead");
         return Ok(1);
     }
-    ensure_windows_tools(ui)?;
-    if !ui.dry_run && !windows_admin(ui)? {
-        let source = source_distro()?;
-        ui.fail("Windows interop is not elevated");
-        ui.note("the import and the firewall rule need administrator rights");
-        ui.note("restart the distro from an elevated PowerShell, then reconnect:");
-        ui.note("  wsl --shutdown");
-        ui.note(&format!("  wsl -d {source}"));
-        ui.note("or cache one elevation at the machine (gsudo cache on), then:");
-        ui.note(&format!("  gsudo wsl -d {source}"));
-        return Ok(1);
+    if !ui.dry_run {
+        let code = interop::check(ui)?;
+        if code != 0 {
+            return Ok(code);
+        }
     }
+    ensure_windows_tools(ui)?;
     nix::require(ui)?;
 
     let root = checkout_root(ui)?;
@@ -161,16 +157,6 @@ fn uid() -> u32 {
         .unwrap_or(1)
 }
 
-fn is_wsl2() -> bool {
-    env::var_os("WSL_DISTRO_NAME").is_some()
-        || fs::read_to_string("/proc/version")
-            .map(|text| {
-                text.to_ascii_lowercase()
-                    .contains("microsoft-standard-wsl2")
-            })
-            .unwrap_or(false)
-}
-
 fn checkout_root(ui: &Ui) -> Result<PathBuf> {
     let cwd = env::current_dir()?;
     if let Some(root) = config::find_root(&cwd) {
@@ -227,14 +213,6 @@ fn powershell(ui: &Ui, script: &str) -> Result<String> {
         bail!("powershell failed: {}", output.stderr.trim());
     }
     Ok(output.stdout.replace("\r", "").trim().to_string())
-}
-
-fn windows_admin(ui: &Ui) -> Result<bool> {
-    let script = "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
-    match powershell(ui, script) {
-        Ok(value) => Ok(value.eq_ignore_ascii_case("true")),
-        Err(_) => Ok(false),
-    }
 }
 
 fn wslpath_u(ui: &Ui, windows: &str) -> Result<String> {

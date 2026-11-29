@@ -52,7 +52,7 @@ iwr https://raw.githubusercontent.com/win0na/anix/main/scripts/bootstrap-windows
 ### Ubuntu WSL
 
 From an elevated PowerShell, run `wsl --shutdown` and `wsl -d Ubuntu`, then
-reconnect; interop must report `True`.
+reconnect; the installer checks interop, and `anix interop` repeats it.
 
 Without a tty it prints the four values and exits 1; use `--yes` or `ssh -t`.
 

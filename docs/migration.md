@@ -7,7 +7,7 @@ Moves an existing Ubuntu WSL install to NixOS-WSL with an encrypted backup. Run 
 - The Ubuntu distribution is registered and starts
 - `local/anix.toml` exists and matches the current user
 - About twice the size of `~` free on the Windows drive
-- Windows interop runs elevated; see [Install](install.md#over-ssh)
+- `anix interop` reports elevated; see [Install](install.md#over-ssh)
 
 ## Run it
 

@@ -36,6 +36,8 @@ pub enum Command {
     Ttt(crate::editor::TttArgs),
     /// Check this machine and report what is missing.
     Doctor(DoctorArgs),
+    /// Check Windows interop and elevation, and print the fix (WSL).
+    Interop(InteropArgs),
     /// Rebuild a host.
     Rebuild(RebuildArgs),
     /// Mount the anix project root over NFS (macOS).
@@ -46,6 +48,13 @@ pub enum Command {
     Cache(CacheArgs),
     /// Build and install an iOS app on the Mac.
     Ios(crate::commands::IosArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct InteropArgs {
+    /// Write the `[interop]` block to `.wslconfig` when interop is off.
+    #[arg(long)]
+    pub fix: bool,
 }
 
 #[derive(Debug, Args)]
