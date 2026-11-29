@@ -104,7 +104,7 @@ sudo mkdir -p /etc/nix
 sudo env PATH="/nix/var/nix/profiles/default/bin:$PATH" \
   NIX_CONFIG='experimental-features = nix-command flakes' \
   nix run github:LnL7/nix-darwin/nix-darwin-26.05#darwin-rebuild -- \
-  switch --flake "$HOME/.config/anix#$flake_attr"
+  switch --flake "path:$HOME/.config/anix#$flake_attr"
 date > "$dir/post.ok"
 "#;
 

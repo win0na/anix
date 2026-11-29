@@ -341,7 +341,7 @@ fn first_switch(ui: &Ui, root: &Path) -> Result<()> {
     ui.step("first switch");
     let stage = "/tmp/anix";
     let script = format!(
-        "set -euo pipefail\nrm -rf {stage} && mkdir -p {stage}\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo env PATH=/nix/var/nix/profiles/default/bin:$PATH NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake {stage}#anix"
+        "set -euo pipefail\nrm -rf {stage} && mkdir -p {stage}\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo env PATH=/nix/var/nix/profiles/default/bin:$PATH NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:{stage}#anix"
     );
     let tar = format!(
         "tar -C {} --exclude=./.git --exclude=./result --exclude='./pkgs/*/target' -cf - .",

@@ -413,7 +413,7 @@ export PATH=/nix/var/nix/profiles/default/bin:$PATH
 nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#git -c git clone __REPO__ /tmp/anix
 mkdir -p /tmp/anix/local
 printf 'anix = "%s"\namac = "%s"\nmacHost = "amac"\nprojectsDir = "%s"\n' '__ANIX__' '__MAC__' '__DIR__' > /tmp/anix/local/anix.toml
-sudo env "PATH=$PATH" NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake /tmp/anix#anix
+sudo env "PATH=$PATH" NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:/tmp/anix#anix
 '@
   $firstSwitch = $firstSwitch.Replace("__REPO__", $RepoQuoted).Replace("__ANIX__", $AnixUser).Replace("__MAC__", $MacUser).Replace("__DIR__", $ProjectsDir)
   $firstCode = Invoke-WslScript -Distribution $Distro -User "nixos" -Script $firstSwitch

@@ -87,7 +87,7 @@ pub fn rebuild(ui: &Ui, root: &Path, host: Option<&str>, _cfg: &Config) -> Resul
                 bail!("could not sync the checkout to amac");
             }
             let command = format!(
-                "set -euo pipefail; cd ~/.config/anix; sudo darwin-rebuild switch --flake .#{attr}"
+                "set -euo pipefail; cd ~/.config/anix; sudo darwin-rebuild switch --flake \"path:$HOME/.config/anix#{attr}\""
             );
             let ran = ui.run("ssh", &["-t", "amac", &command])?;
             Ok(if ran.ok() { 0 } else { 1 })
