@@ -49,6 +49,16 @@ fail() {
   exit 1
 }
 
+# A host cargo without cc (the NixOS profile, CI) cannot link; use nixpkgs then.
+cargo_cli() {
+  if command -v cargo >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
+    cargo "$@"
+  else
+    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc -c \
+      cargo "$@"
+  fi
+}
+
 if ! command -v nix >/dev/null 2>&1; then
   fail "nix not found on PATH"
 fi
@@ -140,17 +150,12 @@ else
 fi
 
 echo "==> cargo test pkgs/anix-cli"
-if command -v cargo >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
-  cargo test --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" ||
-    fail "anix-cli tests failed"
-else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc -c \
-    cargo test --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" ||
-    fail "anix-cli tests failed"
-fi
+cargo_cli test --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" ||
+  fail "anix-cli tests failed"
 
 echo "==> docs/reference.md command block"
-cargo run --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" -- help --markdown   >"$tmp_dir/reference.generated" || fail "anix help --markdown failed"
+cargo_cli run --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" -- help --markdown >"$tmp_dir/reference.generated" ||
+  fail "anix help --markdown failed"
 sed -n '/<!-- cli:start -->/,/<!-- cli:end -->/p' "$repo_root/docs/reference.md" |
   sed '1d;$d' | grep -v '^$' >"$tmp_dir/reference.embedded"
 grep -v '^$' "$tmp_dir/reference.generated" >"$tmp_dir/reference.generated.trim"
@@ -166,7 +171,7 @@ else
 fi
 
 echo "==> apw adapter self-test"
-cargo run --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" -- apw self-test ||
+cargo_cli run --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" -- apw self-test ||
   fail "apw adapter self-test failed"
 
 echo "==> typos"
