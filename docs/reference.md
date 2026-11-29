@@ -44,6 +44,10 @@ Print the version
 
 Install or update this host
 
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--fresh` |  | Import NixOS beside Ubuntu without exporting Ubuntu first |
+
 ### `anix mac`
 
 Prepare the Mac over SSH and start its first switch

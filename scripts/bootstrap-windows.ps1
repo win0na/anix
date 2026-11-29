@@ -11,8 +11,15 @@ If the NixOS distribution already exists, the install step is skipped and the
 remaining steps run again. Unless NoBootstrap is set, the helper finishes by
 running scripts/install inside the new distribution.
 
+Administrator rights are a prerequisite. Run it from an elevated PowerShell,
+or over SSH with gsudo installed and its service registered (`gsudo --install`);
+the script restarts itself under gsudo when it is not elevated.
+
+Over SSH, -NoShutdown is implied, prompts require -Yes or a console, and the
+installer is attached in the current session instead of printed as a command.
+
 .PARAMETER Yes
-Accept the prompts.
+Accept the prompts. Required when there is no console.
 
 .PARAMETER ImageUrl
 NixOS-WSL image URL. Default the 2605.7.2 nixos.wsl asset.
@@ -90,8 +97,16 @@ try { Start-Transcript -Path $logPath -Force | Out-Null } catch { $logPath = "" 
 function Stop-Log {
   if ($logPath) { try { Stop-Transcript | Out-Null } catch { } }
 }
+# Printing a generated private key must not reach the transcript file. Pair
+# these around the print so the log resumes on the same path.
+function Suspend-Log {
+  if ($logPath) { try { Stop-Transcript | Out-Null } catch { } }
+}
+function Resume-Log {
+  if ($logPath) { try { Start-Transcript -Path $logPath -Append | Out-Null } catch { } }
+}
 function Pause-OnFailure {
-  if (-not $Yes -and $Host.Name -eq "ConsoleHost") { Read-Host "Press Enter to close" }
+  if (-not $Yes -and $HasConsole) { Read-Host "Press Enter to close" }
 }
 trap {
   Write-Host ""
@@ -104,6 +119,21 @@ trap {
 }
 $Distro = $DistroName
 if ([string]::IsNullOrWhiteSpace($Distro)) { throw "DistroName is empty" }
+
+# A console can answer Read-Host; an SSH command, a CI step, or a pipe cannot.
+$HasConsole = -not [Console]::IsInputRedirected -and $Host.Name -eq "ConsoleHost"
+$Remote = -not [string]::IsNullOrEmpty($env:SSH_CONNECTION)
+# The caller owns the SSH session; never shut WSL down under it.
+if ($Remote) { $NoShutdown = $true }
+
+function Ask([string]$Prompt, [string]$Default) {
+  if (-not $HasConsole) {
+    throw "no console for '$Prompt'; pass the value as a parameter or rerun with -Yes"
+  }
+  $answer = Read-Host $Prompt
+  if ([string]::IsNullOrWhiteSpace($answer)) { return $Default }
+  return $answer
+}
 
 function Test-Admin {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -129,7 +159,41 @@ function Invoke-WslScript {
 }
 
 if (-not (Test-Admin)) {
-  throw "Run this script from an elevated PowerShell (Run as administrator)."
+  $gsudo = Get-Command gsudo -ErrorAction SilentlyContinue
+  if ($gsudo) {
+    Write-Host "==> not elevated; restarting under gsudo"
+    $scriptPath = $PSCommandPath
+    if ([string]::IsNullOrWhiteSpace($scriptPath)) {
+      # Piped through `irm | iex`: write the running text so the elevated
+      # child runs this exact version, not whatever main holds later.
+      $scriptPath = Join-Path $env:TEMP "anix-bootstrap-elevated.ps1"
+      Set-Content -Path $scriptPath -Value $MyInvocation.MyCommand.ScriptBlock.ToString() -Encoding UTF8
+    }
+    $forward = @()
+    foreach ($name in $PSBoundParameters.Keys) {
+      $value = $PSBoundParameters[$name]
+      if ($value -is [switch]) {
+        if ($value.IsPresent) { $forward += "-$name" }
+      } else {
+        $forward += @("-$name", [string]$value)
+      }
+    }
+    Stop-Log
+    & gsudo -n -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptPath @forward
+    exit $LASTEXITCODE
+  }
+
+  Stop-Log
+  Write-Host ""
+  Write-Host "This needs Windows administrator rights, and SSH cannot show the UAC prompt."
+  Write-Host ""
+  Write-Host "Run it once at the machine in an elevated PowerShell:"
+  Write-Host "  irm https://raw.githubusercontent.com/win0na/anix/main/scripts/bootstrap-windows.ps1 | iex"
+  Write-Host ""
+  Write-Host "Or install gsudo and let it elevate itself over SSH:"
+  Write-Host "  choco install gsudo -y"
+  Write-Host "  gsudo --install"
+  exit 1
 }
 
 if ($PrepareOnly) {
@@ -147,7 +211,7 @@ if ([string]::IsNullOrWhiteSpace($AnixUser)) {
     $AnixUser = ($env:USERNAME -replace '[^A-Za-z0-9._-]', '').ToLower()
     if ($AnixUser -match '^[0-9]') { $AnixUser = "u$AnixUser" }
   } else {
-    $AnixUser = Read-Host "Linux username for anix"
+    $AnixUser = Ask "Linux username for anix" ""
   }
 }
 if ([string]::IsNullOrWhiteSpace($AnixUser)) { throw "AnixUser is empty" }
@@ -157,7 +221,7 @@ if ([string]::IsNullOrWhiteSpace($MacUser)) {
   if ($Yes) {
     $MacUser = "amac"
   } else {
-    $MacUser = Read-Host "macOS short name for amac (run whoami on the Mac)"
+    $MacUser = Ask "macOS short name for amac (run whoami on the Mac)" ""
   }
 }
 if ([string]::IsNullOrWhiteSpace($MacUser)) { throw "MacUser is empty" }
@@ -167,8 +231,7 @@ if ([string]::IsNullOrWhiteSpace($MacHost)) {
   if ($Yes) {
     $MacHost = "amac"
   } else {
-    $MacHost = Read-Host "Mac Tailscale/MagicDNS name [amac]"
-    if ([string]::IsNullOrWhiteSpace($MacHost)) { $MacHost = "amac" }
+    $MacHost = Ask "Mac Tailscale/MagicDNS name [amac]" "amac"
   }
 }
 if ($MacHost -notmatch '^[A-Za-z0-9._-]+$') { throw "MacHost has invalid characters: $MacHost" }
@@ -177,8 +240,7 @@ if ([string]::IsNullOrWhiteSpace($ProjectsDir)) {
   if ($Yes) {
     $ProjectsDir = "src"
   } else {
-    $ProjectsDir = Read-Host "Project directory [src]"
-    if ([string]::IsNullOrWhiteSpace($ProjectsDir)) { $ProjectsDir = "src" }
+    $ProjectsDir = Ask "Project directory [src]" "src"
   }
 }
 # Match the flake: strip one trailing slash, then validate every segment.
@@ -220,6 +282,7 @@ if ($ProjectsDir -eq "/home/$AnixUser") {
 
 function Confirm([string]$Message) {
   if ($Yes) { return $true }
+  if (-not $HasConsole) { throw "no console for '$Message'; rerun with -Yes" }
   $answer = Read-Host "$Message [Y/n]"
   if ([string]::IsNullOrWhiteSpace($answer)) { return $true }
   return $answer -match '^[Yy]'
@@ -430,13 +493,28 @@ if (-not $NoClone) {
   wsl -d $Distro -u $AnixUser --exec bash -lc "set -euo pipefail; mkdir -p ~/.config; if [ ! -d ~/.config/anix/.git ]; then git clone $RepoQuoted ~/.config/anix; fi"
   if ($LASTEXITCODE -ne 0) { throw "git clone failed for $RepoUrl; check the URL and your access, then rerun this script." }
 
-  # The fresh-Windows path has no authorized_keys transfer. Add the Windows
-  # user's public keys so the advertised SSH attach works.
-  $pubKeys = @(Get-ChildItem "$env:USERPROFILE\.ssh\*.pub" -ErrorAction SilentlyContinue)
-  if ($pubKeys.Count -gt 0) {
-    $keys = ($pubKeys | ForEach-Object { (Get-Content -Raw $_.FullName).Trim() }) -join "`n"
-    $blob = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($keys + "`n"))
-    $authorize = @"
+  # The fresh-Windows path has no authorized_keys transfer. Authorize the
+  # Windows user's public keys so the advertised SSH attach works, and when
+  # there are none, generate a client key and hand it over once.
+  $sshDir = Join-Path $env:USERPROFILE ".ssh"
+  $pubKeys = @(Get-ChildItem "$sshDir\*.pub" -ErrorAction SilentlyContinue)
+  $generated = $false
+  $clientKey = ""
+  if ($pubKeys.Count -eq 0) {
+    Write-Host "==> no Windows SSH key; generating one for anix"
+    New-Item -ItemType Directory -Force -Path $sshDir | Out-Null
+    $clientKey = Join-Path $sshDir "anix_client"
+    $sshKeygen = Join-Path $env:SystemRoot "System32\OpenSSH\ssh-keygen.exe"
+    if (-not (Test-Path $sshKeygen)) { $sshKeygen = "ssh-keygen.exe" }
+    # '""' is an empty passphrase; a bare empty argument makes ssh-keygen prompt.
+    & $sshKeygen -q -t ed25519 -N '""' -C "anix@$env:COMPUTERNAME" -f $clientKey
+    if ($LASTEXITCODE -ne 0) { throw "could not generate $clientKey" }
+    $pubKeys = @(Get-Item "$clientKey.pub")
+    $generated = $true
+  }
+  $keys = ($pubKeys | ForEach-Object { (Get-Content -Raw $_.FullName).Trim() }) -join "`n"
+  $blob = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($keys + "`n"))
+  $authorize = @"
 set -euo pipefail
 mkdir -p ~/.ssh
 chmod 700 ~/.ssh
@@ -444,10 +522,19 @@ touch ~/.ssh/authorized_keys
 chmod 600 ~/.ssh/authorized_keys
 printf '%s' '$blob' | base64 -d >> ~/.ssh/authorized_keys
 "@
-    $code = Invoke-WslScript -Distribution $Distro -User $AnixUser -Script $authorize
-    if ($code -ne 0) { Write-Warning "could not add the Windows SSH keys to authorized_keys" }
-  } else {
-    Write-Warning "No Windows SSH keys found; use the local tmux attach command, or add a key to anix."
+  $code = Invoke-WslScript -Distribution $Distro -User $AnixUser -Script $authorize
+  if ($code -ne 0) { Write-Warning "could not add the Windows SSH keys to authorized_keys" }
+
+  if ($generated) {
+    Suspend-Log
+    Write-Host ""
+    Write-Host "No SSH key was found on Windows. Save this one on your client as"
+    Write-Host "~/.ssh/anix_client and set its mode to 600:"
+    Write-Host ""
+    Get-Content -Raw $clientKey | Write-Host
+    Write-Host "Then connect with: ssh -i ~/.ssh/anix_client $AnixUser@$Distro"
+    Write-Host ""
+    Resume-Log
   }
 }
 
@@ -507,12 +594,17 @@ tmux new-session -d -s anix-install -c "$HOME/.config/anix" './scripts/install _
       throw "could not start the tmux session; rerun: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/install $installCommand'"
     }
     Write-Host ""
-    Write-Host "anix is ready. From any SSH client:"
-    Write-Host "  ssh $AnixUser@anix"
-    Write-Host "  tmux attach -t anix-install"
-    Write-Host ""
-    Write-Host "Or locally:"
-    Write-Host "  wsl -d $Distro -u $AnixUser tmux attach -t anix-install"
+    if ($HasConsole) {
+      Write-Host "==> attaching to the install; Ctrl-b d detaches"
+      wsl -d $Distro -u $AnixUser --exec tmux attach -t anix-install
+    } else {
+      Write-Host "anix is ready. From any SSH client:"
+      Write-Host "  ssh $AnixUser@anix"
+      Write-Host "  tmux attach -t anix-install"
+      Write-Host ""
+      Write-Host "Or locally:"
+      Write-Host "  wsl -d $Distro -u $AnixUser tmux attach -t anix-install"
+    }
   }
   Write-Host ""
   Write-Host "Done. anix is running in $Distro."

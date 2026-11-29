@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -11,7 +12,7 @@ use crate::proc;
 use crate::secrets::Secrets;
 use crate::ui::Ui;
 
-pub fn run(ui: &Ui) -> Result<u8> {
+pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     if current_uid() == 0 {
         ui.fail("run as your user, not root");
         ui.note("sudo puts the checkout, keys, and secrets under /root");
@@ -29,6 +30,10 @@ pub fn run(ui: &Ui) -> Result<u8> {
     } else {
         ui.fail(&format!("unsupported operating system: {os}"));
         return Ok(1);
+    }
+
+    if args.fresh && !(os == "linux" && !is_nixos()) {
+        bail!("--fresh imports NixOS beside Ubuntu; it only applies inside Ubuntu WSL");
     }
 
     let Some(root) = checkout_root(ui)? else {
@@ -65,7 +70,7 @@ pub fn run(ui: &Ui) -> Result<u8> {
     } else if is_nixos() {
         anix(ui, &nix, &secrets, &cfg)
     } else {
-        wsl(ui, &nix, &secrets, &cfg)
+        wsl(ui, &nix, &secrets, &cfg, args.fresh)
     }
 }
 
@@ -81,12 +86,13 @@ fn is_nixos() -> bool {
 }
 
 fn is_wsl2() -> bool {
-    fs::read_to_string("/proc/version")
-        .map(|text| {
-            text.to_ascii_lowercase()
-                .contains("microsoft-standard-wsl2")
-        })
-        .unwrap_or(false)
+    env::var_os("WSL_DISTRO_NAME").is_some()
+        || fs::read_to_string("/proc/version")
+            .map(|text| {
+                text.to_ascii_lowercase()
+                    .contains("microsoft-standard-wsl2")
+            })
+            .unwrap_or(false)
 }
 
 fn warn_intel(ui: &Ui) {
@@ -120,6 +126,17 @@ fn configure(ui: &Ui, root: &Path, cfg: &mut Config) -> Result<()> {
     if ui.dry_run {
         ui.note(&describe(cfg));
         return Ok(());
+    }
+
+    if ui.assume_yes {
+        ui.info(&describe(cfg));
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        ui.info(&describe(cfg));
+        bail!(
+            "no terminal for the config prompts; rerun with --yes to accept these values, or connect with a tty (ssh -t)"
+        );
     }
 
     for attempt in 0..3 {
@@ -215,7 +232,21 @@ fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
         }
     }
 
-    ui.note("next: run `anix mac` from here to prepare the Mac (or `anix apw login`).");
+    if ui.ask("Prepare the Mac now?", true)? {
+        let options = crate::mac::Options {
+            no_first_switch: false,
+            disable_filevault: false,
+        };
+        match crate::mac::run(ui, &options) {
+            Ok(0) => {}
+            Ok(code) => ui.warn(&format!(
+                "anix mac stopped with status {code}; rerun it when the Mac is reachable"
+            )),
+            Err(error) => ui.warn(&format!("anix mac did not finish: {error:#}")),
+        }
+    } else {
+        ui.note("next: run `anix mac` from here to prepare the Mac (or `anix apw login`).");
+    }
     Ok(0)
 }
 
@@ -229,7 +260,7 @@ pub fn prepare(ui: &Ui, secrets: &Secrets) -> Result<()> {
     Ok(())
 }
 
-fn wsl(ui: &Ui, _nix: &Nix, _secrets: &Secrets, cfg: &Config) -> Result<u8> {
+fn wsl(ui: &Ui, _nix: &Nix, _secrets: &Secrets, cfg: &Config, fresh: bool) -> Result<u8> {
     if cfg.anix != config::current_user() {
         bail!(
             "run as {}, not {}; keys and secrets belong to that account",
@@ -237,7 +268,12 @@ fn wsl(ui: &Ui, _nix: &Nix, _secrets: &Secrets, cfg: &Config) -> Result<u8> {
             config::current_user()
         );
     }
-    crate::migrate::run(ui)
+    let mode = if fresh {
+        crate::migrate::Flow::Fresh
+    } else {
+        crate::migrate::Flow::Migrate
+    };
+    crate::migrate::run(ui, mode)
 }
 
 fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
@@ -506,4 +542,33 @@ fn ensure_code_tunnel(ui: &Ui) -> Result<()> {
         ui.warn("could not restart code-tunnel; check the device login");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describe_names_every_value() {
+        let cfg = Config {
+            anix: "winona".into(),
+            amac: "winona".into(),
+            mac_host: "amac".into(),
+            projects_dir: "src".into(),
+        };
+        assert_eq!(
+            describe(&cfg),
+            "anix = winona, amac = winona, macHost = amac, projectsDir = src"
+        );
+    }
+
+    #[test]
+    fn yes_uses_the_config_without_a_terminal() {
+        let ui = Ui::new(false, true);
+        let mut cfg = Config::default();
+        let root = std::env::temp_dir().join(format!("anix-configure-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        configure(&ui, &root, &mut cfg).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
 }

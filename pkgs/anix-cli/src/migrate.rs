@@ -18,7 +18,14 @@ const IMAGE_URL: &str =
 const IMAGE_SHA: &str = "e7180ad555fdcb8e1e057e2ef056de467603a5e502ff8531053738371be3f6b9";
 const INSTALL_URL: &str = "https://raw.githubusercontent.com/win0na/anix/main/scripts/install";
 
-pub fn run(ui: &Ui) -> Result<u8> {
+/// Which path this run takes: keep a copy of Ubuntu, or import beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+    Migrate,
+    Fresh,
+}
+
+pub fn run(ui: &Ui, mode: Flow) -> Result<u8> {
     if uid() == 0 {
         ui.fail("run as your user, not root");
         return Ok(1);
@@ -32,6 +39,16 @@ pub fn run(ui: &Ui) -> Result<u8> {
         return Ok(1);
     }
     ensure_windows_tools(ui)?;
+    if !ui.dry_run && !windows_admin(ui)? {
+        let source = source_distro()?;
+        ui.fail("Windows interop is not elevated");
+        ui.note("the import and the firewall rule need administrator rights");
+        ui.note("restart the distro from an elevated PowerShell, then reconnect:");
+        ui.note("  wsl --shutdown");
+        ui.note(&format!("  wsl -d {source}"));
+        ui.note("or install gsudo, open `gsudo -n shell`, and start it there");
+        return Ok(1);
+    }
     nix::require(ui)?;
 
     let root = checkout_root(ui)?;
@@ -86,14 +103,22 @@ pub fn run(ui: &Ui) -> Result<u8> {
     ui.note(&format!("mac host: {}", cfg.mac_host));
     ui.note(&format!("project root: {}", cfg.projects_dir));
     if ui.dry_run {
-        ui.note(
-            "would export Ubuntu, import the image, transfer the checkout, and run anix install",
-        );
+        if mode == Flow::Migrate {
+            ui.note(
+                "would export Ubuntu, import the image, transfer the checkout, and run anix install",
+            );
+        } else {
+            ui.note("would import the image, transfer the checkout and keys, and run anix install");
+        }
         return Ok(0);
     }
 
-    let backup = export_ubuntu(ui, &nix, &secrets)?;
-    ui.info(&format!("backup: {}", backup.display()));
+    if mode == Flow::Migrate {
+        let backup = export_ubuntu(ui, &nix, &secrets)?;
+        ui.info(&format!("backup: {}", backup.display()));
+    } else {
+        ui.note("no Ubuntu export; run anix migrate if you need a backup first");
+    }
 
     stage_and_run_helper(ui, &root, &cfg)?;
     if !distro_exists(ui) {
@@ -107,7 +132,11 @@ pub fn run(ui: &Ui) -> Result<u8> {
 
     transfer_checkout(ui, &root, &cfg.anix)?;
     transfer_keys(ui, &cfg.anix)?;
-    transfer_projects(ui, &cfg)?;
+    if mode == Flow::Migrate {
+        transfer_projects(ui, &cfg)?;
+    } else {
+        ui.note("projects are not copied; add them to the new distro yourself");
+    }
     start_install(ui, &cfg, ui.assume_yes)?;
 
     ui.step("done");
@@ -194,6 +223,14 @@ fn powershell(ui: &Ui, script: &str) -> Result<String> {
         bail!("powershell failed: {}", output.stderr.trim());
     }
     Ok(output.stdout.replace("\r", "").trim().to_string())
+}
+
+fn windows_admin(ui: &Ui) -> Result<bool> {
+    let script = "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
+    match powershell(ui, script) {
+        Ok(value) => Ok(value.eq_ignore_ascii_case("true")),
+        Err(_) => Ok(false),
+    }
 }
 
 fn wslpath_u(ui: &Ui, windows: &str) -> Result<String> {
@@ -301,7 +338,6 @@ fn stage_and_run_helper(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
     let target = stage.join("bootstrap-windows.ps1");
     fs::copy(&source, &target).with_context(|| format!("could not copy {}", source.display()))?;
     let helper = format!("{stage_win}\\bootstrap-windows.ps1");
-    let wrapper = stage.join("anix-elevate.ps1");
 
     let args = vec![
         "-DistroName".to_string(),
@@ -326,32 +362,23 @@ fn stage_and_run_helper(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
         "-NoBootstrap".to_string(),
         "-NoMac".to_string(),
     ];
-    let list = args
-        .iter()
-        .map(|arg| format!("'{}'", arg.replace('\'', "''")))
-        .collect::<Vec<_>>()
-        .join(",");
-    let body = format!(
-        "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList @({list}) -Verb RunAs -Wait -PassThru\nexit $p.ExitCode\n"
-    );
-    fs::write(&wrapper, body)?;
 
     ui.step("preparing Windows");
-    let wrapper_win = format!("{stage_win}\\anix-elevate.ps1");
-    let ran = ui.run(
-        "powershell.exe",
-        &[
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &wrapper_win,
-        ],
-    )?;
+    // Elevation is a prerequisite checked before the plan, so the helper runs
+    // in this already-elevated interop. No UAC prompt to show over SSH.
+    let mut command = vec![
+        "-NoProfile".to_string(),
+        "-ExecutionPolicy".to_string(),
+        "Bypass".to_string(),
+        "-File".to_string(),
+        helper,
+    ];
+    command.extend(args);
+    let refs: Vec<&str> = command.iter().map(String::as_str).collect();
+    let ran = ui.run("powershell.exe", &refs)?;
     if !ran.ok() {
-        bail!("the Windows helper failed; approve the UAC prompt and rerun");
+        bail!("the Windows helper failed; read the log under %TEMP%\\anix");
     }
-    let _ = helper;
     Ok(())
 }
 
@@ -418,8 +445,10 @@ chmod 600 "$HOME/.config/sops/age/keys.txt" "$HOME/.ssh/mac-builder"
 [ ! -e "$HOME/.ssh/authorized_keys" ] || chmod 600 "$HOME/.ssh/authorized_keys"
 test -s "$HOME/.config/sops/age/keys.txt"
 test -s "$HOME/.ssh/mac-builder""#;
+    // The fallback must stay inside the pipe: `tar A || tar B | wsl` would
+    // send the first tar to this terminal and never reach the new distro.
     let tar = format!(
-        "tar -C {} -cf - .config/sops/age/keys.txt .ssh/mac-builder .ssh/mac-builder.pub .ssh/authorized_keys 2>/dev/null || tar -C {} -cf - .config/sops/age/keys.txt .ssh/mac-builder .ssh/mac-builder.pub",
+        "{{ tar -C {} -cf - .config/sops/age/keys.txt .ssh/mac-builder .ssh/mac-builder.pub .ssh/authorized_keys 2>/dev/null || tar -C {} -cf - .config/sops/age/keys.txt .ssh/mac-builder .ssh/mac-builder.pub; }}",
         quote(&home),
         quote(&home)
     );

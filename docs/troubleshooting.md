@@ -6,6 +6,48 @@ The failures with a known fix, in the order you are likely to hit them.
 
 `anix: nix is not on PATH`. Run `scripts/install`, or add `~/.nix-profile/bin` to `PATH` and open a new shell.
 
+## Windows interop is not elevated
+
+`anix: Windows interop is not elevated`. The import and the firewall rule need an administrator token. Restart the distro from an elevated PowerShell:
+
+```powershell
+wsl --shutdown
+wsl -d Ubuntu
+```
+
+Or start it under gsudo (`gsudo -n wsl -d Ubuntu`), then reconnect over SSH.
+
+## bootstrap-windows.ps1 needs administrator rights
+
+The script prints the elevated command and exits 1 when SSH cannot show UAC. Install gsudo and let the script restart itself:
+
+```powershell
+choco install gsudo -y
+gsudo --install
+```
+
+## No terminal for the config prompts
+
+`anix: no terminal for the config prompts`. The four values are printed above the error. Rerun with `--yes` to accept them, or connect with `ssh -t` and answer the prompts.
+
+## The install stopped when the SSH session dropped
+
+The installer runs in tmux. Reconnect and attach:
+
+```sh
+tmux attach -t anix-install
+```
+
+From Windows, `wsl -d NixOS -u USER --exec tmux attach -t anix-install`.
+
+## The generated SSH key was not printed again
+
+The script prints `%USERPROFILE%\.ssh\anix_client` once and never overwrites it. Delete `anix_client` and `anix_client.pub`, then rerun, or add your own public key to `~/.ssh/authorized_keys` in the new distro.
+
+## The Windows helper failed
+
+Read `%TEMP%\anix\anix-bootstrap-windows.log`. Delete a half-created `NixOS` distro with `wsl --unregister NixOS` before rerunning; otherwise the helper skips the import and runs the first switch against the incomplete distro.
+
 ## The first NixOS switch failed
 
 Read the error above the message, usually DNS during evaluation or a missing `local/anix.toml`. Rerun `anix install`; the switch is idempotent.

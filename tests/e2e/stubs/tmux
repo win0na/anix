@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Stub tmux: record the session command instead of starting one.
+set -u
+printf '%s\n' "$*" >>"${ANIX_E2E_TMUX_LOG:-/dev/null}"
+case "${1:-}" in
+  has-session) exit 1 ;;
+esac
+exit 0

@@ -1,38 +1,91 @@
 # Install
 
-Covers a first install on Ubuntu WSL, Windows, NixOS or macOS, and what the installer writes.
+Covers a first install on Ubuntu WSL, Windows, NixOS or macOS, from the machine itself or over SSH, and what the installer writes.
 
 ## Before you start
 
 - Ubuntu 26.04 on WSL2, Windows 11 with WSL2, NixOS, or macOS 26
-- About 5 GB of disk
+- About 5 GB of disk, plus room for the image and the new distro on a fresh WSL install
 - No Nix install; the shim adds it
 
-## Ubuntu WSL, NixOS or macOS
+Administrator rights on Windows are a prerequisite, not something the installer asks for later.
+
+## Local
+
+On Ubuntu WSL, NixOS or macOS:
 
 ```sh
 bash <(curl -fsSL https://raw.githubusercontent.com/win0na/anix/main/scripts/install)
 ```
 
-The shim installs Nix, clones the repository to `~/.config/anix`, and runs `anix install`. Add `--yes` to accept defaults, or `--dry-run` to see the plan.
+The shim installs Nix, clones the repository to `~/.config/anix`, and runs `anix install`. Add `--yes` to accept the defaults, or `--dry-run` to see the plan.
 
-`anix install` shows one screen with the Linux user, macOS short name, Mac SSH host, and project root. Press Enter to accept a default. It writes `local/anix.toml`, creates the personal age key and `~/.ssh/mac-builder`, builds `local/secrets/secrets.yaml`, and switches the host with `nixos-rebuild` or `darwin-rebuild`.
+On Ubuntu WSL the shim passes `--fresh`. It imports NixOS beside Ubuntu, copies the checkout, `local/`, and your keys, and leaves `~/src` alone. Run `anix migrate` instead when you want an encrypted export of the whole distro first.
 
-On the Mac, `anix mac` prepares the machine over SSH: Screen Sharing, power settings, the host recipient, auto-login, and the first switch in Terminal.
-
-## Windows
-
-Run this in an elevated PowerShell:
+On Windows, in an elevated PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/win0na/anix/main/scripts/bootstrap-windows.ps1 | iex
 ```
 
-It enables the WSL features, writes `.wslconfig`, imports the pinned NixOS-WSL image, then runs the same install path inside NixOS.
+It enables the WSL features, writes `.wslconfig`, imports the pinned NixOS-WSL image, creates your Linux user, writes `local/anix.toml`, and starts the installer in tmux. If you have no SSH key on Windows, it generates `~/.ssh/anix_client`, authorizes it, and prints the private key once. The transcript is paused for that print, so the key does not reach the log.
 
-## Migrating Ubuntu
+`anix install` shows one screen with the Linux user, macOS short name, Mac SSH host, and project root. Press Enter to accept a default. It writes `local/anix.toml`, creates the personal age key and `~/.ssh/mac-builder`, builds `local/secrets/secrets.yaml`, and switches the host with `nixos-rebuild` or `darwin-rebuild`. With `--yes` it prints those four values and never prompts.
 
-`anix migrate` exports Ubuntu, imports NixOS, copies the checkout, keys and projects, and starts `anix install`. See [Migration](migration.md).
+After the NixOS switch it offers to prepare the Mac. Answer yes to run `anix mac`, which enables Screen Sharing, sets power and auto-login, adds the host key, and starts the Mac's first switch over SSH.
+
+## Over SSH
+
+The one-line commands are the same. What changes is who can answer a prompt.
+
+**Windows.** SSH sessions run with a filtered token and cannot show the UAC prompt. Either run the one-liner once in an elevated PowerShell at the machine, or install gsudo so the script can restart itself:
+
+```powershell
+choco install gsudo -y
+gsudo --install
+```
+
+Then run it over SSH:
+
+```powershell
+irm https://raw.githubusercontent.com/win0na/anix/main/scripts/bootstrap-windows.ps1 | iex
+```
+
+Without gsudo the script exits with the two commands above and changes nothing. With gsudo it restarts itself elevated in the same session.
+
+**Ubuntu WSL.** The import and the firewall rule use Windows interop, so the distro must already be running elevated. From Windows, in an elevated PowerShell:
+
+```powershell
+wsl --shutdown
+wsl -d Ubuntu
+```
+
+Reconnect over SSH and confirm interop is elevated:
+
+```sh
+powershell.exe -NoProfile -Command '([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)'
+# True
+```
+
+`False` means the distro attached to a normal instance. Shut it down and start it from the elevated window again.
+
+Then run the one-liner. With no terminal for the prompts, for example `ssh host 'bash <(curl ...)'`, it prints the four config values and exits 1:
+
+```
+anix = winona, amac = winona, macHost = amac, projectsDir = src
+```
+
+Rerun with `--yes` to accept those values, or connect with a pty (`ssh -t`).
+
+The installer keeps the tmux session when the connection drops. Attach again with:
+
+```sh
+tmux attach -t anix-install
+```
+
+On Windows the script attaches the session for you when it has a console; otherwise it prints the `wsl -d NixOS -u USER --exec tmux attach -t anix-install` command.
+
+Ubuntu stays registered. Remove it only after `anix doctor` is clean on the new host.
 
 ## What stays local
 

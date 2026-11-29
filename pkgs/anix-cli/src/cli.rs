@@ -23,7 +23,7 @@ pub enum Command {
     /// Print help, or the command reference as Markdown.
     Help(HelpArgs),
     /// Install or update this host.
-    Install,
+    Install(InstallArgs),
     /// Prepare the Mac over SSH and start its first switch.
     Mac(MacArgs),
     /// Migrate Ubuntu WSL to NixOS-WSL.
@@ -46,6 +46,16 @@ pub enum Command {
     Cache(CacheArgs),
     /// Build and install an iOS app on the Mac.
     Ios(crate::commands::IosArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct InstallArgs {
+    /// Import NixOS beside Ubuntu without exporting Ubuntu first.
+    ///
+    /// Only meaningful inside Ubuntu WSL. `scripts/install` sets it, because
+    /// the export needs about twice the size of the distro in free space.
+    #[arg(long)]
+    pub fresh: bool,
 }
 
 #[derive(Debug, Args)]

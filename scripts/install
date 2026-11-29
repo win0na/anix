@@ -23,6 +23,9 @@ From Ubuntu WSL or macOS:
 Options are passed to `anix install`:
   --yes      Accept defaults and never prompt.
   --dry-run  Print the plan without changing anything.
+  --fresh    Import NixOS beside Ubuntu without exporting Ubuntu first.
+             scripts/install adds it on WSL, where the export needs about
+             twice the distro size in free space.
   -h, --help Show this help.
 EOF
 }
@@ -91,14 +94,47 @@ ensure_nix() {
   say "Nix: $(command -v nix)"
 }
 
+is_wsl_ubuntu() {
+  [[ ! -e /etc/NIXOS ]] &&
+    { [[ -n ${WSL_DISTRO_NAME:-} ]] || grep -qi 'microsoft-standard-WSL2' /proc/version; }
+}
+
+# The import and the firewall rule need a Windows administrator token. SSH
+# cannot answer UAC, so the distro must already be running elevated.
+ensure_windows_admin() {
+  command -v powershell.exe >/dev/null 2>&1 ||
+    die "powershell.exe is not reachable; start this distro from Windows"
+  local answer
+  answer=$(powershell.exe -NoProfile -Command \
+    '([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)' \
+    2>/dev/null | tr -d '\r\n\0')
+  [[ $answer == True ]] && return 0
+  die "Windows interop is not elevated; restart the distro from an elevated PowerShell:
+  wsl --shutdown
+  wsl -d ${WSL_DISTRO_NAME:-Ubuntu}
+or start it under gsudo, then reconnect and rerun"
+}
+
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
 esac
 
+fresh=0
+dry_run=0
+for arg in "$@"; do
+  case "$arg" in
+    --fresh) fresh=1 ;;
+    --dry-run) dry_run=1 ;;
+  esac
+done
+
 case "$(uname -s)" in
   Darwin) ;;
   Linux)
-    if [[ ! -e /etc/NIXOS ]] && ! grep -qi 'microsoft-standard-WSL2' /proc/version; then
+    if is_wsl_ubuntu; then
+      [[ $dry_run -eq 1 ]] || ensure_windows_admin
+      [[ $fresh -eq 1 ]] || set -- "$@" --fresh
+    elif [[ ! -e /etc/NIXOS ]]; then
       die "run this on WSL2, NixOS, or macOS"
     fi
     ;;

@@ -58,7 +58,7 @@ fn run() -> Result<u8> {
             Ok(0)
         }
         Command::Doctor(args) => doctor::run(args),
-        Command::Install => install::run(&ui),
+        Command::Install(args) => install::run(&ui, &args),
         Command::Mac(args) => match args.command {
             Some(cli::MacCommand::ScreenSharing(options)) => {
                 mac::screen_sharing(
@@ -77,7 +77,7 @@ fn run() -> Result<u8> {
                 },
             ),
         },
-        Command::Migrate => migrate::run(&ui),
+        Command::Migrate => migrate::run(&ui, migrate::Flow::Migrate),
         Command::Apw(args) => apw::run(&ui, args),
         Command::Herdr(args) => editor::run_herdr(&ui, args),
         Command::Ttt(args) => editor::run_ttt(&ui, args),
