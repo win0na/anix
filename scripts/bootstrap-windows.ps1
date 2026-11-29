@@ -25,22 +25,22 @@ Git URL of the anix fork to clone. Default $env:ANIX_REPO_URL, then
 https://github.com/win0na/anix.git.
 
 .PARAMETER MacUser
-macOS account short name for amac. Passed to scripts/install.
+macOS account short name for amac. Written to local/anix.toml before the
+install runs.
 
 .PARAMETER MacHost
-Mac Tailscale/MagicDNS name for amac. Default amac. Passed to scripts/install
-for the Mac phase.
+Mac Tailscale/MagicDNS name for amac. Default amac. Written to
+local/anix.toml.
 
 .PARAMETER ProjectsDir
 Project root. A relative name stays under the anix home; an absolute path is
-used as-is. Passed to scripts/install, which writes local/anix.toml.
+used as-is. Written to local/anix.toml.
 
 .PARAMETER NoBootstrap
 Stop after the clone. Do not run scripts/install inside the new distribution.
 
 .PARAMETER PrepareOnly
 Install and configure WSL only. Implies NoFirstSwitch, NoClone, and NoBootstrap.
-Writes a readiness marker so scripts/migrate skips this helper on the next run.
 
 .PARAMETER NoMac
 Do not run the Mac phase.
@@ -471,13 +471,25 @@ if (-not $NoBootstrap -and -not $NoClone) {
     }
   }
 
-  $installCommand = "--anix-user $AnixUser --mac-user $MacUser --mac-host $MacHost --projects-dir $ProjectsDir"
-  if (-not $NoMac) { $installCommand += " --mac" }
+  # The CLI reads local/anix.toml; it has no user flags.
+  $configScript = @"
+set -euo pipefail
+mkdir -p ~/.config/anix/local
+cat > ~/.config/anix/local/anix.toml <<'ANIXCONFIG'
+anix = "$AnixUser"
+amac = "$MacUser"
+macHost = "$MacHost"
+projectsDir = "$ProjectsDir"
+ANIXCONFIG
+"@
+  $code = Invoke-WslScript -Distribution $Distro -User $AnixUser -Script $configScript
+  if ($code -ne 0) { throw "could not write local/anix.toml" }
 
+  $installCommand = ""
   if ($Yes) {
     Write-Host "==> running scripts/install"
-    wsl -d $Distro -u $AnixUser --exec bash -lc "cd ~/.config/anix && exec ./scripts/install $installCommand --yes"
-    if ($LASTEXITCODE -ne 0) { throw "scripts/install failed; rerun: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/install $installCommand'" }
+    wsl -d $Distro -u $AnixUser --exec bash -lc "cd ~/.config/anix && exec ./scripts/install --yes"
+    if ($LASTEXITCODE -ne 0) { throw "scripts/install failed; rerun: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/install --yes'" }
   } else {
     $tmuxScript = @'
 set -euo pipefail
@@ -510,10 +522,10 @@ tmux new-session -d -s anix-install -c "$HOME/.config/anix" './scripts/install _
     Write-Host "Windows is prepared. $Distro is imported and TCP 2049 is open."
     Write-Host "Run the anix installer from Ubuntu; it will skip this helper."
   } else {
-    $nextArgs = "--anix-user $AnixUser --mac-user $MacUser --mac-host $MacHost --projects-dir $ProjectsDir"
-    if (-not $NoMac) { $nextArgs += " --mac" }
+    $nextArgs = ""
+    if (-not $NoMac) { $nextArgs = " Then run 'anix mac' inside anix to prepare the Mac." }
     Write-Host "Windows is ready. The distribution and checkout are in place."
-    Write-Host "Next: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/install $nextArgs'"
+    Write-Host "Next: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/install'$nextArgs"
   }
 } else {
   Write-Host ""
