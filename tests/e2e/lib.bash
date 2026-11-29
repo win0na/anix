@@ -112,6 +112,9 @@ assert_contains() {
 
 E2E_USER=${E2E_USER:-$(id -un)}
 export E2E_USER
+# The CLI derives its default user from USER or LOGNAME. Keep them in step with
+# the fixture so a config written for E2E_USER validates on any host.
+export USER=$E2E_USER LOGNAME=$E2E_USER
 # The stub id/stat answers; UID avoids calling the id stub before it is read.
 export ANIX_E2E_MAC_UID=${ANIX_E2E_MAC_UID:-${UID:-1000}}
 
