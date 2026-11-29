@@ -123,7 +123,7 @@ finds an SSH session without elevation, it stops before the prompt. Run the
 fresh Windows installer once from the desktop, or prepare Windows first:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File bootstrap-windows.ps1 -PrepareOnly -Yes
+powershell -ExecutionPolicy Bypass -File bootstrap-windows.ps1 -PrepareOnly -Yes -AnixUser <ANIX_USER>
 ```
 
 Then rerun the Ubuntu command. Both write the readiness marker, so the rerun

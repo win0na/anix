@@ -178,7 +178,8 @@ helper adds `%USERPROFILE%\.ssh\*.pub` to `authorized_keys` when it clones.
 Once WSL, the firewall, and the distribution are ready, the helper writes
 `%LOCALAPPDATA%\anix\windows-ready.json`. Provision skips the elevated helper
 when it finds that marker. `-PrepareOnly` writes the marker and stops before
-the first switch, the clone, and the install.
+the first switch, the clone, and the install. Pass `-AnixUser` when the Linux
+login differs from the Windows username; the logon task uses it.
 
 ### scripts/rebuild and scripts/smoke
 

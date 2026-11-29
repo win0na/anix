@@ -172,7 +172,7 @@ UAC is a local consent. Run the fresh Windows installer once from the desktop,
 or prepare Windows first:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File bootstrap-windows.ps1 -PrepareOnly -Yes
+powershell -ExecutionPolicy Bypass -File bootstrap-windows.ps1 -PrepareOnly -Yes -AnixUser <ANIX_USER>
 ```
 
 Both write `%LOCALAPPDATA%\anix\windows-ready.json`. Rerun the Ubuntu command;
