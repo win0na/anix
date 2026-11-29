@@ -290,7 +290,6 @@ if [[ $dry_run -eq 1 ]]; then
     [[ $skip_backup -eq 1 ]] && dry_provision+=(--skip-backup)
     [[ $no_finalize -eq 1 ]] && dry_provision+=(--no-finalize)
     [[ $assume_yes -eq 1 ]] && dry_provision+=(--yes)
-    [[ $no_finalize -eq 1 ]] && dry_provision+=(--no-finalize)
     printf 'would run scripts/provision'
     printf ' %q' "${dry_provision[@]}"
     printf '\n'
