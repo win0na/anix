@@ -226,6 +226,23 @@ fn distro_exists(_ui: &Ui) -> bool {
         .unwrap_or(false)
 }
 
+fn source_distro() -> Result<String> {
+    let name =
+        env::var("WSL_DISTRO_NAME").context("WSL_DISTRO_NAME is not set; run inside Ubuntu WSL")?;
+    source_distro_from(&name)
+}
+
+fn source_distro_from(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("WSL_DISTRO_NAME is empty; run inside Ubuntu WSL");
+    }
+    if name == DISTRO {
+        bail!("already inside {DISTRO}; run anix install instead");
+    }
+    Ok(name.to_string())
+}
+
 fn user_exists(_ui: &Ui, user: &str) -> bool {
     proc::run(
         "wsl.exe",
@@ -237,6 +254,7 @@ fn user_exists(_ui: &Ui, user: &str) -> bool {
 }
 
 fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets) -> Result<PathBuf> {
+    let source = source_distro()?;
     let profile = powershell(ui, "$env:USERPROFILE")?;
     let default = format!("{profile}\\anix-ubuntu-backup.tar.age");
     let windows = ui.ask_text("Ubuntu backup path", &default)?;
@@ -260,7 +278,7 @@ fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets) -> Result<PathBuf> {
     let partial = format!("{}.partial", unix.display());
     let script = format!(
         "wsl.exe --export {} - | {} -r {} -o {}",
-        quote(DISTRO),
+        quote(&source),
         quote(&age),
         quote(&recipient),
         quote(&partial)
@@ -503,5 +521,12 @@ mod tests {
     #[test]
     fn the_target_is_fixed() {
         assert_eq!(DISTRO, "NixOS");
+    }
+
+    #[test]
+    fn the_backup_exports_the_current_distro() {
+        assert_eq!(source_distro_from(" Ubuntu ").unwrap(), "Ubuntu");
+        assert!(source_distro_from("NixOS").is_err());
+        assert!(source_distro_from("").is_err());
     }
 }
