@@ -162,6 +162,23 @@ grep -v '^$' "$tmp_dir/reference.generated" >"$tmp_dir/reference.generated.trim"
 diff -u "$tmp_dir/reference.embedded" "$tmp_dir/reference.generated.trim" ||
   fail "docs/reference.md drifted; replace the cli block with anix help --markdown"
 
+echo "==> docs budgets"
+while read -r doc max_lines max_words; do
+  [ -n "$doc" ] || continue
+  actual_lines=$(wc -l <"$repo_root/$doc")
+  actual_words=$(wc -w <"$repo_root/$doc")
+  (( actual_lines <= max_lines )) || fail "$doc is $actual_lines lines (limit $max_lines)"
+  (( actual_words <= max_words )) || fail "$doc is $actual_words words (limit $max_words)"
+done <<'EOF'
+README.md 60 500
+docs/install.md 60 500
+docs/migration.md 60 500
+docs/operate.md 100 600
+docs/editor.md 80 600
+docs/troubleshooting.md 100 700
+EOF
+
+
 echo "==> node --test pkgs/opencode-dcp-fix"
 if command -v node >/dev/null 2>&1; then
   node --test "$repo_root"/pkgs/opencode-dcp-fix/test/*.test.mjs || fail "opencode-dcp-fix tests failed"

@@ -5,31 +5,26 @@ Rootshell is the iOS and iPadOS client.
 
 ## Layout
 
-`prefix+i` builds the IDE layout: Explorer sidebar on the left, agent pane in
-the center, ttt on the bottom at 35%.
+`prefix+i` builds the IDE layout: Explorer sidebar, agent pane, ttt at 35%.
 
 | Key | Action |
 | --- | --- |
 | `prefix+i` | IDE layout: sidebar, agent, ttt |
 | `prefix+k` | command bar as a full-tab overlay |
-| `prefix+s` | sidebar: docked on a wide tab, overlay on a narrow one |
+| `prefix+s` | sidebar: docked wide, overlay narrow |
 | `prefix+e` | open ttt in a new pane |
 
-The sidebar is the patched `herdr-sidebar` build, linked by Home Manager during
-activation. If the link fails, run `herdr plugin link` and reopen Herdr.
-
-`home/default/herdr/config.toml` hides the tab row, keeps the desktop layout at
-phone widths, and enables kitty graphics. The palette is Catppuccin Mocha.
+The sidebar is the patched `herdr-sidebar` build, linked during activation. If
+the link fails, run `herdr plugin link`.
 
 ## Rootshell control mode
 
-Rootshell reaches anix over tssh, its roaming transport. tsshd is the server
-half and bootstraps from the normal SSH login, so anix keeps sshd on port 22.
-The firewall accepts TCP 22, TCP 2049, and the tsshd UDP range from the tailnet
-only.
+Rootshell reaches anix over tssh; tsshd bootstraps from the normal SSH login,
+so anix keeps sshd on port 22. The firewall accepts TCP 22, TCP 2049, and the
+tsshd UDP range from the tailnet only.
 
-Control mode sends Herdr raw terminal bytes, so TUI keybindings never fire. Each
-shortcut you want on the device runs `anix herdr action` instead:
+Control mode sends Herdr raw terminal bytes, so TUI keybindings never fire.
+Each shortcut runs `anix herdr action` instead:
 
 | Action | Result |
 | --- | --- |
@@ -41,55 +36,45 @@ shortcut you want on the device runs `anix herdr action` instead:
 Point one Rootshell profile at one action. The script finds Herdr on `PATH`,
 through `HERDR_BIN_PATH`, or at `~/.local/opt/herdr-rootshell/bin/herdr`.
 
-Creating the profiles and setting tssh to port 22 are device-side steps.
-
 ## ttt
 
-ttt opens in a pane with a temporary directory under `XDG_RUNTIME_DIR`, mode
-700. Three plugins are enabled: `markdown-preview`, `handoff`, and the
-Catppuccin Mocha theme.
+ttt opens in a pane with a mode 700 temporary directory under
+`XDG_RUNTIME_DIR`, with `markdown-preview`, `handoff`, and the Catppuccin
+Mocha theme.
 
-The handoff plugin runs `anix ttt handoff vscode <path> [line] [col]`. It resolves
-the path under the project root, checks that the code tunnel is running, then
-opens VS Code on the Mac at that line through `tunnel+anix`. It refuses paths
-outside the project root and needs `ANIX_MAC_USER` and `ANIX_MAC_HOME`.
+`handoff` runs `anix ttt handoff vscode <path> [line] [col]`: it resolves the
+path under the project root, checks the code tunnel, and opens VS Code on the
+Mac at that line. It needs `ANIX_MAC_USER` and `ANIX_MAC_HOME`.
 
 ## OpenCode
 
-`home/default/opencode/` supplies the agent configuration: `opencode.json`,
-`cli.json`, `oh-my-opencode-slim.json`, quota settings, one command, a theme,
-and plugins. OpenCode rewrites some of these files, so activation installs
-writable copies and backs up a changed destination under
+`home/default/opencode/` supplies `opencode.json`, `cli.json`, the
+oh-my-opencode-slim config, quota settings, one command, a theme, and plugins.
+Activation installs writable copies and backs up a changed destination under
 `~/.local/state/anix/opencode-backups`.
 
-The config expects Headroom on `127.0.0.1:8787`. anix runs it as a user service
-with `uvx`, and OpenCode reaches it as an MCP server, a provider, and a plugin.
-`fff-mcp` and serena are MCP servers as well.
-
-Four plugins run locally: `herdr-agent-state` reports working and blocked states
-to Herdr, `rootshell-push` sends completion notifications to the device, `rtk`
-rewrites commands for token savings, and `dcp-fix` repairs the dynamic context
-plugin.
+The config expects Headroom on `127.0.0.1:8787`; anix runs it as a user
+service, and OpenCode reaches it as an MCP server, a provider, and a plugin.
+`fff-mcp` and serena are MCP servers as well. Four plugins run locally:
+`herdr-agent-state`, `rootshell-push`, `rtk`, and `dcp-fix`.
 
 ## Links
 
 `BROWSER` points at the vendored `xdg-open`, which sends HTTP(S) links to the
-device under Herdr or Mosh and falls back to the desktop browser otherwise.
+device under Herdr or Mosh and falls back to the desktop browser.
 
-`rootshell-open` emits an iTerm2 OSC 1337 `OpenURL` sequence. `--clipboard`
-emits an OSC 52 envelope for clients that put links on the device clipboard.
-Inside tmux the plain variant needs `allow-passthrough` on.
+`rootshell-open` emits an iTerm2 OSC 1337 `OpenURL` sequence; `--clipboard`
+emits OSC 52. Inside tmux the plain variant needs `allow-passthrough`.
 
 ## VS Code
 
 Desktop VS Code on the Mac reads `settings.json` and `keybindings.json` from
-`home/default/editors/`. The tunnel on anix installs the extensions in
-`extensions-remote.txt` and merges `machine-settings.json` into the server's
-machine settings, which the tunnel rewrites.
+`home/default/editors/`. The tunnel installs `extensions-remote.txt` and
+merges `machine-settings.json` into the server's machine settings.
 
 ## What stays manual
 
-- Create the Rootshell profiles and set the tssh port to 22.
-- Sign in to the VS Code tunnel once with GitHub.
-- Sign in to Xcode with an Apple ID and select a team for iOS builds.
-- Approve App Management for Terminal on the first Mac switch.
+- Create the Rootshell profiles and set the tssh port to 22
+- Sign in to the VS Code tunnel once with GitHub
+- Sign in to Xcode with an Apple ID and select a team
+- Approve App Management for Terminal on the first Mac switch

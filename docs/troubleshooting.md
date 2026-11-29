@@ -1,86 +1,69 @@
 # Troubleshooting
 
-The failures with a known fix, in the order you are likely to hit them.
+Failures with a known fix.
 
 ## Nix is missing
 
-`anix: nix is not on PATH`. Run `scripts/install`, or add `~/.nix-profile/bin` to `PATH` and open a new shell.
+`anix: nix is not on PATH`. Run `scripts/install`, or add `~/.nix-profile/bin`
+to `PATH`.
 
 ## Windows interop is not elevated
 
-`anix: Windows interop is not elevated`. The import and the firewall rule need an administrator token. Restart the distro from an elevated PowerShell:
+`anix: Windows interop is not elevated`. From an elevated PowerShell run
+`wsl --shutdown`, then `wsl -d Ubuntu`. With a cached elevation,
+`gsudo wsl -d Ubuntu` works over SSH.
 
-```powershell
-wsl --shutdown
-wsl -d Ubuntu
-```
+## The Windows helper needs administrator rights
 
-Or, from an SSH session with a cached elevation (`gsudo cache on` at the machine first), start it under gsudo:
-
-```sh
-gsudo wsl -d Ubuntu
-```
-
-## bootstrap-windows.ps1 needs administrator rights
-
-The script prints the elevated command and exits 1 when SSH cannot show UAC. Cache one elevation at the machine, then let the script restart itself:
-
-```powershell
-choco install gsudo -y
-gsudo config CacheDuration 03:00:00
-gsudo cache on
-```
+It exits 1 when SSH cannot show UAC. At the machine: `choco install gsudo -y`,
+`gsudo config CacheDuration 03:00:00`, `gsudo cache on`.
 
 ## No terminal for the config prompts
 
-`anix: no terminal for the config prompts`. The four values are printed above the error. Rerun with `--yes` to accept them, or connect with `ssh -t` and answer the prompts.
+`anix: no terminal for the config prompts`. The four values are printed above
+the error; rerun with `--yes`, or connect with `ssh -t`.
 
-## The install stopped when the SSH session dropped
+## The SSH session dropped
 
-The installer runs in tmux. Reconnect and attach:
-
-```sh
-tmux attach -t anix-install
-```
-
-From Windows, `wsl -d NixOS -u USER --exec tmux attach -t anix-install`.
+`tmux attach -t anix-install`, or from Windows
+`wsl -d NixOS -u USER --exec tmux attach -t anix-install`.
 
 ## The generated SSH key was not printed again
 
-The script prints `%USERPROFILE%\.ssh\anix_client` once and never overwrites it. Delete `anix_client` and `anix_client.pub`, then rerun, or add your own public key to `~/.ssh/authorized_keys` in the new distro.
+`%USERPROFILE%\.ssh\anix_client` prints once and is never overwritten. Delete
+`anix_client` and `anix_client.pub` and rerun, or add your own key to
+`~/.ssh/authorized_keys`.
 
-## The Windows helper failed
+## The install failed
 
-Read `%TEMP%\anix\anix-bootstrap-windows.log`. Delete a half-created `NixOS` distro with `wsl --unregister NixOS` before rerunning; otherwise the helper skips the import and runs the first switch against the incomplete distro.
-
-## The first NixOS switch failed
-
-Read the error above the message, usually DNS during evaluation or a missing `local/anix.toml`. Rerun `anix install`; the switch is idempotent.
+- **The Windows helper.** Read `%TEMP%\anix\anix-bootstrap-windows.log`;
+  unregister a half-created distro with `wsl --unregister NixOS` first.
+- **The first NixOS switch.** Read the error: usually DNS or a missing
+  `local/anix.toml`. Rerun `anix install`; the switch is idempotent.
 
 ## Secrets do not decrypt
 
-`cannot decrypt local/secrets/secrets.yaml with the personal age key`. Check that `local/.sops.yaml` holds the right recipient:
-
-```sh
-age-keygen -y ~/.config/sops/age/keys.txt
-sops --config local/.sops.yaml updatekeys -y local/secrets/secrets.yaml
-```
+`cannot decrypt ... with the personal age key`. Check `local/.sops.yaml`, then
+run `sops --config local/.sops.yaml updatekeys -y local/secrets/secrets.yaml`.
 
 ## Missing keys
 
-`missing ~/.ssh/mac-builder` or a zero-byte key. Run `anix install`; it creates the builder key and writes `local/mac-builder.pub`.
+`missing ~/.ssh/mac-builder`, or a zero-byte key. Run `anix install`; it
+creates the key and writes `local/mac-builder.pub`.
 
 ## Invalid project directory
 
-`invalid project directory`. `projectsDir` rejects `/`, `..`, hidden segments, and names such as `Documents`. Use `src` or an absolute path under your home directory or `/mnt/<letter>`.
+`invalid project directory`. `projectsDir` rejects `/`, `..`, hidden segments,
+and names such as `Documents`; use `src` or an absolute path under your home.
 
 ## SSH to the Mac is refused
 
-`reached the Mac, but SSH authentication was refused`. Turn on Remote Login for the account and check that the Mac host name resolves on the tailnet.
+`reached the Mac, but SSH authentication was refused`. Turn on Remote Login
+and check the Mac host resolves on the tailnet.
 
 ## sudo rejected mac-login-password
 
-The stored password is not the Mac login password. Update it:
+The stored value is not the Mac login password. Replace it:
 
 ```sh
 printf '%s' 'THE_MAC_PASSWORD' | jq -Rs . | \
@@ -88,31 +71,19 @@ printf '%s' 'THE_MAC_PASSWORD' | jq -Rs . | \
   sops --config local/.sops.yaml set --value-stdin local/secrets/secrets.yaml '["mac-login-password"]'
 ```
 
-## Screen Sharing did not answer
+## anix mac stopped
 
-Enable it under System Settings > General > Sharing > Screen Sharing, then rerun `anix mac`. If launchctl is refused, enable Remote Management once.
-
-## Command Line Tools are missing
-
-Connect with Screen Sharing, run `xcode-select --install`, then rerun `anix mac`.
-
-## FileVault did not start decrypting
-
-Root cannot enter the FileVault password. Connect with Screen Sharing, run `sudo fdesetup disable`, then rerun `anix mac`.
-
-## Auto-login is not verified
-
-Check that FileVault is off and the account has a secure token:
-
-```sh
-sysadminctl -secureTokenStatus <MAC_USER>
-```
-
-Then rerun `anix mac` from a running GUI session.
-
-## The first Mac switch fails
-
-Read `/Users/<MAC_USER>/anix-first-switch/first-switch.log`. Approve the App Management prompt in the Screen Sharing session and rerun the command file.
+- **Screen Sharing did not answer.** Enable it in Sharing settings, then rerun;
+  if launchctl is refused, enable Remote Management once.
+- **Command Line Tools are missing.** Run `xcode-select --install` over Screen
+  Sharing, then rerun.
+- **FileVault did not start decrypting.** Root cannot enter the password; run
+  `sudo fdesetup disable` in a Screen Sharing session, then rerun.
+- **Auto-login is not verified.** `sysadminctl -secureTokenStatus <MAC_USER>`;
+  FileVault must be off and the account needs a secure token.
+- **The first Mac switch fails.** Read
+  `/Users/<MAC_USER>/anix-first-switch/first-switch.log`, approve App
+  Management, and rerun.
 
 ## Permission denied when attaching to anix
 
@@ -120,18 +91,8 @@ Add the device key to `~/.ssh/authorized_keys` on anix.
 
 ## The NFS mount is missing
 
-Start the export and mount it again:
-
-```sh
-sudo systemctl start nfs-server
-anix mount-src
-```
+`sudo systemctl start nfs-server`, then `anix mount-src`.
 
 ## WSL is not running
 
-From Windows PowerShell:
-
-```powershell
-wsl --shutdown
-wsl -d NixOS
-```
+`wsl --shutdown`, then `wsl -d NixOS`.
