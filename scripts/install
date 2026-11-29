@@ -122,13 +122,15 @@ fi
 
 cd "$repo"
 
-# Optional binary cache for the CLI, so a first run substitutes instead of
-# compiling. Set ANIX_CACHE_KEY to the cache's public key to enable it.
-if [[ -n ${ANIX_CACHE_KEY:-} ]]; then
+# Binary cache for the CLI, so a first run substitutes instead of compiling.
+# Override ANIX_CACHE_KEY and ANIX_CACHE to point at another cache.
+ANIX_CACHE=${ANIX_CACHE:-https://anix.cachix.org}
+ANIX_CACHE_KEY=${ANIX_CACHE_KEY:-anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k=}
+if [[ -n $ANIX_CACHE_KEY ]]; then
   export NIX_CONFIG="experimental-features = nix-command flakes
-extra-substituters = ${ANIX_CACHE:-https://win0na-anix.cachix.org}
+extra-substituters = $ANIX_CACHE
 extra-trusted-public-keys = $ANIX_CACHE_KEY"
-  say "substituting from ${ANIX_CACHE:-https://win0na-anix.cachix.org}"
+  say "substituting from $ANIX_CACHE"
 fi
 
 say "running anix install"
