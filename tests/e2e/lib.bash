@@ -80,6 +80,10 @@ TOML
   ssh-keygen -q -t ed25519 -N '' -f "$fx/mac-system/etc/ssh/ssh_host_ed25519_key"
 
   export HOME=$fx/home
+  # Herdr exports its binary and socket into every pane. Inherited here, a test
+  # that runs `anix herdr` would link the fixture plugin into the real server.
+  unset HERDR_BIN_PATH HERDR_SOCKET_PATH HERDR_PANE_ID HERDR_TAB_ID \
+    HERDR_WORKSPACE_ID HERDR_ENV
   export ANIX_E2E_SYSTEM=$fx/system
   export ANIX_E2E_WSL_ROOT=$fx/wsl
   export ANIX_E2E_WIN_ROOT=$fx/win
