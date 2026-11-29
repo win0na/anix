@@ -1,0 +1,726 @@
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+use crate::proc::{self, Mode, Output};
+use crate::ui::Ui;
+
+const NOT_INSTALLED: &str = "apw not installed or cannot start; run scripts/install-apw";
+const DEFAULT_BACKUP_NAME: &str = "anix-sops-age-key";
+const DEFAULT_LOGIN_HOST: &str = "https://anix.invalid";
+const USERNAME: &str = "anix";
+
+const OK: u8 = 0;
+const MISMATCH: u8 = 1;
+const USAGE: u8 = 2;
+const ABSENT: u8 = 3;
+const UNAVAILABLE: u8 = 5;
+
+#[derive(clap::Args, Debug)]
+pub struct Args {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum Command {
+    /// List what apw can tell you (JSON-backed availability check).
+    Available,
+    /// Print the apw version.
+    Version,
+    /// Sign in to Apple Passwords.
+    Login,
+    /// Force a sync.
+    Sync,
+    /// Check the local backup state.
+    Backup,
+    /// Inspect or change one secret.
+    Secret(SecretArgs),
+    /// Build and install the pinned apw binary (Linux only).
+    Install(crate::apw_install::InstallArgs),
+    /// Run the adapter self-test.
+    SelfTest,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct SecretArgs {
+    #[command(subcommand)]
+    pub command: SecretCommand,
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum SecretCommand {
+    /// Report whether one secret exists.
+    Exists { name: String },
+    /// Print one secret.
+    Get { name: String },
+    /// Store a one-line value from stdin, then sync.
+    Set {
+        name: String,
+        /// Read the value from stdin.
+        #[arg(long)]
+        value_stdin: bool,
+        /// Login URL for a new entry. Defaults to https://anix.invalid/NAME.
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Delete one secret, then sync.
+    Delete { name: String },
+    /// Compare stdin with the stored value.
+    Verify { name: String },
+}
+
+pub fn run(ui: &Ui, args: Args) -> Result<u8> {
+    let Some(command) = args.command else {
+        ui.fail("apw needs a command; see --help for usage");
+        return Ok(USAGE);
+    };
+    match command {
+        Command::Available => check_available(ui),
+        Command::Version => check_version(ui),
+        Command::Login => check_login(ui),
+        Command::Sync => check_sync(ui),
+        Command::Backup => check_backup(ui),
+        Command::Secret(args) => run_secret(ui, args),
+        Command::Install(args) => crate::apw_install::run(ui, args),
+        Command::SelfTest => self_test(ui),
+    }
+}
+
+#[allow(dead_code)] // install checks this before offering a secret.
+pub fn available() -> bool {
+    let Some(bin) = find() else {
+        return false;
+    };
+    proc::run(&bin.to_string_lossy(), &["list", "--json"], Mode::Capture)
+        .is_ok_and(|output| output.success())
+}
+
+#[allow(dead_code)] // install reports this with the Apple Passwords step.
+pub fn version() -> Option<String> {
+    version_of(&find()?)
+}
+
+fn run_secret(ui: &Ui, args: SecretArgs) -> Result<u8> {
+    match args.command {
+        SecretCommand::Exists { name } => secret_exists(ui, &name),
+        SecretCommand::Get { name } => secret_get(ui, &name),
+        SecretCommand::Set {
+            name,
+            value_stdin,
+            url,
+        } => secret_set(ui, &name, value_stdin, url.as_deref()),
+        SecretCommand::Delete { name } => secret_delete(ui, &name),
+        SecretCommand::Verify { name } => secret_verify(ui, &name),
+    }
+}
+
+enum Lookup {
+    Found(String),
+    Absent,
+    Duplicate,
+    Unavailable,
+}
+
+fn find() -> Option<PathBuf> {
+    if let Some(value) = env::var_os("APW_BIN").filter(|value| !value.is_empty()) {
+        let bin = PathBuf::from(value);
+        return starts(&bin).then_some(bin);
+    }
+
+    let home = env::var_os("HOME");
+    let mut candidates = Vec::new();
+    if let Some(home) = &home {
+        candidates.push(PathBuf::from(home).join(".local/bin/apw"));
+    }
+    if let Some(found) = path_lookup("apw") {
+        candidates.push(found);
+    }
+    if let Some(home) = &home {
+        candidates.push(PathBuf::from(home).join(".cargo/bin/apw"));
+    }
+    candidates.push(PathBuf::from("/usr/local/bin/apw"));
+
+    candidates.into_iter().find(|candidate| starts(candidate))
+}
+
+fn path_lookup(program: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    for dir in env::split_paths(&path) {
+        let file = dir.join(program);
+        if executable(&file) {
+            return Some(file);
+        }
+    }
+    None
+}
+
+fn starts(bin: &Path) -> bool {
+    if !executable(bin) {
+        return false;
+    }
+    proc::run(&bin.to_string_lossy(), &["--version"], Mode::Capture)
+        .is_ok_and(|output| output.success())
+}
+
+fn version_of(bin: &Path) -> Option<String> {
+    proc::probe(&bin.to_string_lossy(), &["--version"])
+}
+
+fn executable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+fn require(ui: &Ui) -> Option<String> {
+    match find() {
+        Some(bin) => Some(bin.to_string_lossy().into_owned()),
+        None => {
+            ui.fail(NOT_INSTALLED);
+            None
+        }
+    }
+}
+
+fn check_available(ui: &Ui) -> Result<u8> {
+    let Some(program) = require(ui) else {
+        return Ok(UNAVAILABLE);
+    };
+    if ui.capture(&program, &["list", "--json"])?.success() {
+        return Ok(OK);
+    }
+    ui.fail("cannot read Apple Passwords snapshot");
+    Ok(UNAVAILABLE)
+}
+
+fn check_version(ui: &Ui) -> Result<u8> {
+    let Some(bin) = find() else {
+        ui.fail(NOT_INSTALLED);
+        return Ok(UNAVAILABLE);
+    };
+    match version_of(&bin) {
+        Some(text) => {
+            println!("{text}");
+            Ok(OK)
+        }
+        None => {
+            ui.fail("apw did not report a version");
+            Ok(UNAVAILABLE)
+        }
+    }
+}
+
+fn check_login(ui: &Ui) -> Result<u8> {
+    let Some(program) = require(ui) else {
+        return Ok(UNAVAILABLE);
+    };
+    if ui.run(&program, &["login"])?.ok() {
+        Ok(OK)
+    } else {
+        ui.fail("apw login failed");
+        Ok(MISMATCH)
+    }
+}
+
+fn check_sync(ui: &Ui) -> Result<u8> {
+    let Some(program) = require(ui) else {
+        return Ok(UNAVAILABLE);
+    };
+    if ui.run(&program, &["sync"])?.ok() {
+        Ok(OK)
+    } else {
+        ui.fail("apw sync failed");
+        Ok(MISMATCH)
+    }
+}
+
+fn check_backup(ui: &Ui) -> Result<u8> {
+    let name = env::var("ANIX_APW_SECRET")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_BACKUP_NAME.to_string());
+    if let Some(code) = check_name(ui, &name) {
+        return Ok(code);
+    }
+
+    let Some(program) = require(ui) else {
+        return Ok(UNAVAILABLE);
+    };
+    let stored = lookup(ui, &program, &name)?;
+    if matches!(stored, Lookup::Unavailable) {
+        ui.fail("cannot read Apple Passwords snapshot");
+        return Ok(UNAVAILABLE);
+    }
+    if !ui.capture(&program, &["--wide", "status"])?.success() {
+        ui.fail("cannot read Apple Passwords snapshot");
+        return Ok(UNAVAILABLE);
+    }
+
+    match stored {
+        Lookup::Found(value) => {
+            if let Some(key) = local_age_key() {
+                if key != value {
+                    ui.warn(&format!(
+                        "{name} present but does not match local age key; backup stale"
+                    ));
+                    return Ok(MISMATCH);
+                }
+            }
+            ui.info(&format!("{name} present"));
+            Ok(OK)
+        }
+        Lookup::Absent => {
+            ui.fail(&format!(
+                "{name} missing; run scripts/apw secret set {name} --stdin"
+            ));
+            Ok(ABSENT)
+        }
+        Lookup::Duplicate => {
+            ui.fail(&format!("{name} matches more than one entry"));
+            Ok(USAGE)
+        }
+        Lookup::Unavailable => Ok(UNAVAILABLE),
+    }
+}
+
+fn local_age_key() -> Option<String> {
+    let home = env::var_os("HOME")?;
+    let text = fs::read_to_string(PathBuf::from(home).join(".config/sops/age/keys.txt")).ok()?;
+    text.lines()
+        .find(|line| line.starts_with("AGE-SECRET-KEY-"))
+        .map(|line| line.to_string())
+}
+
+fn secret_exists(ui: &Ui, name: &str) -> Result<u8> {
+    if let Some(code) = check_name(ui, name) {
+        return Ok(code);
+    }
+    let Some(program) = require(ui) else {
+        return Ok(UNAVAILABLE);
+    };
+    match lookup(ui, &program, name)? {
+        Lookup::Found(_) => Ok(OK),
+        Lookup::Absent => Ok(ABSENT),
+        Lookup::Duplicate => {
+            ui.fail(&format!("{name} matches more than one entry"));
+            Ok(USAGE)
+        }
+        Lookup::Unavailable => {
+            ui.fail("cannot read Apple Passwords snapshot");
+            Ok(UNAVAILABLE)
+        }
+    }
+}
+
+fn secret_get(ui: &Ui, name: &str) -> Result<u8> {
+    if let Some(code) = check_name(ui, name) {
+        return Ok(code);
+    }
+    let Some(program) = require(ui) else {
+        return Ok(UNAVAILABLE);
+    };
+    match lookup(ui, &program, name)? {
+        Lookup::Found(value) => {
+            println!("{value}");
+            Ok(OK)
+        }
+        Lookup::Duplicate => {
+            ui.fail(&format!("{name} matches more than one entry"));
+            Ok(USAGE)
+        }
+        Lookup::Absent => {
+            ui.fail(&format!("{name} not present"));
+            Ok(ABSENT)
+        }
+        Lookup::Unavailable => {
+            ui.fail("cannot read Apple Passwords snapshot");
+            Ok(UNAVAILABLE)
+        }
+    }
+}
+
+fn secret_set(ui: &Ui, name: &str, value_stdin: bool, url: Option<&str>) -> Result<u8> {
+    if let Some(code) = check_name(ui, name) {
+        return Ok(code);
+    }
+    if !value_stdin {
+        ui.fail("secret set needs --value-stdin");
+        return Ok(USAGE);
+    }
+    let raw = read_stdin().context("could not read the value from stdin")?;
+    let value = match one_line(&raw) {
+        Ok(value) => value,
+        Err(message) => {
+            ui.fail(message);
+            return Ok(USAGE);
+        }
+    };
+    if ui.dry_run {
+        ui.info(&format!("would save {name}"));
+        return Ok(OK);
+    }
+
+    let Some(program) = require(ui) else {
+        return Ok(UNAVAILABLE);
+    };
+    let login = login_url(name, url);
+    let (arguments, action) = match lookup(ui, &program, name)? {
+        Lookup::Found(_) => (vec!["edit", name, "--password-stdin"], "update"),
+        Lookup::Absent => (
+            vec![
+                "add",
+                "login",
+                login.as_str(),
+                "--username",
+                USERNAME,
+                "--title",
+                name,
+                "--password-stdin",
+            ],
+            "add",
+        ),
+        Lookup::Duplicate => {
+            ui.fail(&format!("{name} matches more than one entry"));
+            return Ok(USAGE);
+        }
+        Lookup::Unavailable => {
+            ui.fail("cannot read Apple Passwords snapshot");
+            return Ok(UNAVAILABLE);
+        }
+    };
+
+    let input = format!("{value}\n");
+    let output = proc::run_capture_stdin(&program, &arguments, &[], input.as_bytes())?;
+    if !output.success() {
+        ui.fail(&failure(&format!("could not {action} {name}"), &output));
+        return Ok(UNAVAILABLE);
+    }
+    if !ui.capture(&program, &["sync"])?.success() {
+        ui.warn(&format!("saved {name} locally; run `apw sync` to push it"));
+        return Ok(UNAVAILABLE);
+    }
+    match reason(&output) {
+        Some(text) => ui.info(text),
+        None => ui.info(&format!("saved {name}")),
+    }
+    Ok(OK)
+}
+
+fn secret_delete(ui: &Ui, name: &str) -> Result<u8> {
+    if let Some(code) = check_name(ui, name) {
+        return Ok(code);
+    }
+    if ui.dry_run {
+        ui.info(&format!("would delete {name}"));
+        return Ok(OK);
+    }
+    let Some(program) = require(ui) else {
+        return Ok(UNAVAILABLE);
+    };
+
+    let output = ui.capture(&program, &["rm", name, "--yes"])?;
+    match output.status.code() {
+        Some(0) => {
+            if ui.capture(&program, &["sync"])?.success() {
+                ui.info(&format!("deleted {name}"));
+            } else {
+                ui.warn(&format!(
+                    "deleted {name} locally; run `apw sync` to push it"
+                ));
+            }
+            Ok(OK)
+        }
+        Some(3) => {
+            ui.info(&format!("{name} not present"));
+            Ok(OK)
+        }
+        Some(2) => {
+            ui.fail(&format!("{name} matches more than one entry"));
+            Ok(USAGE)
+        }
+        _ => {
+            ui.fail(&format!("could not delete {name}"));
+            Ok(UNAVAILABLE)
+        }
+    }
+}
+
+fn secret_verify(ui: &Ui, name: &str) -> Result<u8> {
+    if let Some(code) = check_name(ui, name) {
+        return Ok(code);
+    }
+    let raw = read_stdin().context("could not read the value from stdin")?;
+    let expected = match one_line(&raw) {
+        Ok(value) => value,
+        Err(message) => {
+            ui.fail(message);
+            return Ok(USAGE);
+        }
+    };
+    let Some(program) = require(ui) else {
+        return Ok(UNAVAILABLE);
+    };
+
+    match lookup(ui, &program, name)? {
+        Lookup::Found(actual) => {
+            if actual == expected {
+                Ok(OK)
+            } else {
+                ui.fail(&format!("{name} does not match"));
+                Ok(MISMATCH)
+            }
+        }
+        Lookup::Absent => {
+            ui.fail(&format!("{name} not present"));
+            Ok(ABSENT)
+        }
+        _ => {
+            ui.fail("cannot read stored value");
+            Ok(UNAVAILABLE)
+        }
+    }
+}
+
+fn lookup(ui: &Ui, program: &str, name: &str) -> Result<Lookup> {
+    let output = ui.capture(program, &["get", name, "--password-only"])?;
+    Ok(match output.status.code() {
+        Some(0) => {
+            let text = output.stdout.strip_suffix('\n').unwrap_or(&output.stdout);
+            if text.is_empty() {
+                Lookup::Unavailable
+            } else if text.contains('\n') {
+                Lookup::Duplicate
+            } else {
+                Lookup::Found(text.to_string())
+            }
+        }
+        Some(3) => Lookup::Absent,
+        Some(2) => Lookup::Duplicate,
+        _ => Lookup::Unavailable,
+    })
+}
+
+fn check_name(ui: &Ui, name: &str) -> Option<u8> {
+    if valid_name(name) {
+        return None;
+    }
+    ui.fail(&format!("invalid secret name: {name}"));
+    Some(USAGE)
+}
+
+fn valid_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn login_url(name: &str, url: Option<&str>) -> String {
+    match url {
+        Some(url) => url.to_string(),
+        None => format!("{DEFAULT_LOGIN_HOST}/{name}"),
+    }
+}
+
+fn read_stdin() -> Result<String> {
+    let mut text = String::new();
+    io::stdin().read_to_string(&mut text)?;
+    Ok(text)
+}
+
+fn one_line(text: &str) -> std::result::Result<&str, &'static str> {
+    let value = text.strip_suffix('\n').unwrap_or(text);
+    if value.contains('\n') {
+        return Err("the value must be a single line");
+    }
+    if value.is_empty() {
+        return Err("the value must not be empty");
+    }
+    Ok(value)
+}
+
+fn failure(message: &str, output: &Output) -> String {
+    match reason(output) {
+        Some(detail) => format!("{message}: {detail}"),
+        None => message.to_string(),
+    }
+}
+
+fn reason(output: &Output) -> Option<&str> {
+    output
+        .stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+}
+
+fn self_test(ui: &Ui) -> Result<u8> {
+    let dir = TempDir::new("apw-selftest")?;
+    let fake = dir.path.join("apw");
+    fs::write(&fake, FAKE_VERSION)?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))?;
+
+    let found = {
+        let _guard = EnvGuard::set("APW_BIN", &fake);
+        find()
+    };
+    if found.as_deref() != Some(fake.as_path()) {
+        ui.fail("self-test: discovery did not select APW_BIN");
+        return Ok(MISMATCH);
+    }
+    if version_of(&fake).as_deref() != Some("apw 9.9.9-test") {
+        ui.fail("self-test: version did not parse");
+        return Ok(MISMATCH);
+    }
+    if !valid_name("backup-key")
+        || valid_name("bad name")
+        || valid_name("")
+        || valid_name("-leading-dash")
+    {
+        ui.fail("self-test: name validation is wrong");
+        return Ok(MISMATCH);
+    }
+    ui.info("apw self-test: ok");
+    Ok(OK)
+}
+
+const FAKE_VERSION: &str = "#!/bin/sh\nprintf 'apw 9.9.9-test\\n'\n";
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Result<Self> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("anix-{prefix}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct EnvGuard {
+    key: &'static str,
+    previous: Option<OsString>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, value: &Path) -> Self {
+        let previous = env::var_os(key);
+        env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => env::set_var(self.key, value),
+            None => env::remove_var(self.key),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FAKE_LOOKUP: &str = "#!/bin/sh\ncase \"$2\" in\n  absent) exit 3 ;;\n  duplicate) printf 'one\\ntwo\\n' ;;\n  empty) exit 0 ;;\n  *) printf 'secret\\n' ;;\nesac\n";
+
+    fn tempdir() -> TempDir {
+        TempDir::new("apw-test").unwrap()
+    }
+
+    fn fake(dir: &TempDir, name: &str, body: &str) -> PathBuf {
+        let path = dir.path.join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn names_follow_the_adapter_pattern() {
+        for name in ["a", "anix-sops-age-key", "A1.b_c-d", "9"] {
+            assert!(valid_name(name), "{name}");
+        }
+        for name in ["", "-x", ".x", "_x", "bad name", "a/b", "a\nb", "é"] {
+            assert!(!valid_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn one_line_strips_one_newline_only() {
+        assert_eq!(one_line("value\n").unwrap(), "value");
+        assert_eq!(one_line("value").unwrap(), "value");
+        assert!(one_line("one\ntwo\n").is_err());
+        assert!(one_line("one\n\n").is_err());
+        assert!(one_line("\n").is_err());
+        assert!(one_line("").is_err());
+    }
+
+    #[test]
+    fn the_login_url_matches_the_script_or_the_flag() {
+        assert_eq!(
+            login_url("anix-sops-age-key", None),
+            "https://anix.invalid/anix-sops-age-key"
+        );
+        assert_eq!(
+            login_url("k", Some("https://example.test/login")),
+            "https://example.test/login"
+        );
+    }
+
+    #[test]
+    fn a_candidate_counts_only_when_it_reports_a_version() {
+        let dir = tempdir();
+        let good = fake(&dir, "apw", FAKE_VERSION);
+        let bad = fake(&dir, "bad", "#!/bin/sh\nexit 1\n");
+        let plain = dir.path.join("plain");
+        fs::write(&plain, FAKE_VERSION).unwrap();
+
+        assert!(starts(&good));
+        assert_eq!(version_of(&good).as_deref(), Some("apw 9.9.9-test"));
+        assert!(!starts(&bad));
+        assert!(!starts(&plain));
+        assert!(!starts(&dir.path.join("missing")));
+    }
+
+    #[test]
+    fn lookups_map_the_adapter_statuses() {
+        let dir = tempdir();
+        let bin = fake(&dir, "apw", FAKE_LOOKUP);
+        let program = bin.to_string_lossy().into_owned();
+        let ui = Ui::new(true, false);
+
+        assert!(
+            matches!(lookup(&ui, &program, "present").unwrap(), Lookup::Found(value) if value == "secret")
+        );
+        assert!(matches!(
+            lookup(&ui, &program, "absent").unwrap(),
+            Lookup::Absent
+        ));
+        assert!(matches!(
+            lookup(&ui, &program, "duplicate").unwrap(),
+            Lookup::Duplicate
+        ));
+        assert!(matches!(
+            lookup(&ui, &program, "empty").unwrap(),
+            Lookup::Unavailable
+        ));
+    }
+}

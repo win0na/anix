@@ -29,7 +29,7 @@ The firewall accepts TCP 22, TCP 2049, and the tsshd UDP range from the tailnet
 only.
 
 Control mode sends Herdr raw terminal bytes, so TUI keybindings never fire. Each
-shortcut you want on the device runs `herdr-action` instead:
+shortcut you want on the device runs `anix herdr action` instead:
 
 | Action | Result |
 | --- | --- |
@@ -49,7 +49,7 @@ ttt opens in a pane with a temporary directory under `XDG_RUNTIME_DIR`, mode
 700. Three plugins are enabled: `markdown-preview`, `handoff`, and the
 Catppuccin Mocha theme.
 
-The handoff plugin calls `ttt-handoff vscode <path> [line] [col]`. It resolves
+The handoff plugin runs `anix ttt handoff vscode <path> [line] [col]`. It resolves
 the path under the project root, checks that the code tunnel is running, then
 opens VS Code on the Mac at that line through `tunnel+anix`. It refuses paths
 outside the project root and needs `ANIX_MAC_USER` and `ANIX_MAC_HOME`.

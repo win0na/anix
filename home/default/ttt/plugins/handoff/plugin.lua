@@ -11,8 +11,8 @@ local function handoff()
 
 	local pos = editor.cursor() or { line = 1, col = 1 }
 	sys.exec_async(
-		"ttt-handoff",
-		{ "vscode", path, tostring(pos.line), tostring(pos.col) },
+		"anix",
+		{ "ttt", "handoff", "vscode", path, tostring(pos.line), tostring(pos.col) },
 		function(result)
 			if result.exit_code ~= 0 then
 				local message = result.stderr

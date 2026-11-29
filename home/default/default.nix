@@ -10,6 +10,7 @@
   ];
 
   home.username = userName;
+  home.packages = [ pkgs.anix-cli ];
   home.sessionPath = [ "$HOME/.local/bin" ]
     ++ lib.optional (pkgs.stdenv.hostPlatform.isDarwin && pkgs.stdenv.hostPlatform.isAarch64) "/opt/homebrew/bin";
   home.sessionVariables = {

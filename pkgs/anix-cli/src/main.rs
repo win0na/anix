@@ -3,19 +3,25 @@ use std::process::ExitCode;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 
+mod apw;
+mod apw_install;
 mod cli;
 mod commands;
 mod config;
 mod doctor;
+mod editor;
 mod gitops;
+mod help;
 mod install;
+mod mac;
 mod migrate;
 mod nix;
 mod probe;
 mod proc;
 mod secrets;
+mod ssh;
 mod ui;
 
 use cli::{Cli, Command};
@@ -41,9 +47,39 @@ fn run() -> Result<u8> {
             println!("anix {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
+        Command::Help(args) => {
+            if args.markdown {
+                print!("{}", help::markdown());
+            } else {
+                Cli::command().print_help()?;
+                println!();
+            }
+            Ok(0)
+        }
         Command::Doctor(args) => doctor::run(args),
         Command::Install => install::run(&ui),
+        Command::Mac(args) => match args.command {
+            Some(cli::MacCommand::ScreenSharing(options)) => {
+                mac::screen_sharing(
+                    &ui,
+                    &mac::ScreenSharingOptions {
+                        enable: options.enable,
+                        disable: options.disable,
+                    },
+                )
+            }
+            None => mac::run(
+                &ui,
+                &mac::Options {
+                    no_first_switch: args.no_first_switch,
+                    disable_filevault: args.disable_filevault,
+                },
+            ),
+        },
         Command::Migrate => migrate::run(&ui),
+        Command::Apw(args) => apw::run(&ui, args),
+        Command::Herdr(args) => editor::run_herdr(&ui, args),
+        Command::Ttt(args) => editor::run_ttt(&ui, args),
         Command::Rebuild(args) => {
             let (root, config) = context()?;
             commands::rebuild(&ui, &root, args.host.as_deref(), &config)

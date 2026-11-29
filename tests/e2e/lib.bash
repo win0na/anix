@@ -17,7 +17,6 @@ e2e_setup() {
   git config user.name e2e
   git config user.email e2e@example.invalid
 
-  cp "$ANIX_E2E_TESTS/fixtures/platform.sh" scripts/lib/platform.sh
 
   mkdir -p "$fx/home/.config/sops/age" "$fx/home/.ssh"
   chmod 700 "$fx/home/.config/sops/age" "$fx/home/.ssh"
@@ -36,42 +35,29 @@ e2e_setup() {
   recovery=$(age-keygen -y "$fx/recovery.txt")
   builder=$(cat "$fx/home/.ssh/mac-builder.pub")
 
-  cat >users.nix <<NIX
-{
-  anix = "$E2E_USER";
-  amac = "$E2E_USER";
-  projectsDir = "src";
-}
-NIX
-
-  cat >.sops.yaml <<SOPS
+  mkdir -p local/secrets
+  cat >local/.sops.yaml <<SOPS
 keys:
   personal: &personal $pub
   recovery: &recovery $recovery
 
 creation_rules:
-  - path_regex: ^secrets/[^/]+\.yaml$
+  - path_regex: ^(local/)?secrets/[^/]+\.yaml$
     age:
       - *personal
       - *recovery
 SOPS
 
-  mkdir -p secrets
   local plain
-  plain=secrets/.plain.yaml
+  plain=$fx/plain.yaml
   {
     printf 'mac-builder-key: |\n'
     sed 's/^/  /' "$fx/home/.ssh/mac-builder"
     printf 'cachix-token: ""\n'
     printf 'mac-login-password: "macpass"\n'
   } >"$plain"
-  sops --encrypt --age "$pub,$recovery" "$plain" >secrets/secrets.yaml
+  sops --encrypt --age "$pub,$recovery" "$plain" >local/secrets/secrets.yaml
   rm -f "$plain"
-  chmod 600 secrets/secrets.yaml
-
-  mkdir -p local/secrets
-  cp .sops.yaml local/.sops.yaml
-  cp secrets/secrets.yaml local/secrets/secrets.yaml
   chmod 600 local/secrets/secrets.yaml
   printf '%s\n' "$builder" > local/mac-builder.pub
   cat > local/anix.toml <<TOML
@@ -132,10 +118,12 @@ export ANIX_E2E_MAC_UID=${ANIX_E2E_MAC_UID:-${UID:-1000}}
 # Set a scalar in the encrypted secrets file. The value is a JSON string; the
 # tests use it for empty and non-empty passwords.
 e2e_set_secret() {
-  local path=$1 value=$2
-  printf '"%s"' "$value" |
-    SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" \
-      sops set --value-stdin "$(e2e_repo)/secrets/secrets.yaml" "$path"
+  local path=$1 value=$2 file
+  for file in secrets/secrets.yaml local/secrets/secrets.yaml; do
+    printf '"%s"' "$value" |
+      SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" \
+        sops set --value-stdin "$(e2e_repo)/$file" "$path"
+  done
 }
 : "${ANIX_E2E_SOURCE:=$(cd "$ANIX_E2E_TESTS/../.." && pwd)}"
 export ANIX_E2E_SOURCE

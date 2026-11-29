@@ -68,19 +68,36 @@ impl<'a> Secrets<'a> {
         )])
     }
 
+    /// sops finds `.sops.yaml` by walking up from the current directory; the
+    /// recipients live beside the secrets under `local/`, so name it.
+    fn with_config(&self, args: &[&str]) -> Vec<String> {
+        let mut all = Vec::new();
+        let config = self.config();
+        if config.exists() {
+            all.push("--config".to_string());
+            all.push(config.display().to_string());
+        }
+        all.extend(args.iter().map(|arg| arg.to_string()));
+        all
+    }
+
     fn sops(&self, args: &[&str]) -> Result<Output> {
         let env = self.sops_env()?;
         let pairs = pairs(&env);
+        let owned = self.with_config(args);
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
         self.nix
-            .tool_bin_capture_env("sops", "sops", args, &pairs)
+            .tool_bin_capture_env("sops", "sops", &refs, &pairs)
             .with_context(|| format!("sops {}", args.join(" ")))
     }
 
     fn sops_stdin(&self, args: &[&str], input: &[u8]) -> Result<Output> {
         let env = self.sops_env()?;
         let pairs = pairs(&env);
+        let owned = self.with_config(args);
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
         self.nix
-            .tool_bin_capture_stdin_env("sops", "sops", args, &pairs, input)
+            .tool_bin_capture_stdin_env("sops", "sops", &refs, &pairs, input)
     }
 
     pub fn age_pub(&self, key: &Path) -> Result<String> {
@@ -340,7 +357,7 @@ impl<'a> Secrets<'a> {
         Some(output.stdout.trim_end_matches('\n').to_string())
     }
 
-    fn set_value(&self, key: &str, value: &str) -> Result<()> {
+    pub fn set_value(&self, key: &str, value: &str) -> Result<()> {
         if self.ui().dry_run {
             self.ui().info(&format!("would set {key}"));
             return Ok(());
@@ -587,10 +604,11 @@ impl<'a> Secrets<'a> {
         }
 
         let rule = format!("      - *{name}");
-        if !lines.iter().any(|line| line.trim() == rule) {
+        let rule_trimmed = format!("- *{name}");
+        if !lines.iter().any(|line| line.trim() == rule_trimmed) {
             if let Some(index) = lines
                 .iter()
-                .position(|line| line.trim() == "      - *personal")
+                .position(|line| line.trim() == "- *personal")
             {
                 lines.insert(index + 1, rule.clone());
             } else {
@@ -610,12 +628,8 @@ impl<'a> Secrets<'a> {
         write_text(&path, &format!("{}\n", lines.join("\n")))?;
 
         let file = self.file();
-        let ran = self.nix.tool_bin_run(
-            "sops",
-            "sops",
-            &["updatekeys", "-y", &file.display().to_string()],
-        )?;
-        if !ran.ok() {
+        let output = self.sops(&["updatekeys", "-y", &file.display().to_string()])?;
+        if !output.success() {
             bail!("sops updatekeys failed for {}", file.display());
         }
         if file.exists() {

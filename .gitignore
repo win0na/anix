@@ -6,8 +6,6 @@ result-*
 # `path:` ref. Never committed.
 local/
 
-# .sops.yaml holds public recipients only and is tracked, so a fresh clone
-# keeps the host and recovery keys and `sops updatekeys` cannot drop them.
 .direnv/
 .DS_Store
 *.swp

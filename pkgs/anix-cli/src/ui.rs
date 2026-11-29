@@ -167,10 +167,13 @@ impl Ui {
         })
     }
 
-    /// Ask for a value without echoing it.
+    /// Ask for a value without echoing it. A pipe is read as a line, so tests
+    /// and scripted runs can feed the secret.
     pub fn ask_secret(&self, label: &str) -> Result<String> {
         if !io::stdin().is_terminal() {
-            return Ok(String::new());
+            let mut line = String::new();
+            io::stdin().lock().read_line(&mut line)?;
+            return Ok(line.trim_end_matches('\n').to_string());
         }
         print!("{label} ");
         io::stdout().flush().ok();
@@ -209,6 +212,26 @@ fn colors() -> bool {
         return false;
     }
     io::stdout().is_terminal()
+}
+
+
+impl Ui {
+    /// Run a command in a working directory with extra environment.
+    pub fn run_env_in<S: AsRef<str>>(
+        &self,
+        program: &str,
+        args: &[S],
+        env: &[(&str, &str)],
+        cwd: &std::path::Path,
+    ) -> Result<Ran> {
+        println!("  $ {}", self.command(program, args));
+        if self.dry_run {
+            return Ok(Ran::Skipped);
+        }
+        let refs: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
+        let output = proc::run_in(program, &refs, Mode::Inherit, env, cwd)?;
+        Ok(Ran::Status(output.status))
+    }
 }
 
 #[cfg(test)]

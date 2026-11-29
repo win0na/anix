@@ -33,7 +33,7 @@ for the Mac phase.
 
 .PARAMETER ProjectsDir
 Project root. A relative name stays under the anix home; an absolute path is
-used as-is. Passed to scripts/install, which writes users.nix.
+used as-is. Passed to scripts/install, which writes local/anix.toml.
 
 .PARAMETER NoBootstrap
 Stop after the clone. Do not run scripts/install inside the new distribution.
@@ -138,44 +138,9 @@ if ($PrepareOnly) {
   $NoBootstrap = $true
 }
 
-# scripts/migrate reads this marker to skip the elevated helper. The helper
-# writes it once Windows is ready, even if the first switch or the install
-# fails later.
-function Write-ReadyMarker {
-  if (-not $SkipFirewall -and
-    -not (Get-NetFirewallHyperVRule -Name "WSL-nfsd-2049" -ErrorAction SilentlyContinue)) {
-    Write-Warning "the nfsd firewall rule is missing; not writing the readiness marker"
-    return
-  }
-  $dir = Join-Path $env:LOCALAPPDATA "anix"
-  $path = Join-Path $dir "windows-ready.json"
-  try {
-    New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    [ordered]@{
-      distro = $Distro
-      image = $ImageUrl
-      sha256 = $ImageSha256
-      networkingMode = $NetworkingMode
-      preparedAt = (Get-Date).ToString("o")
-    } | ConvertTo-Json | Set-Content -Path $path -Encoding UTF8
-    Write-Host "==> wrote $path"
-  } catch {
-    Write-Warning "could not write $path; the Ubuntu installer will run the Windows helper again"
-  }
-}
-
 if ([string]::IsNullOrWhiteSpace($RepoUrl)) { $RepoUrl = $env:ANIX_REPO_URL }
-if ([string]::IsNullOrWhiteSpace($RepoUrl) -and -not $PrepareOnly) {
-  if (-not $Yes) {
-    while ([string]::IsNullOrWhiteSpace($RepoUrl)) {
-      $RepoUrl = Read-Host "Fork URL (create one at https://github.com/win0na/anix/fork)"
-    }
-  }
-}
+if ([string]::IsNullOrWhiteSpace($RepoUrl)) { $RepoUrl = "https://github.com/win0na/anix" }
 $RepoQuoted = "'" + $RepoUrl.Replace("'", "'\''") + "'"
-if ($Yes -and [string]::IsNullOrWhiteSpace($RepoUrl) -and -not ($NoClone -and $NoFirstSwitch)) {
-  throw "RepoUrl is required with -Yes; create a fork first."
-}
 
 if ([string]::IsNullOrWhiteSpace($AnixUser)) {
   if ($Yes) {
@@ -438,7 +403,6 @@ if ($NoFirstSwitch -and $needsFirstSwitch) {
   $needsFirstSwitch = $false
 }
 
-Write-ReadyMarker
 
 if ($needsFirstSwitch) {
   Write-Host "==> first switch in $Distro"
@@ -447,8 +411,8 @@ set -euo pipefail
 rm -rf /tmp/anix
 export PATH=/nix/var/nix/profiles/default/bin:$PATH
 nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#git -c git clone __REPO__ /tmp/anix
-rm -f /tmp/anix/secrets/secrets.yaml
-printf '{\n  anix = "%s";\n  amac = "%s";\n  projectsDir = "%s";\n}\n' '__ANIX__' '__MAC__' '__DIR__' > /tmp/anix/users.nix
+mkdir -p /tmp/anix/local
+printf 'anix = "%s"\namac = "%s"\nmacHost = "amac"\nprojectsDir = "%s"\n' '__ANIX__' '__MAC__' '__DIR__' > /tmp/anix/local/anix.toml
 sudo env "PATH=$PATH" NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake /tmp/anix#anix
 '@
   $firstSwitch = $firstSwitch.Replace("__REPO__", $RepoQuoted).Replace("__ANIX__", $AnixUser).Replace("__MAC__", $MacUser).Replace("__DIR__", $ProjectsDir)

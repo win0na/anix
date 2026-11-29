@@ -1,0 +1,977 @@
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::thread::sleep;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+
+use crate::config;
+use crate::nix::{self, Nix};
+use crate::proc::{self, Mode};
+use crate::secrets::{self, Secrets};
+use crate::ssh::{Askpass, Remote};
+use crate::ui::Ui;
+
+pub struct Options {
+    pub no_first_switch: bool,
+    pub disable_filevault: bool,
+}
+
+const NIX_MAC: &str = "/nix/var/nix/profiles/default/bin/nix";
+
+const AUTHORIZE_KEY: &str = r#"set -e; mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; chmod 600 "$HOME/.ssh/authorized_keys"; key=$(cat); if ! grep -qxF "$key" "$HOME/.ssh/authorized_keys"; then [ -z "$(tail -c 1 "$HOME/.ssh/authorized_keys")" ] || printf "\n" >> "$HOME/.ssh/authorized_keys"; printf "%s\n" "$key" >> "$HOME/.ssh/authorized_keys"; fi"#;
+
+const PMSET: &str = r#"set -eu
+if ! sudo pmset -a disablesleep 1 sleep 0 hibernatemode 0 standby 0 autopoweroff 0 womp 1 autorestart 1; then
+  echo "warning: pmset rejected disablesleep (common on Intel Macs); applying the rest" >&2
+  sudo pmset -a sleep 0 hibernatemode 0 standby 0 autopoweroff 0 womp 1 autorestart 1 || true
+fi
+"#;
+
+const SCREEN_SHARING: &str = r#"set -eu
+sudo launchctl enable system/com.apple.screensharing
+sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true
+sudo launchctl kickstart -k system/com.apple.screensharing 2>/dev/null || true
+"#;
+
+const INSTALL_NIX: &str = r#"set +e
+sh "$HOME/anix-nix-install.sh" --daemon
+status=$?
+set -e
+rm -f "$HOME/anix-nix-install.sh"
+exit "$status"
+"#;
+
+const DISABLE_FILEVAULT: &str = r#"set +e
+sudo fdesetup disable -verbose
+status=$?
+case $status in
+  0) ;;
+  1|2) echo "fdesetup reported already off or busy (status $status)" >&2 ;;
+  *) echo "fdesetup disable failed (status $status)" >&2; exit "$status" ;;
+esac
+"#;
+
+const VERIFY_AUTOLOGIN: &str = r#"set -eu
+fail=0
+size=$(stat -f%z /etc/kcpassword 2>/dev/null || echo 0)
+if [ "${size:-0}" -le 0 ]; then
+  echo "/etc/kcpassword is missing or empty"
+  fail=1
+fi
+auto_user=$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true)
+if [ "$auto_user" != "@MAC_USER@" ]; then
+  echo "autoLoginUser is '${auto_user:-unset}', expected @MAC_USER@"
+  fail=1
+fi
+token=$(sysadminctl -secureTokenStatus @MAC_USER@ 2>&1 || true)
+case "$token" in
+  *ENABLED*|*enabled*) ;;
+  *) echo "secure token is not enabled for @MAC_USER@: $token"; fail=1 ;;
+esac
+[ "$fail" -eq 0 ]
+"#;
+
+const FIRST_SWITCH: &str = r#"#!/bin/zsh
+set -euo pipefail
+export PATH=/nix/var/nix/profiles/default/bin:$PATH
+dir="$HOME/anix-first-switch"
+mkdir -p "$dir"
+rm -f "$dir/post.ok" "$dir/post.fail"
+exec > >(tee -a "$dir/first-switch.log") 2>&1
+if command -v caffeinate >/dev/null 2>&1; then
+  caffeinate -dimsu -w $$ &
+fi
+trap 'date > "$dir/post.fail"' ZERR
+for f in /etc/nix/nix.conf /etc/nix/nix.custom.conf /etc/bashrc /etc/zshrc /etc/zprofile /etc/shells; do
+  if [ -e "$f" ] && [ ! -e "$f.before-nix-darwin" ]; then
+    sudo mv "$f" "$f.before-nix-darwin"
+  fi
+done
+case "$(uname -m)" in
+  arm64) flake_attr=amac ;;
+  x86_64)
+    flake_attr=amac-intel
+    echo "warning: this Mac is Intel; nixpkgs 26.05 is the last release that supports x86_64-darwin" >&2
+    ;;
+  *)
+    echo "error: unsupported Mac architecture: $(uname -m)" >&2
+    exit 1
+    ;;
+esac
+sudo mkdir -p /etc/nix
+sudo env PATH="/nix/var/nix/profiles/default/bin:$PATH" \
+  NIX_CONFIG='experimental-features = nix-command flakes' \
+  nix run github:LnL7/nix-darwin/nix-darwin-26.05#darwin-rebuild -- \
+  switch --flake "$HOME/.config/anix#$flake_attr"
+date > "$dir/post.ok"
+"#;
+
+pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
+    let cwd = env::current_dir()?;
+    let root = config::find_root(&cwd).context("run this from the anix checkout")?;
+    let loaded = config::load_from(&root);
+    if let Some(error) = &loaded.error {
+        bail!("local/anix.toml: {error}");
+    }
+    let config = loaded.config.clone();
+    validate(&config.mac_host, "mac host")?;
+    validate(&config.amac, "mac user")?;
+
+    let personal = secrets::personal_key()?;
+    if !is_nonempty(&personal) {
+        bail!("missing personal age key; run anix install to restore it from Apple Passwords");
+    }
+    if !is_nonempty(&secrets::secrets_file(&root)) {
+        bail!(
+            "missing {}; run anix install first",
+            secrets::secrets_file(&root).display()
+        );
+    }
+    let builder = secrets::builder_key()?;
+    let builder_pub = builder.with_extension("pub");
+    if !is_nonempty(&builder) || !is_nonempty(&builder_pub) {
+        bail!("missing {}; run anix install first", builder.display());
+    }
+
+    nix::require(ui)?;
+    let nix = Nix::new(ui, &root, "anix");
+    let secrets = Secrets::new(&nix);
+    let remote = Remote::new(ui, &config.mac_host, &config.amac)?;
+
+    if ui.dry_run {
+        ui.info(&format!(
+            "Mac host {}, user {}",
+            config.mac_host, config.amac
+        ));
+        ui.note("check SSH, install Nix if missing, copy ~/.config/anix, add the amac recipient,");
+        ui.note("keep the Mac awake, enable Screen Sharing, and verify 5900 locally and remotely");
+        if options.disable_filevault {
+            ui.note("disable FileVault and wait for decryption");
+        } else {
+            ui.note("leave FileVault alone unless the run prompts and you accept");
+        }
+        ui.note("set auto-login from mac-login-password, verify it, then open the first switch");
+        return Ok(0);
+    }
+
+    let (password, prompted) = read_password(ui, &secrets)?;
+
+    if let Some(code) = nfs_gate(ui)? {
+        return Ok(code);
+    }
+
+    ui.step(&format!("Connecting to {}", remote.target()));
+    connect(ui, &remote, &password)?;
+
+    let arch = remote
+        .key_capture(&["uname", "-m"])
+        .ok()
+        .map(|output| output.stdout.trim().to_string())
+        .unwrap_or_default();
+    match arch.as_str() {
+        "arm64" => ui.info("Mac architecture: arm64"),
+        "x86_64" => {
+            ui.warn("this Mac is Intel (x86_64). nixpkgs 26.05 is the last release that");
+            ui.warn("supports x86_64-darwin, so Nix security updates stop after 2026.");
+        }
+        _ => bail!("unsupported Mac architecture: {arch}"),
+    }
+
+    ui.step(&format!("Authorizing the builder key for {}", config.amac));
+    let pubkey = fs::read_to_string(&builder_pub)
+        .with_context(|| format!("cannot read {}", builder_pub.display()))?;
+    authorize_key(ui, &remote, &password, &pubkey)?;
+    let mut key_ok = false;
+    for _ in 0..3 {
+        if remote.key_ok() {
+            key_ok = true;
+            break;
+        }
+        sleep(Duration::from_secs(2));
+    }
+    if !key_ok {
+        bail!(
+            "the builder key is not authorized for {}; check ~/.ssh/authorized_keys on the Mac",
+            remote.target()
+        );
+    }
+    ui.ok("key-only SSH works");
+
+    if !ui.assume_yes
+        && !ui.ask(
+            &format!("Enable Screen Sharing and keep {} awake now?", config.mac_host),
+            true,
+        )?
+    {
+        bail!("the Mac was not prepared; rerun when ready");
+    }
+
+    ui.step(&format!("Keeping {} awake", config.mac_host));
+    let ran = remote.sudo(&password, PMSET)?;
+    if !ran.ok() {
+        ui.warn("pmset failed; the Mac may sleep during the first switch");
+    }
+
+    if prompted {
+        ui.step("Storing mac-login-password in sops");
+        secrets.set_value("mac-login-password", &password)?;
+        let stored = secrets.get("mac-login-password").unwrap_or_default();
+        if stored != password {
+            bail!("mac-login-password was not stored correctly; rerun without --yes to be prompted again");
+        }
+        ui.ok("mac-login-password stored");
+    }
+
+    if let Some(code) = enable_screen_sharing(ui, &remote, &password, &config.mac_host)? {
+        return Ok(code);
+    }
+
+    ui.step("Checking the Command Line Tools on the Mac");
+    if !has_clt(&remote) {
+        ui.info("The Command Line Tools are missing on the Mac");
+        ui.note("Connect through Screen Sharing, then run on the Mac: xcode-select --install");
+        if ui.assume_yes {
+            return Ok(3);
+        }
+        if !ui.ask("Continue once the installer is finished?", true)? {
+            return Ok(3);
+        }
+        if !has_clt(&remote) {
+            bail!("the Command Line Tools are still missing on the Mac");
+        }
+    }
+
+    ui.step("Checking the builder key in the Mac host config");
+    let local_pub = root.join(secrets::BUILDER_PUB_REL);
+    if !is_nonempty(&local_pub) {
+        bail!("{} is missing; run anix install first", local_pub.display());
+    }
+    if fs::read_to_string(&local_pub)?.trim() != pubkey.trim() {
+        bail!(
+            "{} does not hold the current builder key; run anix install first",
+            local_pub.display()
+        );
+    }
+
+    ui.step("Checking Nix on the Mac");
+    if !remote
+        .key_capture(&["test", "-x", NIX_MAC])
+        .map(|output| output.success())
+        .unwrap_or(false)
+    {
+        if !ui.assume_yes && !ui.ask("Install Nix on the Mac now?", true)? {
+            return Ok(3);
+        }
+        let ran = remote.key_run(&[
+            "curl --proto '=https' --tlsv1.2 -sSfL https://nixos.org/nix/install -o \"$HOME/anix-nix-install.sh\"",
+        ])?;
+        if !ran.ok() {
+            bail!("could not download the Nix installer on the Mac");
+        }
+        if !remote.sudo(&password, INSTALL_NIX)?.ok() {
+            let _ = remote.key_run(&["rm -f \"$HOME/anix-nix-install.sh\""]);
+            bail!("the Nix installer failed on the Mac");
+        }
+        if !remote
+            .key_capture(&["test", "-x", NIX_MAC])
+            .map(|output| output.success())
+            .unwrap_or(false)
+        {
+            bail!("Nix was not installed on the Mac");
+        }
+    }
+
+    if remote
+        .key_capture(&["test", "-e", "$HOME/.config/anix/.git"])
+        .map(|output| output.success())
+        .unwrap_or(false)
+        && !ui.ask("Replace the existing ~/.config/anix checkout on the Mac?", true)?
+    {
+        return Ok(3);
+    }
+
+    ui.step("Copying the repository to ~/.config/anix");
+    remote.copy(
+        &root,
+        &["."],
+        "set -euo pipefail; rm -rf \"$HOME/.config/anix.new\"; mkdir -p \"$HOME/.config/anix.new\"; tar -xf - -C \"$HOME/.config/anix.new\"",
+    )?;
+    let swap = remote.key_run(&[
+        "set -euo pipefail; if [ -e \"$HOME/.config/anix\" ]; then mv \"$HOME/.config/anix\" \"$HOME/.config/anix.bak.$(date +%Y%m%d%H%M%S)\"; fi; mv \"$HOME/.config/anix.new\" \"$HOME/.config/anix\"",
+    ])?;
+    if !swap.ok() {
+        bail!("could not move the new checkout into place on the Mac");
+    }
+
+    ui.step("Generating the Mac host key");
+    if !remote.sudo(&password, "set -eu\nsudo ssh-keygen -A\n")?.ok() {
+        bail!("could not generate the Mac host key");
+    }
+    let host_key = remote
+        .key_capture(&["cat", "/etc/ssh/ssh_host_ed25519_key.pub"])
+        .map(|output| output.stdout.trim().to_string())
+        .unwrap_or_default();
+    if host_key.is_empty() {
+        bail!("could not read the Mac host key");
+    }
+    let recipient = secrets.ssh_to_age(&host_key)?;
+    if !recipient.starts_with("age1") {
+        bail!("could not convert the Mac host key");
+    }
+    secrets.add_recipient("amac", &recipient)?;
+    remote.copy(
+        &root,
+        &[
+            secrets::SOPS_REL,
+            secrets::SECRETS_REL,
+        ],
+        "tar -xf - -C \"$HOME/.config/anix\"",
+    )?;
+    ui.ok("amac recipient added");
+
+    let mut filevault_off = false;
+    let mut decrypting = false;
+    let status = remote
+        .key_capture(&["fdesetup", "status"])
+        .map(|output| output.stdout.to_lowercase())
+        .unwrap_or_default();
+    if status.contains("filevault is off.") {
+        ui.info("FileVault is already off");
+        filevault_off = true;
+    } else if status.contains("decryption in progress") {
+        ui.info("FileVault decryption is already running; waiting for it to finish");
+        decrypting = true;
+    } else {
+        let consent = if options.disable_filevault {
+            true
+        } else if ui.assume_yes {
+            false
+        } else {
+            ui.ask(
+                &format!(
+                    "Disable FileVault on {}? It removes at-rest encryption so auto-login can work.",
+                    config.mac_host
+                ),
+                false,
+            )?
+        };
+        if consent {
+            ui.step("Disabling FileVault");
+            let _ = remote.sudo(&password, DISABLE_FILEVAULT)?;
+            let mut started = false;
+            for _ in 0..12 {
+                let text = remote
+                    .key_capture(&["fdesetup", "status"])
+                    .map(|output| output.stdout.to_lowercase())
+                    .unwrap_or_default();
+                if text.contains("filevault is off.") || text.contains("decryption in progress") {
+                    started = true;
+                    break;
+                }
+                sleep(Duration::from_secs(5));
+            }
+            if !started {
+                ui.fail(&format!(
+                    "fdesetup could not start FileVault decryption on {}",
+                    config.mac_host
+                ));
+                ui.note("connect through Screen Sharing and run `sudo fdesetup disable`, entering the FileVault password");
+                ui.note("then rerun this script; it resumes and skips the consent prompt");
+                return Ok(3);
+            }
+            decrypting = true;
+        } else {
+            ui.warn("FileVault stays on; auto-login will not start a session after a reboot");
+        }
+    }
+
+    if decrypting {
+        ui.step("Waiting for FileVault decryption");
+        let mut done = false;
+        for i in 1..=2160 {
+            let text = remote
+                .key_capture(&["fdesetup", "status"])
+                .map(|output| output.stdout.to_lowercase())
+                .unwrap_or_default();
+            if text.contains("filevault is off.") {
+                done = true;
+                break;
+            }
+            if i % 60 == 0 {
+                ui.info(&format!("decryption still running after {} minutes", i * 5 / 60));
+            }
+            sleep(Duration::from_secs(5));
+        }
+        if !done {
+            ui.warn("FileVault decryption is still running on the Mac");
+            ui.warn("it continues without this script; rerun to resume and skip the consent prompt");
+            return Ok(3);
+        }
+        ui.ok("FileVault decryption finished");
+        filevault_off = true;
+    }
+
+    ui.step(&format!("Setting auto-login for {}", config.amac));
+    let mut autologin_verified = false;
+    if remote.autologin(&password)?.ok() {
+        let verify = VERIFY_AUTOLOGIN.replace("@MAC_USER@", &config.amac);
+        match remote.sudo_capture(&password, &verify) {
+            Ok(output) if output.success() => {
+                autologin_verified = true;
+                ui.ok("auto-login verified");
+            }
+            Ok(output) => {
+                ui.warn("auto-login verification failed:");
+                for line in output.stderr.lines().chain(output.stdout.lines()) {
+                    if !line.trim().is_empty() {
+                        ui.note(line);
+                    }
+                }
+            }
+            Err(error) => ui.warn(&format!("auto-login verification failed: {error:#}")),
+        }
+    } else {
+        ui.warn("sysadminctl could not set auto-login; the sops password may not match the Mac login password");
+    }
+
+    ui.step("Checking the console user");
+    let console_uid = remote
+        .key_capture(&["stat", "-f%u", "/dev/console"])
+        .map(|output| output.stdout.trim().to_string())
+        .unwrap_or_default();
+    let mac_uid = remote
+        .key_capture(&["id", "-u", &config.amac])
+        .map(|output| output.stdout.trim().to_string())
+        .unwrap_or_default();
+    if console_uid.is_empty() || mac_uid.is_empty() {
+        bail!("could not read /dev/console and the uid for {}", config.amac);
+    }
+    if console_uid == mac_uid {
+        ui.info(&format!("{} is logged in at the console", config.amac));
+    } else if console_uid == "0" {
+        if !autologin_verified || !filevault_off {
+            ui.fail("the Mac is at the login window and auto-login is not verified");
+            ui.note("Do not reboot it; connect with Screen Sharing, log in, then rerun");
+            return Ok(3);
+        }
+        ui.step("The Mac is at the login window; rebooting so auto-login starts");
+        if !remote
+            .sudo(
+                &password,
+                "set -eu\nsudo shutdown -r now \"anix: starting the auto-login session\"\n",
+            )?
+            .ok()
+        {
+            bail!("could not request a reboot; reboot the Mac through Screen Sharing, then rerun");
+        }
+
+        ui.info("Waiting for the Mac to reboot");
+        let mut down = false;
+        for _ in 0..24 {
+            if !remote.key_ok() {
+                down = true;
+                break;
+            }
+            sleep(Duration::from_secs(5));
+        }
+        if !down {
+            bail!("the Mac stayed reachable after the reboot request; check it through Screen Sharing");
+        }
+        let mut up = false;
+        for _ in 0..72 {
+            if remote.key_ok() {
+                up = true;
+                break;
+            }
+            sleep(Duration::from_secs(5));
+        }
+        if !up {
+            bail!("the Mac did not come back over SSH; connect through Screen Sharing, then rerun");
+        }
+        let new_console = remote
+            .key_capture(&["stat", "-f%u", "/dev/console"])
+            .map(|output| output.stdout.trim().to_string())
+            .unwrap_or_default();
+        if new_console != mac_uid {
+            ui.fail(&format!(
+                "auto-login did not start {} after the reboot",
+                config.amac
+            ));
+            ui.note("connect with Screen Sharing, log in, check FileVault and the secure token, then rerun");
+            return Ok(3);
+        }
+        ui.ok("auto-login started the session");
+    } else {
+        ui.fail(&format!(
+            "uid {console_uid} is logged in at the console, not {} (uid {mac_uid})",
+            config.amac
+        ));
+        ui.note("connect with Screen Sharing, log the other user out, then rerun");
+        return Ok(3);
+    }
+
+    if options.no_first_switch {
+        ui.ok("Mac prepared and host key added; first switch skipped");
+        return Ok(0);
+    }
+
+    ui.step("Writing the first switch command");
+    remote.key_run(&["mkdir -p \"$HOME/anix-first-switch\""])?;
+    remote.key_run(&[
+        "rm -f \"$HOME/anix-first-switch/post.ok\" \"$HOME/anix-first-switch/post.fail\"",
+    ])?;
+    remote.key_run_stdin(
+        "cat > \"$HOME/anix-first-switch/first-switch.command\"",
+        FIRST_SWITCH.as_bytes(),
+    )?;
+    remote.key_run(&["chmod +x \"$HOME/anix-first-switch/first-switch.command\""])?;
+
+    ui.step("Waiting for the Mac first switch");
+    launch_first_switch(ui, &remote, &config.amac);
+    let mut wait = wait_first_switch(ui, &remote);
+    if wait == 1 {
+        ui.warn(&format!(
+            "the first switch stopped; read /Users/{}/anix-first-switch/first-switch.log",
+            config.amac
+        ));
+        ui.info("approve the App Management prompt in the Screen Sharing session, then this retries once");
+        if ui.assume_yes {
+            sleep(Duration::from_secs(5));
+        } else {
+            ui.ask("Retry the first switch?", true)?;
+        }
+        launch_first_switch(ui, &remote, &config.amac);
+        wait = wait_first_switch(ui, &remote);
+    }
+
+    if wait == 0 {
+        ui.ok("Mac first switch finished");
+        remote.key_run(&[
+            "uname -m; mount | grep \" on /Users/\" || true; herdr plugin list 2>/dev/null || true",
+        ])?;
+        record_host_key(ui, &remote, &config.mac_host)?;
+        ui.step("Installing the Herdr plugins");
+        let ran = remote.key_run(&[
+            "anix herdr plugins",
+        ])?;
+        if !ran.ok() {
+            ui.warn("Herdr plugin install failed; rerun it after the first GUI login");
+        }
+        return Ok(0);
+    }
+
+    if wait == 1 {
+        ui.fail("the first switch stopped again");
+        ui.note(&format!(
+            "read /Users/{}/anix-first-switch/first-switch.log",
+            config.amac
+        ));
+        ui.note(&format!(
+            "approve the App Management prompt, then run /Users/{}/anix-first-switch/first-switch.command on the Mac",
+            config.amac
+        ));
+        return Ok(1);
+    }
+
+    ui.warn("no post.ok yet; inspect the first-switch log");
+    ui.warn("the switch may still be running; wait for post.ok before rerunning, or two switches will race");
+    Ok(1)
+}
+
+fn validate(value: &str, label: &str) -> Result<()> {
+    if value.is_empty()
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        bail!("invalid {label}: {value}");
+    }
+    Ok(())
+}
+
+fn is_nonempty(path: &Path) -> bool {
+    path.metadata().map(|meta| meta.len() > 0).unwrap_or(false)
+}
+
+fn read_password(ui: &Ui, secrets: &Secrets) -> Result<(String, bool)> {
+    ui.step("Reading mac-login-password");
+    let stored = secrets.get("mac-login-password").unwrap_or_default();
+    let stored = stored.trim_end_matches('\n').to_string();
+    if !stored.is_empty() {
+        return Ok((stored, false));
+    }
+    if ui.assume_yes {
+        ui.fail("mac-login-password is empty in local/secrets/secrets.yaml");
+        ui.note("with --yes this command never prompts for or stores a password");
+        ui.note("rerun without --yes to be prompted, or set it with:");
+        ui.note("printf '%s' 'THE_MAC_PASSWORD' | jq -Rs . | SOPS_AGE_KEY_FILE=\"$HOME/.config/sops/age/keys.txt\" sops set --value-stdin local/secrets/secrets.yaml '[\"mac-login-password\"]'");
+        bail!("mac-login-password is empty");
+    }
+    let password = ui.ask_secret("Mac login password:")?;
+    if password.is_empty() {
+        bail!("a Mac login password is required; rerun without --yes to be prompted");
+    }
+    ui.info("using the password for this run; it is stored after the first sudo phase succeeds");
+    Ok((password, true))
+}
+
+/// Returns `Some(code)` when the run must stop.
+fn nfs_gate(ui: &Ui) -> Result<Option<u8>> {
+    ui.step("Checking the NFS export");
+    let active = proc::run(
+        "systemctl",
+        &["is-active", "--quiet", "nfs-server"],
+        Mode::Capture,
+    )
+    .map(|output| output.success())
+    .unwrap_or(false);
+    if active {
+        return Ok(None);
+    }
+    let filesystems = fs::read_to_string("/proc/filesystems").unwrap_or_default();
+    if !filesystems.split_whitespace().any(|name| name == "nfsd") {
+        ui.warn("nfs-server is not running and the kernel has not loaded nfsd");
+        ui.warn("the 6.6 WSL kernel builds nfsd as a module and WSL loads it only when the VM starts");
+        ui.note("from Windows PowerShell: wsl --shutdown, then: wsl -d NixOS");
+        return Ok(Some(3));
+    }
+    ui.warn("nfs-server is not running; start it, then rerun: sudo systemctl start nfs-server");
+    Ok(Some(3))
+}
+
+fn connect(ui: &Ui, remote: &Remote, password: &str) -> Result<()> {
+    if remote.key_ok() {
+        ui.info("builder key already authorized; using key-only SSH");
+        return Ok(());
+    }
+
+    let askpass = Askpass::new(password)?;
+    let mut error = String::new();
+    for attempt in 1..=3 {
+        match remote.password_run(&askpass, "true") {
+            Ok(output) if output.success() => return Ok(()),
+            Ok(output) => error = output.stderr,
+            Err(err) => error = format!("{err:#}"),
+        }
+        if attempt < 3 {
+            sleep(Duration::from_secs(3));
+        }
+    }
+
+    let refused = ["Permission denied", "Authentication failed", "Too many authentication failures"]
+        .iter()
+        .any(|needle| error.contains(needle));
+    if refused {
+        ui.fail("reached the Mac, but SSH authentication was refused");
+        ui.note("the builder key is not authorized yet, and mac-login-password was refused");
+        ui.note("update the Mac login password in sops with:");
+        ui.note("printf '%s' 'THE_MAC_PASSWORD' | jq -Rs . | SOPS_AGE_KEY_FILE=\"$HOME/.config/sops/age/keys.txt\" sops set --value-stdin local/secrets/secrets.yaml '[\"mac-login-password\"]'");
+        ui.note("then rerun");
+        bail!("SSH authentication was refused");
+    }
+    ui.fail(&format!("cannot reach {} over SSH", remote.target()));
+    if !error.trim().is_empty() {
+        ui.note(error.trim());
+    }
+    ui.note("on the Mac, turn on Remote Login for the account, allow it, and connect Tailscale");
+    bail!("cannot reach {} over SSH", remote.target())
+}
+
+fn authorize_key(ui: &Ui, remote: &Remote, password: &str, pubkey: &str) -> Result<()> {
+    if remote.key_ok() {
+        return match remote.key_run_stdin(AUTHORIZE_KEY, pubkey.as_bytes()) {
+            Ok(ran) if ran.ok() => Ok(()),
+            _ => bail!("could not authorize the builder key"),
+        };
+    }
+    let askpass = Askpass::new(password)?;
+    ui.info("authorizing the builder key with the login password");
+    let output = remote.password_run_stdin(&askpass, AUTHORIZE_KEY, pubkey.as_bytes())?;
+    if !output.success() {
+        bail!("could not authorize the builder key: {}", output.stderr.trim());
+    }
+    Ok(())
+}
+
+fn has_clt(remote: &Remote) -> bool {
+    remote
+        .key_capture(&["xcode-select", "-p"])
+        .map(|output| output.success())
+        .unwrap_or(false)
+}
+
+/// Returns `Some(code)` when Screen Sharing cannot be reached.
+fn enable_screen_sharing(
+    ui: &Ui,
+    remote: &Remote,
+    password: &str,
+    host: &str,
+) -> Result<Option<u8>> {
+    ui.step(&format!("Enabling Screen Sharing on {host}"));
+    for attempt in 1..=2 {
+        if !remote.sudo(password, SCREEN_SHARING)?.ok() {
+            ui.warn("could not enable Screen Sharing over SSH");
+        }
+        for _ in 0..5 {
+            let local = remote
+                .key_capture(&["nc", "-z", "-w", "2", "127.0.0.1", "5900"])
+                .map(|output| output.success())
+                .unwrap_or(false);
+            if local && port_open(host) {
+                ui.ok(&format!("Screen Sharing is reachable on {host}:5900"));
+                return Ok(None);
+            }
+            sleep(Duration::from_secs(2));
+        }
+        if attempt == 1 {
+            ui.warn(&format!("Screen Sharing is not answering on {host}:5900"));
+            ui.info("check the Mac's System Settings > General > Sharing > Screen Sharing");
+            if ui.assume_yes {
+                sleep(Duration::from_secs(5));
+            } else {
+                ui.ask("Retry Screen Sharing?", true)?;
+            }
+        }
+    }
+    ui.fail(&format!("Screen Sharing did not answer on {host}:5900"));
+    ui.note("enable it on the Mac, then rerun");
+    Ok(Some(3))
+}
+
+fn port_open(host: &str) -> bool {
+    if nix::on_path("nc") {
+        return proc::run("nc", &["-z", "-w", "2", host, "5900"], Mode::Capture)
+            .map(|output| output.success())
+            .unwrap_or(false);
+    }
+    let script = format!("exec 3<>/dev/tcp/{host}/5900");
+    proc::run("timeout", &["3", "bash", "-c", &script], Mode::Capture)
+        .map(|output| output.success())
+        .unwrap_or(false)
+}
+
+fn launch_first_switch(ui: &Ui, remote: &Remote, user: &str) {
+    let _ = remote.key_run(&[
+        "rm -f \"$HOME/anix-first-switch/post.ok\" \"$HOME/anix-first-switch/post.fail\"",
+    ]);
+    let command = format!("/Users/{user}/anix-first-switch/first-switch.command");
+    for _ in 0..5 {
+        if remote
+            .key_capture(&["open", "-a", "Terminal", &command])
+            .map(|output| output.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        sleep(Duration::from_secs(2));
+    }
+    ui.warn("could not open Terminal over SSH; run on the Mac:");
+    ui.note(&command);
+}
+
+/// 0 finished, 1 the command wrote post.fail, 3 timed out.
+fn wait_first_switch(ui: &Ui, remote: &Remote) -> u8 {
+    for i in 1..=540 {
+        if remote
+            .key_capture(&["test", "-e", "$HOME/anix-first-switch/post.ok"])
+            .map(|output| output.success())
+            .unwrap_or(false)
+        {
+            return 0;
+        }
+        if remote
+            .key_capture(&["test", "-e", "$HOME/anix-first-switch/post.fail"])
+            .map(|output| output.success())
+            .unwrap_or(false)
+        {
+            return 1;
+        }
+        sleep(Duration::from_secs(10));
+        if i % 60 == 0 {
+            ui.info(&format!(
+                "still building after {} minutes; the first switch compiles Herdr from source",
+                i / 6
+            ));
+        }
+    }
+    3
+}
+
+fn record_host_key(ui: &Ui, remote: &Remote, host: &str) -> Result<()> {
+    let known = ui
+        .run("sudo", &["ssh-keygen", "-F", host])
+        .map(|ran| ran.ok())
+        .unwrap_or(false);
+    if known {
+        return Ok(());
+    }
+    ui.run("sudo", &["install", "-d", "-m", "700", "/root/.ssh"])?;
+    let public = remote
+        .key_capture(&["cat", "/etc/ssh/ssh_host_ed25519_key.pub"])
+        .map(|output| output.stdout)
+        .unwrap_or_default();
+    let mut parts = public.split_whitespace();
+    let (Some(kind), Some(key)) = (parts.next(), parts.next()) else {
+        bail!("could not read the Mac host key");
+    };
+    let line = format!("{host} {kind} {key}\n");
+    let output = proc::run_with_stdin(
+        "sudo",
+        &["tee", "-a", "/root/.ssh/known_hosts"],
+        &[],
+        line.as_bytes(),
+    )?;
+    if !output.success() {
+        bail!("could not record the Mac host key for root");
+    }
+    ui.ok("recorded the Mac host key for the root builder");
+    Ok(())
+}
+
+pub struct ScreenSharingOptions {
+    pub enable: bool,
+    pub disable: bool,
+}
+
+const REMOTE_STATE: &str = r#"printf 'system   macOS %s (%s)\n' "$(sw_vers -productVersion)" "$(sysctl -n hw.model)"
+if launchctl print system/com.apple.screensharing >/dev/null 2>&1; then
+  printf 'service  loaded\n'
+else
+  printf 'service  not loaded\n'
+fi
+if /usr/bin/nc -z 127.0.0.1 5900 2>/dev/null; then
+  printf 'address  127.0.0.1:5900 listening\n'
+else
+  printf 'address  127.0.0.1:5900 closed\n'
+fi
+printf 'filevault %s\n' "$(fdesetup status 2>/dev/null | head -1)"
+printf 'power    %s\n' "$(pmset -g batt | head -1 | sed 's/^ *//')"
+online=$(/usr/sbin/system_profiler SPDisplaysDataType 2>/dev/null | grep -c 'Online: Yes')
+printf 'displays %s online\n' "${online:-0}"
+"#;
+
+/// `anix mac screen-sharing`: inspect or toggle the service on the Mac.
+pub fn screen_sharing(ui: &Ui, options: &ScreenSharingOptions) -> Result<u8> {
+    let cwd = env::current_dir()?;
+    let root = config::find_root(&cwd).context("run this from the anix checkout")?;
+    let loaded = config::load_from(&root);
+    if let Some(error) = &loaded.error {
+        bail!("local/anix.toml: {error}");
+    }
+    let config = loaded.config.clone();
+    validate(&config.mac_host, "mac host")?;
+    validate(&config.amac, "mac user")?;
+
+    let mut candidates: Vec<Option<std::path::PathBuf>> = Vec::new();
+    if let Ok(key) = secrets::builder_key() {
+        if is_nonempty(&key) {
+            candidates.push(Some(key));
+        }
+    }
+    if let Some(home) = env::var_os("HOME") {
+        let alt = std::path::Path::new(&home).join(".ssh/imc_mac");
+        if !candidates.iter().any(|c| c.as_deref() == Some(alt.as_path())) && is_nonempty(&alt) {
+            candidates.push(Some(alt));
+        }
+    }
+    candidates.push(None);
+
+    let mut remote = None;
+    for key in candidates {
+        let candidate = Remote::with_key(ui, &config.mac_host, &config.amac, key)?;
+        if candidate.key_ok() {
+            remote = Some(candidate);
+            break;
+        }
+    }
+    let Some(remote) = remote else {
+        ui.fail(&format!(
+            "could not log in to {} with the builder key, ~/.ssh/imc_mac, or the ssh config",
+            remote_target(&config.mac_host, &config.amac)
+        ));
+        return Ok(3);
+    };
+
+    if options.disable {
+        if !ui.ask(
+            &format!("Stop Screen Sharing on {}?", config.mac_host),
+            true,
+        )? {
+            return Ok(3);
+        }
+        ui.step(&format!("Disabling Screen Sharing on {}", config.mac_host));
+        let ran = remote.key_run_tty(&[
+            "set -e\nsudo launchctl bootout system/com.apple.screensharing 2>/dev/null || true\nsudo launchctl disable system/com.apple.screensharing",
+        ])?;
+        if !ran.ok() {
+            ui.fail("the privileged commands failed");
+            return Ok(1);
+        }
+        ui.ok("Screen Sharing is off");
+        return Ok(0);
+    }
+
+    if options.enable {
+        if !ui.ask(
+            &format!("Run the privileged commands on {} now?", config.mac_host),
+            true,
+        )? {
+            return Ok(3);
+        }
+        ui.step(&format!("Enabling Screen Sharing on {}", config.mac_host));
+        let ran = remote.key_run_tty(&[
+            "set -e\nsudo launchctl enable system/com.apple.screensharing\nsudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true\nsudo launchctl kickstart -k system/com.apple.screensharing 2>/dev/null || true",
+        ])?;
+        if !ran.ok() {
+            ui.fail("the privileged commands failed");
+            return Ok(1);
+        }
+        let mut listening = false;
+        for _ in 0..10 {
+            if remote
+                .key_capture(&["/usr/bin/nc", "-z", "127.0.0.1", "5900"])
+                .map(|output| output.success())
+                .unwrap_or(false)
+            {
+                listening = true;
+                break;
+            }
+            sleep(Duration::from_secs(1));
+        }
+        if listening {
+            ui.ok("Screen Sharing is listening on port 5900");
+            return check_screen_sharing(ui, &remote, &config.mac_host, &config.amac);
+        }
+        ui.warn("port 5900 did not open; the launchctl method was refused");
+        ui.note("Enable Remote Management instead, only if launchctl is unavailable:");
+        ui.note("sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -activate -configure -access -on -restart -agent -privs -all -allowAccessFor -allUsers");
+        return Ok(1);
+    }
+
+    check_screen_sharing(ui, &remote, &config.mac_host, &config.amac)
+}
+
+fn check_screen_sharing(ui: &Ui, remote: &Remote, host: &str, user: &str) -> Result<u8> {
+    ui.step(&format!("Checking {user}@{host}"));
+    if !remote.key_run_stdin("bash -s", REMOTE_STATE.as_bytes())?.ok() {
+        ui.fail("could not read the Mac state over SSH");
+        return Ok(1);
+    }
+    if port_open(host) {
+        ui.ok(&format!("Reachable: {host}:5900 is open"));
+    } else {
+        ui.warn(&format!("Unreachable: {host}:5900 is closed from here"));
+    }
+    ui.note("Rootshell on iOS: New connection > Screen Sharing");
+    ui.note(&format!("Host      {host}"));
+    ui.note(&format!("User      {user}"));
+    ui.note("Password  the macOS login password");
+    ui.note("Mode      High Performance, falling back to Standard");
+    Ok(0)
+}
+
+fn remote_target(host: &str, user: &str) -> String {
+    format!("{user}@{host}")
+}

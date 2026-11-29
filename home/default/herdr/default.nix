@@ -6,9 +6,6 @@
     "herdr/catppuccin-mocha.xresources".source = ./catppuccin-mocha.xresources;
   };
 
-  home.file.".local/bin/herdr-ide".source = ../../../scripts/herdr-ide;
-  home.file.".local/bin/herdr-action".source = ../../../scripts/herdr-action;
-
   # Replace the GitHub herdr-sidebar with the single-ttt-pane build.
   home.activation.herdrSidebar = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
     if [ -z "''${DRY_RUN:-}" ]; then

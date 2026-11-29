@@ -40,7 +40,7 @@ jobs:
       - name: Check the CLI on macOS
         run: nix run .#anix -- doctor
       - name: Adapter self-test
-        run: ./scripts/apw --self-test
+        run: nix run .#anix -- apw self-test
 
   windows-wsl:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

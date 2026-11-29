@@ -13,9 +13,10 @@ Validate the repository without installing anything:
   - parse scripts/bootstrap-windows.ps1 with pwsh
   - run the brew-shim Rust tests
   - run the anix-cli Rust tests
+  - compare docs/reference.md with `anix help --markdown`
   - run the opencode-dcp-fix Node tests
   - syntax-check and shellcheck the Intel activation fragment
-  - run the apw adapter self-test
+  - run the apw adapter self-test through the CLI
   - run typos over the repository when typos is on PATH
 
 Options:
@@ -148,6 +149,14 @@ else
     fail "anix-cli tests failed"
 fi
 
+echo "==> docs/reference.md command block"
+cargo run --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" -- help --markdown   >"$tmp_dir/reference.generated" || fail "anix help --markdown failed"
+sed -n '/<!-- cli:start -->/,/<!-- cli:end -->/p' "$repo_root/docs/reference.md" |
+  sed '1d;$d' | grep -v '^$' >"$tmp_dir/reference.embedded"
+grep -v '^$' "$tmp_dir/reference.generated" >"$tmp_dir/reference.generated.trim"
+diff -u "$tmp_dir/reference.embedded" "$tmp_dir/reference.generated.trim" ||
+  fail "docs/reference.md drifted; replace the cli block with anix help --markdown"
+
 echo "==> node --test pkgs/opencode-dcp-fix"
 if command -v node >/dev/null 2>&1; then
   node --test "$repo_root"/pkgs/opencode-dcp-fix/test/*.test.mjs || fail "opencode-dcp-fix tests failed"
@@ -157,7 +166,8 @@ else
 fi
 
 echo "==> apw adapter self-test"
-"$repo_root/scripts/apw" --self-test || fail "apw adapter self-test failed"
+cargo run --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" -- apw self-test ||
+  fail "apw adapter self-test failed"
 
 echo "==> typos"
 if command -v typos >/dev/null 2>&1; then

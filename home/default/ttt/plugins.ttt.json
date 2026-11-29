@@ -25,7 +25,7 @@
       "commands": true,
       "keybindings": true,
       "editor.read": true,
-      "system.exec": ["ttt-handoff"]
+      "system.exec": ["anix"]
     },
     "grantsVersion": 2
   },

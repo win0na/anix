@@ -103,9 +103,9 @@ The Mac desktop is the Screen Sharing service on port 5900. Activation enables
 it, and the Mac bootstrap checks it before the first switch.
 
 ```sh
-scripts/mac-screen-sharing           # report state
-scripts/mac-screen-sharing --enable  # asks for the Mac admin password
-scripts/mac-screen-sharing --disable
+anix mac screen-sharing               # report state
+anix mac screen-sharing --enable      # asks for the Mac admin password
+anix mac screen-sharing --disable
 ```
 
 `--host`, `--user`, and `--key` point elsewhere. Point Rootshell's Screen
@@ -136,15 +136,15 @@ the settings and keybindings from the same repository.
 ## Apple Passwords
 
 Linux only, installed by the anix bootstrap. It builds apw with
-`scripts/install-apw` before it creates the personal key, then offers `apw
+`anix apw install` before it creates the personal key, then offers `apw
 login` and `apw sync` after the switch and backs up the key. `--path DIR`
 installs from a local checkout, and `--force` rebuilds an existing install.
 The binary needs `glibc`, `libdbus-1`, `libgcc_s`, and `libsystemd` at runtime.
 
 ```sh
-scripts/apw available
-scripts/apw backup check
-scripts/apw secret get <NAME>
+anix apw available
+anix apw backup check
+anix apw secret get <NAME>
 ```
 
 `APW_MODE=off` skips both the install and the sign-in, `APW_MODE=required`

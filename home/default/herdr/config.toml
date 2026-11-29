@@ -38,5 +38,5 @@ description = "open TTT editor"
 [[keys.command]]
 key = "prefix+i"
 type = "shell"
-command = "herdr-ide"
+command = "anix herdr ide"
 description = "IDE layout: sidebar, agent, ttt"

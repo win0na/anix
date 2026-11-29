@@ -7,6 +7,6 @@ keys:
   # recovery: &recovery age1...
 
 creation_rules:
-  - path_regex: ^secrets/[^/]+\.yaml$
+  - path_regex: ^(local/)?secrets/[^/]+\.yaml$
     age:
       - *personal

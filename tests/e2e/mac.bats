@@ -14,7 +14,7 @@ teardown() {
 # fx comes from e2e_setup in lib.bash.
 # shellcheck disable=SC2154
 mac() {
-  "$fx/repo/scripts/setup-remote-mac" --no-first-switch "$@"
+  "$ANIX_CLI" mac --no-first-switch "$@"
 }
 
 @test "filevault off is skipped and the prep still runs" {
@@ -74,17 +74,16 @@ mac() {
   run mac --yes
   [ "$status" -ne 0 ]
   assert_contains "$output" "mac-login-password is empty"
-  assert_contains "$output" "sops set --value-stdin secrets/secrets.yaml"
+  assert_contains "$output" "sops set --value-stdin local/secrets/secrets.yaml"
 }
 
 @test "an empty secret prompts without --yes and stores the password" {
   e2e_set_secret '["mac-login-password"]' ''
-  run bash -c 'printf "%s\n\n" macpass | "$1" --no-first-switch' _ \
-    "$fx/repo/scripts/setup-remote-mac"
+  run bash -c 'printf "%s\n" macpass | "$1" mac --no-first-switch' _ "$ANIX_CLI"
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "Storing mac-login-password in sops"
   [ "$(SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" \
-    sops decrypt --extract '["mac-login-password"]' "$fx/repo/secrets/secrets.yaml")" = macpass ]
+    sops decrypt --extract '["mac-login-password"]' "$fx/repo/local/secrets/secrets.yaml")" = macpass ]
 }
 
 @test "console uid 0 reboots only after verified auto-login" {
@@ -128,7 +127,7 @@ mac() {
   run mac --yes
   [ "$status" -ne 0 ]
   assert_contains "$output" "mac-login-password was refused"
-  assert_contains "$output" "sops set --value-stdin secrets/secrets.yaml"
+  assert_contains "$output" "sops set --value-stdin local/secrets/secrets.yaml"
   assert_contains "$output" 'SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt"'
   [[ $output != *"Remote Login"* ]]
 }

@@ -126,6 +126,39 @@ pub fn run_capture_stdin(
     })
 }
 
+/// Run a command with `input` on stdin, leaving its output on the terminal.
+pub fn run_with_stdin(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    input: &[u8],
+) -> Result<Output> {
+    use std::io::Write;
+
+    let mut command = Command::new(program);
+    command.args(args);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.stdin(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("could not run {program}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input)
+            .with_context(|| format!("could not write to {program}"))?;
+    }
+    let status = child
+        .wait()
+        .with_context(|| format!("could not wait for {program}"))?;
+    Ok(Output {
+        status,
+        stdout: String::new(),
+        stderr: String::new(),
+    })
+}
+
 /// Run a probe and return its trimmed stdout when it succeeds.
 pub fn probe(program: &str, args: &[&str]) -> Option<String> {
     let output = run(program, args, Mode::Capture).ok()?;
@@ -137,6 +170,68 @@ pub fn probe(program: &str, args: &[&str]) -> Option<String> {
         None
     } else {
         Some(text.to_string())
+    }
+}
+
+
+/// Run a child in `cwd` with extra environment.
+pub fn run_in(
+    program: &str,
+    args: &[&str],
+    mode: Mode,
+    env: &[(&str, &str)],
+    cwd: &std::path::Path,
+) -> Result<Output> {
+    let mut command = Command::new(program);
+    command.args(args).current_dir(cwd);
+    match mode {
+        Mode::Inherit => {
+            for (key, value) in env {
+                command.env(key, value);
+            }
+            let status = command
+                .status()
+                .with_context(|| format!("could not run {program}"))?;
+            Ok(Output {
+                status,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+        Mode::Capture => {
+            for (key, value) in env {
+                command.env(key, value);
+            }
+            let output = command
+                .output()
+                .with_context(|| format!("could not run {program}"))?;
+            Ok(Output {
+                status: output.status,
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            })
+        }
+        Mode::Log(path) => {
+            for (key, value) in env {
+                command.env(key, value);
+            }
+            let file = File::create(&path)
+                .with_context(|| format!("could not write {}", path.display()))?;
+            let errors = file
+                .try_clone()
+                .with_context(|| format!("could not write {}", path.display()))?;
+            let status = command
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(file))
+                .stderr(Stdio::from(errors))
+                .status()
+                .with_context(|| format!("could not run {program}"))?;
+            Ok(Output {
+                status,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
     }
 }
 

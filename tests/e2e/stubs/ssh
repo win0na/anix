@@ -46,12 +46,12 @@ fi
 case "$cmd" in
   true) exit 0 ;;
   "uname -m") echo arm64; exit 0 ;;
-  "xcode-select -p >/dev/null 2>&1")
+  "xcode-select -p"|"xcode-select -p >/dev/null 2>&1")
     [[ ${ANIX_E2E_NO_CLT:-0} == 1 ]] && exit 1
     exit 0
     ;;
   "test -x /nix/var/nix/profiles/default/bin/nix") exit 0 ;;
-  'test -e "$HOME/.config/anix/.git"') [[ -e $mac/.config/anix/.git ]]; exit ;;
+  'test -e "$HOME/.config/anix/.git"'|"test -e \$HOME/.config/anix/.git") [[ -e $mac/.config/anix/.git ]]; exit ;;
   "cat /etc/ssh/ssh_host_ed25519_key.pub") cat "$msys/etc/ssh/ssh_host_ed25519_key.pub"; exit 0 ;;
   "sudo ssh-keygen -A")
     mkdir -p "$msys/etc/ssh"

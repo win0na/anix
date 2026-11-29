@@ -1,92 +1,308 @@
 # Reference
 
-The `anix` command surface, the paths it owns, and the scripts that remain.
+Every command, flag, config key, path, and exit code in one place. `anix help --markdown` generates the command section; `scripts/check.sh` fails when this file drifts from it.
 
-## Commands
+## Command reference
 
-| Command | Purpose |
+<!-- cli:start -->
+## Command reference
+
+Install and operate the anix hosts
+
+### Usage
+
+```
+anix [OPTIONS] <COMMAND>
+```
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+| Command | What it does |
 | --- | --- |
-| `anix install` | Install or update this host |
-| `anix migrate` | Migrate Ubuntu WSL to NixOS-WSL |
-| `anix doctor [host]` | Check the machine; `--json` for machine output |
-| `anix rebuild [host]` | Switch `anix` or `amac` |
-| `anix mount-src` | Mount the anix project root over NFS (macOS) |
-| `anix projects [NAME...]` | Move home directories under the project root |
-| `anix ios PROJECT SCHEME [UDID]` | Build and install an iOS app on the Mac |
 | `anix version` | Print the version |
+| `anix install` | Install or update this host |
+| `anix mac` | Prepare the Mac over SSH and start its first switch |
+| `anix migrate` | Migrate Ubuntu WSL to NixOS-WSL |
+| `anix apw` | Read and write Apple Passwords through apw |
+| `anix herdr` | Herdr shortcuts, IDE layout, and plugins |
+| `anix ttt` | Open files in a Mac editor |
+| `anix doctor` | Check this machine and report what is missing |
+| `anix rebuild` | Rebuild a host |
+| `anix mount-src` | Mount the anix project root over NFS (macOS) |
+| `anix projects` | Move home directories under the shared project root |
+| `anix ios` | Build and install an iOS app on the Mac |
 
-`host` is `anix` or `amac`; without it the command uses the current machine.
+### `anix version`
 
-## Global flags
+Print the version
 
-| Flag | Effect |
+### `anix install`
+
+Install or update this host
+
+### `anix mac`
+
+Prepare the Mac over SSH and start its first switch
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--no-first-switch` |  | Prepare the Mac and add its host key, then stop before the first switch |
+| `--disable-filevault` |  | Disable FileVault without prompting |
+
+| Command | What it does |
 | --- | --- |
-| `--yes` | Accept defaults and never prompt |
-| `--dry-run` | Print the plan without changing anything |
+| `anix mac screen-sharing` | Inspect or toggle Screen Sharing on the Mac |
 
-`anix ios` also takes `--build-only` and `--configuration NAME` (default `Release`).
+### `anix mac screen-sharing`
+
+Inspect or toggle Screen Sharing on the Mac
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--enable` |  | Enable Screen Sharing |
+| `--disable` |  | Stop and disable Screen Sharing |
+
+### `anix migrate`
+
+Migrate Ubuntu WSL to NixOS-WSL
+
+### `anix apw`
+
+Read and write Apple Passwords through apw
+
+| Command | What it does |
+| --- | --- |
+| `anix apw available` | List what apw can tell you (JSON-backed availability check) |
+| `anix apw version` | Print the apw version |
+| `anix apw login` | Sign in to Apple Passwords |
+| `anix apw sync` | Force a sync |
+| `anix apw backup` | Check the local backup state |
+| `anix apw secret` | Inspect or change one secret |
+| `anix apw install` | Build and install the pinned apw binary (Linux only) |
+| `anix apw self-test` | Run the adapter self-test |
+
+### `anix apw available`
+
+List what apw can tell you (JSON-backed availability check)
+
+### `anix apw version`
+
+Print the apw version
+
+### `anix apw login`
+
+Sign in to Apple Passwords
+
+### `anix apw sync`
+
+Force a sync
+
+### `anix apw backup`
+
+Check the local backup state
+
+### `anix apw secret`
+
+Inspect or change one secret
+
+| Command | What it does |
+| --- | --- |
+| `anix apw secret exists` | Report whether one secret exists |
+| `anix apw secret get` | Print one secret |
+| `anix apw secret set` | Store a one-line value from stdin, then sync |
+| `anix apw secret delete` | Delete one secret, then sync |
+| `anix apw secret verify` | Compare stdin with the stored value |
+
+### `anix apw secret exists`
+
+Report whether one secret exists
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `<name>` |  |  |
+
+### `anix apw secret get`
+
+Print one secret
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `<name>` |  |  |
+
+### `anix apw secret set`
+
+Store a one-line value from stdin, then sync
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `<name>` |  |  |
+| `--value-stdin` |  | Read the value from stdin |
+| `--url <URL>` |  | Login URL for a new entry. Defaults to https://anix.invalid/NAME |
+
+### `anix apw secret delete`
+
+Delete one secret, then sync
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `<name>` |  |  |
+
+### `anix apw secret verify`
+
+Compare stdin with the stored value
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `<name>` |  |  |
+
+### `anix apw install`
+
+Build and install the pinned apw binary (Linux only)
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--path <PATH>` |  | Install from a local checkout instead of GitHub |
+| `--force` |  | Rebuild and replace an existing install |
+
+### `anix apw self-test`
+
+Run the adapter self-test
+
+### `anix herdr`
+
+Herdr shortcuts, IDE layout, and plugins
+
+| Command | What it does |
+| --- | --- |
+| `anix herdr action` | Run one Rootshel profile shortcut |
+| `anix herdr ide` | Build the IDE layout in the focused workspace |
+| `anix herdr plugins` | Link the pinned Herdr plugins |
+
+### `anix herdr action`
+
+Run one Rootshel profile shortcut
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `<action>` |  |  |
+
+### `anix herdr ide`
+
+Build the IDE layout in the focused workspace
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--pane <PANE>` |  | Pane to build the layout around. Defaults to the focused pane |
+
+### `anix herdr plugins`
+
+Link the pinned Herdr plugins
+
+### `anix ttt`
+
+Open files in a Mac editor
+
+| Command | What it does |
+| --- | --- |
+| `anix ttt handoff` | Open a file in VS Code on the Mac over the code tunnel |
+
+### `anix ttt handoff`
+
+Open a file in VS Code on the Mac over the code tunnel
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `<target>` |  | Editor to open. Only vscode is supported |
+| `<path>` |  | File to open. Must be under the shared project root |
+| `[line]` |  | Line to place the cursor on |
+| `[col]` |  | Column to place the cursor on |
+
+### `anix doctor`
+
+Check this machine and report what is missing
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `[host]` |  | Machine to inspect. Defaults to the detected machine |
+| `--json` |  | Print machine-readable JSON |
+
+### `anix rebuild`
+
+Rebuild a host
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `[host]` |  | Host to rebuild: anix or amac. Defaults to this machine |
+
+### `anix mount-src`
+
+Mount the anix project root over NFS (macOS)
+
+### `anix projects`
+
+Move home directories under the shared project root
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `[names]` |  | Directory names under $HOME to move. Without them, list candidates |
+
+### `anix ios`
+
+Build and install an iOS app on the Mac
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `<project>` |  | Project path on the Mac, absolute or under the project root |
+| `<scheme>` |  | Xcode scheme to build |
+| `[device]` |  | Device UDID; required unless --build-only |
+| `--build-only` |  |  |
+| `--configuration <CONFIGURATION>` | `Release` |  |
+<!-- cli:end -->
+
+## Configuration
+
+`local/anix.toml` is the only machine config. It is gitignored and read by the CLI and by `flake.nix` through a `path:` flake ref.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `anix` | `$USER` | Linux login on the anix host |
+| `amac` | `$USER` | macOS short name on amac |
+| `macHost` | `amac` | Tailscale or MagicDNS name of the Mac |
+| `projectsDir` | `src` | Shared project root, relative to the home directory or absolute under it or `/mnt/<letter>` |
+
+Logins accept letters, digits, dot, underscore, and dash. `projectsDir` rejects `/`, empty segments, hidden segments, and protected names such as `Documents` or `Library`.
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Done |
-| `1` | Failed |
-| `2` | Usage error |
-| `3` | A human must act: install Nix, approve a prompt, restore a key |
-
-## Configuration
-
-`local/anix.toml` is the only source of machine settings:
-
-```toml
-anix = "winona"
-amac = "winona"
-macHost = "amac"
-projectsDir = "src"
-```
-
-`flake.nix` reads the same file with `builtins.fromTOML` and falls back to the anix/amac placeholders. Nix cannot see gitignored files, so use `path:` refs: `nix build path:.#anix`, `nixos-rebuild switch --flake path:$PWD#anix`. `anix` already does this.
+| 0 | The command finished |
+| 1 | The command failed |
+| 2 | Bad usage or an invalid value |
+| 3 | A human has to act first: a password, App Management, FileVault, Remote Login |
 
 ## Paths
 
-| Path | Contents |
+| Path | What lives there |
 | --- | --- |
-| `local/anix.toml` | Machine settings |
-| `local/.sops.yaml` | Public age recipients |
-| `local/secrets/secrets.yaml` | Encrypted secrets; gitignored |
-| `local/mac-builder.pub` | Mac builder public key |
+| `local/anix.toml` | Machine config |
+| `local/.sops.yaml` | sops recipients: personal, the two hosts, and an optional recovery key |
+| `local/secrets/secrets.yaml` | Encrypted secrets: `mac-builder-key`, `cachix-token`, `mac-login-password` |
+| `local/mac-builder.pub` | Builder public key installed on the Mac |
 | `~/.config/sops/age/keys.txt` | Personal age key |
-| `~/.ssh/mac-builder` | Mac builder key pair |
-| `/etc/nix/mac-builder` | Builder key installed by sops |
-| `/etc/ssh/ssh_host_ed25519_key` | Host key and age recipient |
+| `~/.ssh/mac-builder` | Builder key used for host-to-host SSH |
+| `~/.local/bin/apw` | Installed apw binary |
+| `~/.local/lib/apw` | apw stamp and GC roots |
 
-## Secrets
+## Scripts
 
-`sops-nix` decrypts `local/secrets/secrets.yaml` at activation. `anix install` creates it from the personal key, then adds the host recipient with `sops updatekeys`. `local/secrets/secrets.yaml` is not committed; back it up with `scripts/apw` or your password manager.
-
-## Still shell
-
-These run from `scripts/` and are not Rust yet:
+Three shell files remain, all bootstrap-level.
 
 | Script | Purpose |
 | --- | --- |
-| `setup-remote-mac` | Prepare the Mac over SSH, enable Screen Sharing, run the first switch |
-| `mac-screen-sharing` | Turn Screen Sharing on from anix |
-| `apw` | Apple Passwords wrapper for the age-key backup |
-| `install-apw` | Build and install the pinned `apw` binary |
-| `herdr-action`, `herdr-ide` | Herdr layout shortcuts called by plugins |
-| `ttt-handoff` | Open a file in VS Code on the Mac |
-| `install-herdr-plugins.sh` | Link the pinned Herdr plugins |
-| `bootstrap-windows.ps1` | Windows entry shim |
-| `install` | URL entry shim |
-| `check.sh` | Repository validation |
-
-## Repository checks
-
-```sh
-scripts/check.sh
-./tests/e2e/run.sh
-```
-
-`check.sh` evaluates both hosts, runs shellcheck and `pwsh` parsing, runs the Rust and Node tests, and checks spelling. The e2e suite runs the Rust CLI and stubbed installers under `bats`.
+| `scripts/install` | The `curl` entry point: installs Nix, gets the checkout, runs `anix install` |
+| `scripts/bootstrap-windows.ps1` | Enables WSL, imports NixOS, then hands off to the same install path |
+| `scripts/check.sh` | Repository gate: evaluations, lint, unit tests, E2E tests, reference drift |
