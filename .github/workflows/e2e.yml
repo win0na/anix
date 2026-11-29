@@ -25,7 +25,7 @@ jobs:
             extra-substituters = https://${{ vars.CACHIX_CACHE || 'anix' }}.cachix.org
             extra-trusted-public-keys = ${{ vars.CACHIX_PUBLIC_KEY || 'anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k=' }}
       - name: Install pipeline against a stubbed Windows/WSL/Mac boundary
-        run: ./tests/e2e/run.sh --print-output-on-failure
+        run: ./tests/e2e/run.sh tests/e2e/*.bats --print-output-on-failure
 
   ubuntu-ssh:
     runs-on: ubuntu-24.04
