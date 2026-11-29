@@ -1,67 +1,41 @@
 #!/usr/bin/env bash
+# Entry point for a new machine. Installs Nix, gets the checkout, then hands
+# over to `anix install`, which owns everything else.
 set -euo pipefail
 
 if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
-  echo "error: run scripts/install as your user, not root" >&2
+  echo "error: run as your user, not root" >&2
   echo "sudo puts the checkout, keys, and secrets under /root" >&2
   exit 1
 fi
 
 usage() {
   cat <<'EOF'
-Usage: scripts/install [options] [REPO_URL]
+Usage: scripts/install [options]
 
-One command for a new machine. It installs Nix and the few tools the scripts
-need, clones your fork, creates the keys and secrets, and runs the host
-install.
+One command for a new machine: installs Nix, clones the repository to
+~/.config/anix, and runs `anix install`.
 
 From Ubuntu WSL or macOS:
 
   bash <(curl -fsSL https://raw.githubusercontent.com/win0na/anix/main/scripts/install)
 
-The fork URL is prompted when omitted; --yes requires ANIX_REPO_URL or a
-positional fork URL.
-
-Options:
-  --ensure-nix       Install Nix if it is missing, then exit. Used by the
-                     other scripts.
-  --anix-user NAME   Linux login for anix. Defaults to $USER.
-  --mac-user NAME    macOS short name for amac. Defaults to amac.
-  --mac-host HOST    Mac Tailscale/MagicDNS name for amac. Defaults to amac.
-  --projects-dir DIR Shared project root. Defaults to the value in users.nix.
-  --mac              On NixOS, prepare the Mac after the anix bootstrap.
-  --no-switch        On NixOS, skip the rebuild; used by the Ubuntu handoff.
-  --yes              Accept defaults. Never unregisters Ubuntu.
-  --skip-backup      On Ubuntu WSL, migrate without exporting the distribution.
-  --no-finalize      On Ubuntu WSL, keep Ubuntu and do not offer to unregister it.
-  --windows-ready    On Ubuntu WSL, skip the Windows helper; NixOS is ready.
-  --allow-uac        On Ubuntu WSL, show the UAC prompt from an SSH session.
-  --dry-run          Print the plan without changing anything.
-  --no-pull          Do not pull an existing checkout.
-  -h, --help         Show this help.
-
-On a fresh Windows machine, use scripts/bootstrap-windows.ps1 instead.
+Options are passed to `anix install`:
+  --yes      Accept defaults and never prompt.
+  --dry-run  Print the plan without changing anything.
+  -h, --help Show this help.
 EOF
 }
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
-warn() { printf 'warning: %s\n' "$*" >&2; }
 say() { printf '\n==> %s\n' "$*"; }
-usage_error() { printf 'error: %s\n' "$*" >&2; usage >&2; exit 2; }
-
-run() {
-  printf '  $'
-  printf ' %q' "$@"
-  printf '\n'
-  [[ $dry_run -eq 1 ]] || "$@"
-}
 
 find_nix() {
   command -v nix >/dev/null 2>&1 && return 0
-  local path
-  for path in "$HOME/.nix-profile/bin" /nix/var/nix/profiles/default/bin; do
-    if [[ -x "$path/nix" ]]; then
-      PATH="$path:$PATH"
+  local dir
+  for dir in "$HOME/.nix-profile/bin" /nix/var/nix/profiles/default/bin; do
+    if [[ -x $dir/nix ]]; then
+      PATH="$dir:$PATH"
       export PATH
       return 0
     fi
@@ -74,26 +48,16 @@ ensure_linux_deps() {
   command -v git >/dev/null 2>&1 || packages+=(git)
   command -v curl >/dev/null 2>&1 || packages+=(curl)
   command -v xz >/dev/null 2>&1 || packages+=(xz-utils)
-  if ((${#packages[@]} == 0)); then return 0; fi
+  ((${#packages[@]} == 0)) && return 0
   command -v apt-get >/dev/null 2>&1 || die "install ${packages[*]} and rerun"
   say "installing ${packages[*]}"
-  if [[ $dry_run -eq 1 ]]; then
-    printf '  $ sudo apt-get install -y %s\n' "${packages[*]}"
-    return 0
-  fi
-  run sudo apt-get update
-  run sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}"
+  sudo apt-get update
+  sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}"
 }
 
 ensure_macos_deps() {
-  if xcode-select -p >/dev/null 2>&1; then
-    return 0
-  fi
+  xcode-select -p >/dev/null 2>&1 && return 0
   say "installing the Xcode command line tools"
-  if [[ $dry_run -eq 1 ]]; then
-    printf '  $ xcode-select --install\n'
-    return 0
-  fi
   xcode-select --install || true
   printf 'Finish the installer window, then press Enter. '
   read -r _ || true
@@ -102,14 +66,6 @@ ensure_macos_deps() {
 
 install_nix() {
   say "installing Nix"
-  if [[ $dry_run -eq 1 ]]; then
-    if [[ $(uname -s) == Darwin ]]; then
-      printf '  $ curl -fsSL https://nixos.org/nix/install | sh -s -- --daemon\n'
-    else
-      printf '  $ curl -fsSL https://nixos.org/nix/install | sh -s -- --no-daemon\n'
-    fi
-    return 0
-  fi
   local installer flag
   installer="$(mktemp "${TMPDIR:-/tmp}/nix-install.XXXXXX")"
   if [[ $(uname -s) == Darwin ]]; then
@@ -117,19 +73,11 @@ install_nix() {
   else
     flag=--no-daemon
   fi
-  printf '  $ curl -fsSL https://nixos.org/nix/install -o %s\n' "$installer"
-  if ! curl --proto "=https" --tlsv1.2 -fsSL https://nixos.org/nix/install -o "$installer"; then
-    rm -f "$installer"
-    die "could not download the Nix installer"
-  fi
-  printf '  $ sh %s %s\n' "$installer" "$flag"
-  if ! sh "$installer" "$flag"; then
-    rm -f "$installer"
-    die "the Nix installer failed"
-  fi
+  curl --proto '=https' --tlsv1.2 -fsSL https://nixos.org/nix/install -o "$installer" ||
+    { rm -f "$installer"; die "could not download the Nix installer"; }
+  sh "$installer" "$flag" || { rm -f "$installer"; die "the Nix installer failed"; }
   rm -f "$installer"
   find_nix || die "Nix is installed but not on PATH; open a new shell and rerun"
-  say "Nix: $(command -v nix)"
 }
 
 ensure_nix() {
@@ -138,72 +86,17 @@ ensure_nix() {
     Linux) ensure_linux_deps ;;
     *) die "unsupported operating system: $(uname -s)" ;;
   esac
-  if find_nix; then
-    say "Nix: $(command -v nix)"
-    return 0
-  fi
+  find_nix && return 0
   install_nix
+  say "Nix: $(command -v nix)"
 }
 
-repo_url="${ANIX_REPO_URL:-}"
-anix_user=""
-mac_user=""
-mac_host=""
-projects_dir=""
-prepare_mac=0
-no_switch=0
-assume_yes=0
-dry_run=0
-ensure_nix_only=0
-no_pull=0
-skip_backup=0
-no_finalize=0
-windows_ready=0
-allow_uac=0
-
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    -h|--help) usage; exit 0 ;;
-    --ensure-nix) ensure_nix_only=1; shift ;;
-    --anix-user) [[ $# -ge 2 ]] || usage_error "--anix-user needs a name"; anix_user=$2; shift 2 ;;
-    --anix-user=*) anix_user=${1#*=}; shift ;;
-    --mac-user) [[ $# -ge 2 ]] || usage_error "--mac-user needs a name"; mac_user=$2; shift 2 ;;
-    --mac-user=*) mac_user=${1#*=}; shift ;;
-    --mac-host) [[ $# -ge 2 ]] || usage_error "--mac-host needs a host"; mac_host=$2; shift 2 ;;
-    --mac-host=*) mac_host=${1#*=}; shift ;;
-    --projects-dir) [[ $# -ge 2 && -n $2 ]] || usage_error "--projects-dir needs a path"; projects_dir=$2; shift 2 ;;
-    --projects-dir=*) [[ -n ${1#*=} ]] || usage_error "--projects-dir needs a path"; projects_dir=${1#*=}; shift ;;
-    --mac) prepare_mac=1; shift ;;
-    --no-switch) no_switch=1; shift ;;
-    -y|--yes) assume_yes=1; shift ;;
-    --skip-backup) skip_backup=1; shift ;;
-    --no-finalize) no_finalize=1; shift ;;
-    --windows-ready) windows_ready=1; shift ;;
-    --allow-uac) allow_uac=1; shift ;;
-    --dry-run) dry_run=1; shift ;;
-    --no-pull) no_pull=1; shift ;;
-    --)
-      shift
-      repo_url=${1:-}
-      if [[ $# -gt 0 ]]; then shift; fi
-      ;;
-    -*) usage_error "unknown argument: $1" ;;
-    *) repo_url=$1; shift ;;
-  esac
-done
-
-if [[ $ensure_nix_only -eq 1 ]]; then
-  ensure_nix
-  exit 0
-fi
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
 
 case "$(uname -s)" in
-  Darwin)
-    if [[ "$(uname -m)" == x86_64 ]]; then
-      warn "this Mac is Intel (x86_64). nixpkgs 26.05 is the last release that"
-      warn "supports x86_64-darwin, so Nix security updates stop after 2026."
-    fi
-    ;;
+  Darwin) ;;
   Linux)
     if [[ ! -e /etc/NIXOS ]] && ! grep -qi 'microsoft-standard-WSL2' /proc/version; then
       die "run this on WSL2, NixOS, or macOS"
@@ -212,198 +105,32 @@ case "$(uname -s)" in
   *) die "unsupported operating system: $(uname -s)" ;;
 esac
 
-target="$HOME/.config/anix"
-target_exists=0
-[[ -d $target/.git ]] && target_exists=1
-
-current_root="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)"
-if [[ -n $current_root && -f $current_root/flake.nix && -x $current_root/scripts/install ]]; then
-  repo_root=$current_root
-else
-  repo_root=""
-fi
-
-if [[ -z $repo_url && -z $repo_root && $target_exists -eq 0 ]]; then
-  if [[ $assume_yes -eq 1 ]]; then
-    die "set ANIX_REPO_URL or pass the fork URL with --yes"
-  elif [[ -t 0 ]]; then
-    while [[ -z $repo_url ]]; do
-      read -r -p "Fork URL (create one at https://github.com/win0na/anix/fork): " repo_url || die "a fork URL is required"
-    done
-  else
-    die "set ANIX_REPO_URL or pass the fork URL"
-  fi
-fi
-
-if [[ $(uname -s) == Linux ]]; then
-  if [[ -z $anix_user ]]; then
-    default_user=${USER:-anix}
-    if [[ $assume_yes -eq 1 ]]; then
-      anix_user=$default_user
-    else
-      read -r -p "Linux username for anix [$default_user]: " anix_user || true
-      anix_user=${anix_user:-$default_user}
-    fi
-  fi
-  if [[ -z $mac_user ]]; then
-    if [[ $assume_yes -eq 1 ]]; then
-      mac_user=amac
-    else
-      read -r -p "macOS short name for amac (run whoami on the Mac): " mac_user || true
-    fi
-  fi
-  [[ -n $mac_user ]] || die "a macOS short name is required; run whoami on the Mac"
-  if [[ -z $mac_host ]]; then
-    if [[ $assume_yes -eq 1 ]]; then
-      mac_host=amac
-    else
-      read -r -p "Mac Tailscale/MagicDNS name [amac]: " mac_host || true
-      mac_host=${mac_host:-amac}
-    fi
-  fi
-  for name in "$anix_user" "$mac_user" "$mac_host"; do
-    [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid username or host: $name"
-  done
-fi
-[[ -z $mac_host || $mac_host =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid Mac host: $mac_host"
-if [[ -n $projects_dir ]]; then
-  projects_dir=${projects_dir%/}
-  [[ $projects_dir =~ ^[A-Za-z0-9._/-]+$ ]] || die "invalid project directory: $projects_dir"
-  [[ $projects_dir != *..* ]] || die "project directory must not contain .."
-  [[ $projects_dir != "/" && $projects_dir != "." ]] ||
-    die "project directory must be a directory name or an absolute path"
-fi
-
-if [[ $dry_run -eq 1 ]]; then
-  if [[ -n $repo_root ]]; then
-    say "would use the checkout at $repo_root"
-  elif [[ $target_exists -eq 1 ]]; then
-    say "would use the checkout at $target"
-  else
-    say "would clone $repo_url to $target"
-  fi
-  say "would install Nix if it is missing"
-  if [[ $(uname -s) == Darwin ]]; then
-    say "would run scripts/bootstrap --host amac"
-  elif [[ -e /etc/NIXOS ]]; then
-    say "would write users.nix and run scripts/bootstrap --host anix"
-    [[ $no_switch -eq 1 ]] && say "would skip the rebuild"
-    [[ $prepare_mac -eq 1 ]] && say "would prepare the Mac"
-  else
-    say "would create keys and secrets with scripts/bootstrap --prepare"
-    dry_migrate=(--anix-user "$anix_user" --mac-user "$mac_user" --mac-host "$mac_host")
-    [[ -n $projects_dir ]] && dry_migrate+=(--projects-dir "$projects_dir")
-    [[ $skip_backup -eq 1 ]] && dry_migrate+=(--skip-backup)
-    [[ $no_finalize -eq 1 ]] && dry_migrate+=(--no-finalize)
-    [[ $windows_ready -eq 1 ]] && dry_migrate+=(--windows-ready)
-    [[ $allow_uac -eq 1 ]] && dry_migrate+=(--allow-uac)
-    [[ $assume_yes -eq 1 ]] && dry_migrate+=(--yes)
-    printf 'would run scripts/migrate'
-    printf ' %q' "${dry_migrate[@]}"
-    printf '\n'
-  fi
-  exit 0
-fi
-
 ensure_nix
 
-if [[ -z $repo_root ]]; then
-  if [[ -d "$target/.git" ]]; then
-    repo_root=$target
-    if [[ -n $repo_url ]]; then
-      origin=$(git -C "$repo_root" remote get-url origin 2>/dev/null || true)
-      if [[ -n $origin && $origin != "$repo_url" ]]; then
-        warn "keeping the checkout at $repo_root with origin $origin; ignored $repo_url"
-      fi
-    fi
-    if [[ $no_pull -eq 0 ]]; then
-      if [[ -n "$(git -C "$repo_root" status --porcelain)" ]]; then
-        warn "local changes in $repo_root; not pulling"
-      else
-        run git -C "$repo_root" pull --ff-only || warn "pull failed; using the current checkout"
-      fi
-    fi
-  elif [[ -e $target ]]; then
-    die "$target exists but is not a git checkout"
-  else
-    say "cloning $repo_url to $target"
-    run git clone "$repo_url" "$target" ||
-      die "git clone failed; check the URL and your access, then rerun scripts/install"
-    repo_root=$target
-  fi
+target="$HOME/.config/anix"
+repo=""
+if [[ -f $PWD/flake.nix && -d $PWD/pkgs/anix-cli ]]; then
+  repo=$PWD
+elif [[ -d $target/.git ]]; then
+  repo=$target
+else
+  say "cloning the repository to $target"
+  git clone "${ANIX_REPO_URL:-https://github.com/win0na/anix.git}" "$target" ||
+    die "git clone failed; check your network, then rerun"
+  repo=$target
 fi
 
-cd "$repo_root"
+cd "$repo"
 
-if [[ ! -e .git ]]; then
-  die "not a git checkout: $repo_root"
+# Optional binary cache for the CLI, so a first run substitutes instead of
+# compiling. Set ANIX_CACHE_KEY to the cache's public key to enable it.
+if [[ -n ${ANIX_CACHE_KEY:-} ]]; then
+  export NIX_CONFIG="experimental-features = nix-command flakes
+extra-substituters = ${ANIX_CACHE:-https://win0na-anix.cachix.org}
+extra-trusted-public-keys = $ANIX_CACHE_KEY"
+  say "substituting from ${ANIX_CACHE:-https://win0na-anix.cachix.org}"
 fi
 
-# shellcheck source=lib/config.sh
-# shellcheck disable=SC1091
-. "$repo_root/scripts/lib/config.sh"
-if [[ -n $projects_dir ]]; then
-  anix_check_projects_dir "$projects_dir" "/home/$anix_user" ||
-    die "invalid project directory: $projects_dir"
-fi
-
-# Keep users.nix in step with the flags. The repository may ship a template.
-write_users_nix() {
-  local file="$repo_root/users.nix" current current_dir content
-  current=$(cat "$file" 2>/dev/null || true)
-  current_dir=$(printf '%s\n' "$current" | awk -F'"' '/projectsDir/ { print $2; exit }')
-  [[ -n $projects_dir ]] || projects_dir=${current_dir:-src}
-  anix_check_projects_dir "$projects_dir" "/home/$anix_user" ||
-    die "invalid project directory: $projects_dir"
-  content=$(printf '{\n  anix = "%s";\n  amac = "%s";\n  projectsDir = "%s";\n}' \
-    "$anix_user" "$mac_user" "$projects_dir")
-  if [[ $current == "$content" ]]; then
-    return 0
-  fi
-  printf '%s\n' "$content" >"$file"
-  git -C "$repo_root" add users.nix
-  git -C "$repo_root" -c user.name=anix-bootstrap -c user.email=anix-bootstrap@localhost \
-    commit -m "bootstrap: set the host usernames and project root" -- users.nix >/dev/null 2>&1 || true
-}
-
-case "$(uname -s)" in
-  Darwin)
-    [[ $prepare_mac -eq 1 ]] && warn "--mac applies to NixOS; ignoring"
-    [[ -n $projects_dir ]] && warn "--projects-dir applies to Linux; ignoring"
-    args=(--host amac)
-    if [[ $assume_yes -eq 1 ]]; then args+=(--yes); fi
-    say "starting the Mac bootstrap"
-    exec ./scripts/bootstrap "${args[@]}"
-    ;;
-  Linux)
-    if [[ -e /etc/NIXOS ]]; then
-      write_users_nix
-      args=(--host anix)
-      [[ $no_switch -eq 1 ]] && args+=(--no-switch)
-      if [[ $assume_yes -eq 1 ]]; then args+=(--yes); fi
-      say "starting the anix bootstrap"
-      ./scripts/bootstrap "${args[@]}" || exit $?
-      if [[ $prepare_mac -eq 1 ]]; then
-        mac_args=(--mac-host "$mac_host" --mac-user "$mac_user" --anix-user "$anix_user")
-        if [[ $assume_yes -eq 1 ]]; then mac_args+=(--yes); fi
-        say "starting the remote Mac setup"
-        ./scripts/setup-remote-mac "${mac_args[@]}" || exit $?
-      fi
-      exit 0
-    fi
-    [[ -n ${WSL_DISTRO_NAME:-} ]] || die "WSL_DISTRO_NAME is not set; open a new Ubuntu WSL shell and rerun"
-    prepare_args=(--prepare)
-    if [[ $assume_yes -eq 1 ]]; then prepare_args+=(--yes); fi
-    say "creating keys and secrets"
-    ./scripts/bootstrap "${prepare_args[@]}"
-    migrate_args=(--anix-user "$anix_user" --mac-user "$mac_user" --mac-host "$mac_host")
-    [[ -n $projects_dir ]] && migrate_args+=(--projects-dir "$projects_dir")
-    [[ $skip_backup -eq 1 ]] && migrate_args+=(--skip-backup)
-    [[ $no_finalize -eq 1 ]] && migrate_args+=(--no-finalize)
-    [[ $windows_ready -eq 1 ]] && migrate_args+=(--windows-ready)
-    [[ $allow_uac -eq 1 ]] && migrate_args+=(--allow-uac)
-    if [[ $assume_yes -eq 1 ]]; then migrate_args+=(--yes); fi
-    say "starting the host install"
-    exec ./scripts/migrate "${migrate_args[@]}"
-    ;;
-esac
+say "running anix install"
+exec nix --extra-experimental-features 'nix-command flakes' \
+  run "path:$repo#anix" -- install "$@"

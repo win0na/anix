@@ -1,6 +1,7 @@
 final: prev:
 
 {
+  anix-cli = final.callPackage ../pkgs/anix-cli { };
   fff-mcp = final.callPackage ../pkgs/fff-mcp { };
   ttt = final.callPackage ../pkgs/ttt { };
 }

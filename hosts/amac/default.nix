@@ -1,7 +1,7 @@
-{ config, lib, pkgs, inputs, userName, hostSystem, projectsDir, ... }:
+{ config, lib, pkgs, inputs, userName, hostSystem, projectsDir, builderKey, ... }:
 
 let
-  secretsFile = ../../secrets/secrets.yaml;
+  secretsFile = ../../local/secrets/secrets.yaml;
   projectsName = baseNameOf (lib.removeSuffix "/" projectsDir);
   mountPoint = "/Users/${userName}/${projectsName}";
   extensionLines = lib.filter
@@ -211,7 +211,7 @@ in
     backupFileExtension = "hm-backup";
     sharedModules = [ ../../modules/home ];
     extraSpecialArgs = {
-      inherit userName projectsDir;
+      inherit userName projectsDir builderKey;
       projectsPath = mountPoint;
       macUserName = null;
     };

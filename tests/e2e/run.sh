@@ -15,6 +15,9 @@ done
 export ANIX_E2E_BIN=$bin
 export PATH="$ANIX_E2E_BIN:$PATH"
 
+ANIX_CLI=$(nix "${nix_flags[@]}" build --no-link --print-out-paths "$root#anix")
+export ANIX_CLI="$ANIX_CLI/bin/anix"
+
 if (($#)); then
   exec bats "$@"
 fi

@@ -54,8 +54,36 @@
 
   outputs = inputs@{ self, nixpkgs, nixpkgs-2605, nix-darwin, ... }:
     let
-      users = import ./users.nix;
+      # `local/` is gitignored, so `nix build .` cannot see it. Evaluate with a
+      # `path:` ref (the CLI does) when the local config must apply.
+      users =
+        let
+          fallback = {
+            anix = "anix";
+            amac = "amac";
+            macHost = "amac";
+            projectsDir = "src";
+          };
+          localFile = ./local/anix.toml;
+        in
+        fallback
+        // (
+          if builtins.pathExists localFile then
+            builtins.fromTOML (builtins.readFile localFile)
+          else if builtins.pathExists ./users.nix then
+            import ./users.nix
+          else
+            { }
+        );
       lib = nixpkgs.lib;
+      builderKey =
+        let
+          file = ./local/mac-builder.pub;
+        in
+        if builtins.pathExists file then
+          lib.removeSuffix "\n" (builtins.readFile file)
+        else
+          "";
       projectsDir =
         let
           anixHome = "/home/${users.anix}";
@@ -107,7 +135,7 @@
         system = hostSystem;
         modules = [ ./hosts/amac ];
         specialArgs = {
-          inherit inputs hostSystem projectsDir;
+          inherit inputs hostSystem projectsDir builderKey;
           userName = users.amac;
         };
       };
@@ -139,16 +167,19 @@
           pkgsFor = channel: system: import channel { inherit system overlays; };
         in
         {
+          x86_64-linux.anix = (pkgsFor nixpkgs "x86_64-linux").anix-cli;
           x86_64-linux.fff-mcp = (pkgsFor nixpkgs "x86_64-linux").fff-mcp;
           x86_64-linux.herdr = (pkgsFor nixpkgs "x86_64-linux").herdr;
           x86_64-linux.herdr-sidebar = (pkgsFor nixpkgs "x86_64-linux").herdr-sidebar;
           x86_64-linux.ttt = (pkgsFor nixpkgs "x86_64-linux").ttt;
           x86_64-linux.tsshd = (pkgsFor nixpkgs "x86_64-linux").tsshd;
+          aarch64-darwin.anix = (pkgsFor nixpkgs-2605 "aarch64-darwin").anix-cli;
           aarch64-darwin.brew-shim = (pkgsFor nixpkgs-2605 "aarch64-darwin").brew-shim;
           aarch64-darwin.fff-mcp = (pkgsFor nixpkgs-2605 "aarch64-darwin").fff-mcp;
           aarch64-darwin.herdr = (pkgsFor nixpkgs-2605 "aarch64-darwin").herdr;
           aarch64-darwin.herdr-sidebar = (pkgsFor nixpkgs-2605 "aarch64-darwin").herdr-sidebar;
           aarch64-darwin.ttt = (pkgsFor nixpkgs-2605 "aarch64-darwin").ttt;
+          x86_64-darwin.anix = (pkgsFor nixpkgs-2605 "x86_64-darwin").anix-cli;
           x86_64-darwin.brew-shim = (pkgsFor nixpkgs-2605 "x86_64-darwin").brew-shim;
           x86_64-darwin.fff-mcp = (pkgsFor nixpkgs-2605 "x86_64-darwin").fff-mcp;
           x86_64-darwin.herdr = (pkgsFor nixpkgs-2605 "x86_64-darwin").herdr;

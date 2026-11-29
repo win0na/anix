@@ -12,6 +12,7 @@ Validate the repository without installing anything:
   - run shellcheck on every scripts/ file from PATH or nixpkgs
   - parse scripts/bootstrap-windows.ps1 with pwsh
   - run the brew-shim Rust tests
+  - run the anix-cli Rust tests
   - run the opencode-dcp-fix Node tests
   - syntax-check and shellcheck the Intel activation fragment
   - run the apw adapter self-test
@@ -135,6 +136,16 @@ else
   nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc -c \
     cargo test --quiet --manifest-path "$repo_root/pkgs/brew-shim/Cargo.toml" ||
     fail "brew-shim tests failed"
+fi
+
+echo "==> cargo test pkgs/anix-cli"
+if command -v cargo >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
+  cargo test --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" ||
+    fail "anix-cli tests failed"
+else
+  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc -c \
+    cargo test --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" ||
+    fail "anix-cli tests failed"
 fi
 
 echo "==> node --test pkgs/opencode-dcp-fix"

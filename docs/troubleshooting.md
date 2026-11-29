@@ -1,7 +1,7 @@
 # Troubleshooting
 
 The failures you are most likely to see, with the message and the next action.
-Run the matching `scripts/smoke` first when both hosts are installed.
+Run the matching `anix doctor` first when both hosts are installed.
 
 ## `WSL <version> is older than 2.4.4`
 
@@ -23,7 +23,7 @@ Start Tailscale, sign in, confirm the anix node is up, then rerun the helper.
 ## `the first NixOS switch failed`
 
 Read the error above it, fix that, then rerun the helper. The distribution and
-`users.nix` are already in place.
+`local/anix.toml` are already in place.
 
 ## `the new distribution did not start as <ANIX_USER>`
 
@@ -32,9 +32,9 @@ the login check.
 
 ## `WSL_DISTRO_NAME is not set`
 
-Open a new Ubuntu WSL shell and rerun `scripts/install` or `scripts/migrate`.
+Open a new Ubuntu WSL shell and rerun `scripts/install` or `anix migrate`.
 
-## `cannot decrypt secrets/secrets.yaml with the personal age key`
+## `cannot decrypt local/secrets/secrets.yaml with the personal age key`
 
 Confirm Nix starts:
 
@@ -43,13 +43,13 @@ nix --version
 ```
 
 Then confirm `~/.config/sops/age/keys.txt` is the key named `personal` in
-`.sops.yaml`. A restored backup key that does not match that recipient cannot
+`local/.sops.yaml`. A restored backup key that does not match that recipient cannot
 decrypt the file.
 
 ## `missing ~/.ssh/mac-builder` or a zero-byte key
 
 ```sh
-scripts/bootstrap --prepare
+anix install
 ```
 
 Safe to rerun; existing keys are left alone.
@@ -62,7 +62,7 @@ no `..`, no trailing slash. An absolute root must stay under the anix home or
 
 ## A project transfer failed
 
-Rerun `scripts/migrate` with the same arguments. It stages the transfer and
+Rerun `anix migrate` with the same arguments. It stages the transfer and
 keeps the earlier Ubuntu distribution until both hosts pass.
 
 ## Nix is missing
@@ -79,7 +79,7 @@ The builder key was not installed and `mac-login-password` was refused. Rerun
 without `--yes` to be prompted, or store the password:
 
 ```sh
-printf '%s' '<MAC_PASSWORD>' | jq -Rs . | SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" sops set --value-stdin secrets/secrets.yaml '["mac-login-password"]'
+printf '%s' '<MAC_PASSWORD>' | jq -Rs . | SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" sops set --value-stdin local/secrets/secrets.yaml '["mac-login-password"]'
 ```
 
 Then rerun `scripts/setup-remote-mac`.
@@ -211,7 +211,7 @@ cd ~/.config/anix && ./scripts/install --mac --no-switch
 On the Mac:
 
 ```sh
-sudo scripts/mount-src
+sudo anix mount-src
 ```
 
 Then check:
@@ -236,20 +236,20 @@ anix user:
 VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github
 ```
 
-## `the amac recipient is missing from secrets/secrets.yaml`
+## `the amac recipient is missing from local/secrets/secrets.yaml`
 
 ```sh
-sops updatekeys -y secrets/secrets.yaml
+sops updatekeys -y local/secrets/secrets.yaml
 ```
 
 Then rebuild the host that reads the secret. Confirm the recipient line in
-`.sops.yaml` matches `ssh-to-age < /etc/ssh/ssh_host_ed25519_key.pub` on that
+`local/.sops.yaml` matches `ssh-to-age < /etc/ssh/ssh_host_ed25519_key.pub` on that
 host.
 
 ## A secret is missing at runtime
 
 Declare it under `sops.secrets` in the host's `sops.nix`, add the value to
-`secrets/secrets.yaml`, and rebuild.
+`local/secrets/secrets.yaml`, and rebuild.
 
 ## The Herdr sidebar is missing
 

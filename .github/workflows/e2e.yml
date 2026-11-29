@@ -37,10 +37,8 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
-      - name: Prepare the keys and secrets
-        run: ./scripts/bootstrap --prepare --yes --no-install
-      - name: Bootstrap amac without the first switch
-        run: ./scripts/bootstrap --host amac --no-switch --no-install </dev/null
+      - name: Check the CLI on macOS
+        run: nix run .#anix -- doctor
       - name: Adapter self-test
         run: ./scripts/apw --self-test
 

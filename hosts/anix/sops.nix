@@ -1,12 +1,16 @@
-{ inputs, ... }:
+{ inputs, lib, ... }:
 
+let
+  # Gitignored; flake and CLI refs use `path:` so this file is visible.
+  sopsFile = ../../local/secrets/secrets.yaml;
+  enabled = builtins.pathExists sopsFile;
+in
 {
-  imports = [
-    inputs.sops-nix.nixosModules.sops
-  ];
-
+  imports = lib.optional enabled inputs.sops-nix.nixosModules.sops;
+}
+// lib.optionalAttrs enabled {
   sops = {
-    defaultSopsFile = ../../secrets/secrets.yaml;
+    defaultSopsFile = sopsFile;
     age.sshKeyPaths = [ "/etc/ssh/ssh_host_ed25519_key" ];
 
     secrets."mac-builder-key" = {

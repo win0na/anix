@@ -1,0 +1,356 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+
+use crate::config::Config;
+use crate::nix;
+use crate::proc::{self, Mode};
+use crate::ui::{quote, Ui};
+
+pub fn hooks(root: &Path) -> Result<()> {
+    let output = proc::run(
+        "git",
+        &[
+            "-C",
+            &root.display().to_string(),
+            "config",
+            "core.hooksPath",
+            ".githooks",
+        ],
+        Mode::Capture,
+    )?;
+    if !output.success() {
+        bail!("could not install the git hooks");
+    }
+    Ok(())
+}
+
+pub fn rebuild(ui: &Ui, root: &Path, host: Option<&str>, _cfg: &Config) -> Result<u8> {
+    let host = host.unwrap_or(if env::consts::OS == "macos" {
+        "amac"
+    } else {
+        "anix"
+    });
+    let nix = nix::Nix::new(ui, root, if host == "amac" { "amac" } else { "anix" });
+
+    match host {
+        "anix" => {
+            if env::consts::OS != "linux" {
+                bail!("anix is the NixOS-WSL host; rebuild it on Linux");
+            }
+            if !nix::on_path("nixos-rebuild") {
+                bail!("nixos-rebuild is not on PATH (is this NixOS?)");
+            }
+            let flake = format!("{}#anix", nix.flake());
+            let ran = ui.run("sudo", &["nixos-rebuild", "switch", "--flake", &flake])?;
+            Ok(if ran.ok() { 0 } else { 1 })
+        }
+        "amac" => {
+            if env::consts::OS == "macos" {
+                return rebuild_mac_local(ui, &nix);
+            }
+            let arch = remote(
+                ui,
+                &[
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=5",
+                    "amac",
+                    "uname -m",
+                ],
+            )?;
+            let attr = match arch.trim() {
+                "arm64" => "amac",
+                "x86_64" => {
+                    ui.warn("amac is Intel; nixpkgs 26.05 is the last release for x86_64-darwin");
+                    "amac-intel"
+                }
+                other => bail!("unsupported Mac architecture: {other}"),
+            };
+            ui.step("syncing the checkout to amac");
+            let tar = format!(
+                "tar -C {} --exclude=.git --exclude='./pkgs/*/target' --exclude='./result*' -cf - .",
+                quote(&root.display().to_string())
+            );
+            let ssh = ui.command(
+                "ssh",
+                &[
+                    "amac",
+                    "set -e; mkdir -p \"$HOME/.config/anix\"; tar -xf - -C \"$HOME/.config/anix\"",
+                ],
+            );
+            let ran = ui.run("sh", &["-c", &format!("{tar} | {ssh}")])?;
+            if !ran.ok() {
+                bail!("could not sync the checkout to amac");
+            }
+            let command = format!(
+                "set -euo pipefail; cd ~/.config/anix; sudo darwin-rebuild switch --flake .#{attr}"
+            );
+            let ran = ui.run("ssh", &["-t", "amac", &command])?;
+            Ok(if ran.ok() { 0 } else { 1 })
+        }
+        other => bail!("unknown host: {other}"),
+    }
+}
+
+fn rebuild_mac_local(ui: &Ui, nix: &nix::Nix) -> Result<u8> {
+    if !nix::on_path("darwin-rebuild") {
+        bail!("darwin-rebuild is not on PATH (is nix-darwin installed?)");
+    }
+    let attr = match std::env::consts::ARCH {
+        "aarch64" => "amac",
+        "x86_64" => {
+            ui.warn("this Mac is Intel; nixpkgs 26.05 is the last release for x86_64-darwin");
+            "amac-intel"
+        }
+        other => bail!("unsupported Mac architecture: {other}"),
+    };
+    let flake = format!("{}#{attr}", nix.flake());
+    let ran = ui.run("sudo", &["darwin-rebuild", "switch", "--flake", &flake])?;
+    Ok(if ran.ok() { 0 } else { 1 })
+}
+
+fn remote(ui: &Ui, args: &[&str]) -> Result<String> {
+    let output = ui.capture("ssh", args)?;
+    if !output.success() {
+        bail!("ssh failed: {}", output.stderr.trim());
+    }
+    Ok(output.stdout)
+}
+
+pub fn mount_src(ui: &Ui, cfg: &Config) -> Result<u8> {
+    if env::consts::OS != "macos" {
+        bail!("mount-src runs on macOS");
+    }
+    let name = Path::new(&cfg.projects_dir)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .context("empty project root")?;
+    let mount = env::var("ANIX_MOUNT_POINT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .join(&name)
+        });
+    let host = env::var("ANIX_NFS_HOST").unwrap_or_else(|_| "anix".to_string());
+
+    if mounted(&mount) {
+        ui.info(&format!("already mounted at {}", mount.display()));
+        return Ok(0);
+    }
+
+    ui.step(&format!("mounting {host}:/ at {}", mount.display()));
+    fs::create_dir_all(&mount)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut ready = false;
+    while std::time::Instant::now() < deadline {
+        if proc::run("nc", &["-z", "-G", "5", &host, "2049"], Mode::Capture)
+            .map(|output| output.success())
+            .unwrap_or(false)
+        {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    if !ready {
+        bail!("{host}:2049 is not reachable after 60 seconds");
+    }
+
+    let options = "vers=4.1,resvport,rw,noowners,hard,intr,rsize=131072,wsize=131072,bg";
+    let ran = ui.run(
+        "sudo",
+        &[
+            "mount_nfs",
+            "-o",
+            options,
+            &format!("{host}:/"),
+            &mount.display().to_string(),
+        ],
+    )?;
+    Ok(if ran.ok() { 0 } else { 1 })
+}
+
+fn mounted(point: &Path) -> bool {
+    proc::run("mount", &[], Mode::Capture)
+        .map(|output| {
+            output.stdout.lines().any(|line| {
+                line.split_whitespace()
+                    .nth(2)
+                    .map(|seen| Path::new(seen) == point)
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+pub fn projects(ui: &Ui, cfg: &Config, names: &[String], dry_run: bool) -> Result<u8> {
+    let home = env::var("HOME").context("HOME is not set")?;
+    let root = if cfg.projects_dir.starts_with('/') {
+        PathBuf::from(&cfg.projects_dir)
+    } else {
+        Path::new(&home).join(&cfg.projects_dir)
+    };
+    let name = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    if names.is_empty() {
+        ui.info(&format!("candidate directories in {home} (contain .git):"));
+        let mut found = false;
+        for entry in fs::read_dir(&home)? {
+            let entry = entry?;
+            let path = entry.path();
+            let candidate = entry.file_name().to_string_lossy().into_owned();
+            if !path.is_dir() || candidate == name || !path.join(".git").exists() {
+                continue;
+            }
+            ui.note(&candidate);
+            found = true;
+        }
+        if !found {
+            ui.note("(none)");
+        }
+        bail!("rerun with one or more names: anix projects name...");
+    }
+
+    if dry_run {
+        ui.info(&format!("would create {}", root.display()));
+    } else {
+        fs::create_dir_all(&root)?;
+    }
+
+    for candidate in names {
+        if candidate.is_empty() || candidate.contains('/') || candidate == "." || candidate == ".."
+        {
+            ui.warn(&format!("skipping invalid name: {candidate}"));
+            continue;
+        }
+        if candidate == "anix" {
+            bail!("refusing to migrate anix; the repo must stay where it is");
+        }
+        let old = Path::new(&home).join(candidate);
+        let new = root.join(candidate);
+        if old.is_symlink() {
+            ui.note(&format!("skip: {} is already a symlink", old.display()));
+            continue;
+        }
+        if new.exists() && !old.exists() {
+            if dry_run {
+                ui.info(&format!(
+                    "would link {} -> {}",
+                    old.display(),
+                    new.display()
+                ));
+            } else {
+                std::os::unix::fs::symlink(&new, &old)?;
+            }
+        } else if old.exists() && !new.exists() {
+            if dry_run {
+                ui.info(&format!(
+                    "would move {} to {} and link",
+                    old.display(),
+                    new.display()
+                ));
+            } else {
+                fs::rename(&old, &new)?;
+                std::os::unix::fs::symlink(&new, &old)?;
+            }
+        } else if old.exists() && new.exists() {
+            ui.warn(&format!(
+                "both {} and {} exist; skipping",
+                old.display(),
+                new.display()
+            ));
+        } else {
+            ui.warn(&format!(
+                "neither {} nor {} exists",
+                old.display(),
+                new.display()
+            ));
+        }
+    }
+    Ok(0)
+}
+
+#[derive(Debug, clap::Args)]
+pub struct IosArgs {
+    /// Project path on the Mac, absolute or under the project root.
+    pub project: String,
+    /// Xcode scheme to build.
+    pub scheme: String,
+    /// Device UDID; required unless --build-only.
+    pub device: Option<String>,
+    #[arg(long)]
+    pub build_only: bool,
+    #[arg(long, default_value = "Release")]
+    pub configuration: String,
+}
+
+pub fn ios(ui: &Ui, cfg: &Config, args: IosArgs) -> Result<u8> {
+    if !args.build_only && args.device.is_none() {
+        bail!("a device UDID is required unless --build-only is set");
+    }
+    let body = format!(
+        r#"set -euo pipefail
+project={project}
+scheme={scheme}
+udid={udid}
+configuration={configuration}
+build_only={build_only}
+if [[ "$project" != /* ]]; then
+  project="${{ANIX_SRC_ROOT:-$HOME/src}}/$project"
+fi
+[[ -d "$project" ]] || {{ echo "error: project directory not found: $project" >&2; exit 1; }}
+command -v xcodebuild >/dev/null || {{ echo "error: xcodebuild not found" >&2; exit 1; }}
+shopt -s nullglob
+workspaces=("$project"/*.xcworkspace)
+xcodeproj=("$project"/*.xcodeproj)
+target_args=()
+if (( ${{#workspaces[@]}} > 0 )); then target_args=(-workspace "${{workspaces[0]}}");
+elif (( ${{#xcodeproj[@]}} > 0 )); then target_args=(-project "${{xcodeproj[0]}}");
+else echo "error: no .xcworkspace or .xcodeproj at the root of $project" >&2; exit 1; fi
+derived="$(mktemp -d "${{TMPDIR:-/tmp}}/anix-ios.XXXXXX")"
+trap 'rm -rf "$derived"' EXIT
+common=("${{target_args[@]}}" -scheme "$scheme" -configuration "$configuration" -destination "generic/platform=iOS" -derivedDataPath "$derived")
+xcodebuild "${{common[@]}}" -allowProvisioningUpdates build
+settings="$(xcodebuild "${{common[@]}}" -showBuildSettings)"
+build_dir="$(printf '%s\n' "$settings" | awk -F' = ' '/ TARGET_BUILD_DIR = / {{ print $2; exit }}')"
+product="$(printf '%s\n' "$settings" | awk -F' = ' '/ FULL_PRODUCT_NAME = / {{ print $2; exit }}')"
+[[ -n "$build_dir" && -n "$product" ]] || {{ echo "error: could not read the build settings" >&2; exit 1; }}
+app="$build_dir/$product"
+if [[ $build_only -eq 1 ]]; then
+  echo "built $app"; exit 0
+fi
+xcrun devicectl device install app --device "$udid" "$app"
+"#,
+        project = quote(&args.project),
+        scheme = quote(&args.scheme),
+        udid = quote(args.device.as_deref().unwrap_or("")),
+        configuration = quote(&args.configuration),
+        build_only = if args.build_only { 1 } else { 0 },
+    );
+
+    if env::consts::OS == "macos" {
+        let ran = ui.run("bash", &["-c", &body])?;
+        return Ok(if ran.ok() { 0 } else { 1 });
+    }
+
+    let remote_root = env::var("ANIX_SRC_ROOT").unwrap_or_else(|_| {
+        if cfg.projects_dir.starts_with('/') {
+            cfg.projects_dir.clone()
+        } else {
+            format!("$HOME/{}", cfg.projects_dir)
+        }
+    });
+    let script = format!("export ANIX_SRC_ROOT={};{}", quote(&remote_root), body);
+    let ran = ui.run("ssh", &["amac", "bash", "-c", &script])?;
+    Ok(if ran.ok() { 0 } else { 1 })
+}

@@ -1,0 +1,233 @@
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::process::ExitStatus;
+
+use anyhow::{Context, Result};
+use console::Style;
+
+use crate::proc::{self, Mode};
+
+/// Terminal output and prompts, aware of `--dry-run` and `--yes`.
+pub struct Ui {
+    pub dry_run: bool,
+    pub assume_yes: bool,
+    color: bool,
+}
+
+/// What a printed command did.
+#[derive(Debug)]
+pub enum Ran {
+    Skipped,
+    Status(ExitStatus),
+}
+
+impl Ran {
+    pub fn ok(&self) -> bool {
+        match self {
+            Ran::Skipped => true,
+            Ran::Status(status) => status.success(),
+        }
+    }
+
+    pub fn code(&self) -> Option<i32> {
+        match self {
+            Ran::Skipped => Some(0),
+            Ran::Status(status) => status.code(),
+        }
+    }
+}
+
+impl Ui {
+    pub fn new(dry_run: bool, assume_yes: bool) -> Self {
+        Self {
+            dry_run,
+            assume_yes,
+            color: colors(),
+        }
+    }
+
+    pub fn step(&self, message: &str) {
+        println!(
+            "\n{}",
+            self.paint(&format!("==> {message}"), Style::new().bold())
+        );
+    }
+
+    pub fn info(&self, message: &str) {
+        println!("    {message}");
+    }
+
+    pub fn note(&self, message: &str) {
+        println!("  {message}");
+    }
+
+    pub fn warn(&self, message: &str) {
+        eprintln!(
+            "{}",
+            self.paint(&format!("warning: {message}"), Style::new().yellow())
+        );
+    }
+
+    pub fn fail(&self, message: &str) {
+        eprintln!(
+            "{}",
+            self.paint(&format!("error: {message}"), Style::new().red())
+        );
+    }
+
+    pub fn ok(&self, message: &str) {
+        println!("  {} {message}", self.paint("ok", Style::new().green()));
+    }
+
+    /// Print a command the way a shell would show it.
+    pub fn command<S: AsRef<str>>(&self, program: &str, args: &[S]) -> String {
+        let mut text = quote(program);
+        for arg in args {
+            text.push(' ');
+            text.push_str(&quote(arg.as_ref()));
+        }
+        text
+    }
+
+    /// Run a command with inherited stdio, printing it first.
+    pub fn run<S: AsRef<str>>(&self, program: &str, args: &[S]) -> Result<Ran> {
+        println!("  $ {}", self.command(program, args));
+        if self.dry_run {
+            return Ok(Ran::Skipped);
+        }
+        let refs: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
+        let output = proc::run(program, &refs, Mode::Inherit)?;
+        Ok(Ran::Status(output.status))
+    }
+
+    /// Run a command with extra environment, printing it first.
+    pub fn run_env<S: AsRef<str>>(
+        &self,
+        program: &str,
+        args: &[S],
+        env: &[(&str, &str)],
+    ) -> Result<Ran> {
+        println!("  $ {}", self.command(program, args));
+        if self.dry_run {
+            return Ok(Ran::Skipped);
+        }
+        let refs: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
+        let output = proc::run_with(program, &refs, Mode::Inherit, env)?;
+        Ok(Ran::Status(output.status))
+    }
+
+    /// Run a command only when its output is needed; never prints it.
+    pub fn capture<S: AsRef<str>>(&self, program: &str, args: &[S]) -> Result<proc::Output> {
+        let refs: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
+        proc::run(program, &refs, Mode::Capture)
+    }
+
+    pub fn capture_env<S: AsRef<str>>(
+        &self,
+        program: &str,
+        args: &[S],
+        env: &[(&str, &str)],
+    ) -> Result<proc::Output> {
+        let refs: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
+        proc::run_with(program, &refs, Mode::Capture, env)
+    }
+
+    /// Ask a yes/no question. Defaults apply under `--yes` and off a tty.
+    pub fn ask(&self, question: &str, default: bool) -> Result<bool> {
+        if self.assume_yes || !io::stdin().is_terminal() {
+            return Ok(default);
+        }
+        let hint = if default { "[Y/n]" } else { "[y/N]" };
+        print!("{question} {hint} ");
+        io::stdout().flush().ok();
+        let mut line = String::new();
+        io::stdin().lock().read_line(&mut line)?;
+        let answer = line.trim().to_ascii_lowercase();
+        Ok(match answer.as_str() {
+            "" => default,
+            "y" | "yes" => true,
+            "n" | "no" => false,
+            _ => default,
+        })
+    }
+
+    /// Ask for a line, with a default. Printing the value is the caller's job.
+    pub fn ask_text(&self, label: &str, default: &str) -> Result<String> {
+        if self.assume_yes || !io::stdin().is_terminal() {
+            return Ok(default.to_string());
+        }
+        print!("{label} [{default}]: ");
+        io::stdout().flush().ok();
+        let mut line = String::new();
+        io::stdin().lock().read_line(&mut line)?;
+        let value = line.trim();
+        Ok(if value.is_empty() {
+            default.to_string()
+        } else {
+            value.to_string()
+        })
+    }
+
+    /// Ask for a value without echoing it.
+    pub fn ask_secret(&self, label: &str) -> Result<String> {
+        if !io::stdin().is_terminal() {
+            return Ok(String::new());
+        }
+        print!("{label} ");
+        io::stdout().flush().ok();
+        let value = rpassword::read_password().context("could not read the secret")?;
+        Ok(value)
+    }
+
+    fn paint(&self, text: &str, style: Style) -> String {
+        if self.color {
+            style.apply_to(text).to_string()
+        } else {
+            text.to_string()
+        }
+    }
+}
+
+pub fn quote(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    if value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_./:=+,@%^".contains(c))
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn colors() -> bool {
+    if std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    if std::env::var("TERM").is_ok_and(|term| term == "dumb") {
+        return false;
+    }
+    io::stdout().is_terminal()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_only_when_needed() {
+        assert_eq!(quote("nix"), "nix");
+        assert_eq!(quote("/home/x/a b"), "'/home/x/a b'");
+        assert_eq!(quote("it's"), "'it'\\''s'");
+        assert_eq!(quote(""), "''");
+    }
+
+    #[test]
+    fn dry_run_skips_everything() {
+        let ui = Ui::new(true, true);
+        let ran = ui.run("sh", &["-c", "exit 9"]).unwrap();
+        assert!(ran.ok());
+        assert_eq!(ran.code(), Some(0));
+    }
+}

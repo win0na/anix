@@ -6,19 +6,19 @@ Mac.
 ## Rebuild
 
 ```sh
-scripts/rebuild          # current host
-scripts/rebuild amac     # from anix, over ssh
+anix rebuild          # current host
+anix rebuild amac     # from anix, over ssh
 ```
 
 Picks `anix` on Linux and `amac` on macOS. Rebuild both after changing
-`users.nix` or a shared Home Manager module.
+`local/anix.toml` or a shared Home Manager module.
 
 ## Update
 
 ```sh
 nix flake update
-scripts/rebuild
-scripts/rebuild amac
+anix rebuild
+anix rebuild amac
 ```
 
 `flake.lock` keeps both hosts on the same inputs. anix follows
@@ -33,14 +33,14 @@ home or `/mnt/<name>`, not `/mnt/wsl` or `/mnt/wslg`. Hidden segments and
 protected names such as `Downloads` or `Library` are rejected.
 
 The Mac mounts at `/Users/<MAC_USER>/<basename>`. A launchd daemon runs
-`scripts/mount-src` at load and every five minutes; its log is
+`anix mount-src` at load and every five minutes; its log is
 `/var/log/anix-nfs.log`.
 
 ```sh
-sudo scripts/mount-src   # mount now
+sudo anix mount-src   # mount now
 ```
 
-`scripts/migrate-projects.sh` moves projects from the home directory and
+`anix projects` moves projects from the home directory and
 leaves a symlink at the old path. No names lists candidates and exits 1; pass
 names to move them.
 
@@ -54,7 +54,7 @@ Apple silicon builds `x86_64-darwin` only under Rosetta.
 ## iOS
 
 ```sh
-scripts/ios <PROJECT> <SCHEME> [DEVICE_UDID] [--build-only] [--configuration NAME]
+anix ios <PROJECT> <SCHEME> [DEVICE_UDID] [--build-only] [--configuration NAME]
 ```
 
 `<PROJECT>` is an absolute path on the Mac or a name under the shared project
@@ -68,23 +68,23 @@ team selected in Xcode.
 | --- | --- |
 | `~/.config/sops/age/keys.txt` | personal age key |
 | `~/.ssh/mac-builder` | key anix uses to reach and build on the Mac |
-| `secrets/secrets.yaml` | encrypted values, tracked in git |
-| `.sops.yaml` | public recipients and creation rules |
+| `local/secrets/secrets.yaml` | encrypted values, tracked in git |
+| `local/.sops.yaml` | public recipients and creation rules |
 
-`secrets/secrets.yaml` holds `mac-builder-key`, `cachix-token`, and
+`local/secrets/secrets.yaml` holds `mac-builder-key`, `cachix-token`, and
 `mac-login-password`. The last is the Mac `sudo` password and auto-login
 value, so it is a root credential. With FileVault off and auto-login on,
 physical access to the Mac can read it.
 
 ```sh
-sops secrets/secrets.yaml
+sops local/secrets/secrets.yaml
 ```
 
 Declare a new value under `sops.secrets` in the host's `sops.nix`, then rebuild
 that host. To add or replace a host recipient:
 
 ```sh
-sops updatekeys -y secrets/secrets.yaml
+sops updatekeys -y local/secrets/secrets.yaml
 ```
 
 The host age key comes from its SSH host key:
@@ -155,8 +155,8 @@ stops the bootstrap when apw is unavailable or the sign-in cannot run, and
 ## Smoke
 
 ```sh
-scripts/smoke anix   # code tunnel, NFS export, Headroom, sshd, tsshd, Mac, apw
-scripts/smoke amac   # Homebrew, MacPorts on Intel, NFS mount
+anix doctor anix   # code tunnel, NFS export, Headroom, sshd, tsshd, Mac, apw
+anix doctor amac   # Homebrew, MacPorts on Intel, NFS mount
 ```
 
 Read-only; one line per check.

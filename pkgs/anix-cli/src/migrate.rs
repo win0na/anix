@@ -1,0 +1,507 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+
+use crate::config::{self, Config};
+use crate::install;
+use crate::nix::{self, Nix};
+use crate::proc::{self, Mode};
+use crate::secrets::{self, Secrets};
+use crate::ui::{quote, Ran, Ui};
+
+/// Fixed target; the image and distro are constants, not flags.
+pub const DISTRO: &str = "NixOS";
+const IMAGE_URL: &str =
+    "https://github.com/nix-community/NixOS-WSL/releases/download/2605.7.2/nixos.wsl";
+const IMAGE_SHA: &str = "e7180ad555fdcb8e1e057e2ef056de467603a5e502ff8531053738371be3f6b9";
+const INSTALL_URL: &str = "https://raw.githubusercontent.com/win0na/anix/main/scripts/install";
+
+pub fn run(ui: &Ui) -> Result<u8> {
+    if uid() == 0 {
+        ui.fail("run as your user, not root");
+        return Ok(1);
+    }
+    if !is_wsl2() {
+        ui.fail("anix migrate runs inside Ubuntu WSL2");
+        return Ok(1);
+    }
+    if env::var("WSL_DISTRO_NAME").ok().as_deref() == Some(DISTRO) {
+        ui.fail("already inside NixOS; run anix install instead");
+        return Ok(1);
+    }
+    ensure_windows_tools(ui)?;
+    nix::require(ui)?;
+
+    let root = checkout_root(ui)?;
+    let loaded = config::load_from(&root);
+    if let Some(error) = &loaded.error {
+        bail!("local/anix.toml: {error}");
+    }
+    let cfg = loaded.config.clone();
+    cfg.validate()?;
+    if cfg.anix != config::current_user() {
+        bail!(
+            "run as {}, not {}; keys and secrets belong to that account",
+            cfg.anix,
+            config::current_user()
+        );
+    }
+
+    let nix = Nix::new(ui, &root, "anix");
+    let secrets = Secrets::new(&nix);
+
+    if !secrets_material(&secrets) {
+        install::prepare(ui, &secrets)?;
+        if !secrets_material(&secrets) {
+            bail!("keys or secrets are still missing after the prepare step");
+        }
+    }
+    if !ui.dry_run {
+        let file = secrets.file();
+        let check = proc::run(
+            "sh",
+            &[
+                "-c",
+                &format!(
+                    "SOPS_AGE_KEY_FILE={} sops decrypt {} >/dev/null",
+                    quote(&secrets::personal_key()?.display().to_string()),
+                    quote(&file.display().to_string())
+                ),
+            ],
+            Mode::Inherit,
+        )?;
+        if !check.success() {
+            bail!(
+                "cannot decrypt {} with the personal age key",
+                file.display()
+            );
+        }
+    }
+
+    ui.step("plan");
+    ui.note(&format!("distro: {DISTRO}"));
+    ui.note(&format!("anix user: {}", cfg.anix));
+    ui.note(&format!("mac host: {}", cfg.mac_host));
+    ui.note(&format!("project root: {}", cfg.projects_dir));
+    if ui.dry_run {
+        ui.note(
+            "would export Ubuntu, import the image, transfer the checkout, and run anix install",
+        );
+        return Ok(0);
+    }
+
+    let backup = export_ubuntu(ui, &nix, &secrets)?;
+    ui.info(&format!("backup: {}", backup.display()));
+
+    stage_and_run_helper(ui, &root, &cfg)?;
+    if !distro_exists(ui) {
+        bail!("{DISTRO} was not created; read the helper log under %TEMP%\\anix");
+    }
+    ui.ok(&format!("{DISTRO} exists"));
+
+    if !user_exists(ui, &cfg.anix) {
+        first_switch(ui, &root)?;
+    }
+
+    transfer_checkout(ui, &root, &cfg.anix)?;
+    transfer_keys(ui, &cfg.anix)?;
+    transfer_projects(ui, &cfg)?;
+    start_install(ui, &cfg, ui.assume_yes)?;
+
+    ui.step("done");
+    ui.note(&format!(
+        "NixOS is installed and the anix install is running in tmux as {}.",
+        cfg.anix
+    ));
+    ui.note(&format!(
+        "attach with: wsl -d {DISTRO} -u {} --exec tmux attach -t anix-install",
+        cfg.anix
+    ));
+    ui.note("Ubuntu is kept; unregister it from Windows once the install finishes.");
+    Ok(0)
+}
+
+fn uid() -> u32 {
+    proc::probe("id", &["-u"])
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1)
+}
+
+fn is_wsl2() -> bool {
+    fs::read_to_string("/proc/version")
+        .map(|text| {
+            text.to_ascii_lowercase()
+                .contains("microsoft-standard-wsl2")
+        })
+        .unwrap_or(false)
+}
+
+fn checkout_root(ui: &Ui) -> Result<PathBuf> {
+    let cwd = env::current_dir()?;
+    if let Some(root) = config::find_root(&cwd) {
+        return Ok(root);
+    }
+    if let Some(home) = env::var_os("HOME") {
+        let target = PathBuf::from(home).join(".config/anix");
+        if target.join("flake.nix").is_file() {
+            return Ok(target);
+        }
+    }
+    ui.fail("no checkout found; run this from ~/.config/anix");
+    bail!("no checkout")
+}
+
+fn secrets_material(secrets: &Secrets) -> bool {
+    let key = secrets::personal_key()
+        .map(|path| path.metadata().map(|m| m.len() > 0).unwrap_or(false))
+        .unwrap_or(false);
+    let builder = secrets::builder_key()
+        .map(|path| path.metadata().map(|m| m.len() > 0).unwrap_or(false))
+        .unwrap_or(false);
+    key && builder
+        && secrets
+            .file()
+            .metadata()
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+}
+
+fn ensure_windows_tools(ui: &Ui) -> Result<()> {
+    if nix::on_path("wsl.exe") && nix::on_path("powershell.exe") {
+        return Ok(());
+    }
+    let path = env::var_os("PATH").unwrap_or_default();
+    let mut paths = env::split_paths(&path).collect::<Vec<_>>();
+    for dir in [
+        "/mnt/c/Windows/System32",
+        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0",
+    ] {
+        paths.push(PathBuf::from(dir));
+    }
+    env::set_var("PATH", env::join_paths(paths)?);
+    if !nix::on_path("wsl.exe") || !nix::on_path("powershell.exe") {
+        ui.fail("wsl.exe and powershell.exe are not reachable from WSL");
+        bail!("windows tools missing")
+    }
+    Ok(())
+}
+
+fn powershell(ui: &Ui, script: &str) -> Result<String> {
+    let output = ui.capture("powershell.exe", &["-NoProfile", "-Command", script])?;
+    if !output.success() {
+        bail!("powershell failed: {}", output.stderr.trim());
+    }
+    Ok(output.stdout.replace("\r", "").trim().to_string())
+}
+
+fn wslpath_u(ui: &Ui, windows: &str) -> Result<String> {
+    let output = ui.capture("wslpath", &["-u", windows])?;
+    if !output.success() {
+        bail!("wslpath could not convert {windows}");
+    }
+    Ok(output.stdout.trim().to_string())
+}
+
+fn wsl(ui: &Ui, args: &[&str]) -> Result<Ran> {
+    let mut all = vec!["-d".to_string(), DISTRO.to_string()];
+    all.extend(args.iter().map(|arg| arg.to_string()));
+    ui.run("wsl.exe", &all)
+}
+
+fn run_in(ui: &Ui, user: &str, script: &str) -> Result<Ran> {
+    wsl(ui, &["-u", user, "--exec", "bash", "-lc", script])
+}
+
+fn distro_exists(_ui: &Ui) -> bool {
+    proc::run("wsl.exe", &["--list", "--quiet"], Mode::Capture)
+        .map(|output| {
+            output
+                .stdout
+                .replace(['\0', '\r'], "")
+                .lines()
+                .any(|line| line.trim() == DISTRO)
+        })
+        .unwrap_or(false)
+}
+
+fn user_exists(_ui: &Ui, user: &str) -> bool {
+    proc::run(
+        "wsl.exe",
+        &["-d", DISTRO, "-u", "root", "--exec", "id", user],
+        Mode::Capture,
+    )
+    .map(|output| output.success())
+    .unwrap_or(false)
+}
+
+fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets) -> Result<PathBuf> {
+    let profile = powershell(ui, "$env:USERPROFILE")?;
+    let default = format!("{profile}\\anix-ubuntu-backup.tar.age");
+    let windows = ui.ask_text("Ubuntu backup path", &default)?;
+    let unix = PathBuf::from(wslpath_u(ui, &windows)?);
+    if unix.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        ui.info(&format!("existing backup: {}", unix.display()));
+        return Ok(unix);
+    }
+    if !ui.ask(
+        &format!("Export Ubuntu to {} before migrating?", unix.display()),
+        true,
+    )? {
+        bail!("a backup is required before the first switch");
+    }
+
+    let recipient = secrets.age_pub(&secrets::personal_key()?)?;
+    let age = nix.tool_path("age", "age")?;
+    if let Some(parent) = unix.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let partial = format!("{}.partial", unix.display());
+    let script = format!(
+        "wsl.exe --export {} - | {} -r {} -o {}",
+        quote(DISTRO),
+        quote(&age),
+        quote(&recipient),
+        quote(&partial)
+    );
+    let ran = ui.run("sh", &["-c", &script])?;
+    if !ran.ok() {
+        let _ = fs::remove_file(&partial);
+        bail!("wsl --export or age failed; no backup was written");
+    }
+    fs::rename(&partial, &unix)?;
+    Ok(unix)
+}
+
+fn stage_and_run_helper(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
+    let temp = powershell(ui, "$env:TEMP")?;
+    let stage_win = format!("{temp}\\anix");
+    let stage = PathBuf::from(wslpath_u(ui, &stage_win)?);
+    fs::create_dir_all(&stage)?;
+    let source = root.join("scripts/bootstrap-windows.ps1");
+    let target = stage.join("bootstrap-windows.ps1");
+    fs::copy(&source, &target).with_context(|| format!("could not copy {}", source.display()))?;
+    let helper = format!("{stage_win}\\bootstrap-windows.ps1");
+    let wrapper = stage.join("anix-elevate.ps1");
+
+    let args = vec![
+        "-DistroName".to_string(),
+        DISTRO.to_string(),
+        "-AnixUser".to_string(),
+        cfg.anix.clone(),
+        "-MacUser".to_string(),
+        cfg.amac.clone(),
+        "-MacHost".to_string(),
+        cfg.mac_host.clone(),
+        "-ProjectsDir".to_string(),
+        cfg.projects_dir.clone(),
+        "-ImageUrl".to_string(),
+        IMAGE_URL.to_string(),
+        "-ImageSha256".to_string(),
+        IMAGE_SHA.to_string(),
+        "-Yes".to_string(),
+        "-SkipWslUpdate".to_string(),
+        "-NoShutdown".to_string(),
+        "-NoFirstSwitch".to_string(),
+        "-NoClone".to_string(),
+        "-NoBootstrap".to_string(),
+        "-NoMac".to_string(),
+    ];
+    let list = args
+        .iter()
+        .map(|arg| format!("'{}'", arg.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",");
+    let body = format!(
+        "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList @({list}) -Verb RunAs -Wait -PassThru\nexit $p.ExitCode\n"
+    );
+    fs::write(&wrapper, body)?;
+
+    ui.step("preparing Windows");
+    let wrapper_win = format!("{stage_win}\\anix-elevate.ps1");
+    let ran = ui.run(
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &wrapper_win,
+        ],
+    )?;
+    if !ran.ok() {
+        bail!("the Windows helper failed; approve the UAC prompt and rerun");
+    }
+    let _ = helper;
+    Ok(())
+}
+
+fn first_switch(ui: &Ui, root: &Path) -> Result<()> {
+    ui.step("first switch");
+    let stage = "/tmp/anix";
+    let script = format!(
+        "set -euo pipefail\nrm -rf {stage} && mkdir -p {stage}\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo env PATH=/nix/var/nix/profiles/default/bin:$PATH NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake {stage}#anix"
+    );
+    let tar = format!(
+        "tar -C {} --exclude=./.git --exclude=./result --exclude='./pkgs/*/target' -cf - .",
+        quote(&root.display().to_string())
+    );
+    let remote = ui.command(
+        "wsl.exe",
+        &[
+            "-d", DISTRO, "-u", "nixos", "--exec", "bash", "-lc", &script,
+        ],
+    );
+    let ran = ui.run("sh", &["-c", &format!("{tar} | {remote}")])?;
+    if !ran.ok() {
+        bail!("the first switch failed; rerun anix migrate");
+    }
+    wsl(ui, &["--terminate", DISTRO])?;
+    Ok(())
+}
+
+fn transfer_checkout(ui: &Ui, root: &Path, user: &str) -> Result<()> {
+    ui.step("transferring the checkout");
+    let script = r#"set -euo pipefail
+stage="$HOME/.config/anix.stage.$$"
+trap 'rm -rf "$stage"' EXIT
+mkdir -p "$stage"
+tar -xf - -C "$stage"
+if [ -s "$HOME/.config/anix/.git/HEAD" ]; then
+  rm -rf "$stage"
+  echo "keeping the existing checkout"
+else
+  rm -rf "$HOME/.config/anix"
+  mv "$stage" "$HOME/.config/anix"
+fi"#;
+    let tar = format!(
+        "tar -C {} --exclude=./.git --exclude=./result --exclude='./pkgs/*/target' -cf - .",
+        quote(&root.display().to_string())
+    );
+    let remote = ui.command(
+        "wsl.exe",
+        &["-d", DISTRO, "-u", user, "--exec", "bash", "-lc", script],
+    );
+    let ran = ui.run("sh", &["-c", &format!("{tar} | {remote}")])?;
+    if !ran.ok() {
+        bail!("could not copy the checkout into {DISTRO}");
+    }
+    Ok(())
+}
+
+fn transfer_keys(ui: &Ui, user: &str) -> Result<()> {
+    ui.step("transferring keys");
+    let home = env::var("HOME").context("HOME is not set")?;
+    let script = r#"set -euo pipefail
+tar -xf - -C "$HOME"
+chmod 700 "$HOME/.config/sops/age" "$HOME/.ssh"
+chmod 600 "$HOME/.config/sops/age/keys.txt" "$HOME/.ssh/mac-builder"
+[ ! -e "$HOME/.ssh/authorized_keys" ] || chmod 600 "$HOME/.ssh/authorized_keys"
+test -s "$HOME/.config/sops/age/keys.txt"
+test -s "$HOME/.ssh/mac-builder""#;
+    let tar = format!(
+        "tar -C {} -cf - .config/sops/age/keys.txt .ssh/mac-builder .ssh/mac-builder.pub .ssh/authorized_keys 2>/dev/null || tar -C {} -cf - .config/sops/age/keys.txt .ssh/mac-builder .ssh/mac-builder.pub",
+        quote(&home),
+        quote(&home)
+    );
+    let remote = ui.command(
+        "wsl.exe",
+        &["-d", DISTRO, "-u", user, "--exec", "bash", "-lc", script],
+    );
+    let ran = ui.run("sh", &["-c", &format!("{tar} | {remote}")])?;
+    if !ran.ok() {
+        bail!("could not copy the keys into {DISTRO}");
+    }
+    Ok(())
+}
+
+fn transfer_projects(ui: &Ui, cfg: &Config) -> Result<()> {
+    let home = env::var("HOME")?;
+    let projects = if cfg.projects_dir.starts_with('/') {
+        cfg.projects_dir.clone()
+    } else {
+        format!("{home}/{}", cfg.projects_dir)
+    };
+    if !Path::new(&projects).is_dir() {
+        ui.warn(&format!(
+            "{projects} does not exist; no projects transferred"
+        ));
+        return Ok(());
+    }
+    ui.step("transferring projects");
+    let excludes = [
+        "target",
+        "node_modules",
+        "DerivedData",
+        ".direnv",
+        ".cache",
+        "__pycache__",
+        ".next",
+        ".venv",
+        "Pods",
+        "xcuserdata",
+    ]
+    .iter()
+    .map(|name| format!("--exclude='*/{name}'"))
+    .collect::<Vec<_>>()
+    .join(" ");
+    let parent = Path::new(&projects)
+        .parent()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| home.clone());
+    let tar = format!(
+        "tar -C {} -cf - {excludes} {}",
+        quote(&projects),
+        quote(".")
+    );
+    let script = format!(
+        "set -euo pipefail\nmkdir -p {} && tar -xf - --keep-newer-files -C {}",
+        quote(&parent),
+        quote(&parent)
+    );
+    let remote = ui.command(
+        "wsl.exe",
+        &[
+            "-d", DISTRO, "-u", &cfg.anix, "--exec", "bash", "-lc", &script,
+        ],
+    );
+    let ran = ui.run("sh", &["-c", &format!("{tar} | {remote}")])?;
+    if !ran.ok() {
+        ui.warn("some project files could not be transferred");
+    }
+    Ok(())
+}
+
+fn start_install(ui: &Ui, cfg: &Config, assume_yes: bool) -> Result<()> {
+    ui.step("starting anix install inside NixOS");
+    let mut command = format!("cd \"$HOME/.config/anix\" && exec bash <(curl -fsSL {INSTALL_URL})");
+    if assume_yes {
+        command.push_str(" --yes");
+    }
+    let script = format!(
+        "set -euo pipefail\nif tmux has-session -t anix-install 2>/dev/null; then\necho 'anix-install already exists; attach with: tmux attach -t anix-install'\nexit 0\nfi\ntmux new-session -d -s anix-install -c \"$HOME/.config/anix\" '{}'\necho 'started tmux session anix-install'",
+        command.replace('\'', "'\\''")
+    );
+    let ran = run_in(ui, &cfg.anix, &script)?;
+    if !ran.ok() {
+        bail!("could not start the install inside {DISTRO}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_image_is_pinned() {
+        assert!(IMAGE_URL.ends_with("2605.7.2/nixos.wsl"));
+        assert_eq!(IMAGE_SHA.len(), 64);
+    }
+
+    #[test]
+    fn the_target_is_fixed() {
+        assert_eq!(DISTRO, "NixOS");
+    }
+}

@@ -428,8 +428,12 @@ if ! ssh_key 'xcode-select -p >/dev/null 2>&1'; then
 fi
 
 say "Checking the builder key in the Mac host config"
-if ! grep -qF "builderKey = \"$(cat "$HOME/.ssh/mac-builder.pub")\"" "$repo_root/home/default/amac.nix"; then
-  die "home/default/amac.nix does not contain the current builder public key; run the anix bootstrap first"
+builder_pub=$(cat "$HOME/.ssh/mac-builder.pub")
+if [[ -e $repo_root/local/mac-builder.pub ]]; then
+  grep -qxF "$builder_pub" "$repo_root/local/mac-builder.pub" ||
+    die "local/mac-builder.pub does not hold the current builder key; run the anix install first"
+elif ! grep -qF "builderKey = \"$builder_pub\"" "$repo_root/home/default/amac.nix"; then
+  die "the Mac host config does not contain the current builder public key; run the anix install first"
 fi
 
 nix_mac=/nix/var/nix/profiles/default/bin/nix

@@ -1,8 +1,5 @@
-{ userName, lib, ... }:
+{ userName, builderKey, lib, ... }:
 
-let
-  builderKey = "";
-in
 {
   home.homeDirectory = "/Users/${userName}";
   home.stateVersion = "26.05";

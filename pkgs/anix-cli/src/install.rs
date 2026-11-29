@@ -1,0 +1,509 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+
+use crate::config::{self, Config};
+use crate::gitops;
+use crate::nix::{self, Nix};
+use crate::proc;
+use crate::secrets::Secrets;
+use crate::ui::Ui;
+
+pub fn run(ui: &Ui) -> Result<u8> {
+    if current_uid() == 0 {
+        ui.fail("run as your user, not root");
+        ui.note("sudo puts the checkout, keys, and secrets under /root");
+        return Ok(1);
+    }
+
+    let os = env::consts::OS;
+    if os == "macos" {
+        warn_intel(ui);
+    } else if os == "linux" {
+        if !is_nixos() && !is_wsl2() {
+            ui.fail("run this on WSL2, NixOS, or macOS");
+            return Ok(1);
+        }
+    } else {
+        ui.fail(&format!("unsupported operating system: {os}"));
+        return Ok(1);
+    }
+
+    let Some(root) = checkout_root(ui)? else {
+        return Ok(1);
+    };
+    nix::require(ui)?;
+
+    let loaded = config::load_from(&root);
+    if let Some(error) = &loaded.error {
+        bail!("local/anix.toml: {error}");
+    }
+    let mut cfg = loaded.config.clone();
+    configure(ui, &root, &mut cfg)?;
+
+    if os == "linux" && is_nixos() && cfg.anix != config::current_user() {
+        bail!(
+            "run as {}, not {}; keys, secrets and the tunnel token belong to that account",
+            cfg.anix,
+            config::current_user()
+        );
+    }
+
+    write_config(ui, &root, &cfg)?;
+    if gitops::is_checkout(&root) {
+        let _ = crate::commands::hooks(&root);
+    }
+
+    let host = if os == "macos" { "amac" } else { "anix" };
+    let nix = Nix::new(ui, &root, host);
+    let secrets = Secrets::new(&nix);
+
+    if os == "macos" {
+        mac(ui, &nix, &secrets, &cfg)
+    } else if is_nixos() {
+        anix(ui, &nix, &secrets, &cfg)
+    } else {
+        wsl(ui, &nix, &secrets, &cfg)
+    }
+}
+
+fn current_uid() -> u32 {
+    // `id -u` keeps the crate free of libc.
+    proc::probe("id", &["-u"])
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1)
+}
+
+fn is_nixos() -> bool {
+    Path::new("/etc/NIXOS").exists()
+}
+
+fn is_wsl2() -> bool {
+    fs::read_to_string("/proc/version")
+        .map(|text| {
+            text.to_ascii_lowercase()
+                .contains("microsoft-standard-wsl2")
+        })
+        .unwrap_or(false)
+}
+
+fn warn_intel(ui: &Ui) {
+    if std::env::consts::ARCH != "x86_64" {
+        return;
+    }
+    ui.warn("this Mac is Intel (x86_64). nixpkgs 26.05 is the last release that");
+    ui.warn("supports x86_64-darwin, so Nix security updates stop after 2026.");
+}
+
+fn checkout_root(ui: &Ui) -> Result<Option<PathBuf>> {
+    let cwd = env::current_dir()?;
+    if let Some(root) = config::find_root(&cwd) {
+        return Ok(Some(root));
+    }
+    if let Some(home) = env::var_os("HOME") {
+        let target = PathBuf::from(home).join(".config/anix");
+        if target.join("flake.nix").is_file() {
+            return Ok(Some(target));
+        }
+    }
+    ui.fail("no checkout found; clone the repository and rerun");
+    Ok(None)
+}
+
+fn configure(ui: &Ui, root: &Path, cfg: &mut Config) -> Result<()> {
+    ui.step("configuration");
+    ui.info(&format!("checkout: {}", root.display()));
+    ui.info(&format!("host: {}", crate::probe::host(env::consts::OS)));
+
+    if ui.dry_run {
+        ui.note(&describe(cfg));
+        return Ok(());
+    }
+
+    for attempt in 0..3 {
+        let anix = ui.ask_text("Linux user", &cfg.anix)?;
+        let amac = ui.ask_text("macOS short name", &cfg.amac)?;
+        let mac_host = ui.ask_text("Mac SSH host", &cfg.mac_host)?;
+        let projects = ui.ask_text("Project root", &cfg.projects_dir)?;
+        cfg.anix = anix;
+        cfg.amac = amac;
+        cfg.mac_host = mac_host;
+        cfg.projects_dir = projects;
+
+        if let Err(error) = cfg.validate() {
+            ui.fail(&format!("{error:#}"));
+            if attempt == 2 {
+                return Err(error);
+            }
+            ui.info("try again");
+            continue;
+        }
+        break;
+    }
+    Ok(())
+}
+
+fn describe(cfg: &Config) -> String {
+    format!(
+        "anix = {}, amac = {}, macHost = {}, projectsDir = {}",
+        cfg.anix, cfg.amac, cfg.mac_host, cfg.projects_dir
+    )
+}
+
+fn write_config(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
+    let path = root.join(config::CONFIG_RELATIVE);
+    let body = toml::to_string(cfg).context("could not format the config")?;
+    let contents = format!(
+        "# Machine configuration for this checkout. Gitignored: never commit or push.\n{body}"
+    );
+
+    if fs::read_to_string(&path)
+        .map(|old| old == contents)
+        .unwrap_or(false)
+    {
+        ui.info(&format!("config: {}", path.display()));
+        return Ok(());
+    }
+    if ui.dry_run {
+        ui.info(&format!("would write {}\n{contents}", path.display()));
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, contents)?;
+    ui.ok(&format!("wrote {}", path.display()));
+    Ok(())
+}
+
+fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
+    ui.step("installing anix");
+    ui.info(&format!("checkout: {}", nix.root.display()));
+    ui.info(&format!(
+        "project root: {}; exported to amac over NFS",
+        cfg.projects_dir
+    ));
+    if !nfsd_listed() {
+        ui.warn("this kernel does not list nfsd, so the NFS export will not start");
+        ui.warn("the Mac mount needs it; check: sudo modprobe nfsd");
+    }
+
+    let public = secrets.ensure_personal_key(false)?;
+    secrets.ensure_builder_key()?;
+    secrets.ensure_secrets(false)?;
+    secrets.ensure_sops_personal(&public)?;
+    secrets.ensure_recovery_key()?;
+    ensure_host_key(ui)?;
+
+    if secrets.file().exists() {
+        if let Some(recipient) = secrets.host_recipient()? {
+            secrets.add_recipient("anix", &recipient)?;
+        }
+    }
+
+    switch_anix(ui, nix)?;
+    ensure_code_tunnel(ui)?;
+
+    if !ui.dry_run && secrets.file().exists() {
+        let installed = Path::new("/etc/nix/mac-builder");
+        if installed.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+            ui.ok("sops is active; builder key installed");
+        } else {
+            ui.warn("sops did not install /etc/nix/mac-builder; rerun anix rebuild");
+        }
+    }
+
+    ui.note("next: run `anix mac` from here to prepare the Mac (or `anix apw login`).");
+    Ok(0)
+}
+
+pub fn prepare(ui: &Ui, secrets: &Secrets) -> Result<()> {
+    ui.step("preparing keys and secrets");
+    let public = secrets.ensure_personal_key(false)?;
+    secrets.ensure_builder_key()?;
+    secrets.ensure_sops_personal(&public)?;
+    secrets.ensure_secrets(false)?;
+    secrets.ensure_recovery_key()?;
+    Ok(())
+}
+
+fn wsl(ui: &Ui, _nix: &Nix, _secrets: &Secrets, cfg: &Config) -> Result<u8> {
+    if cfg.anix != config::current_user() {
+        bail!(
+            "run as {}, not {}; keys and secrets belong to that account",
+            cfg.anix,
+            config::current_user()
+        );
+    }
+    crate::migrate::run(ui)
+}
+
+fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
+    ui.step("installing amac");
+    ui.info(&format!("checkout: {}", nix.root.display()));
+    ui.info(&format!(
+        "project root: {}; mounted from anix over NFS",
+        cfg.projects_dir
+    ));
+
+    ensure_clt(ui)?;
+
+    if gitops::is_checkout(nix.root) {
+        if gitops::dirty(nix.root) {
+            ui.warn("checkout has local changes; not pulling");
+        } else if ui.ask("Pull the latest main before the switch?", true)?
+            && !ui.dry_run
+            && !gitops::pull_ff(nix.root)?
+        {
+            ui.warn("pull failed; using the current checkout");
+        }
+    }
+
+    if env::var_os("SSH_CONNECTION").is_some() && !ui.dry_run && !nix::on_path("darwin-rebuild") {
+        bail!("run the first switch from Terminal.app, not SSH");
+    }
+
+    ensure_mac_host_key(ui)?;
+    let public = secrets.ensure_personal_key(true)?;
+    if !secrets.file().exists() {
+        bail!(
+            "{} is missing; run the anix install first, then copy local/ over",
+            secrets.file().display()
+        );
+    }
+    secrets.ensure_secrets(true)?;
+    secrets.ensure_sops_personal(&public)?;
+
+    if let Some(recipient) = secrets.host_recipient()? {
+        ui.info(&format!("amac recipient: {recipient}"));
+        secrets.add_recipient("amac", &recipient)?;
+    }
+
+    switch_mac(ui, nix)?;
+
+    ui.step("after the switch");
+    if ui.ask("Mount the NFS export now?", true)? {
+        let mount = nix.root.join("scripts/mount-src");
+        if mount.exists() {
+            let ran = ui.run("sudo", &[mount.display().to_string()])?;
+            if !ran.ok() {
+                ui.warn("NFS mount failed; the LaunchDaemon retries");
+            }
+        } else {
+            ui.warn("scripts/mount-src is missing; mount the export by hand");
+        }
+    }
+    ui.note("next: `anix doctor` checks the result.");
+    Ok(0)
+}
+
+fn nfsd_listed() -> bool {
+    fs::read_to_string("/proc/filesystems")
+        .map(|text| text.split_whitespace().any(|entry| entry == "nfsd"))
+        .unwrap_or(false)
+}
+
+fn ensure_host_key(ui: &Ui) -> Result<()> {
+    let key = Path::new("/etc/ssh/ssh_host_ed25519_key");
+    if key.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(());
+    }
+    if ui.dry_run {
+        ui.info("would generate /etc/ssh/ssh_host_ed25519_key");
+        return Ok(());
+    }
+    ui.run(
+        "sudo",
+        &[
+            "ssh-keygen",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            &key.display().to_string(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn ensure_mac_host_key(ui: &Ui) -> Result<()> {
+    let key = Path::new("/etc/ssh/ssh_host_ed25519_key");
+    if key.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(());
+    }
+    if ui.dry_run {
+        ui.info("would generate /etc/ssh/ssh_host_ed25519_key");
+        return Ok(());
+    }
+    ui.run("sudo", &["ssh-keygen", "-A"])?;
+    Ok(())
+}
+
+fn ensure_clt(ui: &Ui) -> Result<()> {
+    if proc::run("xcode-select", &["-p"], crate::proc::Mode::Capture)
+        .map(|output| output.success())
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    if ui.dry_run {
+        ui.info("would install the Xcode command line tools");
+        return Ok(());
+    }
+    if !ui.ask("Install the Xcode command line tools now?", true)? {
+        bail!("the command line tools are required");
+    }
+    let _ = ui.run("xcode-select", &["--install"]);
+    ui.note("finish the installer window, then press Enter");
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    if proc::run("xcode-select", &["-p"], crate::proc::Mode::Capture)
+        .map(|output| !output.success())
+        .unwrap_or(true)
+    {
+        bail!("the command line tools are still missing");
+    }
+    Ok(())
+}
+
+fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
+    if ui.dry_run {
+        ui.info(&format!(
+            "would run sudo nixos-rebuild switch --flake {}#anix",
+            nix.flake()
+        ));
+        return Ok(());
+    }
+    ui.step("switching anix");
+    let flake = format!("{}#anix", nix.flake());
+    let ran = ui.run("sudo", &["nixos-rebuild", "switch", "--flake", &flake])?;
+    match ran.code() {
+        Some(0) => Ok(()),
+        Some(4) => {
+            // Applied, but units failed. A missing nfsd on WSL shows up here.
+            let failed = proc::probe(
+                "systemctl",
+                &["--failed", "--no-legend", "--no-pager", "--plain"],
+            )
+            .unwrap_or_default();
+            let bad: Vec<&str> = failed
+                .lines()
+                .filter_map(|line| line.split_whitespace().next())
+                .filter(|unit| {
+                    let bare = unit.split('.').next().unwrap_or(unit);
+                    !(bare.starts_with("nfs-")
+                        || bare.starts_with("rpc-")
+                        || matches!(bare, "rpcbind" | "nftables" | "code-tunnel"))
+                })
+                .collect();
+            if !bad.is_empty() {
+                bail!(
+                    "the switch applied, but these units failed: {}; fix them and rerun anix install",
+                    bad.join(" ")
+                );
+            }
+            ui.warn(&format!(
+                "the switch applied, but these units failed: {}",
+                if failed.is_empty() {
+                    "unknown"
+                } else {
+                    &failed
+                }
+            ));
+            ui.warn("if nfs-server is listed, the WSL kernel has not loaded nfsd");
+            Ok(())
+        }
+        Some(code) => bail!("the anix switch failed (status {code})"),
+        None => bail!("the anix switch was killed"),
+    }
+}
+
+fn switch_mac(ui: &Ui, nix: &Nix) -> Result<()> {
+    if ui.dry_run {
+        ui.info("would run the first or normal darwin-rebuild switch");
+        return Ok(());
+    }
+    let attr = match std::env::consts::ARCH {
+        "aarch64" | "arm64" => "amac",
+        "x86_64" => {
+            ui.warn("this Mac is Intel; nixpkgs 26.05 is the last release for x86_64-darwin");
+            "amac-intel"
+        }
+        other => bail!("unsupported Mac architecture: {other}"),
+    };
+    let flake = format!("{}#{attr}", nix.flake());
+
+    if nix::on_path("darwin-rebuild") {
+        ui.step("switching amac");
+        let ran = ui.run("sudo", &["darwin-rebuild", "switch", "--flake", &flake])?;
+        if !ran.ok() {
+            bail!("darwin-rebuild failed");
+        }
+        return Ok(());
+    }
+
+    for file in [
+        "/etc/nix/nix.conf",
+        "/etc/nix/nix.custom.conf",
+        "/etc/bashrc",
+        "/etc/zshrc",
+        "/etc/zprofile",
+        "/etc/shells",
+    ] {
+        let backup = format!("{file}.before-nix-darwin");
+        if Path::new(file).exists() && !Path::new(&backup).exists() {
+            ui.run("sudo", &["mv", file, &backup])?;
+        }
+    }
+
+    ui.step("running the first darwin-rebuild");
+    let nix_bin = proc::probe("which", &["nix"]).unwrap_or_else(|| "nix".to_string());
+    let ran = ui.run(
+        "sudo",
+        &[
+            &nix_bin,
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "run",
+            "github:LnL7/nix-darwin/nix-darwin-26.05#darwin-rebuild",
+            "--",
+            "switch",
+            "--flake",
+            &flake,
+        ],
+    )?;
+    if !ran.ok() {
+        bail!("the first darwin-rebuild failed");
+    }
+    Ok(())
+}
+
+fn ensure_code_tunnel(ui: &Ui) -> Result<()> {
+    let token = match env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".vscode/cli/token.json"),
+        None => return Ok(()),
+    };
+    if token.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        ui.info("code tunnel: already logged in");
+    } else if ui.assume_yes {
+        ui.warn("code tunnel is not logged in; run as your user:");
+        ui.warn("  VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github");
+    } else {
+        let ran = ui.run_env(
+            "code",
+            &["tunnel", "user", "login", "--provider", "github"],
+            &[("VSCODE_CLI_USE_FILE_KEYCHAIN", "1")],
+        )?;
+        if !ran.ok() {
+            ui.warn("code tunnel login did not finish; run the same command later");
+        }
+    }
+    let ran = ui.run("sudo", &["systemctl", "restart", "code-tunnel"])?;
+    if !ran.ok() {
+        ui.warn("could not restart code-tunnel; check the device login");
+    }
+    Ok(())
+}

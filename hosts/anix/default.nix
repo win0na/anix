@@ -1,7 +1,7 @@
 { config, lib, pkgs, inputs, userName, macUserName, projectsDir, ... }:
 
 let
-  secretsFile = ../../secrets/secrets.yaml;
+  secretsFile = ../../local/secrets/secrets.yaml;
   projectsPath =
     if builtins.substring 0 1 projectsDir == "/" then projectsDir
     else "/home/${userName}/${projectsDir}";

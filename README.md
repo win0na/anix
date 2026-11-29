@@ -1,61 +1,60 @@
 # anix
 
-One Nix flake for a NixOS-WSL host and a macOS build machine.
+Two machines, one flake. `anix` is NixOS-WSL on Windows; `amac` is nix-darwin on a Mac. The `anix` CLI installs either host, keeps their keys and secrets, and runs the daily commands.
 
 ## Install
 
-Fork this repository, then run in an elevated PowerShell:
-
-```powershell
-irm https://raw.githubusercontent.com/<GITHUB_USER>/anix/main/scripts/bootstrap-windows.ps1 -OutFile "$env:TEMP\anix-bootstrap.ps1"
-powershell -ExecutionPolicy Bypass -File "$env:TEMP\anix-bootstrap.ps1"
-```
-
-The helper asks for the fork URL, both usernames, the Mac host, and the project
-directory. It installs WSL and NixOS-WSL, writes `users.nix`, runs the first
-switch, and prepares the Mac over SSH.
-
-From Ubuntu WSL:
+Ubuntu WSL or macOS:
 
 ```sh
-bash <(curl -fsSL https://raw.githubusercontent.com/<GITHUB_USER>/anix/main/scripts/install)
+bash <(curl -fsSL https://raw.githubusercontent.com/win0na/anix/main/scripts/install)
 ```
 
-[Install](docs/install.md) covers both paths and the Mac phase.
+Windows, from an elevated PowerShell:
 
-## Hosts
+```powershell
+irm https://raw.githubusercontent.com/win0na/anix/main/scripts/bootstrap-windows.ps1 | iex
+```
 
-| Host | Platform | Role | Rebuild |
-| --- | --- | --- | --- |
-| `anix` | NixOS-WSL, x86_64-linux | Editor, agents, NFS server | `scripts/rebuild` |
-| `amac` | macOS 26, Apple silicon or Intel | Darwin and iOS builds, NFS client | `scripts/rebuild amac` |
+The shim installs Nix, clones the repository to `~/.config/anix`, and runs `anix install`. On Windows it enables WSL, imports the pinned NixOS image, and runs the same line inside NixOS.
+
+## What you can do
+
+- Install or migrate: `anix install`, `anix migrate`
+- Check the machine: `anix doctor`, `anix doctor --json`
+- Rebuild a host: `anix rebuild`, `anix rebuild amac`
+- Share the project root: `anix mount-src`
+- Move home directories under it: `anix projects`
+- Build an iOS app on the Mac: `anix ios`
+
+Every command takes `--yes` (no prompts) and `--dry-run` (print the plan).
+
+## Requirements
+
+- Windows 11 with WSL2, or Ubuntu 26.04 on WSL2, or NixOS
+- macOS 26, Apple silicon or Intel; Intel support ends with nixpkgs 26.05
+- About 5 GB of disk for Nix and the image
+- No Nix install needed; the shim adds it
 
 ## Use
 
 ```sh
-scripts/rebuild        # current host
-scripts/rebuild amac   # from anix
-scripts/smoke anix
-scripts/smoke amac
+anix install      # first run; one confirm screen
+anix doctor       # what is missing on this machine
+anix rebuild      # switch the current host
 ```
 
-[Operate](docs/operate.md) covers projects, builds, secrets, and the tunnel.
+`anix install` writes `local/anix.toml`, `local/.sops.yaml`, `local/secrets/secrets.yaml` and `local/mac-builder.pub`. All four are gitignored. Back up `~/.config/sops/age/keys.txt`; without it the secrets cannot be decrypted.
 
-## Requirements
-
-- Windows 11 with WSL 2.4.4 or later.
-- macOS 26 on Apple silicon or Intel, with Remote Login enabled.
-- Tailscale signed in on Windows and macOS, with MagicDNS.
-- An Apple ID for Xcode and iOS builds.
-
-nixpkgs 26.05 is the last release that builds `x86_64-darwin`; Intel security
-updates stop on 2026-12-31.
+Remote Mac preparation, Apple Passwords backup and the Herdr/ttt editor hooks still run from `scripts/`; see the reference.
 
 ## Docs
 
-[Install](docs/install.md) · [Operate](docs/operate.md) ·
-[Reference](docs/reference.md) · [Editor](docs/editor.md) ·
-[Troubleshooting](docs/troubleshooting.md)
+- [Install](docs/install.md)
+- [Reference](docs/reference.md)
+- [Operate](docs/operate.md)
+- [Troubleshooting](docs/troubleshooting.md)
+- [Editor](docs/editor.md)
 
 ## License
 

@@ -69,7 +69,17 @@ SOPS
   rm -f "$plain"
   chmod 600 secrets/secrets.yaml
 
-  sed -i "s|builderKey = \"[^\"]*\"|builderKey = \"$builder\"|" home/default/amac.nix
+  mkdir -p local/secrets
+  cp .sops.yaml local/.sops.yaml
+  cp secrets/secrets.yaml local/secrets/secrets.yaml
+  chmod 600 local/secrets/secrets.yaml
+  printf '%s\n' "$builder" > local/mac-builder.pub
+  cat > local/anix.toml <<TOML
+anix = "$E2E_USER"
+amac = "$E2E_USER"
+macHost = "amac"
+projectsDir = "src"
+TOML
 
   mkdir -p "$fx/home/src/proj-one" "$fx/home/notes" "$fx/home/.vscode/cli"
   printf '{}\n' >"$fx/home/.vscode/cli/token.json"

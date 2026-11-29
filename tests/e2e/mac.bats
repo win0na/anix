@@ -155,20 +155,3 @@ mac() {
   [[ $output != *"Waiting for FileVault decryption"* ]]
   [[ $output != *"decryption still running"* ]]
 }
-
-@test "prepare re-asks for an empty mac-login-password" {
-  e2e_set_secret '["mac-login-password"]' ''
-  run bash -c 'printf "%s\n" newpass | "$1" --prepare' _ "$fx/repo/scripts/bootstrap"
-  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  [ "$(SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" \
-    sops decrypt --extract '["mac-login-password"]' "$fx/repo/secrets/secrets.yaml")" = newpass ]
-}
-
-@test "install and the Windows helper forward the Mac host" {
-  grep -qF -- '--mac-host) [[ $# -ge 2 ]] || usage_error "--mac-host needs a host"' \
-    "$fx/repo/scripts/install"
-  grep -qF 'migrate_args=(--anix-user "$anix_user" --mac-user "$mac_user" --mac-host "$mac_host")' \
-    "$fx/repo/scripts/install"
-  grep -qF -- '--mac-host $MacHost' "$fx/repo/scripts/bootstrap-windows.ps1"
-  grep -qF './scripts/setup-remote-mac "${mac_args[@]}"' "$fx/repo/scripts/install"
-}
