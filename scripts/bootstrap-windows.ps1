@@ -434,7 +434,6 @@ if ($distroExists) {
 } else {
   if ($ImagePath) {
     $image = $ImagePath
-    if (-not (Test-Path $image)) { throw "image not found: $image" }
   } else {
     $image = Join-Path $env:TEMP "nixos.wsl"
     $expected = $ImageSha256.ToLower()
@@ -469,9 +468,16 @@ if ($distroExists) {
       Move-Item $part $image -Force
     }
   }
+  if ([string]::IsNullOrWhiteSpace($image)) {
+    throw "no image path; pass -ImagePath with a downloaded nixos.wsl"
+  }
+  if (-not (Test-Path -LiteralPath $image -PathType Leaf)) {
+    throw "image not found: '$image'"
+  }
+  Write-Host "==> image: $image"
   $shutdownNote = ""
   if (-not $NoShutdown) { $shutdownNote = " This stops any running WSL distribution." }
-  if (-not (Confirm "Install $Distro from $image?$shutdownNote")) {
+  if (-not (Confirm "Install $Distro from this image?$shutdownNote")) {
     throw "Install cancelled."
   }
   if (-not $NoShutdown) { wsl --shutdown }
