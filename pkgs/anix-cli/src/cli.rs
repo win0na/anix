@@ -66,6 +66,10 @@ pub struct InstallArgs {
     /// the export needs about twice the size of the distro in free space.
     #[arg(long)]
     pub fresh: bool,
+
+    /// Skip preparing the Mac after the switch.
+    #[arg(long)]
+    pub no_mac: bool,
 }
 
 #[derive(Debug, Args)]

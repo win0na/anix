@@ -263,9 +263,20 @@ fn source_distro_from(name: &str) -> Result<String> {
 }
 
 fn user_exists(_ui: &Ui, user: &str) -> bool {
+    // `wsl --exec id` searches a PATH without /run/current-system/sw/bin, so a
+    // configured host would look userless and the first switch would rerun as
+    // the image's `nixos` user, which no longer exists.
     proc::run(
         "wsl.exe",
-        &["-d", DISTRO, "-u", "root", "--exec", "id", user],
+        &[
+            "-d",
+            DISTRO,
+            "-u",
+            "root",
+            "--exec",
+            "/run/current-system/sw/bin/id",
+            user,
+        ],
         Mode::Capture,
     )
     .map(|output| output.success())
@@ -377,7 +388,7 @@ fn first_switch(ui: &Ui, root: &Path) -> Result<()> {
     let remote = ui.command(
         "wsl.exe",
         &[
-            "-d", DISTRO, "-u", "nixos", "--exec", "bash", "-lc", &script,
+            "-d", DISTRO, "-u", "root", "--exec", "bash", "-lc", &script,
         ],
     );
     let ran = ui.run("sh", &["-c", &format!("{tar} | {remote}")])?;

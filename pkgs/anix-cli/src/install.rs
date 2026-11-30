@@ -77,7 +77,7 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     if os == "macos" {
         mac(ui, &nix, &secrets, &cfg)
     } else if is_nixos() {
-        anix(ui, &nix, &secrets, &cfg)
+        anix(ui, &nix, &secrets, &cfg, args.no_mac)
     } else {
         wsl(ui, &nix, &secrets, &cfg, args.fresh)
     }
@@ -194,7 +194,7 @@ fn write_config(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
+fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config, no_mac: bool) -> Result<u8> {
     ui.step("installing anix");
     ui.info(&format!("checkout: {}", nix.root.display()));
     ui.info(&format!(
@@ -231,7 +231,12 @@ fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
         }
     }
 
-    if ui.ask("Prepare the Mac now?", true)? {
+    if no_mac {
+        ui.note("Mac phase skipped (--no-mac); run `anix mac` when the Mac is reachable.");
+    } else if ui.assume_yes && !has_mac_password(secrets) {
+        ui.note("Mac phase skipped: mac-login-password is empty.");
+        ui.note("run `anix install` without --yes to store it and prepare the Mac.");
+    } else if ui.ask("Prepare the Mac now?", true)? {
         let options = crate::mac::Options {
             no_first_switch: false,
             disable_filevault: false,
@@ -337,6 +342,15 @@ fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
 fn nfsd_listed() -> bool {
     fs::read_to_string("/proc/filesystems")
         .map(|text| text.split_whitespace().any(|entry| entry == "nfsd"))
+        .unwrap_or(false)
+}
+
+/// The Mac phase needs the login password to run sudo and FileVault over SSH.
+/// An empty value is the fresh `--yes` state, not a usable one.
+fn has_mac_password(secrets: &Secrets) -> bool {
+    secrets
+        .get("mac-login-password")
+        .map(|value| !value.trim().is_empty())
         .unwrap_or(false)
 }
 
@@ -523,10 +537,12 @@ fn ensure_code_tunnel(ui: &Ui) -> Result<()> {
     };
     if token.metadata().map(|m| m.len() > 0).unwrap_or(false) {
         ui.info("code tunnel: already logged in");
-    } else if ui.assume_yes {
-        ui.warn("code tunnel is not logged in; run as your user:");
-        ui.warn("  VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github");
-    } else {
+    } else if !ui.assume_yes
+        && ui.ask(
+            "Log in to the VS Code tunnel now (GitHub device login)?",
+            false,
+        )?
+    {
         let ran = ui.run_env(
             "code",
             &["tunnel", "user", "login", "--provider", "github"],
@@ -535,6 +551,10 @@ fn ensure_code_tunnel(ui: &Ui) -> Result<()> {
         if !ran.ok() {
             ui.warn("code tunnel login did not finish; run the same command later");
         }
+    } else {
+        // A detached tmux install must not block on a browser login.
+        ui.warn("code tunnel is not logged in; run as your user:");
+        ui.warn("  VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github");
     }
     let ran = ui.run("sudo", &["systemctl", "restart", "code-tunnel"])?;
     if !ran.ok() {

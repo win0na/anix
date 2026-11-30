@@ -410,7 +410,9 @@ $needsFirstSwitch = $false
 if ($distroExists) {
   $savedPreference = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
-  wsl -d $Distro -u root --exec id $AnixUser *> $null
+  # `wsl --exec id` would search a PATH without /run/current-system/sw/bin, so
+  # a configured host looks userless and the first switch reruns as `nixos`.
+  wsl -d $Distro -u root --exec /run/current-system/sw/bin/id $AnixUser *> $null
   $needsFirstSwitch = ($LASTEXITCODE -ne 0)
   $ErrorActionPreference = $savedPreference
   if ($NoFirstSwitch) {
@@ -444,8 +446,21 @@ if ($distroExists) {
     }
     if (-not (Test-Path $image)) {
       Write-Host "==> downloading $ImageUrl"
+      Write-Host "    about 550 MB; this can take a few minutes"
       $part = "$image.part"
-      Invoke-WebRequest -Uri $ImageUrl -OutFile $part -UseBasicParsing
+      if (Test-Path $part) { Remove-Item $part -Force }
+      # curl shows progress and retries; Invoke-WebRequest is silent here, which
+      # reads as a hang on a slow link.
+      $curl = Join-Path $env:SystemRoot "System32\curl.exe"
+      if (Test-Path $curl) {
+        & $curl -fL --retry 3 --retry-delay 2 -o $part $ImageUrl
+        if ($LASTEXITCODE -ne 0) {
+          Remove-Item $part -Force -ErrorAction SilentlyContinue
+          throw "the image download failed (curl exit $LASTEXITCODE); rerun this script"
+        }
+      } else {
+        Invoke-WebRequest -Uri $ImageUrl -OutFile $part -UseBasicParsing
+      }
       $actual = (Get-FileHash $part -Algorithm SHA256).Hash.ToLower()
       if ($actual -ne $expected) {
         Remove-Item $part -Force
@@ -474,17 +489,18 @@ if ($NoFirstSwitch -and $needsFirstSwitch) {
 
 if ($needsFirstSwitch) {
   Write-Host "==> first switch in $Distro"
+  Write-Host "    the first build downloads packages and can take 20 minutes or more"
   $firstSwitch = @'
 set -euo pipefail
 rm -rf /tmp/anix
 export PATH=/nix/var/nix/profiles/default/bin:$PATH
 nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#git -c git clone __REPO__ /tmp/anix
 mkdir -p /tmp/anix/local
-printf 'anix = "%s"\namac = "%s"\nmacHost = "amac"\nprojectsDir = "%s"\n' '__ANIX__' '__MAC__' '__DIR__' > /tmp/anix/local/anix.toml
+printf 'anix = "%s"\namac = "%s"\nmacHost = "%s"\nprojectsDir = "%s"\n' '__ANIX__' '__MAC__' '__HOST__' '__DIR__' > /tmp/anix/local/anix.toml
 sudo env "PATH=$PATH" NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:/tmp/anix#anix
 '@
-  $firstSwitch = $firstSwitch.Replace("__REPO__", $RepoQuoted).Replace("__ANIX__", $AnixUser).Replace("__MAC__", $MacUser).Replace("__DIR__", $ProjectsDir)
-  $firstCode = Invoke-WslScript -Distribution $Distro -User "nixos" -Script $firstSwitch
+  $firstSwitch = $firstSwitch.Replace("__REPO__", $RepoQuoted).Replace("__ANIX__", $AnixUser).Replace("__MAC__", $MacUser).Replace("__HOST__", $MacHost).Replace("__DIR__", $ProjectsDir)
+  $firstCode = Invoke-WslScript -Distribution $Distro -User "root" -Script $firstSwitch
   if ($firstCode -ne 0) { throw "the first NixOS switch failed; read the error above, then rerun this script." }
   wsl --terminate $Distro
   wsl -d $Distro -u $AnixUser --exec true
@@ -546,7 +562,8 @@ printf '%s' '$blob' | base64 -d >> ~/.ssh/authorized_keys
       Write-Host "~/.ssh/anix_client and set its mode to 600:"
       Write-Host ""
       Get-Content -Raw $clientKey | Write-Host
-      Write-Host "Then connect with: ssh -i ~/.ssh/anix_client $AnixUser@$Distro"
+      Write-Host "Attach locally with: wsl -d $Distro -u $AnixUser"
+      Write-Host "From another Tailscale machine: ssh -i ~/.ssh/anix_client $AnixUser@anix"
       Write-Host ""
       Resume-Log
     } else {
@@ -565,6 +582,9 @@ if (-not $NoTask) {
     Write-Host "==> could not start $taskName; start it from Task Scheduler if NFS must come up now"
   }
 }
+
+$installFlags = ""
+if ($NoMac) { $installFlags = " --no-mac" }
 
 if (-not $NoBootstrap -and -not $NoClone) {
   if (-not $NoMac) {
@@ -588,11 +608,11 @@ ANIXCONFIG
   $code = Invoke-WslScript -Distribution $Distro -User $AnixUser -Script $configScript
   if ($code -ne 0) { throw "could not write local/anix.toml" }
 
-  $installCommand = ""
+  $installCommand = $installFlags
   if ($Yes) {
     Write-Host "==> running scripts/install"
-    wsl -d $Distro -u $AnixUser --exec bash -lc "cd ~/.config/anix && exec ./scripts/install --yes"
-    if ($LASTEXITCODE -ne 0) { throw "scripts/install failed; rerun: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/install --yes'" }
+    wsl -d $Distro -u $AnixUser --exec bash -lc "cd ~/.config/anix && exec ./scripts/install --yes$installFlags"
+    if ($LASTEXITCODE -ne 0) { throw "scripts/install failed; rerun: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/install --yes$installFlags'" }
   } else {
     $tmuxScript = @'
 set -euo pipefail
@@ -614,12 +634,12 @@ tmux new-session -d -s anix-install -c "$HOME/.config/anix" './scripts/install _
       Write-Host "==> attaching to the install; Ctrl-b d detaches"
       wsl -d $Distro -u $AnixUser --exec tmux attach -t anix-install
     } else {
-      Write-Host "anix is ready. From any SSH client:"
+      Write-Host "anix is ready. Attach locally:"
+      Write-Host "  wsl -d $Distro -u $AnixUser tmux attach -t anix-install"
+      Write-Host ""
+      Write-Host "From another Tailscale machine:"
       Write-Host "  ssh $AnixUser@anix"
       Write-Host "  tmux attach -t anix-install"
-      Write-Host ""
-      Write-Host "Or locally:"
-      Write-Host "  wsl -d $Distro -u $AnixUser tmux attach -t anix-install"
     }
   }
   Write-Host ""
@@ -633,7 +653,7 @@ tmux new-session -d -s anix-install -c "$HOME/.config/anix" './scripts/install _
     $nextArgs = ""
     if (-not $NoMac) { $nextArgs = " Then run 'anix mac' inside anix to prepare the Mac." }
     Write-Host "Windows is ready. The distribution and checkout are in place."
-    Write-Host "Next: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/install'$nextArgs"
+    Write-Host "Next: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/install$installFlags'$nextArgs"
   }
 } else {
   Write-Host ""

@@ -26,6 +26,7 @@ Options are passed to `anix install`:
   --fresh    Import NixOS beside Ubuntu without exporting Ubuntu first.
              scripts/install adds it on WSL, where the export needs about
              twice the distro size in free space.
+  --no-mac   Skip preparing the Mac after the switch.
   -h, --help Show this help.
 EOF
 }

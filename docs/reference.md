@@ -48,6 +48,7 @@ Install or update this host
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `--fresh` |  | Import NixOS beside Ubuntu without exporting Ubuntu first |
+| `--no-mac` |  | Skip preparing the Mac after the switch |
 
 ### `anix mac`
 
