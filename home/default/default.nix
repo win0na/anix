@@ -47,6 +47,7 @@
     text = ''
       Host amac
         UdpMode yes
+        TsshdPath /run/current-system/sw/bin/tsshd
     '';
   };
 
