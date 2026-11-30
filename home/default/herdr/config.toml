@@ -30,8 +30,8 @@ description = "command bar"
 [[keys.command]]
 key = "prefix+s"
 type = "plugin_action"
-command = "herdr-sidebar.open-sidebar"
-description = "toggle sidebar"
+command = "responsive-sidebar.toggle"
+description = "sidebar (dock wide, overlay narrow)"
 
 [[keys.command]]
 key = "prefix+e"

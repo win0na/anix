@@ -15,6 +15,17 @@
     fi
   '';
 
+  # Dock herdr-sidebar on wide tabs and open it as a full-screen overlay on
+  # narrow ones. This used to be linked only by `anix herdr plugins`, which a
+  # fresh install never ran, so prefix+s was dead and the narrow dock stayed.
+  home.activation.responsiveSidebar = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    if [ -z "''${DRY_RUN:-}" ]; then
+      if ! ${pkgs.herdr}/bin/herdr plugin link ${../../../pkgs/herdr-plugins/responsive-sidebar}; then
+        echo "anix: responsive-sidebar link failed; run: anix herdr plugins" >&2
+      fi
+    fi
+  '';
+
   # The sidebar hooks run on workspace.created before the client reports its
   # size, when Herdr still assumes a 119-column terminal. On a phone that
   # docks a 2-column sidebar beside the shell. Seed auto_open=off once; an
