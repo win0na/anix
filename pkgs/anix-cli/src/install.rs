@@ -418,6 +418,19 @@ fn ensure_clt(ui: &Ui) -> Result<()> {
     Ok(())
 }
 
+/// Units that fail by design on a WSL host. nfsd and the nftables helpers are
+/// kernel modules the image may not load; the console getty has no real tty.
+fn wsl_tolerated_unit(bare: &str) -> bool {
+    bare.starts_with("nfs-")
+        || bare.starts_with("rpc-")
+        || bare.starts_with("getty@")
+        || bare.starts_with("serial-getty@")
+        || matches!(
+            bare,
+            "rpcbind" | "nftables" | "code-tunnel" | "console-getty"
+        )
+}
+
 fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
     if ui.dry_run {
         ui.info(&format!(
@@ -443,9 +456,7 @@ fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
                 .filter_map(|line| line.split_whitespace().next())
                 .filter(|unit| {
                     let bare = unit.split('.').next().unwrap_or(unit);
-                    !(bare.starts_with("nfs-")
-                        || bare.starts_with("rpc-")
-                        || matches!(bare, "rpcbind" | "nftables" | "code-tunnel"))
+                    !wsl_tolerated_unit(bare)
                 })
                 .collect();
             if !bad.is_empty() {
@@ -579,6 +590,16 @@ mod tests {
             describe(&cfg),
             "anix = winona, amac = winona, macHost = amac, projectsDir = src"
         );
+    }
+
+    #[test]
+    fn wsl_console_and_nfs_units_are_tolerated() {
+        assert!(wsl_tolerated_unit("getty@tty1"));
+        assert!(wsl_tolerated_unit("serial-getty@ttyS0"));
+        assert!(wsl_tolerated_unit("nfs-server"));
+        assert!(wsl_tolerated_unit("rpc-statd"));
+        assert!(!wsl_tolerated_unit("sshd"));
+        assert!(!wsl_tolerated_unit("home-manager-winona"));
     }
 
     #[test]

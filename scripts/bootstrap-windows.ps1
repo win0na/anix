@@ -575,11 +575,25 @@ if (-not $NoTask) {
   $taskName = "anix-wsl"
   $action = New-ScheduledTaskAction -Execute "wsl.exe" -Argument "-d $Distro -u $AnixUser --exec /run/current-system/sw/bin/sleep infinity"
   $trigger = New-ScheduledTaskTrigger -AtLogOn
-  $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive
+  # gsudo and WSL interop can start this process without USERDOMAIN, so
+  # "$env:USERDOMAIN\$env:USERNAME" becomes "\winni" and the task principal
+  # fails with "No mapping between account names and security IDs". The SID
+  # from the current token always resolves.
+  $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $principal = New-ScheduledTaskPrincipal -UserId $currentUser.User.Value -LogonType Interactive
   $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-  Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-  try { Start-ScheduledTask -TaskName $taskName } catch {
-    Write-Host "==> could not start $taskName; start it from Task Scheduler if NFS must come up now"
+  $registered = $false
+  try {
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+    $registered = $true
+  } catch {
+    Write-Warning "could not register ${taskName}: $($_.Exception.Message)"
+    Write-Warning "NFS will still work now, but the distro may not start at logon"
+  }
+  if ($registered) {
+    try { Start-ScheduledTask -TaskName $taskName } catch {
+      Write-Host "==> could not start $taskName; start it from Task Scheduler if NFS must come up now"
+    }
   }
 }
 
