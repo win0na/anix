@@ -57,6 +57,7 @@ in
     shellcheck
     sops
     ssh-to-age
+    tsshd
     ttt
     typos
     typescript-language-server

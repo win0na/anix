@@ -10,7 +10,10 @@
   ];
 
   home.username = userName;
-  home.packages = [ pkgs.anix-cli ];
+  home.packages = [
+    pkgs.anix-cli
+    pkgs.trzsz-ssh
+  ];
   home.sessionPath = [ "$HOME/.local/bin" ]
     ++ lib.optional (pkgs.stdenv.hostPlatform.isDarwin && pkgs.stdenv.hostPlatform.isAarch64) "/opt/homebrew/bin";
   home.sessionVariables = {
@@ -35,6 +38,16 @@
         identityFile = "~/.ssh/mac-builder";
       };
     };
+  };
+
+  # tssh reads this extended config; OpenSSH never parses it. UdpMode makes
+  # tsshd the preferred transport for hosts that run it, while ssh keeps
+  # using the normal TCP listener.
+  home.file.".ssh/password" = {
+    text = ''
+      Host amac
+        UdpMode yes
+    '';
   };
 
   # TODO: shared packages, aliases, prompt.

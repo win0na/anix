@@ -5,10 +5,12 @@ Mac. Flags are in [Reference](reference.md).
 
 ## Connecting
 
-Prefer tssh (Rootshell) for interactive access: anix on 4597 as `winona`, APC
-on 3695 as `winni` (both answer as `anix` on the tailnet), and amac on 22 as
-`winona`. Keep `ssh` for scripts, builds, and `anix mac`, which need a
-non-interactive client.
+`tssh` (`trzsz-ssh`) is the preferred interactive client. Home Manager installs
+it on anix and amac; Windows uses `winget install trzsz.tssh`. Profiles: anix
+`winona@anix` 4597 (tsshd/UDP), APC `winni@apc` 3695 (SSH), amac
+`winona@amac` 22 (tsshd/UDP). tsshd starts per session over a normal SSH login;
+keep `UdpMode yes` and other tssh-only options in `~/.ssh/password`, never in
+`~/.ssh/config`. Keep `ssh` for scripts, builds, and `anix mac`.
 
 ## Rebuild
 

@@ -558,6 +558,16 @@ printf '%s' '$blob' | base64 -d >> ~/.ssh/authorized_keys
   $code = Invoke-WslScript -Distribution $Distro -User $AnixUser -Script $authorize
   if ($code -ne 0) { Write-Warning "could not add the Windows SSH keys to authorized_keys" }
 
+  # tssh (trzsz-ssh) is the preferred interactive client; ssh stays for
+  # scripts, builds, and anix mac. winget is optional, so never fail bootstrap.
+  if (Get-Command winget.exe -ErrorAction SilentlyContinue) {
+    Write-Host "==> installing tssh"
+    winget install --id trzsz.tssh --exact --silent --accept-package-agreements --accept-source-agreements | Out-Host
+    if ($LASTEXITCODE -ne 0) { Write-Warning "could not install tssh; run: winget install trzsz.tssh" }
+  } else {
+    Write-Host "==> winget not found; install tssh from https://github.com/trzsz/trzsz-ssh/releases"
+  }
+
   if ($generated) {
     if (-not $HasConsole -or $Remote) {
       Write-Host "==> client key: $clientKey"

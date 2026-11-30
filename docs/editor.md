@@ -19,9 +19,9 @@ the link fails, run `herdr plugin link`.
 
 ## Rootshell control mode
 
-Rootshell reaches every host over tssh; tsshd bootstraps from the normal SSH
-login, so anix keeps sshd on port 4597. The firewall accepts TCP 4597, TCP
-2049, and the tsshd UDP range from the tailnet only.
+Rootshell and `tssh` use tsshd, which bootstraps from the normal SSH login, so
+anix keeps sshd on 4597. The firewall accepts TCP 4597, TCP 2049, and the tsshd
+UDP range from the tailnet and the WSL localhost relay.
 
 Control mode sends Herdr raw terminal bytes, so TUI keybindings never fire.
 Each shortcut runs `anix herdr action` instead:

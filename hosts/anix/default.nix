@@ -161,7 +161,10 @@ in
       # WSL's localhost relay arrives with source 127.0.0.1 on a non-loopback
       # interface, so the lo rule does not match Windows connections.
       ip saddr 127.0.0.1 tcp dport 4597 accept
+      # tsshd picks a UDP port in this range. Accept the same relay source
+      # so tssh --udp also works from Windows.
       ip saddr 100.64.0.0/10 udp dport 61000-61999 accept
+      ip saddr 127.0.0.1 udp dport 61000-61999 accept
     '';
   };
 
