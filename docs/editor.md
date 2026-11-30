@@ -19,9 +19,9 @@ the link fails, run `herdr plugin link`.
 
 ## Rootshell control mode
 
-Rootshell reaches anix over tssh; tsshd bootstraps from the normal SSH login,
-so anix keeps sshd on port 4597. The firewall accepts TCP 4597, TCP 2049, and
-the tsshd UDP range from the tailnet only.
+Rootshell reaches every host over tssh; tsshd bootstraps from the normal SSH
+login, so anix keeps sshd on port 4597. The firewall accepts TCP 4597, TCP
+2049, and the tsshd UDP range from the tailnet only.
 
 Control mode sends Herdr raw terminal bytes, so TUI keybindings never fire.
 Each shortcut runs `anix herdr action` instead:
@@ -74,7 +74,7 @@ merges `machine-settings.json` into the server's machine settings.
 
 ## What stays manual
 
-- Create the Rootshell profiles and set the tssh port to 4597
+- Create the Rootshell profiles: anix 4597, APC 3695, amac 22
 - Sign in to the VS Code tunnel once with GitHub
 - Sign in to Xcode with an Apple ID and select a team
 - Approve App Management for Terminal on the first Mac switch

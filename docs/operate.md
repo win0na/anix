@@ -3,6 +3,13 @@
 Commands for a working pair. Run anix commands on anix and Mac commands on the
 Mac. Flags are in [Reference](reference.md).
 
+## Connecting
+
+Prefer tssh (Rootshell) for interactive access: anix on 4597 as `winona`, APC
+on 3695 as `winni` (both answer as `anix` on the tailnet), and amac on 22 as
+`winona`. Keep `ssh` for scripts, builds, and `anix mac`, which need a
+non-interactive client.
+
 ## Rebuild
 
 ```sh

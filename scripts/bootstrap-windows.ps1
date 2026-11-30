@@ -569,7 +569,8 @@ printf '%s' '$blob' | base64 -d >> ~/.ssh/authorized_keys
       Write-Host ""
       Get-Content -Raw $clientKey | Write-Host
       Write-Host "Attach locally with: wsl -d $Distro -u $AnixUser"
-      Write-Host "From another Tailscale machine: ssh -p 4597 -i ~/.ssh/anix_client $AnixUser@anix"
+      Write-Host "From Rootshell/tssh: host anix, user $AnixUser, port 4597"
+      Write-Host "  or: ssh -p 4597 -i ~/.ssh/anix_client $AnixUser@anix"
       Write-Host ""
       Resume-Log
     } else {
@@ -657,8 +658,8 @@ tmux new-session -d -s anix-install -c "$HOME/.config/anix" './scripts/install _
       Write-Host "anix is ready. Attach locally:"
       Write-Host "  wsl -d $Distro -u $AnixUser tmux attach -t anix-install"
       Write-Host ""
-      Write-Host "From another Tailscale machine:"
-      Write-Host "  ssh -p 4597 $AnixUser@anix"
+      Write-Host "From Rootshell/tssh: host anix, user $AnixUser, port 4597"
+      Write-Host "  or: ssh -p 4597 $AnixUser@anix"
       Write-Host "  tmux attach -t anix-install"
     }
   }
