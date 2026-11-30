@@ -1,6 +1,10 @@
 onboarding = false
 
 [ui]
+# Start with the dashboard hidden; prefix+b opens it. A phone terminal is
+# about 28 columns wide, so an expanded dock plus the sidebar plugin leaves
+# the shell unusable.
+sidebar_start_collapsed = true
 # Changes the collapsed mode from a 4-column strip to fully hidden
 sidebar_collapsed_mode = "hidden"
 # Removes the tab row entirely; switch tabs with prefix+k (herdr-bar)
@@ -26,8 +30,8 @@ description = "command bar"
 [[keys.command]]
 key = "prefix+s"
 type = "plugin_action"
-command = "responsive-sidebar.toggle"
-description = "sidebar (dock wide, overlay narrow)"
+command = "herdr-sidebar.open-sidebar"
+description = "toggle sidebar"
 
 [[keys.command]]
 key = "prefix+e"

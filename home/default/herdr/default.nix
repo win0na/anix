@@ -14,4 +14,19 @@
       fi
     fi
   '';
+
+  # The sidebar hooks run on workspace.created before the client reports its
+  # size, when Herdr still assumes a 119-column terminal. On a phone that
+  # docks a 2-column sidebar beside the shell. Seed auto_open=off once; an
+  # explicit prefix+s still toggles it, and later user changes persist because
+  # this only writes when the state file is missing.
+  home.activation.herdrSidebarState = lib.hm.dag.entryAfter [ "writeBoundary" ] (
+    lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+      state="$HOME/.local/state/herdr/plugins/herdr-sidebar/state.json"
+      if [ ! -e "$state" ]; then
+        mkdir -p "$(dirname "$state")"
+        printf '%s\n' '{"auto_open":false}' > "$state"
+      fi
+    ''
+  );
 }
