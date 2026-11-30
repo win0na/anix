@@ -47,5 +47,5 @@
   };
 
   # uvx supplies serena and headroom; fff-mcp comes from the host overlay.
-  home.packages = [ pkgs.uv ];
+  home.packages = [ pkgs.uv ] ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.opencode;
 }
