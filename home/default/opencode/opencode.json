@@ -52,7 +52,7 @@
     "provider": "tavily"
   },
   "plugins": [
-    "oh-my-opencode-slim",
+    "oh-my-opencode-slim@2.2.25",
     "@tarquinen/opencode-dcp@latest",
     "@ex-machina/opencode-anthropic-auth@2.0.0-next.6",
     "@slkiser/opencode-quota",
