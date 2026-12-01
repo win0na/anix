@@ -88,8 +88,9 @@ if [[ $# -ne 1 ]]; then
 fi
 url=$1
 case "$url" in
+  -h|--help) usage; exit 0 ;;
   http://*|https://*) ;;
-  *) usage_error "expected an HTTP(S) URL" ;;
+  *) fallback "$url" ;;
 esac
 
 if ! from_rootshell; then

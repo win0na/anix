@@ -1,4 +1,4 @@
-{ config, lib, pkgs, userName, macUserName ? null, projectsDir ? "src", projectsPath ? null, ... }:
+{ config, lib, pkgs, userName, macUserName ? null, macHost ? "amac", projectsDir ? "src", projectsPath ? null, ... }:
 
 {
   imports = [
@@ -32,8 +32,8 @@
     enable = true;
     enableDefaultConfig = false;
     settings = lib.optionalAttrs (macUserName != null) {
-      amac = {
-        hostname = "amac";
+      "${macHost}" = {
+        hostname = macHost;
         user = macUserName;
         identityFile = "~/.ssh/mac-builder";
       };
@@ -45,7 +45,7 @@
   # using the normal TCP listener.
   home.file.".ssh/password" = {
     text = ''
-      Host amac
+      Host ${macHost}
         UdpMode yes
         TsshdPath /run/current-system/sw/bin/tsshd
     '';

@@ -33,6 +33,23 @@
         "type": "github"
       }
     },
+    "herdr-bar-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1793671496,
+        "narHash": "sha256-CA40mkm7zKbR26ytpuFb3Pka6vq+MAK+8sZieVi5Al0=",
+        "owner": "jeffarese",
+        "repo": "herdr-bar",
+        "rev": "d9cdd88cb734615e96b1c37ed17fc39be904f060",
+        "type": "github"
+      },
+      "original": {
+        "owner": "jeffarese",
+        "repo": "herdr-bar",
+        "rev": "d9cdd88cb734615e96b1c37ed17fc39be904f060",
+        "type": "github"
+      }
+    },
     "herdr-src": {
       "flake": false,
       "locked": {
@@ -187,6 +204,7 @@
     },
     "root": {
       "inputs": {
+        "herdr-bar-src": "herdr-bar-src",
         "herdr-src": "herdr-src",
         "home-manager": "home-manager",
         "home-manager-2605": "home-manager-2605",
@@ -197,7 +215,8 @@
         "nixpkgs-2605": "nixpkgs-2605",
         "rust-overlay": "rust-overlay",
         "sops-nix": "sops-nix",
-        "sops-nix-2605": "sops-nix-2605"
+        "sops-nix-2605": "sops-nix-2605",
+        "ttt-editor-src": "ttt-editor-src"
       }
     },
     "rust-overlay": {
@@ -257,6 +276,23 @@
       "original": {
         "owner": "Mic92",
         "repo": "sops-nix",
+        "type": "github"
+      }
+    },
+    "ttt-editor-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794200920,
+        "narHash": "sha256-6umW4h4FL0jcpPz5C/qSd3bEfjFByTbbTqCnUttlrbE=",
+        "owner": "eugenioenko",
+        "repo": "ttt",
+        "rev": "b51ae983e0f60599090e0b0061093dbece9b541f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "eugenioenko",
+        "repo": "ttt",
+        "rev": "b51ae983e0f60599090e0b0061093dbece9b541f",
         "type": "github"
       }
     }

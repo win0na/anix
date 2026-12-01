@@ -1,4 +1,4 @@
-{ config, lib, pkgs, inputs, userName, hostSystem, projectsDir, builderKey, ... }:
+{ config, lib, pkgs, inputs, userName, macHost, hostSystem, projectsDir, builderKey, ... }:
 
 let
   secretsFile = ../../local/secrets/secrets.yaml;
@@ -22,6 +22,9 @@ in
   nixpkgs.overlays = [
     inputs.rust-overlay.overlays.default
     (import ../../overlays/herdr.nix { inherit (inputs) herdr-src; })
+    (import ../../overlays/herdr-plugins.nix {
+      inherit (inputs) herdr-bar-src ttt-editor-src;
+    })
     (import ../../overlays/default.nix)
   ];
 
@@ -151,8 +154,13 @@ in
   # without standing in front of it. Rootshell's Screen Sharing client connects
   # to this service over the tailnet. launchd keeps the enable across reboots;
   # activation restores it after a macOS update clears the override.
+  #
+  # `anix mac screen-sharing --disable` writes a marker, and this script must
+  # not undo that on the next activation: explicit operator intent outlives a
+  # switch. Delete the marker, or run `--enable`, to let activation restore it.
   system.activationScripts.screenSharing.text = ''
-    if ! /bin/launchctl print system/com.apple.screensharing >/dev/null 2>&1; then
+    if [ ! -e /var/db/anix/screen-sharing-disabled ] \
+      && ! /bin/launchctl print system/com.apple.screensharing >/dev/null 2>&1; then
       /bin/launchctl enable system/com.apple.screensharing
       /bin/launchctl bootstrap system \
         /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true
@@ -188,15 +196,18 @@ in
 
   # Retry the NFS mount every five minutes until the WSL host is reachable.
   launchd.daemons.anix-nfs = {
-    # A root daemon must not run a script the login user can edit; ship the
-    # script from the store instead of ~/.config/anix.
-    command = "${pkgs.bash}/bin/bash ${../../scripts}/mount-src";
+    # A root daemon must not run code the login user can edit, so run the CLI
+    # from the store. launchd starts daemons in /, so name the checkout it
+    # resolves ANIX_ROOT against.
+    command = "${pkgs.anix-cli}/bin/anix mount-src";
     serviceConfig = {
       RunAtLoad = true;
       StartInterval = 300;
+      WorkingDirectory = "/Users/${userName}/.config/anix";
       StandardOutPath = "/var/log/anix-nfs.log";
       StandardErrorPath = "/var/log/anix-nfs.log";
       EnvironmentVariables = {
+        ANIX_ROOT = "/Users/${userName}/.config/anix";
         ANIX_MAC_HOME = "/Users/${userName}";
         ANIX_NFS_HOST = "anix";
         ANIX_MOUNT_POINT = mountPoint;
@@ -212,7 +223,7 @@ in
     backupFileExtension = "hm-backup";
     sharedModules = [ ../../modules/home ];
     extraSpecialArgs = {
-      inherit userName projectsDir builderKey;
+      inherit userName macHost projectsDir builderKey;
       projectsPath = mountPoint;
       macUserName = null;
     };

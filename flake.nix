@@ -46,6 +46,18 @@
       flake = false;
     };
 
+    # Herdr plugins pinned here because `herdr plugin install` fetches from
+    # GitHub at activation time; activation links these store paths instead.
+    herdr-bar-src = {
+      url = "github:jeffarese/herdr-bar/d9cdd88cb734615e96b1c37ed17fc39be904f060";
+      flake = false;
+    };
+
+    ttt-editor-src = {
+      url = "github:eugenioenko/ttt/b51ae983e0f60599090e0b0061093dbece9b541f";
+      flake = false;
+    };
+
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -84,12 +96,41 @@
           lib.removeSuffix "\n" (builtins.readFile file)
         else
           "";
+      builderHostKey =
+        let
+          file = ./local/mac-host-key.b64;
+          value =
+            if builtins.pathExists file then
+              lib.removeSuffix "\n" (builtins.readFile file)
+            else
+              "";
+        in
+        if value == "" then
+          ""
+        else if lib.hasPrefix "ssh-" value || lib.hasInfix " " value then
+          throw ''
+            local/mac-host-key.b64 holds a raw public key ("ssh-ed25519 ..."), but nix.conf
+            wants the base64 of the key file itself. Delete the file and rerun `anix mac`
+            to regenerate it.''
+        else
+          value;
       projectsDir =
         let
           anixHome = "/home/${users.anix}";
+          amacHome = "/Users/${users.amac}";
           raw = users.projectsDir or "src";
           value = if raw == "/" then raw else lib.removeSuffix "/" raw;
-          segments = lib.filter (segment: segment != "") (lib.splitString "/" value);
+          # Check the path inside a home root: the root's own `home` or
+          # `Users` segment is not a protected name.
+          homeRoot =
+            if lib.hasPrefix "${anixHome}/" value then
+              anixHome
+            else if lib.hasPrefix "${amacHome}/" value then
+              amacHome
+            else
+              null;
+          inside = if homeRoot == null then value else lib.removePrefix "${homeRoot}/" value;
+          segments = lib.filter (segment: segment != "") (lib.splitString "/" inside);
           # A hidden segment could export a key directory; a protected name
           # could put the Mac mount over a system folder.
           hiddenSegment = lib.any (segment: lib.hasPrefix "." segment) segments;
@@ -107,7 +148,7 @@
             "users"
           ];
           blockedSegment = lib.any (segment: lib.elem (lib.toLower segment) blocked) segments;
-          underHome = lib.hasPrefix "${anixHome}/" value;
+          underHome = homeRoot != null;
           underMnt = lib.hasPrefix "/mnt/" value
             && builtins.match "/mnt/[A-Za-z](/.*)?" value == null
             && builtins.match "/mnt/(wsl|wslg)(/.*)?" value == null;
@@ -122,12 +163,30 @@
           throw "projectsDir must use only letters, digits, dot, underscore, dash and slash: ${value}"
         else if hiddenSegment then
           throw "projectsDir must not contain a hidden segment: ${value}"
-        else if value == anixHome then
-          throw "projectsDir must not be the anix home: ${value}"
+        else if value == anixHome || value == amacHome then
+          throw "projectsDir must not be a home directory (${anixHome} or ${amacHome}): ${value}"
         else if blockedSegment then
           throw "projectsDir must not use a protected directory name: ${value}"
         else if lib.hasPrefix "/" value && !(underHome || underMnt) then
-          throw "projectsDir must be under ${anixHome} or /mnt/<name>: ${value}"
+          throw "projectsDir must be under ${anixHome} or ${amacHome} or /mnt/<name>: ${value}"
+        else
+          value;
+
+      timeZone =
+        let
+          value = users.timeZone or "UTC";
+          segments = lib.splitString "/" value;
+          emptySegment = lib.any (segment: segment == "") segments;
+          badSegment = lib.any (segment: builtins.match "[A-Za-z0-9_+-]+" segment == null) segments;
+        in
+        if value == "" then
+          throw "timeZone must not be empty"
+        else if builtins.length segments > 3 then
+          throw "timeZone must be UTC or Area/City or Area/Sub/Zone: ${value}"
+        else if emptySegment then
+          throw "timeZone must not contain empty segments: ${value}"
+        else if badSegment then
+          throw "timeZone must use only letters, digits, underscore, plus and dash: ${value}"
         else
           value;
 
@@ -136,6 +195,7 @@
         modules = [ ./hosts/amac ];
         specialArgs = {
           inherit inputs hostSystem projectsDir builderKey;
+          macHost = users.macHost or "amac";
           userName = users.amac;
         };
       };
@@ -145,7 +205,8 @@
         system = "x86_64-linux";
         modules = [ ./hosts/anix ];
         specialArgs = {
-          inherit inputs projectsDir;
+          inherit inputs projectsDir builderHostKey timeZone;
+          macHost = users.macHost or "amac";
           userName = users.anix;
           macUserName = users.amac;
         };
@@ -159,9 +220,13 @@
       packages =
         let
           herdrOverlay = import ./overlays/herdr.nix { inherit (inputs) herdr-src; };
+          herdrPluginsOverlay = import ./overlays/herdr-plugins.nix {
+            inherit (inputs) herdr-bar-src ttt-editor-src;
+          };
           overlays = [
             inputs.rust-overlay.overlays.default
             herdrOverlay
+            herdrPluginsOverlay
             (import ./overlays/default.nix)
           ];
           pkgsFor = channel: system: import channel { inherit system overlays; };
@@ -170,8 +235,11 @@
           x86_64-linux.anix = (pkgsFor nixpkgs "x86_64-linux").anix-cli;
           x86_64-linux.fff-mcp = (pkgsFor nixpkgs "x86_64-linux").fff-mcp;
           x86_64-linux.herdr = (pkgsFor nixpkgs "x86_64-linux").herdr;
+          x86_64-linux.herdr-bar = (pkgsFor nixpkgs "x86_64-linux").herdr-bar;
           x86_64-linux.herdr-sidebar = (pkgsFor nixpkgs "x86_64-linux").herdr-sidebar;
+          x86_64-linux.responsive-sidebar = (pkgsFor nixpkgs "x86_64-linux").responsive-sidebar;
           x86_64-linux.ttt = (pkgsFor nixpkgs "x86_64-linux").ttt;
+          x86_64-linux.ttt-editor = (pkgsFor nixpkgs "x86_64-linux").ttt-editor;
           x86_64-linux.tsshd = (pkgsFor nixpkgs "x86_64-linux").tsshd;
           aarch64-darwin.anix = (pkgsFor nixpkgs-2605 "aarch64-darwin").anix-cli;
           aarch64-darwin.brew-shim = (pkgsFor nixpkgs-2605 "aarch64-darwin").brew-shim;

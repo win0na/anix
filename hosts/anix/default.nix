@@ -1,4 +1,4 @@
-{ config, lib, pkgs, inputs, userName, macUserName, projectsDir, ... }:
+{ config, lib, pkgs, inputs, userName, macUserName, macHost, builderHostKey, projectsDir, timeZone, ... }:
 
 let
   secretsFile = ../../local/secrets/secrets.yaml;
@@ -33,11 +33,15 @@ in
   nixpkgs.overlays = [
     inputs.rust-overlay.overlays.default
     (import ../../overlays/herdr.nix { inherit (inputs) herdr-src; })
+    (import ../../overlays/herdr-plugins.nix {
+      inherit (inputs) herdr-bar-src ttt-editor-src;
+    })
     (import ../../overlays/default.nix)
   ];
 
   networking.hostName = "anix";
   system.stateVersion = "26.11";
+  time.timeZone = timeZone;
 
   wsl = {
     enable = true;
@@ -45,13 +49,15 @@ in
   };
 
   programs.zsh.enable = true;
-  users.users.${userName}.shell = pkgs.zsh;
+  users.users.${userName} = {
+    shell = pkgs.zsh;
+    linger = true;
+  };
 
   # The OpenCode config reaches Headroom at 127.0.0.1:8787 as an MCP server,
   # a provider, and a plugin. Provision the proxy so a fresh switch is usable.
   systemd.user.services.headroom = {
     description = "Headroom context proxy";
-    after = [ "network-online.target" ];
     wantedBy = [ "default.target" ];
     environment = {
       HEADROOM_PORT = "8787";
@@ -105,8 +111,8 @@ in
 
   nix.distributedBuilds = true;
   nix.buildMachines = [
-    {
-      hostName = "amac";
+    ({
+      hostName = macHost;
       sshUser = macUserName;
       sshKey = "/etc/nix/mac-builder";
       # The Mac serves its own architecture. An Intel Mac cannot build
@@ -116,6 +122,9 @@ in
       maxJobs = 6;
       supportedFeatures = [ "big-parallel" ];
     }
+    // lib.optionalAttrs (builderHostKey != "") {
+      publicHostKey = builderHostKey;
+    })
   ];
 
   # Rootshel's tssh transport bootstraps from a normal SSH login, so the host
@@ -172,7 +181,7 @@ in
     useUserPackages = true;
     backupFileExtension = "hm-backup";
     sharedModules = [ ../../modules/home ];
-    extraSpecialArgs = { inherit userName macUserName projectsDir projectsPath; };
+    extraSpecialArgs = { inherit userName macUserName macHost projectsDir projectsPath; };
     users.${userName} = {
       imports = [
         ../../home/default

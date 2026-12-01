@@ -15,13 +15,31 @@
     fi
   '';
 
+  # Cmd+K bar and ttt editor: the binary ships neither, and config.toml
+  # already binds prefix+k / prefix+e to them.
+  home.activation.herdrBar = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    if [ -z "''${DRY_RUN:-}" ]; then
+      if ! ${pkgs.herdr}/bin/herdr plugin link ${pkgs.herdr-bar}/plugins/herdr-bar; then
+        echo "anix: herdr-bar link failed; run: herdr plugin link" >&2
+      fi
+    fi
+  '';
+
+  home.activation.tttEditor = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    if [ -z "''${DRY_RUN:-}" ]; then
+      if ! ${pkgs.herdr}/bin/herdr plugin link ${pkgs.ttt-editor}/plugins/ttt-editor; then
+        echo "anix: ttt editor link failed; run: herdr plugin link" >&2
+      fi
+    fi
+  '';
+
   # Dock herdr-sidebar on wide tabs and open it as a full-screen overlay on
   # narrow ones. This used to be linked only by `anix herdr plugins`, which a
   # fresh install never ran, so prefix+s was dead and the narrow dock stayed.
   home.activation.responsiveSidebar = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
     if [ -z "''${DRY_RUN:-}" ]; then
-      if ! ${pkgs.herdr}/bin/herdr plugin link ${../../../pkgs/herdr-plugins/responsive-sidebar}; then
-        echo "anix: responsive-sidebar link failed; run: anix herdr plugins" >&2
+      if ! ${pkgs.herdr}/bin/herdr plugin link ${pkgs.responsive-sidebar}/plugins/responsive-sidebar; then
+        echo "anix: responsive-sidebar link failed; run: herdr plugin link" >&2
       fi
     fi
   '';
