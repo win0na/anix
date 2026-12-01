@@ -42,16 +42,20 @@ open_url() {
   [ "$(cat "$XDG_TEST_ARGS")" = "--clipboard https://example.com" ]
 }
 
-@test "the wrapper accepts exactly one HTTP or HTTPS URL" {
+@test "the wrapper takes one URL and falls through for other schemes" {
   run "$bin/xdg-open"
   [ "$status" -eq 64 ]
 
   run "$bin/xdg-open" https://example.com https://example.org
   [ "$status" -eq 64 ]
 
+  run "$bin/xdg-open" --help
+  [ "$status" -eq 0 ]
+
+  # Non-HTTP schemes go to the desktop opener instead of a usage error.
   run "$bin/xdg-open" file:///etc/passwd
-  [ "$status" -eq 64 ]
+  [ "$status" -ne 64 ]
 
   run "$bin/xdg-open" 'javascript:alert(1)'
-  [ "$status" -eq 64 ]
+  [ "$status" -ne 64 ]
 }

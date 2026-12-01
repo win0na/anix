@@ -224,6 +224,10 @@ if ([string]::IsNullOrWhiteSpace($AnixUser)) {
 }
 if ([string]::IsNullOrWhiteSpace($AnixUser)) { throw "AnixUser is empty" }
 if ($AnixUser -notmatch '^[A-Za-z0-9._-]+$') { throw "AnixUser has invalid characters: $AnixUser" }
+# config.rs also rejects a leading dash and the bare dot names as login names.
+if ($AnixUser.StartsWith("-") -or $AnixUser -eq "." -or $AnixUser -eq "..") {
+  throw "AnixUser is not a login name: $AnixUser"
+}
 
 if ([string]::IsNullOrWhiteSpace($MacUser)) {
   if ($Yes) {
@@ -315,9 +319,14 @@ if (-not $wslReady) {
   $ErrorActionPreference = $savedPreference
   if (-not $wslReady) {
     Write-Host "==> reboot Windows, then run this script again:"
-    Write-Host "    powershell -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    if ([string]::IsNullOrWhiteSpace($PSCommandPath)) {
+      Write-Host "    irm https://raw.githubusercontent.com/win0na/anix/main/scripts/bootstrap-windows.ps1 | iex"
+    } else {
+      Write-Host "    powershell -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    }
+    Write-Host "    exit code 3010: a reboot is pending"
     Stop-Log
-    exit 0
+    exit 3010
   }
   Write-Host "No reboot needed; continuing."
 }
@@ -538,14 +547,29 @@ if ($pubKeys.Count -eq 0) {
     $clientKey = Join-Path $sshDir "anix_client"
     $sshKeygen = Join-Path $env:SystemRoot "System32\OpenSSH\ssh-keygen.exe"
     if (-not (Test-Path $sshKeygen)) { $sshKeygen = "ssh-keygen.exe" }
-    if (Test-Path $clientKey) { Remove-Item $clientKey -Force }
-    # ArgumentList is joined without PowerShell escaping, so the CRT sees -N ""
-    # in both Windows PowerShell and pwsh. Quoting the paths keeps a profile
-    # with a space in it intact.
-    $keygen = Start-Process -FilePath $sshKeygen -Wait -NoNewWindow -PassThru -ArgumentList @(
-      '-q', '-t', 'ed25519', '-N', '""', '-C', "`"anix@$env:COMPUTERNAME`"", '-f', "`"$clientKey`""
-    )
-    if ($keygen.ExitCode -ne 0) { throw "could not generate $clientKey" }
+    # A private key whose .pub sibling is missing is still usable: derive the
+    # public half. NUL on stdin keeps a passphrase-protected key from blocking
+    # the script; such a key is moved aside, never deleted.
+    $derived = $false
+    if (Test-Path $clientKey) {
+      $derive = Start-Process -FilePath $sshKeygen -Wait -NoNewWindow -PassThru -ArgumentList @(
+        '-y', '-f', "`"$clientKey`""
+      ) -RedirectStandardInput "NUL" -RedirectStandardOutput "$clientKey.pub"
+      $derived = ($derive.ExitCode -eq 0 -and (Test-Path "$clientKey.pub"))
+      if (-not $derived) {
+        Remove-Item "$clientKey.pub" -Force -ErrorAction SilentlyContinue
+        Move-Item $clientKey "$clientKey.before-anix-$(Get-Date -Format yyyyMMddHHmmss)" -Force
+      }
+    }
+    if (-not $derived) {
+      # ArgumentList is joined without PowerShell escaping, so the CRT sees -N ""
+      # in both Windows PowerShell and pwsh. Quoting the paths keeps a profile
+      # with a space in it intact.
+      $keygen = Start-Process -FilePath $sshKeygen -Wait -NoNewWindow -PassThru -ArgumentList @(
+        '-q', '-t', 'ed25519', '-N', '""', '-C', "`"anix@$env:COMPUTERNAME`"", '-f', "`"$clientKey`""
+      )
+      if ($keygen.ExitCode -ne 0) { throw "could not generate $clientKey" }
+    }
     $pubKeys = @(Get-Item "$clientKey.pub")
     $generated = $true
   }
@@ -557,7 +581,14 @@ mkdir -p ~/.ssh
 chmod 700 ~/.ssh
 touch ~/.ssh/authorized_keys
 chmod 600 ~/.ssh/authorized_keys
-printf '%s' '$blob' | base64 -d >> ~/.ssh/authorized_keys
+printf '%s' '$blob' | base64 -d | while IFS= read -r key; do
+  [ -n "`$key" ] || continue
+  grep -qxF -- "`$key" ~/.ssh/authorized_keys && continue
+  if [ -s ~/.ssh/authorized_keys ] && [ -n "`$(tail -c 1 ~/.ssh/authorized_keys)" ]; then
+    echo >> ~/.ssh/authorized_keys
+  fi
+  printf '%s\n' "`$key" >> ~/.ssh/authorized_keys
+done
 "@
   $code = Invoke-WslScript -Distribution $Distro -User $AnixUser -Script $authorize
   if ($code -ne 0) { Write-Warning "could not add the Windows SSH keys to authorized_keys" }

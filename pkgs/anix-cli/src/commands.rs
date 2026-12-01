@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 use crate::config::Config;
 use crate::nix;
 use crate::proc::{self, Mode};
+use crate::ssh::Remote;
 use crate::ui::{quote, Ui};
 
 pub fn hooks(root: &Path) -> Result<()> {
@@ -27,12 +28,24 @@ pub fn hooks(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn rebuild(ui: &Ui, root: &Path, host: Option<&str>, _cfg: &Config) -> Result<u8> {
+pub fn rebuild(ui: &Ui, root: &Path, host: Option<&str>, cfg: &Config) -> Result<u8> {
     let host = host.unwrap_or(if env::consts::OS == "macos" {
         "amac"
     } else {
         "anix"
     });
+    // The flake imports the sops module only when the file exists, so a
+    // missing file switches the host without secrets and without an error.
+    // `anix install` lets the user decline secret creation, so this warns
+    // rather than fails: a hard error would leave that user able to install
+    // but unable to rebuild afterwards.
+    let secrets = root.join("local/secrets/secrets.yaml");
+    if !secrets.exists() && root.join(crate::config::CONFIG_RELATIVE).exists() {
+        ui.warn(&format!(
+            "{} is missing; the switch will omit sops (mac-builder key, auto-login). Run anix install to create it.",
+            secrets.display()
+        ));
+    }
     let nix = nix::Nix::new(ui, root, if host == "amac" { "amac" } else { "anix" });
 
     match host {
@@ -58,7 +71,7 @@ pub fn rebuild(ui: &Ui, root: &Path, host: Option<&str>, _cfg: &Config) -> Resul
                     "BatchMode=yes",
                     "-o",
                     "ConnectTimeout=5",
-                    "amac",
+                    cfg.mac_host.as_str(),
                     "uname -m",
                 ],
             )?;
@@ -70,7 +83,7 @@ pub fn rebuild(ui: &Ui, root: &Path, host: Option<&str>, _cfg: &Config) -> Resul
                 }
                 other => bail!("unsupported Mac architecture: {other}"),
             };
-            ui.step("syncing the checkout to amac");
+            ui.step(&format!("syncing the checkout to {}", cfg.mac_host));
             let tar = format!(
                 "tar -C {} --exclude=.git --exclude='./pkgs/*/target' --exclude='./result*' -cf - .",
                 quote(&root.display().to_string())
@@ -78,7 +91,7 @@ pub fn rebuild(ui: &Ui, root: &Path, host: Option<&str>, _cfg: &Config) -> Resul
             let ssh = ui.command(
                 "ssh",
                 &[
-                    "amac",
+                    cfg.mac_host.as_str(),
                     "set -e; mkdir -p \"$HOME/.config/anix\"; tar -xf - -C \"$HOME/.config/anix\"",
                 ],
             );
@@ -89,7 +102,7 @@ pub fn rebuild(ui: &Ui, root: &Path, host: Option<&str>, _cfg: &Config) -> Resul
             let command = format!(
                 "set -euo pipefail; cd ~/.config/anix; sudo darwin-rebuild switch --flake \"path:$HOME/.config/anix#{attr}\""
             );
-            let ran = ui.run("ssh", &["-t", "amac", &command])?;
+            let ran = ui.run("ssh", &["-t", cfg.mac_host.as_str(), &command])?;
             Ok(if ran.ok() { 0 } else { 1 })
         }
         other => bail!("unknown host: {other}"),
@@ -343,14 +356,24 @@ xcrun devicectl device install app --device "$udid" "$app"
         return Ok(if ran.ok() { 0 } else { 1 });
     }
 
-    let remote_root = env::var("ANIX_SRC_ROOT").unwrap_or_else(|_| {
-        if cfg.projects_dir.starts_with('/') {
-            cfg.projects_dir.clone()
-        } else {
-            format!("$HOME/{}", cfg.projects_dir)
+    // The Mac mounts the shared export at /Users/<amac>/<last segment of
+    // projectsDir>; the Linux path does not exist there.
+    let remote_root = match env::var("ANIX_SRC_ROOT") {
+        Ok(value) if !value.is_empty() => value,
+        _ => {
+            let name = Path::new(&cfg.projects_dir)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .context("empty project root")?;
+            format!("/Users/{}/{}", cfg.amac, name)
         }
-    });
-    let script = format!("export ANIX_SRC_ROOT={};{}", quote(&remote_root), body);
-    let ran = ui.run("ssh", &["amac", "bash", "-c", &script])?;
+    };
+    // Send the script on stdin to `bash -s`: ssh joins the remaining argv with
+    // spaces and the Mac's login shell re-parses it, which would drop
+    // `set -euo pipefail` and the failing exit status.
+    let script = format!("export ANIX_SRC_ROOT={};\n{body}", quote(&remote_root));
+    let remote = Remote::with_key(ui, &cfg.mac_host, &cfg.amac, None)?;
+    let ran = remote.key_run_stdin("bash -s", script.as_bytes())?;
     Ok(if ran.ok() { 0 } else { 1 })
 }

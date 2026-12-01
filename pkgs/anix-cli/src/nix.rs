@@ -150,14 +150,23 @@ impl<'a> Nix<'a> {
         if on_path(bin) {
             return Ok(bin.to_string());
         }
+        let flake = self.flake();
+        let input = format!("{}#{package}", self.input());
         let output = self.capture(&[
             "build",
             "--no-link",
             "--print-out-paths",
-            &format!("{}#{package}", self.input()),
+            "--inputs-from",
+            &flake,
+            &input,
         ])?;
         if !output.success() {
-            bail!("could not build {}: {}", package, output.stderr.trim());
+            bail!(
+                "could not build {} from {}: {}",
+                input,
+                flake,
+                output.stderr.trim()
+            );
         }
         Ok(format!("{}/bin/{bin}", output.stdout.trim()))
     }

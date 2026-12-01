@@ -41,6 +41,11 @@ anix [OPTIONS] <COMMAND>
 
 Print the version
 
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
 ### `anix install`
 
 Install or update this host
@@ -49,6 +54,8 @@ Install or update this host
 | --- | --- | --- |
 | `--fresh` |  | Import NixOS beside Ubuntu without exporting Ubuntu first |
 | `--no-mac` |  | Skip preparing the Mac after the switch |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix mac`
 
@@ -58,6 +65,8 @@ Prepare the Mac over SSH and start its first switch
 | --- | --- | --- |
 | `--no-first-switch` |  | Prepare the Mac and add its host key, then stop before the first switch |
 | `--disable-filevault` |  | Disable FileVault without prompting |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 | Command | What it does |
 | --- | --- |
@@ -71,14 +80,26 @@ Inspect or toggle Screen Sharing on the Mac
 | --- | --- | --- |
 | `--enable` |  | Enable Screen Sharing |
 | `--disable` |  | Stop and disable Screen Sharing |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix migrate`
 
 Migrate Ubuntu WSL to NixOS-WSL
 
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
 ### `anix apw`
 
 Read and write Apple Passwords through apw
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 | Command | What it does |
 | --- | --- |
@@ -95,25 +116,55 @@ Read and write Apple Passwords through apw
 
 List what apw can tell you (JSON-backed availability check)
 
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
 ### `anix apw version`
 
 Print the apw version
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix apw login`
 
 Sign in to Apple Passwords
 
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
 ### `anix apw sync`
 
 Force a sync
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix apw backup`
 
 Check the local backup state
 
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
 ### `anix apw secret`
 
 Inspect or change one secret
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 | Command | What it does |
 | --- | --- |
@@ -130,6 +181,8 @@ Report whether one secret exists
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `<name>` |  |  |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix apw secret get`
 
@@ -138,6 +191,8 @@ Print one secret
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `<name>` |  |  |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix apw secret set`
 
@@ -148,6 +203,8 @@ Store a one-line value from stdin, then sync
 | `<name>` |  |  |
 | `--value-stdin` |  | Read the value from stdin |
 | `--url <URL>` |  | Login URL for a new entry. Defaults to https://anix.invalid/NAME |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix apw secret delete`
 
@@ -156,6 +213,8 @@ Delete one secret, then sync
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `<name>` |  |  |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix apw secret verify`
 
@@ -164,6 +223,8 @@ Compare stdin with the stored value
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `<name>` |  |  |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix apw install`
 
@@ -173,20 +234,32 @@ Build and install the pinned apw binary (Linux only)
 | --- | --- | --- |
 | `--path <PATH>` |  | Install from a local checkout instead of GitHub |
 | `--force` |  | Rebuild and replace an existing install |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix apw self-test`
 
 Run the adapter self-test
 
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
 ### `anix herdr`
 
 Herdr shortcuts, IDE layout, and plugins
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 | Command | What it does |
 | --- | --- |
 | `anix herdr action` | Run one Rootshel profile shortcut |
 | `anix herdr ide` | Build the IDE layout in the focused workspace |
-| `anix herdr plugins` | Link the pinned Herdr plugins |
+| `anix herdr plugins` | Link the local Herdr plugins from this checkout |
 
 ### `anix herdr action`
 
@@ -194,7 +267,9 @@ Run one Rootshel profile shortcut
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `<action>` |  |  |
+| `<action>` |  | [possible values: ide, bar, sidebar, ttt] |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix herdr ide`
 
@@ -203,14 +278,26 @@ Build the IDE layout in the focused workspace
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `--pane <PANE>` |  | Pane to build the layout around. Defaults to the focused pane |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix herdr plugins`
 
-Link the pinned Herdr plugins
+Link the local Herdr plugins from this checkout
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix ttt`
 
 Open files in a Mac editor
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 | Command | What it does |
 | --- | --- |
@@ -226,6 +313,8 @@ Open a file in VS Code on the Mac over the code tunnel
 | `<path>` |  | File to open. Must be under the shared project root |
 | `[line]` |  | Line to place the cursor on |
 | `[col]` |  | Column to place the cursor on |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix doctor`
 
@@ -233,8 +322,10 @@ Check this machine and report what is missing
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `[host]` |  | Machine to inspect. Defaults to the detected machine |
+| `[host]` |  | Machine to inspect. Defaults to the detected machine [possible values: anix, amac] |
 | `--json` |  | Print machine-readable JSON |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix interop`
 
@@ -243,6 +334,8 @@ Check Windows interop and elevation, and print the fix (WSL)
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `--fix` |  | Write the `[interop]` block, or restart the distro under gsudo when the Windows token is not elevated |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix rebuild`
 
@@ -251,10 +344,17 @@ Rebuild a host
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `[host]` |  | Host to rebuild: anix or amac. Defaults to this machine |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix mount-src`
 
 Mount the anix project root over NFS (macOS)
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix projects`
 
@@ -263,10 +363,17 @@ Move home directories under the shared project root
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `[names]` |  | Directory names under $HOME to move. Without them, list candidates |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix cache`
 
 Build the CLI and push it to the binary cache
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 | Command | What it does |
 | --- | --- |
@@ -275,6 +382,11 @@ Build the CLI and push it to the binary cache
 ### `anix cache push`
 
 Build this system's CLI and push it to the cache
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
 
 ### `anix ios`
 
@@ -287,6 +399,10 @@ Build and install an iOS app on the Mac
 | `[device]` |  | Device UDID; required unless --build-only |
 | `--build-only` |  |  |
 | `--configuration <CONFIGURATION>` | `Release` |  |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+
 <!-- cli:end -->
 
 ## Configuration
@@ -332,4 +448,4 @@ Three shell files remain, all bootstrap-level.
 | --- | --- |
 | `scripts/install` | The `curl` entry point: installs Nix, gets the checkout, runs `anix install` |
 | `scripts/bootstrap-windows.ps1` | Enables WSL, imports NixOS, then hands off to the same install path |
-| `scripts/check.sh` | Repository gate: evaluations, lint, unit tests, E2E tests, reference drift |
+| `scripts/check.sh` | Repository gate: evaluations, lint, unit tests, reference drift |

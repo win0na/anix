@@ -8,6 +8,11 @@ setup() {
 }
 
 @test "install --fresh imports NixOS without exporting Ubuntu" {
+  # scripts/install only takes the Ubuntu path when /etc/NIXOS is absent; on a
+  # NixOS-WSL host the install imports NixOS instead and writes no distro home.
+  if [[ -e /etc/NIXOS ]]; then
+    skip "the fresh path runs on Ubuntu WSL, not NixOS"
+  fi
   run ./scripts/install --yes
   [ "$status" -eq 0 ]
   echo "$output" | grep -q "no Ubuntu export"

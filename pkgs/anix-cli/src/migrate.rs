@@ -27,18 +27,38 @@ pub enum Flow {
 }
 
 pub fn run(ui: &Ui, mode: Flow) -> Result<u8> {
+    run_with(ui, mode, false)
+}
+
+pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool) -> Result<u8> {
     if uid() == 0 {
         ui.fail("run as your user, not root");
+        return Ok(1);
+    }
+    if Path::new("/etc/NIXOS").exists() {
+        ui.fail("already inside NixOS; run anix install instead");
         return Ok(1);
     }
     if !crate::probe::is_wsl() {
         ui.fail("anix migrate runs inside Ubuntu WSL2");
         return Ok(1);
     }
-    if env::var("WSL_DISTRO_NAME").ok().as_deref() == Some(DISTRO) {
-        ui.fail("already inside NixOS; run anix install instead");
-        return Ok(1);
-    }
+    let source = match source_distro() {
+        Ok(name) => name,
+        Err(error) => {
+            if env::var("WSL_DISTRO_NAME")
+                .map(|name| name.trim().is_empty())
+                .unwrap_or(true)
+            {
+                ui.fail(
+                    "WSL_DISTRO_NAME is not set; run this inside the source distro, for example: WSL_DISTRO_NAME=Ubuntu anix migrate",
+                );
+            } else {
+                ui.fail(&error.to_string());
+            }
+            return Ok(1);
+        }
+    };
     if !ui.dry_run {
         let code = interop::check(ui)?;
         if code != 0 {
@@ -50,6 +70,12 @@ pub fn run(ui: &Ui, mode: Flow) -> Result<u8> {
 
     let root = checkout_root(ui)?;
     let loaded = config::load_from(&root);
+    if loaded.path.is_none() {
+        bail!(
+            "{} is missing; create it with anix and amac before migrating",
+            root.join(config::CONFIG_RELATIVE).display()
+        );
+    }
     if let Some(error) = &loaded.error {
         bail!("local/anix.toml: {error}");
     }
@@ -66,31 +92,21 @@ pub fn run(ui: &Ui, mode: Flow) -> Result<u8> {
     let nix = Nix::new(ui, &root, "anix");
     let secrets = Secrets::new(&nix);
 
-    if !secrets_material(&secrets) {
-        install::prepare(ui, &secrets)?;
-        if !secrets_material(&secrets) {
-            bail!("keys or secrets are still missing after the prepare step");
-        }
-    }
     if !ui.dry_run {
+        if !secrets_material(&secrets) {
+            install::prepare(ui, &secrets)?;
+            if !secrets_material(&secrets) {
+                bail!("keys or secrets are still missing after the prepare step");
+            }
+        }
         let file = secrets.file();
-        let check = proc::run(
-            "sh",
-            &[
-                "-c",
-                &format!(
-                    "SOPS_AGE_KEY_FILE={} sops decrypt {} >/dev/null",
-                    quote(&secrets::personal_key()?.display().to_string()),
-                    quote(&file.display().to_string())
-                ),
-            ],
-            Mode::Inherit,
-        )?;
-        if !check.success() {
-            bail!(
-                "cannot decrypt {} with the personal age key",
-                file.display()
-            );
+        // check_keys decrypts through `nix shell`, so the precheck does not
+        // depend on sops being on PATH.
+        if let Err(error) = secrets.check_keys() {
+            if let Some(message) = decryption_message(&error, &file) {
+                bail!("{message}");
+            }
+            return Err(error);
         }
     }
 
@@ -100,6 +116,9 @@ pub fn run(ui: &Ui, mode: Flow) -> Result<u8> {
     ui.note(&format!("mac host: {}", cfg.mac_host));
     ui.note(&format!("project root: {}", cfg.projects_dir));
     if ui.dry_run {
+        ui.note(
+            "keys and secrets are not checked in a dry run; run without --dry-run to prepare them",
+        );
         if mode == Flow::Migrate {
             ui.note(
                 "would export Ubuntu, import the image, transfer the checkout, and run anix install",
@@ -111,7 +130,7 @@ pub fn run(ui: &Ui, mode: Flow) -> Result<u8> {
     }
 
     if mode == Flow::Migrate {
-        let backup = export_ubuntu(ui, &nix, &secrets)?;
+        let backup = export_ubuntu(ui, &nix, &secrets, &source)?;
         ui.info(&format!("backup: {}", backup.display()));
     } else {
         ui.note("no Ubuntu export; run anix migrate if you need a backup first");
@@ -134,7 +153,7 @@ pub fn run(ui: &Ui, mode: Flow) -> Result<u8> {
     } else {
         ui.note("projects were not copied; add them to the new distro yourself");
     }
-    start_install(ui, &cfg, ui.assume_yes)?;
+    start_install(ui, &cfg, ui.assume_yes, no_mac)?;
 
     ui.step("done");
     ui.note(&format!(
@@ -142,12 +161,14 @@ pub fn run(ui: &Ui, mode: Flow) -> Result<u8> {
         cfg.anix
     ));
     ui.note(&format!(
-        "attach with: wsl -d {DISTRO} -u {} --exec tmux attach -t anix-install",
+        "attach with: wsl -d {DISTRO} -u {} --exec /run/current-system/sw/bin/tmux attach -t anix-install",
         cfg.anix
     ));
-    ui.note("Ubuntu is kept. Unregistering it deletes everything inside it, including");
+    ui.note(&format!(
+        "{source} is kept. Unregistering it deletes everything inside it, including"
+    ));
     ui.note("the projects above; copy them into NixOS before you run:");
-    ui.note("  wsl.exe --unregister Ubuntu");
+    ui.note(&format!("  wsl.exe --unregister {source}"));
     Ok(0)
 }
 
@@ -185,6 +206,24 @@ fn secrets_material(secrets: &Secrets) -> bool {
             .metadata()
             .map(|m| m.len() > 0)
             .unwrap_or(false)
+}
+
+/// Retitle a `Secrets::check_keys` decryption failure. That precheck bails with
+/// the sops stderr attached; keep the stderr but name the probable cause. Any
+/// other error returns `None` so the caller can re-raise it untouched.
+fn decryption_message(error: &anyhow::Error, file: &Path) -> Option<String> {
+    let text = error.to_string();
+    let reason = text
+        .strip_prefix("cannot decrypt ")?
+        .strip_prefix(&file.display().to_string())?;
+    if !reason.is_empty() && !reason.starts_with(':') {
+        return None;
+    }
+    Some(format!(
+        "cannot decrypt {} with the personal age key{}",
+        file.display(),
+        reason
+    ))
 }
 
 fn ensure_windows_tools(ui: &Ui) -> Result<()> {
@@ -246,15 +285,15 @@ fn distro_exists(_ui: &Ui) -> bool {
 }
 
 fn source_distro() -> Result<String> {
-    let name =
-        env::var("WSL_DISTRO_NAME").context("WSL_DISTRO_NAME is not set; run inside Ubuntu WSL")?;
+    let name = env::var("WSL_DISTRO_NAME")
+        .context("WSL_DISTRO_NAME is not set; for example: WSL_DISTRO_NAME=Ubuntu anix migrate")?;
     source_distro_from(&name)
 }
 
 fn source_distro_from(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() {
-        bail!("WSL_DISTRO_NAME is empty; run inside Ubuntu WSL");
+        bail!("WSL_DISTRO_NAME is empty; for example: WSL_DISTRO_NAME=Ubuntu anix migrate");
     }
     if name == DISTRO {
         bail!("already inside {DISTRO}; run anix install instead");
@@ -283,8 +322,7 @@ fn user_exists(_ui: &Ui, user: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets) -> Result<PathBuf> {
-    let source = source_distro()?;
+fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets, source: &str) -> Result<PathBuf> {
     let profile = powershell(ui, "$env:USERPROFILE")?;
     let default = format!("{profile}\\anix-ubuntu-backup.tar.age");
     let windows = ui.ask_text("Ubuntu backup path", &default)?;
@@ -307,13 +345,13 @@ fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets) -> Result<PathBuf> {
     }
     let partial = format!("{}.partial", unix.display());
     let script = format!(
-        "wsl.exe --export {} - | {} -r {} -o {}",
-        quote(&source),
+        "set -euo pipefail\nwsl.exe --export {} - | {} -r {} -o {}",
+        quote(source),
         quote(&age),
         quote(&recipient),
         quote(&partial)
     );
-    let ran = ui.run("sh", &["-c", &script])?;
+    let ran = ui.run("bash", &["-c", &script])?;
     if !ran.ok() {
         let _ = fs::remove_file(&partial);
         bail!("wsl --export or age failed; no backup was written");
@@ -490,10 +528,14 @@ fn transfer_projects(ui: &Ui, cfg: &Config) -> Result<()> {
         .parent()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| home.clone());
+    let name = Path::new(&projects)
+        .file_name()
+        .with_context(|| format!("{projects} has no directory name"))?
+        .to_string_lossy();
     let tar = format!(
         "tar -C {} -cf - {excludes} {}",
-        quote(&projects),
-        quote(".")
+        quote(&parent),
+        quote(name.as_ref())
     );
     let script = format!(
         "set -euo pipefail\nmkdir -p {} && tar -xf - --keep-newer-files -C {}",
@@ -513,12 +555,21 @@ fn transfer_projects(ui: &Ui, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn start_install(ui: &Ui, cfg: &Config, assume_yes: bool) -> Result<()> {
-    ui.step("starting anix install inside NixOS");
+/// The inner `anix install` line, with the flags this run was given.
+fn install_command(assume_yes: bool, no_mac: bool) -> String {
     let mut command = format!("cd \"$HOME/.config/anix\" && exec bash <(curl -fsSL {INSTALL_URL})");
     if assume_yes {
         command.push_str(" --yes");
     }
+    if no_mac {
+        command.push_str(" --no-mac");
+    }
+    command
+}
+
+fn start_install(ui: &Ui, cfg: &Config, assume_yes: bool, no_mac: bool) -> Result<()> {
+    ui.step("starting anix install inside NixOS");
+    let command = install_command(assume_yes, no_mac);
     let script = format!(
         "set -euo pipefail\nif tmux has-session -t anix-install 2>/dev/null; then\necho 'anix-install already exists; attach with: tmux attach -t anix-install'\nexit 0\nfi\ntmux new-session -d -s anix-install -c \"$HOME/.config/anix\" '{}'\necho 'started tmux session anix-install'",
         command.replace('\'', "'\\''")
@@ -550,5 +601,62 @@ mod tests {
         assert_eq!(source_distro_from(" Ubuntu ").unwrap(), "Ubuntu");
         assert!(source_distro_from("NixOS").is_err());
         assert!(source_distro_from("").is_err());
+    }
+
+    #[test]
+    fn the_inner_install_gets_the_flags() {
+        let plain = install_command(false, false);
+        assert!(plain.ends_with("scripts/install)"), "{plain}");
+        assert!(!plain.contains("--yes"), "{plain}");
+        assert!(!plain.contains("--no-mac"), "{plain}");
+
+        let yes = install_command(true, false);
+        assert!(yes.contains(" --yes"), "{yes}");
+        assert!(!yes.contains("--no-mac"), "{yes}");
+
+        let quiet = install_command(false, true);
+        assert!(quiet.contains(" --no-mac"), "{quiet}");
+        assert!(!quiet.contains("--yes"), "{quiet}");
+
+        let both = install_command(true, true);
+        assert!(both.contains(" --yes --no-mac"), "{both}");
+    }
+
+    #[test]
+    fn a_decrypt_failure_names_the_personal_age_key() {
+        let file = Path::new("/home/winona/.config/anix/secrets.yaml");
+        let failed = anyhow::anyhow!(
+            "cannot decrypt {}: sops: no identity matched any of the recipients",
+            file.display()
+        );
+        assert_eq!(
+            decryption_message(&failed, file).as_deref(),
+            Some(
+                "cannot decrypt /home/winona/.config/anix/secrets.yaml with the personal age key: \
+                 sops: no identity matched any of the recipients"
+            )
+        );
+
+        let bare = anyhow::anyhow!("cannot decrypt {}", file.display());
+        assert_eq!(
+            decryption_message(&bare, file).as_deref(),
+            Some("cannot decrypt /home/winona/.config/anix/secrets.yaml with the personal age key")
+        );
+    }
+
+    #[test]
+    fn other_key_errors_are_left_alone() {
+        let file = Path::new("/home/winona/.config/anix/secrets.yaml");
+        let spawn = anyhow::anyhow!("failed to run nix shell; is nix installed?");
+        assert_eq!(decryption_message(&spawn, file), None);
+
+        let missing = anyhow::anyhow!(
+            "{} is missing cachix-token; sops-nix would fail the switch",
+            file.display()
+        );
+        assert_eq!(decryption_message(&missing, file), None);
+
+        let elsewhere = anyhow::anyhow!("cannot decrypt other.yaml: sops: bad recipient");
+        assert_eq!(decryption_message(&elsewhere, file), None);
     }
 }

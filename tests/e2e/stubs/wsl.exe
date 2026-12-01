@@ -55,7 +55,7 @@ home=$distros/$name/home/${user:-root}
 mkdir -p "$home"
 export HOME=$home ANIX_E2E_DISTRO=$name ANIX_E2E_DISTRO_USER=${user:-root}
 export PATH="$ANIX_E2E_STUBS:$PATH"
-if [[ ${1:-} == id ]]; then
+if [[ ${1:-} == id || ${1##*/} == id ]]; then
   [[ -e $distros/$name/users/$2 ]] && { echo 1000; exit 0; }
   exit 1
 fi

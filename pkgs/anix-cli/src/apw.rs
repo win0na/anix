@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use crate::proc::{self, Mode, Output};
 use crate::ui::Ui;
 
-const NOT_INSTALLED: &str = "apw not installed or cannot start; run scripts/install-apw";
+const NOT_INSTALLED: &str = "apw not installed or cannot start; run `anix apw install`";
 const DEFAULT_BACKUP_NAME: &str = "anix-sops-age-key";
 const DEFAULT_LOGIN_HOST: &str = "https://anix.invalid";
 const USERNAME: &str = "anix";
@@ -275,7 +275,7 @@ fn check_backup(ui: &Ui) -> Result<u8> {
         }
         Lookup::Absent => {
             ui.fail(&format!(
-                "{name} missing; run scripts/apw secret set {name} --stdin"
+                "{name} missing; run `anix apw secret set {name} --value-stdin`"
             ));
             Ok(ABSENT)
         }

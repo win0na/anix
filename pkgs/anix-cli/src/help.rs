@@ -7,7 +7,11 @@ use crate::cli::Cli;
 /// Render every command, argument, and default as Markdown.
 pub fn markdown() -> String {
     let mut out = String::new();
-    let root = Cli::command();
+    // `build` propagates the global flags into every subcommand, the way clap
+    // does before it prints `--help`; without it the subcommand tables would
+    // omit `--yes` and `--dry-run`.
+    let mut root = Cli::command();
+    root.build();
     let mut path = vec!["anix".to_string()];
     render(&root, &mut path, &mut out, true);
     out
@@ -32,6 +36,7 @@ fn render(cmd: &Command, path: &mut Vec<String>, out: &mut String, top: bool) {
     let options: Vec<&Arg> = cmd
         .get_arguments()
         .filter(|arg| arg.get_long().is_some() || arg.get_short().is_some())
+        .filter(|arg| !is_builtin(arg))
         .collect();
     let positionals: Vec<&Arg> = cmd
         .get_arguments()
@@ -46,7 +51,7 @@ fn render(cmd: &Command, path: &mut Vec<String>, out: &mut String, top: bool) {
                 "| `{}` | {} | {} |",
                 signature(arg),
                 default(arg),
-                text(arg.get_help()).unwrap_or_default()
+                describe(arg)
             )
             .ok();
         }
@@ -113,7 +118,38 @@ fn signature(arg: &Arg) -> String {
     value
 }
 
+/// The help text, with the possible values the way `--help` lists them.
+fn describe(arg: &Arg) -> String {
+    let mut text = text(arg.get_help()).unwrap_or_default();
+    let values: Vec<String> = arg
+        .get_possible_values()
+        .into_iter()
+        .filter(|value| !value.is_hide_set())
+        .map(|value| value.get_name().to_string())
+        .collect();
+    if !values.is_empty() {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&format!("[possible values: {}]", values.join(", ")));
+    }
+    text
+}
+
+/// `-h`/`--help` and `-V`/`--version` are clap's own; the tables leave them out.
+fn is_builtin(arg: &Arg) -> bool {
+    matches!(arg.get_id().as_str(), "help" | "version")
+}
+
 fn default(arg: &Arg) -> String {
+    // `build` gives every boolean flag a `false` default; `--help` does not
+    // print one, and neither should the table.
+    if matches!(
+        arg.get_action(),
+        clap::ArgAction::SetTrue | clap::ArgAction::SetFalse
+    ) {
+        return String::new();
+    }
     let values: Vec<String> = arg
         .get_default_values()
         .iter()
@@ -153,6 +189,32 @@ mod tests {
         ] {
             assert!(text.contains(needle), "missing {needle}");
         }
+    }
+
+    #[test]
+    fn subcommands_carry_the_global_flags_and_the_value_sets() {
+        let text = markdown();
+        let install = text
+            .split("### `anix install`")
+            .nth(1)
+            .and_then(|rest| rest.split("\n### ").next())
+            .expect("no anix install section");
+        assert!(
+            install.contains("`--yes`") && install.contains("`--dry-run`"),
+            "anix install lost the global flags:\n{install}"
+        );
+        assert!(
+            text.contains("[possible values: anix, amac]"),
+            "doctor lost the host values"
+        );
+        assert!(
+            text.contains("[possible values: ide, bar, sidebar, ttt]"),
+            "herdr action lost the action values"
+        );
+        assert!(
+            !text.contains("| `-h, --help` |"),
+            "clap's own help flag should not be a row"
+        );
     }
 
     #[test]

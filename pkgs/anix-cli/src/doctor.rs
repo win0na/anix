@@ -1,9 +1,14 @@
+use std::fs;
+
 use anyhow::Result;
 use serde::Serialize;
 
 use crate::cli::{DoctorArgs, Host};
 use crate::config::{self, Loaded};
+use crate::nix::Nix;
 use crate::probe::{self, Facts};
+use crate::secrets::{self, Secrets};
+use crate::ui::Ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -111,6 +116,11 @@ fn exit_code(checks: &[Check]) -> u8 {
     }
 }
 
+/// `NixOS-WSL` marks itself with `/etc/NIXOS`, not `os-release`.
+fn nixos() -> bool {
+    std::path::Path::new("/etc/NIXOS").exists()
+}
+
 fn inspect(facts: &Facts, loaded: &Loaded, requested: Option<Host>) -> Vec<Check> {
     let mut checks = Vec::new();
 
@@ -131,10 +141,30 @@ fn inspect(facts: &Facts, loaded: &Loaded, requested: Option<Host>) -> Vec<Check
             Some(windows) if windows.elevated => {
                 checks.push(Check::ok("interop", crate::interop::summary(&windows)))
             }
+            // NixOS needs no Windows elevation: nothing after the migration
+            // asks for it, so a token that is not elevated is expected.
+            Some(windows) if nixos() => checks.push(
+                Check::ok("interop", crate::interop::summary(&windows))
+                    .detail("Windows elevation is not needed on NixOS"),
+            ),
             Some(windows) => checks.push(
                 Check::action("interop", crate::interop::summary(&windows))
                     .fix("run anix interop for the restart steps"),
             ),
+            // A missing binary is a lookup problem, not disabled interop, and
+            // `anix interop --fix` cannot repair it.
+            None if crate::interop::powershell().is_none() => {
+                let summary = if crate::interop::interop_enabled() {
+                    "enabled, but powershell.exe is not reachable"
+                } else {
+                    "off; powershell.exe is not reachable"
+                };
+                checks.push(
+                    Check::warn("interop", summary)
+                        .detail("not on PATH, and no /mnt/<drive>/Windows/System32/WindowsPowerShell/v1.0 has it")
+                        .fix("check that Windows is mounted at /mnt/c, and set [interop] enabled=true and appendWindowsPath=true in %USERPROFILE%\\.wslconfig, then wsl --shutdown"),
+                )
+            }
             None => checks.push(
                 Check::action("interop", "off; powershell.exe did not run")
                     .fix("run anix interop --fix, then wsl --shutdown"),
@@ -219,7 +249,100 @@ fn inspect(facts: &Facts, loaded: &Loaded, requested: Option<Host>) -> Vec<Check
         ),
     }
 
+    // Without a usable key there is nothing to decrypt with, so the secrets
+    // check would only repeat the age-key todo. `check_keys` already explains a
+    // decrypt failure; doctor only needs to say who owns the fix.
+    let (key, readable) = age_key_check();
+    checks.push(key);
+    if readable {
+        checks.push(secrets_check(loaded, facts.host));
+    }
+
     checks
+}
+
+/// age writes one `AGE-SECRET-KEY-1...` line per key. Only the shape is
+/// checked here: the value is never copied into a summary or a detail.
+fn has_age_secret(contents: &str) -> bool {
+    contents.lines().any(|line| {
+        line.trim()
+            .strip_prefix("AGE-SECRET-KEY-")
+            .is_some_and(|rest| !rest.is_empty())
+    })
+}
+
+/// Returns the check and whether the key can be used to decrypt.
+fn age_key_check() -> (Check, bool) {
+    let path = match secrets::personal_key() {
+        Ok(path) => path,
+        Err(error) => {
+            return (
+                Check::action("age-key", "the personal age key cannot be located")
+                    .detail(format!("{error:#}"))
+                    .fix("set HOME, then rerun anix doctor"),
+                false,
+            )
+        }
+    };
+
+    match fs::read_to_string(&path) {
+        Ok(contents) if has_age_secret(&contents) => {
+            (Check::ok("age-key", path.display().to_string()), true)
+        }
+        Ok(_) => (
+            Check::action("age-key", "the personal age key has no AGE-SECRET-KEY- line")
+                .detail(path.display().to_string())
+                .fix("run anix install, or restore the key from your password manager"),
+            false,
+        ),
+        Err(_) => (
+            Check::action("age-key", "the personal age key is missing")
+                .detail(path.display().to_string())
+                .fix("run anix install, or restore the key from your password manager"),
+            false,
+        ),
+    }
+}
+
+/// A missing file is something `anix install` fixes; a file that will not
+/// decrypt is a real failure, because the switch would stop there.
+fn secrets_check(loaded: &Loaded, host: &'static str) -> Check {
+    let Some(root) = &loaded.root else {
+        return Check::warn(
+            "secrets",
+            format!("no checkout, so {} cannot be checked", secrets::SECRETS_REL),
+        )
+        .fix("run anix from the checkout, or clone it to ~/.config/anix");
+    };
+
+    let file = secrets::secrets_file(root);
+    if !file.exists() {
+        return Check::action("secrets", format!("{} is missing", secrets::SECRETS_REL))
+            .fix("run anix install to create and encrypt it");
+    }
+
+    // Doctor only captures output, so it never prompts: no dry run, and yes to
+    // every question it will not be asked.
+    let ui = Ui::new(false, true);
+    let nix = Nix::new(&ui, root, host);
+    match Secrets::new(&nix).check_keys() {
+        Ok(()) => Check::ok(
+            "secrets",
+            format!(
+                "{} decrypts with the personal age key",
+                secrets::SECRETS_REL
+            ),
+        ),
+        Err(error) => Check::fail(
+            "secrets",
+            format!(
+                "{} failed to decrypt or is missing a key",
+                secrets::SECRETS_REL
+            ),
+        )
+        .detail(format!("{error:#}"))
+        .fix("restore the age key that matches local/.sops.yaml, or run anix install"),
+    }
 }
 
 fn print_human(report: &Report) {
@@ -366,5 +489,19 @@ mod tests {
             exit_code(&[status("a", Status::Action), status("b", Status::Fail)]),
             1
         );
+    }
+
+    #[test]
+    fn finds_only_real_age_secret_lines() {
+        assert!(has_age_secret("AGE-SECRET-KEY-1ABC\n"));
+        assert!(has_age_secret(
+            "# created: 2026-01-01\n# public key: age1xyz\nAGE-SECRET-KEY-1ABC\n"
+        ));
+        assert!(has_age_secret("  AGE-SECRET-KEY-1ABC  \n"));
+
+        assert!(!has_age_secret(""));
+        assert!(!has_age_secret("# public key: age1xyz\n"));
+        assert!(!has_age_secret("AGE-SECRET-KEY-\n"));
+        assert!(!has_age_secret("SOPS_AGE_KEY=AGE-SECRET-KEY-1ABC\n"));
     }
 }

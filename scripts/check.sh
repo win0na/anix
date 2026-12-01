@@ -7,6 +7,8 @@ Usage: scripts/check.sh
 
 Validate the repository without installing anything:
   - evaluate the anix and both amac system derivations
+  - when local/anix.toml exists, evaluate anix through path: and require the
+    sops module whenever local/secrets/secrets.yaml exists
   - run bash -n on every file in scripts/
   - run bash -n on the E2E helper and stubs
   - run shellcheck on every scripts/ file from PATH or nixpkgs
@@ -79,6 +81,24 @@ for config in amac amac-intel; do
   nix "${nix_flags[@]}" eval --raw ".#darwinConfigurations.$config.config.system.build.toplevel.drvPath" >/dev/null ||
     fail "$config configuration eval failed"
 done
+
+# The git flake cannot see local/, so the checks above never parse the sops
+# module or the local users. Evaluate the same tree through path: when a local
+# config exists; CI has no local/ and skips this.
+if [[ -e local/anix.toml ]]; then
+  echo "==> nix eval path: (local config)"
+  nix "${nix_flags[@]}" eval --raw \
+    "path:$repo_root#nixosConfigurations.anix.config.system.build.toplevel.drvPath" >/dev/null ||
+    fail "anix configuration eval failed through path:"
+  if [[ -e local/secrets/secrets.yaml ]]; then
+    nix "${nix_flags[@]}" eval --json \
+      "path:$repo_root#nixosConfigurations.anix.config.sops.secrets" >/dev/null ||
+      fail "the secrets file exists but the sops module is not imported"
+    nix "${nix_flags[@]}" eval --json \
+      "path:$repo_root#darwinConfigurations.amac.config.sops.secrets" >/dev/null ||
+      fail "the secrets file exists but amac does not import the sops module"
+  fi
+fi
 
 echo "==> activation fragment: amac-intel"
 fragment="$tmp_dir/macports-activation.sh"

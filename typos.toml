@@ -20,6 +20,7 @@ exportfs = "exportfs"
 disablesleep = "disablesleep"
 dscl = "dscl"
 fsid = "fsid"
+FLE = "FLE" # Windows time-zone id (Finland, Eastern Europe)
 herdr = "herdr"
 hibernatemode = "hibernatemode"
 iina = "iina"

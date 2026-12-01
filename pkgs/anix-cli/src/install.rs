@@ -3,6 +3,7 @@ use std::fs;
 use std::io::IsTerminal;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
@@ -34,6 +35,12 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
         return Ok(1);
     }
 
+    if let Some(error) = nixos_host_error(os, is_nixos(), crate::probe::is_wsl()) {
+        ui.fail(error);
+        ui.note("the anix configuration targets NixOS-WSL; use Ubuntu WSL with anix migrate");
+        return Ok(1);
+    }
+
     if args.fresh && !(os == "linux" && !is_nixos()) {
         bail!("--fresh imports NixOS beside Ubuntu; it only applies inside Ubuntu WSL");
     }
@@ -57,6 +64,7 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     }
     let mut cfg = loaded.config.clone();
     configure(ui, &root, &mut cfg)?;
+    confirm_time_zone(ui, &mut cfg, loaded.time_zone_set)?;
 
     if os == "linux" && is_nixos() && cfg.anix != config::current_user() {
         bail!(
@@ -64,6 +72,11 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
             cfg.anix,
             config::current_user()
         );
+    }
+    if os == "macos" {
+        if let Some(error) = mac_user_error(&cfg, &config::current_user()) {
+            bail!("{error}");
+        }
     }
 
     write_config(ui, &root, &cfg)?;
@@ -80,7 +93,7 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     } else if is_nixos() {
         anix(ui, &nix, &secrets, &cfg, args.no_mac)
     } else {
-        wsl(ui, &nix, &secrets, &cfg, args.fresh)
+        wsl(ui, &nix, &secrets, &cfg, args.fresh, args.no_mac)
     }
 }
 
@@ -93,6 +106,24 @@ fn current_uid() -> u32 {
 
 fn is_nixos() -> bool {
     Path::new("/etc/NIXOS").exists()
+}
+
+/// The only NixOS configuration here is NixOS-WSL; a bare NixOS host has no
+/// matching flake attribute, so refuse it before anything is written.
+fn nixos_host_error(os: &str, nixos: bool, wsl: bool) -> Option<&'static str> {
+    (os == "linux" && nixos && !wsl)
+        .then_some("only NixOS-WSL is supported; this NixOS host is not WSL")
+}
+
+/// nix-darwin configures the account named by `amac`. Reaching it as another
+/// login writes keys into one home and switches the other.
+fn mac_user_error(cfg: &Config, current: &str) -> Option<String> {
+    (cfg.amac != current).then(|| {
+        format!(
+            "run as {}, not {}; the amac configuration belongs to that account. Rerun as {}, or set amac = \"{}\" in local/anix.toml",
+            cfg.amac, current, cfg.amac, current
+        )
+    })
 }
 
 fn warn_intel(ui: &Ui) {
@@ -164,9 +195,87 @@ fn configure(ui: &Ui, root: &Path, cfg: &mut Config) -> Result<()> {
 
 fn describe(cfg: &Config) -> String {
     format!(
-        "anix = {}, amac = {}, macHost = {}, projectsDir = {}",
-        cfg.anix, cfg.amac, cfg.mac_host, cfg.projects_dir
+        "anix = {}, amac = {}, macHost = {}, projectsDir = {}, timeZone = {}",
+        cfg.anix, cfg.amac, cfg.mac_host, cfg.projects_dir, cfg.time_zone
     )
+}
+
+/// The "type a zone" entry at the end of the time-zone list.
+const OTHER_TIME_ZONE: &str = "Other (type a zone)";
+
+/// The detected zone first, then the common list, then the current value when
+/// it is not already there, then the "other" choice.
+fn time_zone_choices(detected: &str, current: &str) -> Vec<String> {
+    let mut choices = vec![detected.to_string()];
+    for zone in config::COMMON_TIME_ZONES {
+        if !choices.iter().any(|choice| choice == zone) {
+            choices.push((*zone).to_string());
+        }
+    }
+    if !choices.iter().any(|choice| choice == current) {
+        choices.push(current.to_string());
+    }
+    choices.push(OTHER_TIME_ZONE.to_string());
+    choices
+}
+
+/// Where the cursor starts: the configured zone, so a rerun keeps it.
+fn default_time_zone_choice(choices: &[String], current: &str) -> usize {
+    choices.iter().position(|choice| choice == current).unwrap_or(0)
+}
+
+/// The zone an unattended run keeps: a configured value survives, otherwise
+/// the detected one is written. Pure, for tests.
+fn unattended_time_zone(detected: &str, current: &str, time_zone_set: bool) -> String {
+    if time_zone_set {
+        current.to_string()
+    } else {
+        detected.to_string()
+    }
+}
+
+/// Confirm the zone detection guessed, or pick another. `--yes` and a run
+/// without a terminal keep a configured zone and otherwise take the detected
+/// one; `--dry-run` prints only.
+fn confirm_time_zone(ui: &Ui, cfg: &mut Config, time_zone_set: bool) -> Result<()> {
+    let config::Detection {
+        zone: detected,
+        unmapped_windows,
+    } = config::detect_time_zone_detailed();
+    if let Some(raw) = &unmapped_windows {
+        ui.warn(&format!(
+            "Windows reports the time zone {raw}, which is not in the installer's list; choose {OTHER_TIME_ZONE} to enter it by hand"
+        ));
+    }
+    if ui.dry_run {
+        cfg.time_zone = unattended_time_zone(&detected, &cfg.time_zone, time_zone_set);
+        ui.note(&format!("would confirm time zone {}", cfg.time_zone));
+        return Ok(());
+    }
+
+    ui.step("time zone");
+    ui.info(&format!("detected: {detected}"));
+    if ui.assume_yes || !std::io::stdin().is_terminal() {
+        cfg.time_zone = unattended_time_zone(&detected, &cfg.time_zone, time_zone_set);
+        ui.info(&format!("time zone: {}", cfg.time_zone));
+        return Ok(());
+    }
+
+    let choices = time_zone_choices(&detected, &cfg.time_zone);
+    let default = default_time_zone_choice(&choices, &cfg.time_zone);
+    let labels: Vec<&str> = choices.iter().map(String::as_str).collect();
+    let pick = ui.ask_choice("Choose a time zone:", &labels, default)?;
+    let mut zone = choices[pick].clone();
+    if zone == OTHER_TIME_ZONE {
+        zone = ui.ask_text("Time zone", &detected)?;
+    }
+    if let Err(error) = config::validate_time_zone(&zone) {
+        ui.warn(&format!("{error:#}"));
+        zone = detected;
+    }
+    cfg.time_zone = zone;
+    ui.info(&format!("time zone: {}", cfg.time_zone));
+    Ok(())
 }
 
 fn write_config(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
@@ -214,12 +323,7 @@ fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config, no_mac: bool) -> Re
     secrets.ensure_recovery_key()?;
     ensure_host_key(ui)?;
     ensure_authorized_keys(ui)?;
-
-    if secrets.file().exists() {
-        if let Some(recipient) = secrets.host_recipient()? {
-            secrets.add_recipient("anix", &recipient)?;
-        }
-    }
+    ensure_host_recipient(ui, secrets)?;
 
     switch_anix(ui, nix)?;
     ensure_code_tunnel(ui)?;
@@ -235,7 +339,7 @@ fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config, no_mac: bool) -> Re
 
     if no_mac {
         ui.note("Mac phase skipped (--no-mac); run `anix mac` when the Mac is reachable.");
-    } else if ui.assume_yes && !has_mac_password(secrets) {
+    } else if !ui.dry_run && ui.assume_yes && !has_mac_password(ui, secrets) {
         ui.note("Mac phase skipped: mac-login-password is empty.");
         ui.note("run `anix install` without --yes to store it and prepare the Mac.");
     } else if ui.ask("Prepare the Mac now?", true)? {
@@ -266,7 +370,14 @@ pub fn prepare(ui: &Ui, secrets: &Secrets) -> Result<()> {
     Ok(())
 }
 
-fn wsl(ui: &Ui, _nix: &Nix, _secrets: &Secrets, cfg: &Config, fresh: bool) -> Result<u8> {
+fn wsl(
+    ui: &Ui,
+    _nix: &Nix,
+    _secrets: &Secrets,
+    cfg: &Config,
+    fresh: bool,
+    no_mac: bool,
+) -> Result<u8> {
     if cfg.anix != config::current_user() {
         bail!(
             "run as {}, not {}; keys and secrets belong to that account",
@@ -279,7 +390,7 @@ fn wsl(ui: &Ui, _nix: &Nix, _secrets: &Secrets, cfg: &Config, fresh: bool) -> Re
     } else {
         crate::migrate::Flow::Migrate
     };
-    crate::migrate::run(ui, mode)
+    crate::migrate::run_with(ui, mode, no_mac)
 }
 
 fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
@@ -350,23 +461,69 @@ fn nfsd_listed() -> bool {
 
 /// The Mac phase needs the login password to run sudo and FileVault over SSH.
 /// An empty value is the fresh `--yes` state, not a usable one.
-fn has_mac_password(secrets: &Secrets) -> bool {
+fn has_mac_password(ui: &Ui, secrets: &Secrets) -> bool {
+    if !reads_mac_password(ui.dry_run) {
+        return false;
+    }
     secrets
         .get("mac-login-password")
         .map(|value| !value.trim().is_empty())
         .unwrap_or(false)
 }
 
-fn ensure_host_key(ui: &Ui) -> Result<()> {
-    let key = Path::new("/etc/ssh/ssh_host_ed25519_key");
-    if key.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+/// `sops decrypt` must not run under `--dry-run`; treat the password as absent
+/// so the Mac step stays a would-do note.
+fn reads_mac_password(dry_run: bool) -> bool {
+    !dry_run
+}
+
+const HOST_KEY: &str = "/etc/ssh/ssh_host_ed25519_key";
+const HOST_KEY_PUB: &str = "/etc/ssh/ssh_host_ed25519_key.pub";
+
+/// Derive the public half of an existing host key. The paths are constants:
+/// no user input reaches the shell.
+const DERIVE_HOST_PUBLIC: &str = "ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key > /etc/ssh/ssh_host_ed25519_key.pub && chmod 644 /etc/ssh/ssh_host_ed25519_key.pub && chown root:root /etc/ssh/ssh_host_ed25519_key.pub";
+
+fn nonempty(path: &Path) -> bool {
+    path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+}
+
+/// sops-nix reads the private key, but the CLI reads the public key to name the
+/// recipient. Recreate a missing `.pub` instead of leaving the host key without
+/// a recipient.
+fn ensure_host_public(ui: &Ui, key: &Path, public: &Path) -> Result<()> {
+    if nonempty(public) {
         return Ok(());
     }
     if ui.dry_run {
-        ui.info("would generate /etc/ssh/ssh_host_ed25519_key");
+        ui.info(&format!("would derive {}", public.display()));
         return Ok(());
     }
-    ui.run(
+    let ran = ui.run("sudo", &["sh", "-c", DERIVE_HOST_PUBLIC])?;
+    if !ran.ok() || !nonempty(public) {
+        bail!(
+            "could not derive {} from {}; run `sudo sh -c '{DERIVE_HOST_PUBLIC}'` and rerun anix install",
+            public.display(),
+            key.display()
+        );
+    }
+    ui.ok(&format!("derived {}", public.display()));
+    Ok(())
+}
+
+fn ensure_host_key(ui: &Ui) -> Result<()> {
+    let key = Path::new(HOST_KEY);
+    let public = Path::new(HOST_KEY_PUB);
+    if nonempty(key) {
+        ensure_host_public(ui, key, public)?;
+        ui.info(&format!("host key: {}", key.display()));
+        return Ok(());
+    }
+    if ui.dry_run {
+        ui.info(&format!("would generate {}", key.display()));
+        return Ok(());
+    }
+    let ran = ui.run(
         "sudo",
         &[
             "ssh-keygen",
@@ -378,8 +535,156 @@ fn ensure_host_key(ui: &Ui) -> Result<()> {
             &key.display().to_string(),
         ],
     )?;
+    if !ran.ok() {
+        let status = match ran.code() {
+            Some(code) => format!("status {code}"),
+            None => "killed by a signal".to_string(),
+        };
+        bail!(
+            "ssh-keygen could not create {} ({status}); the switch needs it as the sops host recipient",
+            key.display()
+        );
+    }
+    if !nonempty(key) {
+        bail!(
+            "ssh-keygen reported success but {} is missing or empty",
+            key.display()
+        );
+    }
+    ui.ok(&format!("generated {}", key.display()));
     Ok(())
 }
+
+
+/// The host key as an error names it: its SSH fingerprint and public path.
+fn host_key_label() -> String {
+    let path = crate::secrets::host_key_pub();
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|public| key_fingerprint(public.trim()))
+        .map(|fingerprint| format!("{fingerprint} ({})", path.display()))
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Whether the encrypted file needs the host recipient.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum HostRecipient {
+    /// The encrypted file lists the recipient.
+    Present,
+    /// The recipient is known but the file does not list it.
+    Absent,
+    /// The public key could not be read, so the recipient is unknown, not absent.
+    Unknown,
+    /// No secrets file: sops is not activated, so there is no recipient to add.
+    Inactive,
+}
+
+fn host_recipient_state(file_text: Option<&str>, recipient: Option<&str>) -> HostRecipient {
+    match (file_text, recipient) {
+        (None, _) => HostRecipient::Inactive,
+        (Some(_), None) => HostRecipient::Unknown,
+        (Some(text), Some(found)) if text.contains(found) => HostRecipient::Present,
+        (Some(_), Some(_)) => HostRecipient::Absent,
+    }
+}
+
+/// The error when a known host recipient is not in the encrypted secrets.
+/// `file_text` is `None` when the file does not exist: sops is not activated,
+/// so there is no recipient to add.
+fn host_recipient_error(
+    file_text: Option<&str>,
+    recipient: Option<&str>,
+    key: &str,
+    path: &Path,
+) -> Option<String> {
+    if host_recipient_state(file_text, recipient) != HostRecipient::Absent {
+        return None;
+    }
+    let found = recipient.unwrap_or_default();
+    Some(format!(
+        "the host key {key} (sops age recipient {found}) is not a recipient of {}; the switch would fail at sops activation. Run `sops --config local/.sops.yaml updatekeys -y {}` and rerun anix install",
+        path.display(),
+        path.display()
+    ))
+}
+
+/// The error when the public key exists only in a form that cannot yield an
+/// age recipient.
+fn host_public_error(public: &Path) -> String {
+    format!(
+        "could not read the host public key {}, so the sops age recipient is unknown; run `sudo sh -c '{DERIVE_HOST_PUBLIC}'` and rerun anix install",
+        public.display()
+    )
+}
+
+/// sops activation runs after a long build, so add the host key as a recipient
+/// and confirm the encrypted file lists it before switching.
+fn ensure_host_recipient(ui: &Ui, secrets: &Secrets) -> Result<()> {
+    let file = secrets.file();
+    let mut text = if file.exists() {
+        Some(fs::read_to_string(&file)?)
+    } else {
+        None
+    };
+    if text.is_none() {
+        if !ui.dry_run {
+            ui.note("no secrets file; sops is not activated and the host key needs no recipient");
+        }
+        return Ok(());
+    }
+
+    let recipient = secrets.host_recipient()?;
+    let label = host_key_label();
+    let mut state = host_recipient_state(text.as_deref(), recipient.as_deref());
+    if state == HostRecipient::Absent {
+        let found = recipient.as_deref().unwrap_or_default();
+        if ui.dry_run {
+            // Keep the would-do line; sops is not run.
+            secrets.add_recipient("anix", found)?;
+        } else if let Err(error) = secrets.add_recipient("anix", found) {
+            let state = host_recipient_error(text.as_deref(), Some(found), &label, &file)
+                .unwrap_or_else(|| {
+                    format!(
+                        "the host key {label} is not a recipient of {}",
+                        file.display()
+                    )
+                });
+            bail!("{state}\n{error:#}");
+        } else {
+            text = Some(fs::read_to_string(&file)?);
+            state = host_recipient_state(text.as_deref(), recipient.as_deref());
+        }
+    }
+
+    if !ui.dry_run {
+        match state {
+            HostRecipient::Absent => {
+                let error = host_recipient_error(
+                    text.as_deref(),
+                    recipient.as_deref(),
+                    &label,
+                    &file,
+                )
+                .unwrap_or_else(|| {
+                    format!(
+                        "the host key {label} is not a recipient of {}",
+                        file.display()
+                    )
+                });
+                bail!("{error}");
+            }
+            HostRecipient::Unknown => bail!("{}", host_public_error(&crate::secrets::host_key_pub())),
+            _ => {}
+        }
+        if state == HostRecipient::Present {
+            if let Some(found) = recipient.as_deref() {
+                ui.info(&format!("host key is a sops recipient: {found}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 
 fn ensure_mac_host_key(ui: &Ui) -> Result<()> {
     let key = Path::new("/etc/ssh/ssh_host_ed25519_key");
@@ -517,11 +822,55 @@ fn key_fingerprint(key: &str) -> Option<String> {
     output.stdout.split_whitespace().nth(1).map(str::to_string)
 }
 
-fn ensure_clt(ui: &Ui) -> Result<()> {
-    if proc::run("xcode-select", &["-p"], crate::proc::Mode::Capture)
+const CLT_TIMEOUT: &str =
+    "the command line tools are still missing; finish the installer and rerun anix install";
+const CLT_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const CLT_POLL_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// The unattended `--yes` poll decision. Pure so the timeout is testable
+/// without sleeping.
+#[derive(Debug, PartialEq, Eq)]
+enum CltWait {
+    Done,
+    Wait,
+    Timeout,
+}
+
+fn clt_wait_step(elapsed: Duration, installed: bool) -> CltWait {
+    if installed {
+        CltWait::Done
+    } else if elapsed >= CLT_POLL_LIMIT {
+        CltWait::Timeout
+    } else {
+        CltWait::Wait
+    }
+}
+
+fn clt_installed() -> bool {
+    proc::run("xcode-select", &["-p"], crate::proc::Mode::Capture)
         .map(|output| output.success())
         .unwrap_or(false)
-    {
+}
+
+/// `xcode-select --install` returns at once and the installer runs detached.
+/// Wait for the tools so a `--yes` run does not fail straight after starting
+/// it.
+fn wait_for_clt() -> bool {
+    let mut elapsed = Duration::ZERO;
+    loop {
+        match clt_wait_step(elapsed, clt_installed()) {
+            CltWait::Done => return true,
+            CltWait::Timeout => return false,
+            CltWait::Wait => {
+                std::thread::sleep(CLT_POLL_INTERVAL);
+                elapsed += CLT_POLL_INTERVAL;
+            }
+        }
+    }
+}
+
+fn ensure_clt(ui: &Ui) -> Result<()> {
+    if clt_installed() {
         return Ok(());
     }
     if ui.dry_run {
@@ -532,17 +881,23 @@ fn ensure_clt(ui: &Ui) -> Result<()> {
         bail!("the command line tools are required");
     }
     let _ = ui.run("xcode-select", &["--install"]);
-    ui.note("finish the installer window, then press Enter");
-    let mut line = String::new();
-    let _ = std::io::stdin().read_line(&mut line);
-    if proc::run("xcode-select", &["-p"], crate::proc::Mode::Capture)
-        .map(|output| !output.success())
-        .unwrap_or(true)
-    {
-        bail!("the command line tools are still missing");
+    if ui.assume_yes {
+        ui.note("the command line tools installer started; waiting up to 15 minutes");
+        if !wait_for_clt() {
+            bail!("{CLT_TIMEOUT}");
+        }
+        ui.ok("the command line tools are installed");
+    } else {
+        ui.note("finish the installer window, then press Enter");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        if !clt_installed() {
+            bail!("the command line tools are still missing");
+        }
     }
     Ok(())
 }
+
 
 /// Units that fail by design on a WSL host. nfsd and the nftables helpers are
 /// kernel modules the image may not load; the console getty has no real tty.
@@ -555,6 +910,15 @@ fn wsl_tolerated_unit(bare: &str) -> bool {
             bare,
             "rpcbind" | "nftables" | "code-tunnel" | "console-getty"
         )
+}
+
+/// The unit names in `systemctl --failed` output, one per line.
+fn failed_unit_names(failed: &str) -> Vec<String> {
+    failed
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_string)
+        .collect()
 }
 
 fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
@@ -571,32 +935,42 @@ fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
     match ran.code() {
         Some(0) => Ok(()),
         Some(4) => {
-            // Applied, but units failed. A missing nfsd on WSL shows up here.
+            // Applied, but units failed. Only the WSL image tolerates the
+            // units its kernel cannot run; elsewhere a failure is a failure.
             let failed = proc::probe(
                 "systemctl",
                 &["--failed", "--no-legend", "--no-pager", "--plain"],
             )
             .unwrap_or_default();
-            let bad: Vec<&str> = failed
-                .lines()
-                .filter_map(|line| line.split_whitespace().next())
+            let units = failed_unit_names(&failed);
+            let bad: Vec<&str> = units
+                .iter()
                 .filter(|unit| {
                     let bare = unit.split('.').next().unwrap_or(unit);
                     !wsl_tolerated_unit(bare)
                 })
+                .map(String::as_str)
                 .collect();
-            if !bad.is_empty() {
-                bail!(
-                    "the switch applied, but these units failed: {}; fix them and rerun anix install",
+            if !crate::probe::is_wsl() || !bad.is_empty() {
+                let list = if bad.is_empty() {
+                    if units.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        units.join(" ")
+                    }
+                } else {
                     bad.join(" ")
+                };
+                bail!(
+                    "the switch applied, but these units failed: {list}; fix them and rerun anix rebuild"
                 );
             }
             ui.warn(&format!(
                 "the switch applied, but these units failed: {}",
-                if failed.is_empty() {
-                    "unknown"
+                if units.is_empty() {
+                    "unknown".to_string()
                 } else {
-                    &failed
+                    units.join(" ")
                 }
             ));
             ui.warn("if nfs-server is listed, the WSL kernel has not loaded nfsd");
@@ -711,10 +1085,46 @@ mod tests {
             amac: "winona".into(),
             mac_host: "amac".into(),
             projects_dir: "src".into(),
+            time_zone: "Europe/Paris".into(),
         };
         assert_eq!(
             describe(&cfg),
-            "anix = winona, amac = winona, macHost = amac, projectsDir = src"
+            "anix = winona, amac = winona, macHost = amac, projectsDir = src, timeZone = Europe/Paris"
+        );
+    }
+
+    #[test]
+    fn the_time_zone_list_starts_with_the_detected_zone() {
+        let choices = time_zone_choices("America/Chicago", "America/Chicago");
+        assert_eq!(choices[0], "America/Chicago");
+        assert!(!choices[1..].contains(&"America/Chicago".to_string()));
+        assert_eq!(choices.last().unwrap(), OTHER_TIME_ZONE);
+        // The detected zone replaces the duplicate in the common list.
+        assert_eq!(choices.iter().filter(|zone| *zone == "America/Chicago").count(), 1);
+        assert_eq!(default_time_zone_choice(&choices, "America/Chicago"), 0);
+        assert!(choices.contains(&"Asia/Tokyo".to_string()));
+    }
+
+    #[test]
+    fn the_current_zone_is_the_default_and_listed() {
+        let choices = time_zone_choices("UTC", "Pacific/Auckland");
+        assert_eq!(choices[0], "UTC");
+        assert!(choices.contains(&"Pacific/Auckland".to_string()));
+        assert_eq!(
+            default_time_zone_choice(&choices, "Pacific/Auckland"),
+            choices.len() - 2
+        );
+    }
+
+    #[test]
+    fn yes_keeps_a_configured_time_zone() {
+        assert_eq!(
+            unattended_time_zone("America/Chicago", "Europe/Paris", true),
+            "Europe/Paris"
+        );
+        assert_eq!(
+            unattended_time_zone("America/Chicago", "UTC", false),
+            "America/Chicago"
         );
     }
 
@@ -726,6 +1136,114 @@ mod tests {
         assert!(wsl_tolerated_unit("rpc-statd"));
         assert!(!wsl_tolerated_unit("sshd"));
         assert!(!wsl_tolerated_unit("home-manager-winona"));
+    }
+
+    #[test]
+    fn bare_nixos_is_rejected() {
+        let error = nixos_host_error("linux", true, false).unwrap();
+        assert!(error.contains("only NixOS-WSL is supported"));
+        assert_eq!(nixos_host_error("linux", true, true), None);
+        assert_eq!(nixos_host_error("linux", false, true), None);
+        assert_eq!(nixos_host_error("linux", false, false), None);
+        assert_eq!(nixos_host_error("macos", false, false), None);
+    }
+
+    #[test]
+    fn a_mac_login_must_match_amac() {
+        let mut cfg = Config::default();
+        cfg.amac = "winona".into();
+        assert_eq!(mac_user_error(&cfg, "winona"), None);
+        let error = mac_user_error(&cfg, "someone").unwrap();
+        assert!(error.contains("winona"), "{error}");
+        assert!(error.contains("someone"), "{error}");
+        assert!(error.contains("amac"), "{error}");
+    }
+
+    #[test]
+    fn failed_units_are_the_first_field() {
+        let output = "getty@tty1.service loaded failed failed Getty on tty1\n\nnfs-server.service loaded failed failed NFS server\n";
+        assert_eq!(
+            failed_unit_names(output),
+            vec!["getty@tty1.service", "nfs-server.service"]
+        );
+        assert!(failed_unit_names("").is_empty());
+    }
+
+    #[test]
+    fn a_missing_host_recipient_is_an_error() {
+        let path = Path::new("/repo/local/secrets/secrets.yaml");
+        let key = "SHA256:abc (/etc/ssh/ssh_host_ed25519_key.pub)";
+        let recipient = "age1hostkey";
+
+        // No secrets file: sops is not activated, so nothing is missing.
+        assert_eq!(host_recipient_state(None, None), HostRecipient::Inactive);
+        assert_eq!(host_recipient_error(None, None, key, path), None);
+
+        // Present in the encrypted file: sops can decrypt for this host.
+        let listed = "sops:\n  age:\n    - recipient: age1hostkey\n";
+        assert_eq!(
+            host_recipient_state(Some(listed), Some(recipient)),
+            HostRecipient::Present
+        );
+        assert_eq!(
+            host_recipient_error(Some(listed), Some(recipient), key, path),
+            None
+        );
+
+        // Known but absent: the error names the key, the recipient, and the fix.
+        let other = "sops:\n  age:\n    - recipient: age1personal\n";
+        assert_eq!(
+            host_recipient_state(Some(other), Some(recipient)),
+            HostRecipient::Absent
+        );
+        let error = host_recipient_error(Some(other), Some(recipient), key, path).unwrap();
+        assert!(error.contains(recipient), "{error}");
+        assert!(error.contains("SHA256:abc"), "{error}");
+        assert!(error.contains("secrets.yaml"), "{error}");
+        assert!(error.contains("is not a recipient"), "{error}");
+        assert!(
+            error.contains("sops --config local/.sops.yaml updatekeys"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_host_recipient_is_unknown_not_absent() {
+        let path = Path::new("/repo/local/secrets/secrets.yaml");
+        let key = "SHA256:abc (/etc/ssh/ssh_host_ed25519_key.pub)";
+        let public = Path::new("/etc/ssh/ssh_host_ed25519_key.pub");
+        let text = "sops: {}\n";
+
+        assert_eq!(
+            host_recipient_state(Some(text), None),
+            HostRecipient::Unknown
+        );
+        // An unreadable public key must not be reported as "no recipient".
+        assert_eq!(host_recipient_error(Some(text), None, key, path), None);
+
+        let error = host_public_error(public);
+        assert!(error.contains("could not read the host public key"), "{error}");
+        assert!(error.contains("ssh-keygen -y -f"), "{error}");
+        assert!(error.contains("rerun anix install"), "{error}");
+    }
+
+    #[test]
+    fn a_dry_run_never_reads_the_mac_password() {
+        assert!(!reads_mac_password(true));
+        assert!(reads_mac_password(false));
+    }
+
+    #[test]
+    fn the_clt_poll_waits_then_times_out() {
+        assert_eq!(clt_wait_step(Duration::ZERO, true), CltWait::Done);
+        assert_eq!(clt_wait_step(Duration::ZERO, false), CltWait::Wait);
+        assert_eq!(
+            clt_wait_step(CLT_POLL_LIMIT - CLT_POLL_INTERVAL, false),
+            CltWait::Wait
+        );
+        assert_eq!(clt_wait_step(CLT_POLL_LIMIT, false), CltWait::Timeout);
+        assert_eq!(clt_wait_step(CLT_POLL_LIMIT, true), CltWait::Done);
+        assert!(CLT_TIMEOUT.contains("finish the installer and rerun anix install"));
     }
 
     #[test]

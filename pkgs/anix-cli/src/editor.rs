@@ -12,6 +12,8 @@ use serde_json::Value;
 use crate::config;
 use crate::nix;
 use crate::proc::{self, Mode};
+use crate::secrets;
+use crate::ssh::Remote;
 use crate::ui::Ui;
 
 #[derive(Debug, Args)]
@@ -26,7 +28,7 @@ pub enum HerdrCommand {
     Action(ActionArgs),
     /// Build the IDE layout in the focused workspace.
     Ide(IdeArgs),
-    /// Link the pinned Herdr plugins.
+    /// Link the local Herdr plugins from this checkout.
     Plugins,
 }
 
@@ -176,55 +178,56 @@ fn ide(ui: &Ui, pane: Option<&str>) -> Result<u8> {
             bail!("ttt is not on PATH");
         }
         let tmpdir = runtime_dir().join(format!("herdr-ttt-{workspace}"));
-        if !ui.dry_run {
+        let split_args = vec![
+            "pane".to_string(),
+            "split".to_string(),
+            agent.clone(),
+            "--direction".to_string(),
+            "down".to_string(),
+            "--ratio".to_string(),
+            "0.65".to_string(),
+            "--cwd".to_string(),
+            cwd.clone(),
+            "--env".to_string(),
+            format!("TMPDIR={}", tmpdir.display()),
+            "--no-focus".to_string(),
+        ];
+        if ui.dry_run {
+            ui.info(&format!("would prepare {}", tmpdir.display()));
+            ui.info(&format!("would run: {}", ui.command(&herdr, &split_args)));
+        } else {
             fs::create_dir_all(&tmpdir)?;
             fs::set_permissions(&tmpdir, fs::Permissions::from_mode(0o700))?;
+            let split = ui.capture(&herdr, &split_args)?;
+            if !split.success() {
+                bail!("herdr pane split failed: {}", split.stderr.trim());
+            }
+            let split: Value =
+                serde_json::from_str(&split.stdout).context("could not parse the split pane")?;
+            let new_pane = split
+                .pointer("/result/pane/pane_id")
+                .and_then(Value::as_str)
+                .context("split returned no pane")?
+                .to_string();
+            let ran = ui.run(&herdr, &["pane", "run", &new_pane, "ttt"])?;
+            if !ran.ok() {
+                bail!("could not start ttt in the new pane");
+            }
+            ui.run(
+                &herdr,
+                &[
+                    "pane",
+                    "report-metadata",
+                    &new_pane,
+                    "--source",
+                    "herdr-sidebar-ttt",
+                    "--token",
+                    &format!("hs-ttt-workspace={workspace}"),
+                    "--token",
+                    &format!("hs-ttt-tmpdir={}", tmpdir.display()),
+                ],
+            )?;
         }
-        let split = ui.capture(
-            &herdr,
-            &[
-                "pane",
-                "split",
-                &agent,
-                "--direction",
-                "down",
-                "--ratio",
-                "0.65",
-                "--cwd",
-                &cwd,
-                "--env",
-                &format!("TMPDIR={}", tmpdir.display()),
-                "--no-focus",
-            ],
-        )?;
-        if !split.success() {
-            bail!("herdr pane split failed: {}", split.stderr.trim());
-        }
-        let split: Value =
-            serde_json::from_str(&split.stdout).context("could not parse the split pane")?;
-        let new_pane = split
-            .pointer("/result/pane/pane_id")
-            .and_then(Value::as_str)
-            .context("split returned no pane")?
-            .to_string();
-        let ran = ui.run(&herdr, &["pane", "run", &new_pane, "ttt"])?;
-        if !ran.ok() {
-            bail!("could not start ttt in the new pane");
-        }
-        ui.run(
-            &herdr,
-            &[
-                "pane",
-                "report-metadata",
-                &new_pane,
-                "--source",
-                "herdr-sidebar-ttt",
-                "--token",
-                &format!("hs-ttt-workspace={workspace}"),
-                "--token",
-                &format!("hs-ttt-tmpdir={}", tmpdir.display()),
-            ],
-        )?;
     }
 
     let _ = ui.run(
@@ -266,7 +269,7 @@ fn runtime_dir() -> PathBuf {
 fn plugins(ui: &Ui) -> Result<u8> {
     let cwd = env::current_dir()?;
     let root = config::find_root(&cwd).context("run this from the anix checkout")?;
-    let plugin = root.join("pkgs/herdr-plugins/responsive-sidebar");
+    let plugin = root.join("pkgs/responsive-sidebar");
     if !plugin.is_dir() {
         bail!("plugin directory not found: {}", plugin.display());
     }
@@ -278,12 +281,8 @@ fn plugins(ui: &Ui) -> Result<u8> {
         return Ok(1);
     }
     println!(
-        "\nPinned plugin commits:\n  \
-         herdr-bar      d9cdd88cb734615e96b1c37ed17fc39be904f060  (bootstrap)\n  \
-         herdr-sidebar  081ed133f3faa377438b51ce435fe8a87c439593  (Home Manager)\n  \
-         ttt.editor     b51ae983e0f60599090e0b0061093dbece9b541f  (bootstrap)\n\n\
-         Run anix rebuild to apply the Home Manager build, or install the two\n\
-         registry plugins with the commits above."
+        "\nherdr-bar, herdr-sidebar, and ttt.editor are linked by Home Manager.\n\
+         Run anix rebuild to apply them."
     );
     ui.step("herdr plugin list");
     let ran = ui.run(&herdr, &["plugin", "list"])?;
@@ -404,16 +403,16 @@ fn handoff(ui: &Ui, args: HandoffArgs) -> Result<u8> {
         shell_quote(&remote_home),
         shell_quote(&position)
     );
-    let args = [
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=5",
-        &format!("{user}@{host}"),
-        &command,
-    ];
-    let output = proc::run_with_stdin("ssh", &args, &[], REMOTE_HANDOFF.as_bytes())?;
-    match output.status.code() {
+    let key = secrets::builder_key()?;
+    if !key.is_file() {
+        ui.warn(&format!(
+            "ttt-handoff: the builder key {} is missing; ssh will be refused",
+            key.display()
+        ));
+    }
+    let remote = Remote::with_key(ui, &host, &user, Some(key))?;
+    let ran = remote.key_run_stdin(&command, REMOTE_HANDOFF.as_bytes())?;
+    match ran.code() {
         Some(0) => Ok(0),
         Some(255) => {
             ui.fail(&format!(

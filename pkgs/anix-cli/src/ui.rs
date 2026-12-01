@@ -179,6 +179,43 @@ impl Ui {
         Ok(line.trim().to_string())
     }
 
+    /// Pick one entry from a numbered list. `default` is a zero-based index.
+    /// `--yes` and a run without a terminal take the default.
+    pub fn ask_choice(&self, label: &str, options: &[&str], default: usize) -> Result<usize> {
+        if options.is_empty() {
+            return Ok(default);
+        }
+        if self.assume_yes || !io::stdin().is_terminal() {
+            return Ok(default.min(options.len() - 1));
+        }
+        println!("{label}");
+        for (i, option) in options.iter().enumerate() {
+            let marker = if i == default { "*" } else { " " };
+            println!("  {marker} {}. {option}", i + 1);
+        }
+        loop {
+            print!("Choose 1-{} [{}]: ", options.len(), default.min(options.len() - 1) + 1);
+            io::stdout().flush().ok();
+            let mut line = String::new();
+            if io::stdin().lock().read_line(&mut line)? == 0 {
+                return Ok(default.min(options.len() - 1));
+            }
+            let answer = line.trim();
+            if answer.is_empty() {
+                return Ok(default.min(options.len() - 1));
+            }
+            if let Ok(number) = answer.parse::<usize>() {
+                if (1..=options.len()).contains(&number) {
+                    return Ok(number - 1);
+                }
+            }
+            if let Some(index) = options.iter().position(|option| *option == answer) {
+                return Ok(index);
+            }
+            println!("  not a choice; enter a number or a name from the list");
+        }
+    }
+
     /// Ask for a value without echoing it. A pipe is read as a line, so tests
     /// and scripted runs can feed the secret.
     pub fn ask_secret(&self, label: &str) -> Result<String> {
@@ -264,5 +301,14 @@ mod tests {
         let ran = ui.run("sh", &["-c", "exit 9"]).unwrap();
         assert!(ran.ok());
         assert_eq!(ran.code(), Some(0));
+    }
+
+    #[test]
+    fn a_choice_defaults_under_yes() {
+        let ui = Ui::new(false, true);
+        let options = ["UTC", "Europe/Paris", "Asia/Tokyo"];
+        assert_eq!(ui.ask_choice("Time zone", &options, 1).unwrap(), 1);
+        assert_eq!(ui.ask_choice("Time zone", &options, 9).unwrap(), 2);
+        assert_eq!(ui.ask_choice("Time zone", &[], 4).unwrap(), 4);
     }
 }

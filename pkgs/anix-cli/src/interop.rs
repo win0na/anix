@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
@@ -17,12 +18,65 @@ pub struct Windows {
     pub elevated: bool,
 }
 
+/// The Windows PowerShell to run, when this host can reach one.
+///
+/// NixOS-WSL leaves the Windows mounts off `PATH`, so a bare `powershell.exe`
+/// lookup fails even though interop works. Try `PATH` first, then the standard
+/// `WindowsPowerShell` directory on every mounted drive.
+pub fn powershell() -> Option<String> {
+    if let Some(found) = on_path("powershell.exe") {
+        return Some(found);
+    }
+    for entry in fs::read_dir("/mnt").ok()?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let mut chars = name.chars();
+        let (Some(drive), None) = (chars.next(), chars.next()) else {
+            continue;
+        };
+        if !drive.is_ascii_alphabetic() {
+            continue;
+        }
+        let candidate = entry
+            .path()
+            .join("Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
+        if candidate.is_file() {
+            return Some(candidate.display().to_string());
+        }
+    }
+    None
+}
+
+fn on_path(program: &str) -> Option<String> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|candidate| candidate.is_file())
+        .map(|candidate| candidate.display().to_string())
+}
+
+/// `NixOS-WSL` identifies itself with `/etc/NIXOS`, not `os-release`.
+fn nixos() -> bool {
+    Path::new("/etc/NIXOS").exists()
+}
+
+/// WSL registers its interop handler through `binfmt_misc`.
+///
+/// This separates "interop is disabled" from "interop works, but
+/// `powershell.exe` is not where this host looks for it".
+pub fn interop_enabled() -> bool {
+    fs::read_to_string("/proc/sys/fs/binfmt_misc/WSLInterop")
+        .map(|text| text.trim_start().starts_with("enabled"))
+        .unwrap_or(false)
+}
+
 /// Ask Windows who we are through WSL interop.
 ///
 /// `None` means `powershell.exe` did not run, so interop is off or broken.
 pub fn probe() -> Option<Windows> {
+    let powershell = powershell()?;
     let output = proc::run(
-        "powershell.exe",
+        &powershell,
         &["-NoProfile", "-Command", PROBE],
         Mode::Capture,
     )
@@ -60,8 +114,14 @@ pub fn summary(windows: &Windows) -> String {
     }
 }
 
+/// The name `wsl -d` takes. `WSL_DISTRO_NAME` is authoritative; without it the
+/// migration source is `Ubuntu`, and a NixOS-WSL host names its distro `NixOS`.
 fn distro() -> String {
-    env::var("WSL_DISTRO_NAME").unwrap_or_else(|_| "Ubuntu".to_string())
+    match env::var("WSL_DISTRO_NAME") {
+        Ok(name) if !name.trim().is_empty() => name,
+        _ if nixos() => "NixOS".to_string(),
+        _ => "Ubuntu".to_string(),
+    }
 }
 
 /// Print the state and the fix. Returns 0, 1 when interop is off, or 3 when it
@@ -81,6 +141,9 @@ fn evaluate(ui: &Ui, fix: bool) -> Result<u8> {
     }
 
     ui.step("windows interop");
+    if fix && ui.dry_run {
+        ui.note("dry run: reporting only; nothing is written or restarted");
+    }
     match probe() {
         Some(windows) if windows.elevated => {
             ui.ok(&summary(&windows));
@@ -102,16 +165,31 @@ fn evaluate(ui: &Ui, fix: bool) -> Result<u8> {
             Ok(3)
         }
         None => {
-            ui.fail("off; powershell.exe did not run");
-            if fix {
-                apply_fix(ui)?;
-            } else {
-                ui.note("in Windows, add this to %USERPROFILE%\\.wslconfig:");
+            if powershell().is_none() {
+                if interop_enabled() {
+                    ui.fail("interop is enabled, but powershell.exe is not reachable");
+                } else {
+                    ui.fail("off; interop is disabled and powershell.exe is not reachable");
+                }
+                ui.note("it is not on PATH, and no /mnt/<drive>/Windows/System32/WindowsPowerShell/v1.0 has it");
+                ui.note("check that Windows is mounted at /mnt/c, and set this in");
+                ui.note("%USERPROFILE%\\.wslconfig, then run `wsl --shutdown`:");
                 ui.note("  [interop]");
                 ui.note("  enabled=true");
                 ui.note("  appendWindowsPath=true");
-                ui.note("then run `wsl --shutdown` and start the distro again");
-                ui.note("or run: anix interop --fix");
+                ui.note("`anix interop --fix` cannot repair a lookup failure");
+            } else {
+                ui.fail("off; powershell.exe did not run");
+                if fix {
+                    apply_fix(ui)?;
+                } else {
+                    ui.note("in Windows, add this to %USERPROFILE%\\.wslconfig:");
+                    ui.note("  [interop]");
+                    ui.note("  enabled=true");
+                    ui.note("  appendWindowsPath=true");
+                    ui.note("then run `wsl --shutdown` and start the distro again");
+                    ui.note("or run: anix interop --fix");
+                }
             }
             Ok(1)
         }
@@ -123,6 +201,12 @@ fn evaluate(ui: &Ui, fix: bool) -> Result<u8> {
 /// A local console can answer the UAC prompt; SSH cannot, so there the command
 /// explains the one-time cache and automates the restart after it.
 fn fix_elevation(ui: &Ui) -> Result<()> {
+    if ui.dry_run {
+        ui.info("would cache one Windows elevation and restart the distro under gsudo");
+        ui.note("  gsudo cache on");
+        ui.note(&format!("  gsudo wsl -d {}", distro()));
+        return Ok(());
+    }
     let remote =
         env::var_os("SSH_CONNECTION").is_some() || env::var_os("SSH_TTY").is_some();
     let gsudo = ui
@@ -178,10 +262,15 @@ fn fix_elevation(ui: &Ui) -> Result<()> {
 
 fn apply_fix(ui: &Ui) -> Result<()> {
     let path = wslconfig_path(ui)?;
-    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_existing(&path)?;
     let updated = ensure_interop(&existing);
     if updated == existing {
         ui.info(&format!("{} already enables interop", path.display()));
+    } else if ui.dry_run {
+        ui.info(&format!(
+            "would write the [interop] block to {}",
+            path.display()
+        ));
     } else {
         if !ui.ask(
             &format!("write the [interop] block to {}?", path.display()),
@@ -201,11 +290,23 @@ fn apply_fix(ui: &Ui) -> Result<()> {
     Ok(())
 }
 
+/// Read the config file, where a missing file is an empty one.
+///
+/// Any other error bails: a UTF-16 or unreadable file must never be rewritten
+/// as if it were empty, which would drop its settings.
+fn read_existing(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(err).with_context(|| format!("could not read {}", path.display())),
+    }
+}
+
 fn wslconfig_path(ui: &Ui) -> Result<PathBuf> {
-    let profile = ui.capture(
-        "powershell.exe",
-        &["-NoProfile", "-Command", "$env:USERPROFILE"],
+    let powershell = powershell().context(
+        "powershell.exe is not on PATH or under /mnt/<drive>; cannot find %USERPROFILE%",
     )?;
+    let profile = ui.capture(&powershell, &["-NoProfile", "-Command", "$env:USERPROFILE"])?;
     if !profile.success() {
         bail!("could not read %USERPROFILE%");
     }
@@ -264,7 +365,9 @@ fn ensure_interop(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_interop, parse};
+    use super::{ensure_interop, parse, read_existing};
+    use std::fs;
+    use std::path::PathBuf;
 
     #[test]
     fn reads_the_windows_user_and_state() {
@@ -306,5 +409,46 @@ mod tests {
     fn keeps_crlf() {
         let text = ensure_interop("[wsl2]\r\nmemory=24GB\r\n");
         assert!(text.contains("\r\n[interop]\r\nenabled=true\r\n"));
+    }
+
+    #[test]
+    fn a_missing_file_reads_as_empty() {
+        let path = tempdir().join(".wslconfig");
+        assert_eq!(read_existing(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn names_the_distro_that_exists() {
+        let name = super::distro();
+        match std::env::var("WSL_DISTRO_NAME") {
+            Ok(distro) if !distro.trim().is_empty() => assert_eq!(name, distro),
+            _ if super::nixos() => assert_eq!(name, "NixOS"),
+            _ => assert_eq!(name, "Ubuntu"),
+        }
+    }
+
+    #[test]
+    fn an_unreadable_encoding_is_an_error() {
+        let dir = tempdir();
+        let path = dir.join(".wslconfig");
+        // UTF-16LE with a BOM, as Windows editors write it.
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "[wsl2]\nmemory=24GB\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&path, bytes).unwrap();
+        let error = read_existing(&path).unwrap_err();
+        assert!(format!("{error:#}").contains(".wslconfig"), "{error:#}");
+    }
+
+    fn tempdir() -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("anix-cli-interop-{}-{}", std::process::id(), n));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }

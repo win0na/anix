@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::thread::sleep;
 use std::time::Duration;
@@ -537,10 +538,19 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
             config.amac
         ));
         ui.info("approve the App Management prompt in the Screen Sharing session, then this retries once");
-        if ui.assume_yes {
+        let retry = if ui.assume_yes {
             sleep(Duration::from_secs(5));
+            true
         } else {
-            ui.ask("Retry the first switch?", true)?;
+            ui.ask("Retry the first switch?", true)?
+        };
+        if !retry {
+            ui.fail("the first switch stopped, and the retry was declined");
+            ui.note(&format!(
+                "read /Users/{}/anix-first-switch/first-switch.log",
+                config.amac
+            ));
+            return Ok(1);
         }
         launch_first_switch(ui, &remote, &config.amac);
         wait = wait_first_switch(ui, &remote);
@@ -551,7 +561,7 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         remote.key_run(&[
             "uname -m; mount | grep \" on /Users/\" || true; herdr plugin list 2>/dev/null || true",
         ])?;
-        record_host_key(ui, &remote, &config.mac_host)?;
+        record_host_key(ui, &remote, &root, &config.mac_host)?;
         ui.step("Installing the Herdr plugins");
         let ran = remote.key_run(&[
             "anix herdr plugins",
@@ -799,7 +809,41 @@ fn wait_first_switch(ui: &Ui, remote: &Remote) -> u8 {
     3
 }
 
-fn record_host_key(ui: &Ui, remote: &Remote, host: &str) -> Result<()> {
+fn record_host_key(ui: &Ui, remote: &Remote, root: &Path, host: &str) -> Result<()> {
+    let b64_file = root.join("local/mac-host-key.b64");
+    let public = remote
+        .key_capture(&["cat", "/etc/ssh/ssh_host_ed25519_key.pub"])
+        .map(|output| output.stdout)
+        .unwrap_or_default();
+    let fields: Vec<&str> = public.split_whitespace().take(2).collect();
+    let key_line = match fields.as_slice() {
+        [kind, key] => Some(format!("{kind} {key}")),
+        _ => None,
+    };
+    // nix.conf wants the base64 of the key file itself, not the
+    // "ssh-ed25519 ..." line. macOS base64 has no -w0, so fall back to -b 0
+    // and then to openssl, which leaves out the line wrapping either way.
+    let encoded = remote
+        .key_capture(&[
+            "/usr/bin/base64 -w0 /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || /usr/bin/base64 -b 0 /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || openssl base64 -A -in /etc/ssh/ssh_host_ed25519_key.pub",
+        ])
+        .map(|output| output.stdout)
+        .unwrap_or_default();
+    let encoded: String = encoded
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    // The flake reads this file, so a host that already trusts the Mac still
+    // needs it; an empty fetch never replaces a value that is already there.
+    if !encoded.is_empty() {
+        if ui.dry_run {
+            ui.info(&format!("would write {}", b64_file.display()));
+        } else {
+            write_host_key(&b64_file, &encoded)?;
+        }
+    } else if !b64_file.exists() {
+        bail!("could not read the Mac host key");
+    }
     let known = ui
         .run("sudo", &["ssh-keygen", "-F", host])
         .map(|ran| ran.ok())
@@ -807,26 +851,33 @@ fn record_host_key(ui: &Ui, remote: &Remote, host: &str) -> Result<()> {
     if known {
         return Ok(());
     }
-    ui.run("sudo", &["install", "-d", "-m", "700", "/root/.ssh"])?;
-    let public = remote
-        .key_capture(&["cat", "/etc/ssh/ssh_host_ed25519_key.pub"])
-        .map(|output| output.stdout)
-        .unwrap_or_default();
-    let mut parts = public.split_whitespace();
-    let (Some(kind), Some(key)) = (parts.next(), parts.next()) else {
+    let Some(line) = key_line else {
         bail!("could not read the Mac host key");
     };
-    let line = format!("{host} {kind} {key}\n");
+    ui.run("sudo", &["install", "-d", "-m", "700", "/root/.ssh"])?;
+    let entry = format!("{host} {line}\n");
     let output = proc::run_with_stdin(
         "sudo",
         &["tee", "-a", "/root/.ssh/known_hosts"],
         &[],
-        line.as_bytes(),
+        entry.as_bytes(),
     )?;
     if !output.success() {
         bail!("could not record the Mac host key for root");
     }
     ui.ok("recorded the Mac host key for the root builder");
+    Ok(())
+}
+
+/// Replace `local/mac-host-key.b64` through a temp file, so a torn write never
+/// leaves the flake with half a value.
+fn write_host_key(path: &Path, line: &str) -> Result<()> {
+    let dir = path.parent().context("the host key has no parent")?;
+    fs::create_dir_all(dir)?;
+    let temp = path.with_extension("b64.tmp");
+    fs::write(&temp, format!("{line}\n"))?;
+    fs::set_permissions(&temp, fs::Permissions::from_mode(0o644))?;
+    fs::rename(&temp, path)?;
     Ok(())
 }
 
@@ -909,6 +960,15 @@ pub fn screen_sharing(ui: &Ui, options: &ScreenSharingOptions) -> Result<u8> {
             ui.fail("the privileged commands failed");
             return Ok(1);
         }
+        // The marker is the state: activation re-enables Screen Sharing unless
+        // it sees this file, so an explicit disable survives the next switch.
+        let marked = remote.key_run_tty(&[
+            "set -e\nsudo install -d -m 755 /var/db/anix\nprintf '%s\\n' 'disabled by anix mac screen-sharing' | sudo tee /var/db/anix/screen-sharing-disabled >/dev/null",
+        ])?;
+        if !marked.ok() {
+            ui.fail("Screen Sharing is off, but the disable marker could not be written");
+            return Ok(1);
+        }
         ui.ok("Screen Sharing is off");
         return Ok(0);
     }
@@ -926,6 +986,12 @@ pub fn screen_sharing(ui: &Ui, options: &ScreenSharingOptions) -> Result<u8> {
         ])?;
         if !ran.ok() {
             ui.fail("the privileged commands failed");
+            return Ok(1);
+        }
+        // Drop the disable marker so activation keeps the service enabled.
+        let cleared = remote.key_run_tty(&["sudo rm -f /var/db/anix/screen-sharing-disabled"])?;
+        if !cleared.ok() {
+            ui.fail("Screen Sharing is on, but the disable marker could not be removed");
             return Ok(1);
         }
         let mut listening = false;
@@ -959,7 +1025,8 @@ fn check_screen_sharing(ui: &Ui, remote: &Remote, host: &str, user: &str) -> Res
         ui.fail("could not read the Mac state over SSH");
         return Ok(1);
     }
-    if port_open(host) {
+    let open = port_open(host);
+    if open {
         ui.ok(&format!("Reachable: {host}:5900 is open"));
     } else {
         ui.warn(&format!("Unreachable: {host}:5900 is closed from here"));
@@ -969,7 +1036,7 @@ fn check_screen_sharing(ui: &Ui, remote: &Remote, host: &str, user: &str) -> Res
     ui.note(&format!("User      {user}"));
     ui.note("Password  the macOS login password");
     ui.note("Mode      High Performance, falling back to Standard");
-    Ok(0)
+    Ok(if open { 0 } else { 1 })
 }
 
 fn remote_target(host: &str, user: &str) -> String {
