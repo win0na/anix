@@ -81,6 +81,7 @@ in
     curl
     fff-mcp
     git
+    gh
     go
     gopls
     herdr
