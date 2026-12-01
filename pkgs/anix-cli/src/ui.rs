@@ -167,6 +167,18 @@ impl Ui {
         })
     }
 
+    /// Ask for a line with no default. Empty input means the caller finishes.
+    pub fn ask_line(&self, label: &str) -> Result<String> {
+        if self.assume_yes || !io::stdin().is_terminal() {
+            return Ok(String::new());
+        }
+        print!("{label}: ");
+        io::stdout().flush().ok();
+        let mut line = String::new();
+        io::stdin().lock().read_line(&mut line)?;
+        Ok(line.trim().to_string())
+    }
+
     /// Ask for a value without echoing it. A pipe is read as a line, so tests
     /// and scripted runs can feed the secret.
     pub fn ask_secret(&self, label: &str) -> Result<String> {

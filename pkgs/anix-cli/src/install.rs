@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::IsTerminal;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -212,6 +213,7 @@ fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config, no_mac: bool) -> Re
     secrets.ensure_sops_personal(&public)?;
     secrets.ensure_recovery_key()?;
     ensure_host_key(ui)?;
+    ensure_authorized_keys(ui)?;
 
     if secrets.file().exists() {
         if let Some(recipient) = secrets.host_recipient()? {
@@ -306,6 +308,7 @@ fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
     }
 
     ensure_mac_host_key(ui)?;
+    ensure_authorized_keys(ui)?;
     let public = secrets.ensure_personal_key(true)?;
     if !secrets.file().exists() {
         bail!(
@@ -389,6 +392,129 @@ fn ensure_mac_host_key(ui: &Ui) -> Result<()> {
     }
     ui.run("sudo", &["ssh-keygen", "-A"])?;
     Ok(())
+}
+
+/// Plain OpenSSH key types. Certificates and authorized_keys options are not
+/// accepted: the prompt takes what `ssh-keygen -y` prints.
+const KEY_TYPES: &[&str] = &[
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+];
+
+/// Offer to authorize client keys for this account. Blank input finishes;
+/// `--yes` and runs without a terminal leave `authorized_keys` alone.
+fn ensure_authorized_keys(ui: &Ui) -> Result<()> {
+    let Some(home) = env::var_os("HOME") else {
+        return Ok(());
+    };
+    let path = PathBuf::from(home).join(".ssh/authorized_keys");
+    if ui.dry_run {
+        ui.info(&format!(
+            "would offer to add public keys to {}",
+            path.display()
+        ));
+        return Ok(());
+    }
+    if ui.assume_yes || !std::io::stdin().is_terminal() {
+        return Ok(());
+    }
+
+    ui.step("authorized keys");
+    ui.info(&format!("editing {}", path.display()));
+    let mut existing = fs::read_to_string(&path).unwrap_or_default();
+    let mut added = 0u32;
+    loop {
+        let line = ui.ask_line("Public key to authorize (blank to finish)")?;
+        if line.is_empty() {
+            break;
+        }
+        let key = match normalize_key(&line) {
+            Ok(key) => key,
+            Err(error) => {
+                ui.warn(&format!("{error}"));
+                continue;
+            }
+        };
+        if is_authorized(&existing, &key) {
+            ui.info("already authorized");
+            continue;
+        }
+        append_authorized_key(&path, &mut existing, &key)?;
+        added += 1;
+        match key_fingerprint(&key) {
+            Some(fingerprint) => ui.ok(&format!("authorized {fingerprint}")),
+            None => ui.ok("authorized"),
+        }
+    }
+    if added == 0 {
+        ui.info("no keys added");
+    }
+    Ok(())
+}
+
+/// Collapse the whitespace in a pasted key so it matches the file format.
+fn normalize_key(line: &str) -> Result<String> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.is_empty() {
+        bail!("expected an OpenSSH public key");
+    }
+    if fields.len() < 2 {
+        bail!("expected '<type> <key> [comment]'");
+    }
+    let kind = fields[0];
+    if !KEY_TYPES.contains(&kind) {
+        bail!("unsupported key type {kind}");
+    }
+    if !fields[1]
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+    {
+        bail!("the key body is not base64");
+    }
+    Ok(fields.join(" "))
+}
+
+/// The type and body, which identify a key whatever its comment says.
+fn key_material(line: &str) -> Option<(&str, &str)> {
+    let mut fields = line.split_whitespace();
+    Some((fields.next()?, fields.next()?))
+}
+
+fn is_authorized(existing: &str, key: &str) -> bool {
+    key_material(key).is_some_and(|material| {
+        existing
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .any(|line| key_material(line) == Some(material))
+    })
+}
+
+fn append_authorized_key(path: &Path, existing: &mut String, key: &str) -> Result<()> {
+    let dir = path.parent().context("authorized_keys has no parent")?;
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        existing.push('\n');
+    }
+    existing.push_str(key);
+    existing.push('\n');
+    fs::write(path, &*existing)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn key_fingerprint(key: &str) -> Option<String> {
+    let input = format!("{key}\n");
+    let output = proc::run_capture_stdin("ssh-keygen", &["-lf", "-"], &[], input.as_bytes()).ok()?;
+    if !output.success() {
+        return None;
+    }
+    output.stdout.split_whitespace().nth(1).map(str::to_string)
 }
 
 fn ensure_clt(ui: &Ui) -> Result<()> {
@@ -610,5 +736,48 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         configure(&ui, &root, &mut cfg).unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalizes_public_keys() {
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJHSb3uT0BboyR2yfD89yjW/131XZMUamnKbo9BbdZTT ipad";
+        assert_eq!(normalize_key(&format!("  {key}\n")).unwrap(), key);
+        assert!(normalize_key("").is_err());
+        assert!(normalize_key("ssh-ed25519").is_err());
+        assert!(normalize_key("ssh-magic AAAA").is_err());
+        assert!(normalize_key("ssh-ed25519 not*base64").is_err());
+    }
+
+    #[test]
+    fn detects_an_authorized_key_by_material() {
+        let existing = "# devices\nssh-ed25519 AAAA one\n";
+        assert!(is_authorized(existing, "ssh-ed25519 AAAA two"));
+        assert!(!is_authorized(existing, "ssh-ed25519 BBBB two"));
+    }
+
+    #[test]
+    fn appends_one_key_per_line_with_tight_modes() {
+        let dir = std::env::temp_dir().join(format!("anix-keys-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join(".ssh/authorized_keys");
+        let mut existing = "ssh-ed25519 AAAA one".to_string();
+        append_authorized_key(&path, &mut existing, "ssh-ed25519 BBBB two").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "ssh-ed25519 AAAA one\nssh-ed25519 BBBB two\n"
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

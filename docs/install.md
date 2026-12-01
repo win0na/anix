@@ -28,10 +28,10 @@ irm https://raw.githubusercontent.com/win0na/anix/main/scripts/bootstrap-windows
 The script enables WSL, downloads the pinned image (about 550 MB), creates the
 Linux user, writes `local/anix.toml`, and starts the installer in tmux; the
 first switch can take 20 minutes. `anix install` asks for the Linux user, macOS
-short name, Mac SSH host, and project root, then writes the keys and secrets,
-switches the host, and offers to prepare the Mac. `--no-mac` skips that offer;
-`--yes` skips the code tunnel login. If Windows has no SSH key, the script
-creates `~/.ssh/anix_client` and prints the private key once.
+short name, Mac SSH host, and project root, offers to authorize pasted SSH keys
+(blank finishes), then writes the keys and secrets, switches the host, and
+offers to prepare the Mac. `--no-mac` skips that; `--yes` skips the prompts and
+tunnel login. If Windows has no SSH key, the script creates one and prints it.
 
 ## Over SSH
 
