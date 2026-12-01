@@ -19,11 +19,15 @@ The command prints a plan first. Then it:
 
 1. Exports Ubuntu to `%USERPROFILE%\anix-ubuntu-backup.tar.age`, encrypted with the personal age key
 2. Imports the pinned NixOS-WSL image as `NixOS`
-3. Runs the Windows helper for the firewall rule
+3. Runs the Windows helper for the firewall rule; it also rewrites
+   `%USERPROFILE%\.wslconfig` (memory, CPU, swap, mirrored networking) and
+   backs up the old file, because `-Yes` skips the prompt
 4. Copies the checkout, keys, and project directories into NixOS
 5. Starts `anix install` in a tmux session named `anix-install`
 
-Attach with `tmux attach -t anix-install` if the session detaches.
+Attach inside NixOS with `tmux attach -t anix-install`; from Windows, use
+`wsl -d NixOS -u USER --exec /run/current-system/sw/bin/tmux attach -t anix-install`.
+`anix migrate` prints the same command with your user.
 
 ## Without the backup
 
@@ -38,7 +42,8 @@ wsl -d NixOS
 anix doctor
 ```
 
-Ubuntu is kept. Unregister it once the NixOS install is working:
+Ubuntu is kept. Unregister it once the NixOS install is working; `anix migrate`
+prints the exact distribution name:
 
 ```powershell
 wsl --unregister Ubuntu
@@ -46,4 +51,6 @@ wsl --unregister Ubuntu
 
 ## If it stops
 
-The export is resumable. Rerun `anix migrate`; a complete backup is reused. The encrypted export stays until you delete it.
+The export is not resumable. Rerun `anix migrate`; a completed backup is reused,
+and an interrupted export starts over. The encrypted export stays until you
+delete it.

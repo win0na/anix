@@ -19,8 +19,8 @@ command block in `docs/reference.md`, and runs the Rust, node, and typo checks.
 
 - `local/` is gitignored and load-bearing: `flake.nix` reads
   `local/anix.toml` and `local/mac-builder.pub`. Never commit it.
-- `nix build .` cannot see `local/`. Evaluate the flake through `path:`, as
-  the CLI does.
+- `nix build .` cannot see `local/`, and `packages` has no `default` set.
+  Build with `nix build "path:$PWD#anix"`, as the CLI does.
 - A git flake reads only staged files. A new file needs `git add -N` before
   `nix build` or `nix flake check` can see it.
 - `path:` copies the whole tree, `local/` included, into the world-readable

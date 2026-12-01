@@ -1,5 +1,5 @@
-# Copy to .sops.yaml with `scripts/bootstrap --prepare`.
-# The host and recovery recipients are filled by scripts/bootstrap.
+# Copy to .sops.yaml; `anix install` fills the host and recovery recipients.
+# Run `anix install --dry-run` to see the plan first.
 keys:
   # anix: &anix age1...
   # amac: &amac age1...

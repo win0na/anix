@@ -32,9 +32,10 @@ home or `/mnt/<name>`, not `/mnt/wsl`. Hidden segments and names such as
 `Downloads` are rejected.
 
 The Mac mounts at `/Users/<MAC_USER>/<basename>`; a launchd daemon runs
-`anix mount-src` every five minutes and logs to `/var/log/anix-nfs.log`. Mount
-now with `sudo anix mount-src`. `anix projects` moves projects from the home
-directory and leaves a symlink.
+`anix mount-src` from the store every five minutes (`StartInterval` 300) with
+`WorkingDirectory` and `ANIX_ROOT` set to the checkout, and logs to
+`/var/log/anix-nfs.log`. Mount now with `sudo anix mount-src`. `anix projects`
+moves projects from the home directory and leaves a symlink.
 
 `nix.distributedBuilds` uses amac as the only builder over `ssh-ng` with
 `/etc/nix/mac-builder`. Intel cannot build `aarch64-darwin`; Apple silicon
@@ -53,7 +54,7 @@ root; from anix the build runs over `ssh amac`, and derived data goes to
 | --- | --- |
 | `~/.config/sops/age/keys.txt` | personal age key |
 | `~/.ssh/mac-builder` | key anix uses to reach and build on the Mac |
-| `local/secrets/secrets.yaml` | encrypted values, tracked in git |
+| `local/secrets/secrets.yaml` | encrypted values, gitignored like `local/` |
 | `local/.sops.yaml` | public recipients and creation rules |
 
 `secrets.yaml` holds `mac-builder-key`, `cachix-token`, and
@@ -61,7 +62,8 @@ root; from anix the build runs over `ssh amac`, and derived data goes to
 with `sops local/secrets/secrets.yaml`.
 
 Declare a new value under `sops.secrets` in the host's `sops.nix`, then
-rebuild. `sops updatekeys -y local/secrets/secrets.yaml` replaces recipients.
+rebuild. `sops --config local/.sops.yaml updatekeys -y local/secrets/secrets.yaml`
+replaces recipients.
 
 An optional recovery recipient is the way back if the personal key is lost;
 keep its private half offline and select it with `SOPS_AGE_KEY_FILE`.
@@ -84,14 +86,14 @@ The tunnel is named `anix` and installs `extensions-remote.txt`.
 
 ## Apple Passwords
 
-Linux only. The bootstrap builds apw with `anix apw install`, creates the
-personal key, then offers `apw login` and `apw sync`. The binary needs `glibc`,
-`libdbus-1`, `libgcc_s`, and `libsystemd`.
+Linux only. Install with `anix apw install`, then create the personal key and
+sign in with `anix apw login`; `anix apw sync` pushes it. The binary needs
+`glibc`, `libdbus-1`, `libgcc_s`, and `libsystemd`.
 
-`APW_MODE=off` skips install and sign-in; `APW_MODE=required` fails the
-bootstrap instead. `APW_BIN` selects another binary.
+`APW_BIN` selects another binary.
 
 ## Smoke
 
-`anix doctor anix` checks the tunnel, NFS, Headroom, sshd, tsshd, the Mac, and
-apw; `anix doctor amac` checks Homebrew, MacPorts on Intel, and the NFS mount.
+`anix doctor` checks platform, interop, host, checkout, config, user, nix, git,
+age key, and secrets. `doctor <host>` only names a different machine; use
+`systemctl status` and `anix mount-src` for services and the mount.

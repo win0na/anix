@@ -1,8 +1,8 @@
 # Install
 
 Installs anix on Windows, Ubuntu WSL, NixOS, or macOS, locally or over SSH.
-Needs Ubuntu 26.04 on WSL2, Windows 11 with WSL2, NixOS, or macOS 26, plus
-administrator rights on Windows and 5 GB of disk. Nix is not required.
+Needs Ubuntu 24.04 or newer on WSL2, Windows 11 with WSL2, NixOS, or macOS
+15 or newer, plus administrator rights on Windows and 5 GB of disk. Nix is not required.
 
 ## Local
 
@@ -25,11 +25,11 @@ On Windows, in an elevated PowerShell:
 irm https://raw.githubusercontent.com/win0na/anix/main/scripts/bootstrap-windows.ps1 | iex
 ```
 
-The script enables WSL, downloads the pinned image (about 550 MB), creates the
-Linux user, writes `local/anix.toml`, and starts the installer in tmux; the
-first switch can take 20 minutes. `anix install` asks for the Linux user, macOS
-short name, Mac SSH host, and project root, offers to authorize pasted SSH keys
-(blank finishes), then writes the keys and secrets, switches the host, and
+The script enables WSL, downloads the pinned image (550 MB), creates the Linux
+user, writes `local/anix.toml`, and starts the installer in tmux; the first
+switch can take 20 minutes. `anix install` asks for the Linux user, macOS short
+name, Mac SSH host, project root, and time zone, offers to authorize pasted SSH
+keys (blank finishes), then writes the keys and secrets, switches the host, and
 offers to prepare the Mac. `--no-mac` skips that; `--yes` skips the prompts and
 tunnel login. If Windows has no SSH key, the script creates one and prints it.
 

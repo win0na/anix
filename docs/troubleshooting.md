@@ -83,8 +83,9 @@ printf '%s' 'THE_MAC_PASSWORD' | jq -Rs . | \
 - **Auto-login is not verified.** `sysadminctl -secureTokenStatus <MAC_USER>`;
   FileVault must be off and the account needs a secure token.
 - **The first Mac switch fails.** Read
-  `/Users/<MAC_USER>/anix-first-switch/first-switch.log`, approve App
-  Management, and rerun.
+  `/Users/<MAC_USER>/anix-first-switch/first-switch.log` and approve App
+  Management. A switch over SSH also needs Remote Login's "Allow full disk
+  access for remote users"; without it, run it from the Mac's Terminal.
 
 ## Permission denied when attaching to anix
 
@@ -92,7 +93,7 @@ Add the device key to `~/.ssh/authorized_keys` on anix.
 
 ## The NFS mount is missing
 
-`sudo systemctl start nfs-server`, then `anix mount-src`.
+On anix, `sudo systemctl start nfs-server`. On the Mac, `sudo anix mount-src` and check `/var/log/anix-nfs.log`.
 
 ## WSL is not running
 

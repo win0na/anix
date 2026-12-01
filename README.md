@@ -46,9 +46,9 @@ anix ios           # build an iOS app on the Mac
 
 ## Requirements
 
-Windows 11 with WSL2, Ubuntu 26.04 on WSL2, NixOS, or macOS 26; an Apple
-silicon or Intel Mac, with Intel support ending at nixpkgs 26.05; about 5 GB of
-disk. The script adds Nix.
+Windows 11 with WSL2, Ubuntu 24.04 or newer on WSL2, NixOS, or macOS 15 or
+newer; an Apple silicon or Intel Mac, with Intel support ending at nixpkgs
+26.05; about 5 GB of disk. The script adds Nix.
 
 ## Docs
 
