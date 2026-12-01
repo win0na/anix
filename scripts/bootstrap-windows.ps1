@@ -564,10 +564,17 @@ printf '%s' '$blob' | base64 -d >> ~/.ssh/authorized_keys
 
   # tssh (trzsz-ssh) is the preferred interactive client; ssh stays for
   # scripts, builds, and anix mac. winget is optional, so never fail bootstrap.
+  # An installed package with no upgrade makes winget install exit nonzero, so
+  # ask winget what is installed instead of treating that as a failure.
   if (Get-Command winget.exe -ErrorAction SilentlyContinue) {
-    Write-Host "==> installing tssh"
-    winget install --id trzsz.tssh --exact --silent --accept-package-agreements --accept-source-agreements | Out-Host
-    if ($LASTEXITCODE -ne 0) { Write-Warning "could not install tssh; run: winget install trzsz.tssh" }
+    Write-Host "==> tssh"
+    winget list --id trzsz.tssh --exact --accept-source-agreements | Out-Host
+    if ($LASTEXITCODE -eq 0) {
+      Write-Host "    already installed"
+    } else {
+      winget install --id trzsz.tssh --exact --silent --accept-package-agreements --accept-source-agreements | Out-Host
+      if ($LASTEXITCODE -ne 0) { Write-Warning "could not install tssh; run: winget install trzsz.tssh" }
+    }
   } else {
     Write-Host "==> winget not found; install tssh from https://github.com/trzsz/trzsz-ssh/releases"
   }
@@ -667,10 +674,15 @@ tmux new-session -d -s anix-install -c "$HOME/.config/anix" './scripts/install _
     Write-Host ""
     if ($HasConsole) {
       Write-Host "==> attaching to the install; Ctrl-b d detaches"
-      wsl -d $Distro -u $AnixUser --exec tmux attach -t anix-install
+      # --exec skips the shell, so tmux needs its absolute Nix profile path.
+      wsl -d $Distro -u $AnixUser --exec /run/current-system/sw/bin/tmux attach -t anix-install
+      if ($LASTEXITCODE -ne 0) {
+        Write-Host "Attach from this shell with:"
+        Write-Host "  wsl -d $Distro -u $AnixUser --exec /run/current-system/sw/bin/tmux attach -t anix-install"
+      }
     } else {
       Write-Host "anix is ready. Attach locally:"
-      Write-Host "  wsl -d $Distro -u $AnixUser tmux attach -t anix-install"
+      Write-Host "  wsl -d $Distro -u $AnixUser --exec /run/current-system/sw/bin/tmux attach -t anix-install"
       Write-Host ""
       Write-Host "From Rootshell/tssh: host anix, user $AnixUser, port 4597"
       Write-Host "  or: ssh -p 4597 $AnixUser@anix"
