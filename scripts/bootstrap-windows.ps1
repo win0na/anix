@@ -155,7 +155,10 @@ function Invoke-WslScript {
   $encoded = [Convert]::ToBase64String($bytes)
   # Out-Host keeps the command's stdout out of the function's return value,
   # which would otherwise be an array holding both the output and the code.
-  wsl.exe -d $Distribution -u $User --exec bash -lc "echo $encoded | base64 -d | bash" | Out-Host
+  # Do not use a login shell: the NixOS-WSL image prints its welcome banner
+  # from /etc/profile, and these scripts do not need a login environment.
+  $command = 'export PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin${PATH:+:$PATH}; echo ' + $encoded + ' | base64 -d | bash'
+  wsl.exe -d $Distribution -u $User --exec /bin/bash --noprofile --norc -c $command | Out-Host
   return [int]$LASTEXITCODE
 }
 
@@ -517,8 +520,9 @@ sudo env "PATH=$PATH" NIX_CONFIG='experimental-features = nix-command flakes' ni
 
 if (-not $NoClone) {
   Write-Host "==> clone the repository for $AnixUser"
-  wsl -d $Distro -u $AnixUser --exec bash -lc "set -euo pipefail; mkdir -p ~/.config; if [ ! -d ~/.config/anix/.git ]; then git clone $RepoQuoted ~/.config/anix; fi"
-  if ($LASTEXITCODE -ne 0) { throw "git clone failed for $RepoUrl; check the URL and your access, then rerun this script." }
+  $clone = "set -euo pipefail; mkdir -p ~/.config; if [ ! -d ~/.config/anix/.git ]; then git clone $RepoQuoted ~/.config/anix; fi"
+  $code = Invoke-WslScript -Distribution $Distro -User $AnixUser -Script $clone
+  if ($code -ne 0) { throw "git clone failed for $RepoUrl; check the URL and your access, then rerun this script." }
 }
 
 # The fresh path has no authorized_keys transfer. Authorize the Windows user's
@@ -642,8 +646,8 @@ ANIXCONFIG
   $installCommand = $installFlags
   if ($Yes) {
     Write-Host "==> running scripts/install"
-    wsl -d $Distro -u $AnixUser --exec bash -lc "cd ~/.config/anix && exec ./scripts/install --yes$installFlags"
-    if ($LASTEXITCODE -ne 0) { throw "scripts/install failed; rerun: wsl -d $Distro -u $AnixUser --exec bash -lc 'cd ~/.config/anix && ./scripts/install --yes$installFlags'" }
+    $code = Invoke-WslScript -Distribution $Distro -User $AnixUser -Script "cd ~/.config/anix && exec ./scripts/install --yes$installFlags"
+    if ($code -ne 0) { throw "scripts/install failed; rerun: wsl -d $Distro -u $AnixUser --exec bash -c 'cd ~/.config/anix && ./scripts/install --yes$installFlags'" }
   } else {
     $tmuxScript = @'
 set -euo pipefail
