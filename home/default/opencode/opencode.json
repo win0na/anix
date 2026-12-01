@@ -19,8 +19,10 @@
         "type": "local",
         "command": [
           "uvx",
+          "--python",
+          "3.14",
           "--from",
-          "headroom-ai[all]",
+          "headroom-ai[all]==0.42.0",
           "headroom",
           "mcp",
           "serve"
@@ -30,6 +32,8 @@
         "type": "local",
         "command": [
           "uvx",
+          "--python",
+          "3.14",
           "--from",
           "serena-agent",
           "serena",

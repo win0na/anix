@@ -63,7 +63,7 @@ in
       HEADROOM_ALLOW_UNAUTHENTICATED_BIND = "1";
     };
     serviceConfig = {
-      ExecStart = "${pkgs.uv}/bin/uvx --from 'headroom-ai[all]==0.42.0' headroom proxy --host 127.0.0.1 --port 8787";
+      ExecStart = "${pkgs.uv}/bin/uvx --python 3.14 --from 'headroom-ai[all]==0.42.0' headroom proxy --host 127.0.0.1 --port 8787";
       Restart = "on-failure";
       RestartSec = 5;
     };
