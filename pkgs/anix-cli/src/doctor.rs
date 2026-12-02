@@ -162,7 +162,7 @@ fn inspect(facts: &Facts, loaded: &Loaded, requested: Option<Host>) -> Vec<Check
                 checks.push(
                     Check::warn("interop", summary)
                         .detail("not on PATH, and no /mnt/<drive>/Windows/System32/WindowsPowerShell/v1.0 has it")
-                        .fix("check that Windows is mounted at /mnt/c, and set [interop] enabled=true and appendWindowsPath=true in %USERPROFILE%\\.wslconfig, then wsl --shutdown"),
+                        .fix("check that Windows is mounted at /mnt/c, and set [interop] enabled=true and appendWindowsPath=false in %USERPROFILE%\\.wslconfig, then wsl --shutdown"),
                 )
             }
             None => checks.push(

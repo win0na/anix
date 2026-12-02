@@ -176,7 +176,7 @@ fn evaluate(ui: &Ui, fix: bool) -> Result<u8> {
                 ui.note("%USERPROFILE%\\.wslconfig, then run `wsl --shutdown`:");
                 ui.note("  [interop]");
                 ui.note("  enabled=true");
-                ui.note("  appendWindowsPath=true");
+                ui.note("  appendWindowsPath=false");
                 ui.note("`anix interop --fix` cannot repair a lookup failure");
             } else {
                 ui.fail("off; powershell.exe did not run");
@@ -186,7 +186,7 @@ fn evaluate(ui: &Ui, fix: bool) -> Result<u8> {
                     ui.note("in Windows, add this to %USERPROFILE%\\.wslconfig:");
                     ui.note("  [interop]");
                     ui.note("  enabled=true");
-                    ui.note("  appendWindowsPath=true");
+                    ui.note("  appendWindowsPath=false");
                     ui.note("then run `wsl --shutdown` and start the distro again");
                     ui.note("or run: anix interop --fix");
                 }
@@ -319,34 +319,23 @@ fn wslconfig_path(ui: &Ui) -> Result<PathBuf> {
 }
 
 /// Add or repair the `[interop]` section, preserving the file's line endings.
+///
+/// `appendWindowsPath` stays `false`, matching `install.ps1`: the Windows PATH
+/// is not on the NixOS PATH by design, and `powershell()` falls back to the
+/// mounted drives when the lookup fails.
 fn ensure_interop(text: &str) -> String {
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = text
         .lines()
         .map(|line| line.trim_end_matches('\r').to_string())
         .collect();
-    let section = lines
+    match lines
         .iter()
-        .position(|line| line.trim().eq_ignore_ascii_case("[interop]"));
-
-    match section {
-        Some(start) => {
-            let end = lines[start + 1..]
-                .iter()
-                .position(|line| line.trim().starts_with('['))
-                .map(|offset| start + 1 + offset)
-                .unwrap_or(lines.len());
-            let enabled = lines[start + 1..end].iter().position(|line| {
-                line.split('=')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("enabled")
-            });
-            match enabled {
-                Some(offset) => lines[start + 1 + offset] = "enabled=true".to_string(),
-                None => lines.insert(start + 1, "enabled=true".to_string()),
-            }
+        .position(|line| line.trim().eq_ignore_ascii_case("[interop]"))
+    {
+        Some(_) => {
+            set_interop_key(&mut lines, "enabled", "true");
+            set_interop_key(&mut lines, "appendWindowsPath", "false");
         }
         None => {
             if lines.last().is_some_and(|line| !line.trim().is_empty()) {
@@ -354,13 +343,47 @@ fn ensure_interop(text: &str) -> String {
             }
             lines.push("[interop]".to_string());
             lines.push("enabled=true".to_string());
-            lines.push("appendWindowsPath=true".to_string());
+            lines.push("appendWindowsPath=false".to_string());
         }
     }
 
     let mut out = lines.join(newline);
     out.push_str(newline);
     out
+}
+
+/// Set one `key=value` line inside the existing `[interop]` section, replacing
+/// a value in place or adding the line after the section's last setting.
+fn set_interop_key(lines: &mut Vec<String>, key: &str, value: &str) {
+    let Some(start) = lines
+        .iter()
+        .position(|line| line.trim().eq_ignore_ascii_case("[interop]"))
+    else {
+        return;
+    };
+    let end = lines[start + 1..]
+        .iter()
+        .position(|line| line.trim().starts_with('['))
+        .map(|offset| start + 1 + offset)
+        .unwrap_or(lines.len());
+    let setting = format!("{key}={value}");
+    let found = lines[start + 1..end].iter().position(|line| {
+        line.split('=')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case(key)
+    });
+    if let Some(offset) = found {
+        lines[start + 1 + offset] = setting;
+        return;
+    }
+    let last_setting = lines[start + 1..end]
+        .iter()
+        .rposition(|line| line.contains('=') && !line.trim_start().starts_with('#'))
+        .map(|offset| start + 1 + offset);
+    let at = last_setting.map(|index| index + 1).unwrap_or(start + 1);
+    lines.insert(at, setting);
 }
 
 #[cfg(test)]
@@ -387,7 +410,9 @@ mod tests {
     #[test]
     fn adds_the_section_when_missing() {
         let text = ensure_interop("[wsl2]\nmemory=24GB\n");
-        assert!(text.contains("[wsl2]\nmemory=24GB\n\n[interop]\nenabled=true\n"));
+        assert!(text.contains(
+            "[wsl2]\nmemory=24GB\n\n[interop]\nenabled=true\nappendWindowsPath=false\n"
+        ));
     }
 
     #[test]
@@ -395,20 +420,41 @@ mod tests {
         let text = ensure_interop("[interop]\nenabled=false\nappendWindowsPath=true\n");
         assert_eq!(
             text,
-            "[interop]\nenabled=true\nappendWindowsPath=true\n"
+            "[interop]\nenabled=true\nappendWindowsPath=false\n"
         );
+    }
+
+    #[test]
+    fn the_emitted_block_matches_the_installer() {
+        let text = ensure_interop("");
+        assert_eq!(text, "[interop]\nenabled=true\nappendWindowsPath=false\n");
+        // A second pass changes nothing.
+        assert_eq!(ensure_interop(&text), text);
+        assert!(!text.contains("appendWindowsPath=true"));
     }
 
     #[test]
     fn adds_enabled_inside_the_section() {
         let text = ensure_interop("[wsl2]\n[interop]\n# local\n[general]\n");
-        assert!(text.contains("[interop]\nenabled=true\n# local\n"));
+        assert!(
+            text.contains("[interop]\nenabled=true\nappendWindowsPath=false\n# local\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn keeps_an_existing_section_order_and_comments() {
+        let text = ensure_interop("[interop]\n# note\nenabled=true\nappendWindowsPath=true\n");
+        assert_eq!(
+            text,
+            "[interop]\n# note\nenabled=true\nappendWindowsPath=false\n"
+        );
     }
 
     #[test]
     fn keeps_crlf() {
         let text = ensure_interop("[wsl2]\r\nmemory=24GB\r\n");
-        assert!(text.contains("\r\n[interop]\r\nenabled=true\r\n"));
+        assert!(text.contains("\r\n[interop]\r\nenabled=true\r\nappendWindowsPath=false\r\n"));
     }
 
     #[test]

@@ -772,7 +772,7 @@ fn ensure_authorized_keys(ui: &Ui) -> Result<()> {
 
     ui.step("authorized keys");
     ui.info(&format!("editing {}", path.display()));
-    let mut existing = fs::read_to_string(&path).unwrap_or_default();
+    let mut existing = read_authorized_keys(&path)?;
     let mut added = 0u32;
     loop {
         let line = ui.ask_line("Public key to authorize (blank to finish)")?;
@@ -838,28 +838,28 @@ fn ensure_windows_authorized_keys(ui: &Ui) -> Result<()> {
         return Ok(());
     }
 
-    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_authorized_keys(&path)?;
     let (merged, added) = merge_keys(&existing, &candidates);
     if added == 0 {
         ui.info("Windows SSH keys already authorized");
         return Ok(());
     }
-    let dir = path.parent().context("authorized_keys has no parent")?;
-    fs::create_dir_all(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)?;
-    file.write_all(merged.as_bytes())?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    write_authorized_keys(&path, &merged)?;
     ui.info(&format!(
         "merged {added} Windows key(s) into {}",
         path.display()
     ));
     Ok(())
+}
+
+/// Read the keys file, where a missing file is an empty one. Any other error
+/// is fatal: rewriting an unreadable file would drop the keys it holds.
+fn read_authorized_keys(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+    }
 }
 
 /// Every non-empty line of every `*.pub` in one Windows profile's `.ssh`.
@@ -957,16 +957,52 @@ fn is_authorized(existing: &str, key: &str) -> bool {
 }
 
 fn append_authorized_key(path: &Path, existing: &mut String, key: &str) -> Result<()> {
-    let dir = path.parent().context("authorized_keys has no parent")?;
-    fs::create_dir_all(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     if !existing.is_empty() && !existing.ends_with('\n') {
         existing.push('\n');
     }
     existing.push_str(key);
     existing.push('\n');
-    fs::write(path, &*existing)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    write_authorized_keys(path, existing)
+}
+
+/// Replace `authorized_keys` in one step: write the whole body to a sibling
+/// temp with mode 0600, flush it to disk, then rename it over the target. A
+/// failed write or a crash leaves the existing keys untouched, where writing
+/// the file in place would truncate them first.
+fn write_authorized_keys(path: &Path, body: &str) -> Result<()> {
+    let dir = path.parent().context("authorized_keys has no parent")?;
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    let temp = dir.join(".authorized_keys.tmp");
+    let write = || -> Result<()> {
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+        {
+            Ok(file) => file,
+            // A crash between the write and the rename leaves one behind.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                fs::remove_file(&temp)?;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temp)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)?;
+        Ok(())
+    };
+    if let Err(error) = write() {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -1529,6 +1565,58 @@ mod tests {
                 .mode()
                 & 0o777,
             0o700
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_write_keeps_the_first_key() {
+        let dir = std::env::temp_dir().join(format!("anix-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join(".ssh/authorized_keys");
+
+        let mut first = read_authorized_keys(&path).unwrap();
+        append_authorized_key(&path, &mut first, "ssh-ed25519 AAAA one").unwrap();
+        let mut second = read_authorized_keys(&path).unwrap();
+        append_authorized_key(&path, &mut second, "ssh-rsa BBBB two").unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "ssh-ed25519 AAAA one\nssh-rsa BBBB two\n"
+        );
+        assert!(
+            !path.with_file_name(".authorized_keys.tmp").exists(),
+            "the temp file must be renamed away"
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_rewrite_leaves_the_keys_alone() {
+        let dir = std::env::temp_dir().join(format!("anix-atomic-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join(".ssh/authorized_keys");
+        let mut existing = read_authorized_keys(&path).unwrap();
+        append_authorized_key(&path, &mut existing, "ssh-ed25519 AAAA one").unwrap();
+
+        // A directory where the temp file belongs makes every write fail.
+        fs::create_dir_all(path.with_file_name(".authorized_keys.tmp")).unwrap();
+        assert!(write_authorized_keys(&path, "ssh-ed25519 CCCC three\n").is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "ssh-ed25519 AAAA one\n"
         );
         fs::remove_dir_all(&dir).unwrap();
     }

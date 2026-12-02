@@ -170,25 +170,29 @@ impl<'a> Secrets<'a> {
                 let parent = key.parent().context("no parent for the age key")?;
                 fs::create_dir_all(parent)?;
                 fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-                let tmp_dir = env::temp_dir().join(format!("anix-age-{}", std::process::id()));
-                let _ = fs::remove_dir_all(&tmp_dir);
-                fs::create_dir_all(&tmp_dir)?;
-                let tmp_key = tmp_dir.join("key.txt");
+                // age-keygen writes the file itself, so give it a path beside
+                // the destination: `$HOME` and `/tmp` may be different
+                // filesystems and a cross-device rename fails with EXDEV after
+                // the key already exists.
+                let tmp_key = temp_beside(&key)?;
+                let _ = fs::remove_file(&tmp_key);
                 let ran = self.nix.tool_bin_run(
                     "age",
                     "age-keygen",
                     &["-o", &tmp_key.display().to_string()],
                 )?;
                 if !ran.ok() {
-                    let _ = fs::remove_dir_all(&tmp_dir);
+                    let _ = fs::remove_file(&tmp_key);
                     bail!(
                         "age-keygen failed; nothing was written to {}",
                         key.display()
                     );
                 }
                 fs::set_permissions(&tmp_key, fs::Permissions::from_mode(0o600))?;
-                fs::rename(&tmp_key, &key)?;
-                let _ = fs::remove_dir_all(&tmp_dir);
+                if let Err(error) = fs::rename(&tmp_key, &key) {
+                    let _ = fs::remove_file(&tmp_key);
+                    return Err(error).with_context(|| format!("could not write {}", key.display()));
+                }
                 self.ui().info(&format!("generated {}", key.display()));
             }
         }
@@ -237,10 +241,13 @@ impl<'a> Secrets<'a> {
                 let ssh = key.parent().context("no parent for the builder key")?;
                 fs::create_dir_all(ssh)?;
                 fs::set_permissions(ssh, fs::Permissions::from_mode(0o700))?;
-                let tmp_dir = env::temp_dir().join(format!("anix-ssh-{}", std::process::id()));
-                let _ = fs::remove_dir_all(&tmp_dir);
-                fs::create_dir_all(&tmp_dir)?;
-                let tmp_key = tmp_dir.join("key");
+                // Same as the age key: generate beside the destination so the
+                // rename never crosses a filesystem, and no private key copy is
+                // left in /tmp.
+                let tmp_key = temp_beside(&key)?;
+                let tmp_pub = PathBuf::from(format!("{}.pub", tmp_key.display()));
+                let _ = fs::remove_file(&tmp_key);
+                let _ = fs::remove_file(&tmp_pub);
                 let ran = self.ui().run(
                     "ssh-keygen",
                     &[
@@ -256,16 +263,20 @@ impl<'a> Secrets<'a> {
                     ],
                 )?;
                 if !ran.ok() {
-                    let _ = fs::remove_dir_all(&tmp_dir);
+                    let _ = fs::remove_file(&tmp_key);
+                    let _ = fs::remove_file(&tmp_pub);
                     bail!(
                         "ssh-keygen failed; nothing was written to {}",
                         key.display()
                     );
                 }
-                fs::copy(&tmp_key, &key)?;
-                fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
-                fs::copy(tmp_key.with_extension("pub"), &pub_path)?;
-                let _ = fs::remove_dir_all(&tmp_dir);
+                fs::set_permissions(&tmp_key, fs::Permissions::from_mode(0o600))?;
+                if let Err(error) = fs::rename(&tmp_key, &key) {
+                    let _ = fs::remove_file(&tmp_key);
+                    let _ = fs::remove_file(&tmp_pub);
+                    return Err(error).with_context(|| format!("could not write {}", key.display()));
+                }
+                fs::rename(&tmp_pub, &pub_path)?;
                 fs::read_to_string(&pub_path)?.trim().to_string()
             }
         };
@@ -773,6 +784,15 @@ fn yaml_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// A temp path in the key's own directory. `$HOME` and `/tmp` may be different
+/// filesystems, where renaming a generated key into place fails with EXDEV and
+/// strands the key in `/tmp`.
+fn temp_beside(path: &Path) -> Result<PathBuf> {
+    let dir = path.parent().context("key has no parent directory")?;
+    let name = path.file_name().context("key has no file name")?;
+    Ok(dir.join(format!(".{}.tmp", name.to_string_lossy())))
+}
+
 fn write_text(path: &Path, contents: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -826,6 +846,20 @@ mod tests {
             stderr: String::new(),
         };
         assert_eq!(exit_reason(&quiet), "exit status 1");
+    }
+
+    #[test]
+    fn generated_keys_use_a_temp_beside_the_destination() {
+        let age = Path::new("/home/u/.config/sops/age/keys.txt");
+        let tmp = temp_beside(age).unwrap();
+        assert_eq!(tmp, Path::new("/home/u/.config/sops/age/.keys.txt.tmp"));
+        assert_eq!(tmp.parent(), age.parent());
+
+        let builder = Path::new("/home/u/.ssh/mac-builder");
+        assert_eq!(
+            temp_beside(builder).unwrap(),
+            Path::new("/home/u/.ssh/.mac-builder.tmp")
+        );
     }
 
     #[test]
