@@ -12,7 +12,9 @@ param(
   [string]$ImageSha256 = 'e7180ad555fdcb8e1e057e2ef056de467603a5e502ff8531053738371be3f6b9',
   [string]$User = $env:USERNAME,
   [string]$Flake = $env:ANIX_FLAKE,
-  [string]$SelfUrl = 'https://raw.githubusercontent.com/win0na/anix/main/install.ps1'
+  [string]$SelfUrl = 'https://raw.githubusercontent.com/win0na/anix/main/install.ps1',
+  # Set by Invoke-Elevated: the Windows account that asked for elevation.
+  [string]$ExpectedSid = ''
 )
 # WSL interop passes a Linux PSModulePath, which Windows PowerShell 5.1 cannot
 # use. Keep the built-ins first and only existing Windows entries, so
@@ -31,6 +33,12 @@ $ProgressPreference = 'SilentlyContinue'
 $env:WSL_UTF8 = '1'
 function Say([string]$Message) { Write-Host "==> $Message" }
 function Fail([string]$Message) { Write-Host "error: $Message" -ForegroundColor Red; exit 1 }
+# UAC can run the elevated copy as another administrator. Stop before touching
+# that account's profile, keys, or distro.
+if ($ExpectedSid -and
+  [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne $ExpectedSid) {
+  Fail 'elevation changed the Windows account; sign in as an administrator of the same account'
+}
 function Test-Admin {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
   (New-Object Security.Principal.WindowsPrincipal -ArgumentList $identity).IsInRole(
@@ -77,6 +85,7 @@ function Get-Gsudo {
 }
 function Invoke-Elevated {
   $gsudo = Get-Gsudo
+  $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
   if (-not $gsudo -and (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
     Say 'installing gsudo'
     & winget.exe install --id gerardog.gsudo -e --silent --accept-package-agreements --accept-source-agreements | Out-Host
@@ -107,7 +116,8 @@ or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH.
   }
   $forward = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath,
     '-Action', $Action, '-Distro', $Distro, '-Destination', $Destination,
-    '-ImageUrl', $ImageUrl, '-ImageSha256', $ImageSha256, '-User', $User, '-Flake', $Flake)
+    '-ImageUrl', $ImageUrl, '-ImageSha256', $ImageSha256, '-User', $User, '-Flake', $Flake,
+    '-SelfUrl', $SelfUrl, '-ExpectedSid', $sid)
   if ($Yes) { $forward += '-Yes' }
   if ($Migrate) { $forward += '-Migrate' }
   if ($NoMac) { $forward += '-NoMac' }
@@ -132,7 +142,16 @@ function Set-Interop {
   $kept.Add('[interop]'); $kept.Add('enabled=true'); $kept.Add('appendWindowsPath=false')
   $text = ($kept -join [Environment]::NewLine) + [Environment]::NewLine
   if ((Test-Path -LiteralPath $path) -and ([IO.File]::ReadAllText($path) -ceq $text)) { Say 'interop already set'; return }
-  [IO.File]::WriteAllLines($path, [string[]]$kept, (New-Object Text.UTF8Encoding($false)))
+  $tmp = "$path.tmp"
+  try {
+    # Write beside the target, then rename: an interrupted write never leaves a
+    # truncated .wslconfig that WSL would fail to parse.
+    [IO.File]::WriteAllLines($tmp, [string[]]$kept, (New-Object Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $path -Force
+  } catch {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    throw
+  }
   Say "wrote [interop] to $path"
 }
 function Get-Image {
@@ -305,19 +324,34 @@ function Invoke-Install {
       if ($Yes) { $flags += ' --yes' }
       if ($NoMac) { $flags += ' --no-mac' }
       Say "migrating from $ubuntu"
-      # Run from a temp file, not `curl | bash -s`, so an interactive ps1 keeps
-      # the console and the inner installer can prompt. The argument must avoid
-      # double quotes: PowerShell 5.1 splits them before wsl.exe sees them.
-      $inner = "f=`$(mktemp); trap 'rm -f `$f' EXIT; " +
-        "curl -fsSL 'https://raw.githubusercontent.com/win0na/anix/main/install.sh' -o `$f && " +
-        "ANIX_FLAKE='$Flake' bash `$f $flags"
+      # Prefer the install.sh staged next to this script (or the repo root), so
+      # the inner run uses the same revision as the CLI. base64 keeps the shell
+      # bytes intact; the argument must avoid double quotes because PowerShell
+      # 5.1 splits them before wsl.exe sees them.
+      $staged = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'install.sh' } else { '' }
+      $b64 = ''
+      if ($staged -and (Test-Path -LiteralPath $staged)) {
+        $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($staged))
+      }
+      if ($b64) {
+        $inner = "printf '%s' '$b64' | base64 -d > /tmp/anix-install.sh && " +
+          "ANIX_FLAKE='$Flake' bash /tmp/anix-install.sh $flags"
+      } else {
+        # `irm | iex` has no script path; fetch the same revision as this
+        # script instead of hard-coding main.
+        $url = $SelfUrl -replace 'install\.ps1$', 'install.sh'
+        $inner = "f=`$(mktemp); trap 'rm -f `$f' EXIT; curl -fsSL '$url' -o `$f && " +
+          "ANIX_FLAKE='$Flake' bash `$f $flags"
+      }
+      # --exec keeps stdin on the console, so an interactive inner install can
+      # still prompt.
       & wsl.exe -d $ubuntu --exec bash -lc $inner
       exit $LASTEXITCODE
     }
     Write-Warning 'no Ubuntu WSL distro to migrate; installing fresh'
   }
-  $imported = $false
   $anixUser = ConvertTo-AnixName $User
+  $needsProvision = $true
   if ((Get-Distros) -contains $Distro) {
     if (-not $Yes) {
       if ([Console]::IsInputRedirected) { Fail "$Distro exists; rerun with -Yes to reuse it" }
@@ -327,15 +361,27 @@ function Invoke-Install {
         exit 1
       }
     }
-    Say "skipping root provisioning; $Distro already has its user"
+    # A failed first provision, or Import followed by Install, leaves the
+    # distro without the login; probe instead of assuming reuse is done. root's
+    # PATH from wsl --exec has no id, hence the absolute path.
+    $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    & wsl.exe -d $Distro -u root -- /run/current-system/sw/bin/id -u $anixUser 2>$null | Out-Null
+    $hasUser = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = $saved
+    if ($hasUser) {
+      $needsProvision = $false
+      Say "skipping root provisioning; $Distro already has $anixUser"
+    } else {
+      Say "$Distro is missing the $anixUser login; provisioning it"
+    }
   } else {
     Invoke-Import
-    $imported = $true
   }
   $runAs = $User
-  if ($imported) {
+  if ($needsProvision) {
     Say "provisioning $anixUser in $Distro"
-    $provision = @('-d', $Distro, '-u', 'root', '--', '/run/current-system/sw/bin/nix',
+    $provision = @('-d', $Distro, '-u', 'root', '--', '/run/current-system/sw/bin/env', "ANIX_FLAKE=$Flake",
+      '/run/current-system/sw/bin/nix',
       '--extra-experimental-features', 'nix-command flakes', 'run',
       "$Flake#anix", '--', 'install', '--provision-user', $anixUser, '--yes')
     $lines = New-Object System.Collections.Generic.List[string]
@@ -350,11 +396,12 @@ function Invoke-Install {
   } else {
     # A reused distro keeps the account it already has; prefer -User, else the
     # sanitized name a previous provision created.
-    & wsl.exe -d $Distro -u root -- id -u $runAs *> $null
+    & wsl.exe -d $Distro -u root -- /run/current-system/sw/bin/id -u $runAs *> $null
     if ($LASTEXITCODE -ne 0) { $runAs = $anixUser }
   }
   Say "running anix install as $runAs"
-  $install = @('-d', $Distro, '-u', $runAs, '--', '/run/current-system/sw/bin/nix',
+  $install = @('-d', $Distro, '-u', $runAs, '--', '/run/current-system/sw/bin/env', "ANIX_FLAKE=$Flake",
+    '/run/current-system/sw/bin/nix',
     '--extra-experimental-features', 'nix-command flakes', 'run',
     "$Flake#anix", '--', 'install')
   if ($Yes) { $install += '--yes' }

@@ -31,6 +31,9 @@ is_wsl() {
   [[ -n ${WSL_DISTRO_NAME:-} ]] ||
     grep -qi 'microsoft-standard-WSL2' /proc/version 2>/dev/null
 }
+is_wsl2() {
+  grep -qi 'microsoft-standard-WSL2' /proc/version 2>/dev/null
+}
 [[ $os == Darwin || $os == Linux ]] || die "unsupported operating system: $os"
 
 if [[ $os == Darwin ]] && ! xcode-select -p >/dev/null 2>&1; then
@@ -77,6 +80,7 @@ extra-trusted-public-keys = $key"
 else
   if [[ $os == Linux && ! -e /etc/NIXOS ]]; then
     is_wsl || die "run this on WSL2, NixOS, or macOS"
+    is_wsl2 || die "WSL2 is required; run: wsl --set-version ${WSL_DISTRO_NAME:-<distro>} 2"
     if [[ ! -d /run/systemd/system ]]; then
       printf '%s\n' 'add this to /etc/wsl.conf, then run wsl --shutdown from Windows and rerun:' '' '[boot]' 'systemd=true' >&2
       exit 1
@@ -85,6 +89,8 @@ else
 
   if [[ $dry_run -eq 1 ]]; then
     say "would install Nix, then run anix install --dry-run"
+    say "would clone ${ANIX_REPO_URL:-https://github.com/win0na/anix.git} to $HOME/.config/anix"
+    say "anix install would detect the time zone and the host"
     exit 0
   fi
 
@@ -114,5 +120,6 @@ else
 fi
 
 flake=${ANIX_FLAKE:-github:win0na/anix}; flake=${flake%#anix}
+export ANIX_FLAKE="$flake"
 exec nix --extra-experimental-features 'nix-command flakes' \
   run "$flake#anix" -- install "$@"
