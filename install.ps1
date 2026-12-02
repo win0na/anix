@@ -10,7 +10,8 @@ param(
   [string]$Destination = "$env:LOCALAPPDATA\anix\$Distro",
   [string]$ImageUrl = 'https://github.com/nix-community/NixOS-WSL/releases/download/2605.7.2/nixos.wsl',
   [string]$ImageSha256 = 'e7180ad555fdcb8e1e057e2ef056de467603a5e502ff8531053738371be3f6b9',
-  [string]$User = $env:USERNAME
+  [string]$User = $env:USERNAME,
+  [string]$SelfUrl = 'https://raw.githubusercontent.com/win0na/anix/main/install.ps1'
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -73,8 +74,20 @@ function Invoke-Elevated {
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Action $Action
 or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH."
   }
-  if ([string]::IsNullOrWhiteSpace($PSCommandPath)) { Fail 'this script must be a file (not piped) to restart elevated' }
-  $forward = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
+  $scriptPath = $PSCommandPath
+  if ([string]::IsNullOrWhiteSpace($scriptPath)) {
+    # `irm ... | iex` has no script path. Save the published copy so the
+    # elevated child can run a real file; the piped text is not recoverable.
+    $scriptPath = Join-Path $env:TEMP 'anix-install.ps1'
+    Say "saving install.ps1 to $scriptPath for elevation"
+    try {
+      $text = Invoke-RestMethod -Uri $SelfUrl
+      Set-Content -LiteralPath $scriptPath -Value $text -Encoding UTF8
+    } catch {
+      Fail "could not save install.ps1 for elevation: $($_.Exception.Message)"
+    }
+  }
+  $forward = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath,
     '-Action', $Action, '-Distro', $Distro, '-Destination', $Destination,
     '-ImageUrl', $ImageUrl, '-ImageSha256', $ImageSha256, '-User', $User)
   if ($Yes) { $forward += '-Yes' }

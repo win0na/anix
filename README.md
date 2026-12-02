@@ -14,7 +14,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/win0na/anix/main/install.sh)
 On Windows, in PowerShell:
 
 ```powershell
-iwr https://raw.githubusercontent.com/win0na/anix/main/install.ps1 -OutFile "$env:TEMP\anix.ps1"; & "$env:TEMP\anix.ps1"
+irm https://raw.githubusercontent.com/win0na/anix/main/install.ps1 | iex
 ```
 
 The shell script adds Nix when missing, then runs `anix install` from the

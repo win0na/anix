@@ -25,16 +25,17 @@ Ubuntu to an encrypted backup first; see [Migration](migration.md).
 On Windows:
 
 ```powershell
-iwr https://raw.githubusercontent.com/win0na/anix/main/install.ps1 -OutFile "$env:TEMP\anix.ps1"; & "$env:TEMP\anix.ps1"
+irm https://raw.githubusercontent.com/win0na/anix/main/install.ps1 | iex
 ```
 
 The script enables WSL, imports the checksum-verified image (550 MB) as
 `NixOS`, provisions your Linux user as root, then runs `anix install` as that
-user; the first switch can take 20 minutes. It must be a file, not a pipe,
-because it restarts elevated with gsudo; the download and the run are one
-line. `-Action` runs one step, `-Yes` skips prompts, and `-Migrate` exports
-an existing Ubuntu WSL first. Without `-Yes`, it asks before reusing an
-existing distro and `anix install` asks its own questions.
+user; the first switch can take 20 minutes. When it needs to restart elevated,
+it saves a file copy of itself and hands that to gsudo, so the piped form
+works. `-Action` runs one step, `-Yes` skips prompts, and `-Migrate` exports
+an existing Ubuntu WSL first; use the file form (`iwr ... -OutFile ...; & ...
+-Yes`) when you need to pass those switches. Without `-Yes`, it asks before
+reusing an existing distro and `anix install` asks its own questions.
 
 `anix install` asks for the two logins, the Mac SSH host, the project root,
 and the time zone, offers to authorize pasted keys (blank finishes), writes
