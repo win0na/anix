@@ -33,6 +33,14 @@ jobs:
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
+      - name: Raise the WSL2 build limits
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = Join-Path $env:USERPROFILE '.wslconfig'
+          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB') | Set-Content -LiteralPath $path -Encoding ascii
+          wsl --shutdown
+          if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
       - uses: ./.github/actions/ubuntu-wsl
       - name: Install from the Ubuntu console
         shell: pwsh
@@ -54,6 +62,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && tmux has-session -t anix-install'
           if ($LASTEXITCODE -ne 0) { throw "the fresh install did not reach the NixOS distro" }
+      - name: Show the WSL kernel log on failure
+        if: failure()
+        continue-on-error: true
+        shell: pwsh
+        run: wsl -d NixOS -u root -- dmesg | Select-Object -Last 60
 
   ubuntu-ssh:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -61,6 +74,14 @@ jobs:
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
+      - name: Raise the WSL2 build limits
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = Join-Path $env:USERPROFILE '.wslconfig'
+          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB') | Set-Content -LiteralPath $path -Encoding ascii
+          wsl --shutdown
+          if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
       - uses: ./.github/actions/ubuntu-wsl
       - name: Install over SSH without a pty
         shell: pwsh
@@ -83,6 +104,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && tmux has-session -t anix-install'
           if ($LASTEXITCODE -ne 0) { throw "the fresh install did not reach the NixOS distro" }
+      - name: Show the WSL kernel log on failure
+        if: failure()
+        continue-on-error: true
+        shell: pwsh
+        run: wsl -d NixOS -u root -- dmesg | Select-Object -Last 60
 
   macos:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -126,6 +152,14 @@ jobs:
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
+      - name: Raise the WSL2 build limits
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = Join-Path $env:USERPROFILE '.wslconfig'
+          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB') | Set-Content -LiteralPath $path -Encoding ascii
+          wsl --shutdown
+          if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
       - name: Install from an elevated console
         shell: pwsh
         run: |
@@ -140,6 +174,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && ./scripts/check.sh'
           if ($LASTEXITCODE -ne 0) { throw "check.sh failed in the new distro with $LASTEXITCODE" }
+      - name: Show the WSL kernel log on failure
+        if: failure()
+        continue-on-error: true
+        shell: pwsh
+        run: wsl -d NixOS -u root -- dmesg | Select-Object -Last 60
 
   windows-ssh:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -147,6 +186,14 @@ jobs:
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
+      - name: Raise the WSL2 build limits
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = Join-Path $env:USERPROFILE '.wslconfig'
+          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB') | Set-Content -LiteralPath $path -Encoding ascii
+          wsl --shutdown
+          if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
       - name: Enable sshd and the gsudo cache
         shell: pwsh
         run: |
@@ -190,3 +237,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && ./scripts/check.sh'
           if ($LASTEXITCODE -ne 0) { throw "check.sh failed in the new distro with $LASTEXITCODE" }
+      - name: Show the WSL kernel log on failure
+        if: failure()
+        continue-on-error: true
+        shell: pwsh
+        run: wsl -d NixOS -u root -- dmesg | Select-Object -Last 60

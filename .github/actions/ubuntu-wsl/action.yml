@@ -35,6 +35,8 @@ runs:
         $setup = @"
         set -euo pipefail
         id -u $user >/dev/null 2>&1 || useradd -m -s /bin/bash -G sudo $user
+        # The base rootfs ships no /etc/sudoers.d, so the redirect would fail.
+        install -d -m 755 /etc/sudoers.d
         echo '$user ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/$user
         chmod 440 /etc/sudoers.d/$user
         apt-get update -qq
