@@ -1099,8 +1099,6 @@ fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
     let ran = ui.run(
         "sudo",
         &[
-            "env",
-            "TMPDIR=/var/tmp/anix-nix",
             "nixos-rebuild",
             "switch",
             "--flake",

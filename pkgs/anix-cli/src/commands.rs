@@ -69,8 +69,6 @@ pub fn rebuild(ui: &Ui, root: &Path, host: Option<&str>, cfg: &Config) -> Result
             let ran = ui.run(
                 "sudo",
                 &[
-                    "env",
-                    "TMPDIR=/var/tmp/anix-nix",
                     "nixos-rebuild",
                     "switch",
                     "--flake",
