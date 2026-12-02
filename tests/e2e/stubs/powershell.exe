@@ -15,6 +15,9 @@ while (($#)); do
 done
 if [[ -n $cmd ]]; then
   case "$cmd" in
+    *Lxss*|*DistributionName*|*BasePath*)
+      printf '%s\r\n' "${ANIX_E2E_WIN_DISTRO_PATH:-C:\\Users\\e2e\\AppData\\Local\\anix\\NixOS}"
+      exit 0 ;;
     *USERPROFILE*) printf '%s\r\n' "${ANIX_E2E_WIN_HOME:?}"; exit 0 ;;
     *LOCALAPPDATA*) printf '%s\r\n' "${ANIX_E2E_WIN_LOCALAPPDATA:-C:\\Users\\e2e\\AppData\\Local}"; exit 0 ;;
     *TEMP*) printf '%s\r\n' "${ANIX_E2E_WIN_TEMP:?}"; exit 0 ;;

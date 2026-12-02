@@ -167,29 +167,47 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
     }
 
     ui.step("preparing Windows");
-    if distro_exists(ui) {
-        // Re-provisioning a registered distro would fail (the PS1 refuses to
-        // import over it); go straight to the user and first-switch steps so
-        // an interactive rerun finishes.
-        ui.note(&format!(
-            "{DISTRO} already exists; skipping the import and keeping its state"
-        ));
-    } else {
-        let destination = windows_destination(ui)?;
-        if !crate::windows::import_image(
-            ui,
-            root,
-            DISTRO,
-            &destination,
-            &image_url(),
-            &image_sha(),
-        )? {
-            bail!("the Windows import failed; read the install.ps1 output above");
+    match distro_state(ui) {
+        DistroState::Owned => {
+            // The anix disk is already registered; re-provisioning it would
+            // fail (the PS1 refuses to import over it), and its state is the
+            // one an earlier run left. Go on to the user and first-switch
+            // steps so an interactive rerun finishes.
+            ui.note(&format!(
+                "{DISTRO} is already the anix disk; skipping the import and keeping its state"
+            ));
         }
-        if !distro_exists(ui) {
-            bail!("{DISTRO} was not created; read the install.ps1 output above");
+        DistroState::Absent => {
+            let destination = windows_destination(ui)?;
+            if !crate::windows::import_image(
+                ui,
+                root,
+                DISTRO,
+                &destination,
+                &image_url(),
+                &image_sha(),
+            )? {
+                bail!("the Windows import failed; read the install.ps1 output above");
+            }
+            match distro_state(ui) {
+                DistroState::Owned => ui.ok(&format!("{DISTRO} exists")),
+                DistroState::Absent => {
+                    bail!("{DISTRO} was not created; read the install.ps1 output above")
+                }
+                DistroState::Foreign => bail!(
+                    "{DISTRO} was registered somewhere other than {destination}; refusing to use it"
+                ),
+                DistroState::Unknown => bail!(
+                    "could not verify {DISTRO} after the import; check `wsl --list` and the Lxss BasePath, then rerun"
+                ),
+            }
         }
-        ui.ok(&format!("{DISTRO} exists"));
+        DistroState::Foreign => bail!(
+            "a {DISTRO} distro exists but is not the anix disk; unregister it or choose another name"
+        ),
+        DistroState::Unknown => bail!(
+            "could not verify the existing {DISTRO} distro; enable Windows interop and rerun, or check `wsl --list` and the Lxss BasePath"
+        ),
     }
 
     if !user_exists(ui, &cfg.anix) {
@@ -343,16 +361,38 @@ fn run_in(ui: &Ui, user: &str, script: &str) -> Result<Ran> {
     wsl(ui, &["-u", user, "--exec", "bash", "-lc", script])
 }
 
-fn distro_exists(_ui: &Ui) -> bool {
-    proc::run("wsl.exe", &["--list", "--quiet"], Mode::Capture)
-        .map(|output| {
-            output
-                .stdout
-                .replace(['\0', '\r'], "")
-                .lines()
-                .any(|line| line.trim() == DISTRO)
-        })
-        .unwrap_or(false)
+/// What a distro carrying the target name means for this run. The registry
+/// `BasePath` decides: only the anix disk may be reused, and only a missing
+/// distro may be imported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DistroState {
+    /// No distro of that name; importing cannot destroy anything.
+    Absent,
+    /// Registered at the anix destination; reuse it as an earlier run left it.
+    Owned,
+    /// Registered somewhere else; importing would either fail or destroy it.
+    Foreign,
+    /// The registry could not be read, so ownership cannot be established.
+    Unknown,
+}
+
+fn distro_state(ui: &Ui) -> DistroState {
+    let base = match crate::windows::distro_base_path(DISTRO) {
+        Ok(Some(base)) => base,
+        Ok(None) => return DistroState::Absent,
+        Err(_) => return DistroState::Unknown,
+    };
+    match windows_destination(ui) {
+        Ok(destination) if same_destination(&base, &destination) => DistroState::Owned,
+        Ok(_) => DistroState::Foreign,
+        Err(_) => DistroState::Unknown,
+    }
+}
+
+/// Whether a normalized registry `BasePath` names the anix destination. Pure,
+/// for tests; `base` is already normalized by `distro_base_path`.
+fn same_destination(base: &str, destination: &str) -> bool {
+    base == crate::windows::normalize_windows_path(destination)
 }
 
 fn source_distro() -> Result<String> {
@@ -570,14 +610,18 @@ fn transfer_keys(ui: &Ui, user: &str) -> Result<()> {
 tar -xf - -C "$HOME"
 chmod 700 "$HOME/.config/sops/age" "$HOME/.ssh"
 chmod 600 "$HOME/.config/sops/age/keys.txt" "$HOME/.ssh/mac-builder"
+[ ! -e "$HOME/.ssh/mac-builder.pub" ] || chmod 600 "$HOME/.ssh/mac-builder.pub"
 [ ! -e "$HOME/.ssh/authorized_keys" ] || chmod 600 "$HOME/.ssh/authorized_keys"
 test -s "$HOME/.config/sops/age/keys.txt"
 test -s "$HOME/.ssh/mac-builder""#;
+    // A restore of only `keys.txt`, `mac-builder` and `secrets.yaml` leaves no
+    // `.pub`; derive it before the tar instead of failing the transfer.
+    let has_pub = ensure_builder_pub(ui, Path::new(&home));
     // Build the member list up front. A `tar A || tar B` fallback would send
     // the first tar's partial archive down the pipe and end the remote
     // extraction, so only one tar runs.
     let has_authorized = Path::new(&home).join(".ssh/authorized_keys").is_file();
-    let members = key_members(has_authorized)
+    let members = key_members(has_authorized, has_pub)
         .iter()
         .map(|member| quote(member))
         .collect::<Vec<_>>()
@@ -594,14 +638,67 @@ test -s "$HOME/.ssh/mac-builder""#;
     Ok(())
 }
 
+/// Derive `.ssh/mac-builder.pub` from the private key when a restore left it
+/// out. Returns whether the transfer has a public key to send. The caller must
+/// keep going when it does not: the private key is what a build needs, and
+/// tarring a missing member would fail the whole transfer.
+fn ensure_builder_pub(ui: &Ui, home: &Path) -> bool {
+    let private = home.join(".ssh/mac-builder");
+    let public = home.join(".ssh/mac-builder.pub");
+    if public
+        .metadata()
+        .map(|meta| meta.len() > 0)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if !private.is_file() {
+        return false;
+    }
+    let key = private.display().to_string();
+    let Some(text) = proc::probe("ssh-keygen", &["-y", "-f", &key]) else {
+        ui.warn(&format!(
+            "{} is missing and ssh-keygen could not derive it; transferring without it",
+            public.display()
+        ));
+        return false;
+    };
+    match fs::write(&public, format!("{text}\n")).and_then(|()| set_private_mode(&public)) {
+        Ok(()) => {
+            ui.info(&format!("derived {}", public.display()));
+            true
+        }
+        Err(error) => {
+            ui.warn(&format!(
+                "could not write {} ({error}); transferring without it",
+                public.display()
+            ));
+            false
+        }
+    }
+}
+
+/// A derived public key still belongs to the key pair, so keep it 0600 like
+/// the private key beside it.
+#[cfg(unix)]
+fn set_private_mode(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn set_private_mode(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// The files `transfer_keys` sends. `authorized_keys` only travels when the
-/// source has one; the rest are created by the prepare step.
-fn key_members(has_authorized: bool) -> Vec<&'static str> {
-    let mut members = vec![
-        ".config/sops/age/keys.txt",
-        ".ssh/mac-builder",
-        ".ssh/mac-builder.pub",
-    ];
+/// source has one; the rest are created by the prepare step. `mac-builder.pub`
+/// is left out when it could neither be found nor derived.
+fn key_members(has_authorized: bool, has_pub: bool) -> Vec<&'static str> {
+    let mut members = vec![".config/sops/age/keys.txt", ".ssh/mac-builder"];
+    if has_pub {
+        members.push(".ssh/mac-builder.pub");
+    }
     if has_authorized {
         members.push(".ssh/authorized_keys");
     }
@@ -736,6 +833,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_anix_disk_is_owned_by_its_base_path() {
+        let destination = "C:\\Users\\Winona\\AppData\\Local\\anix\\NixOS";
+        // Lxss stores a verbatim prefix, a trailing slash, and its own case.
+        assert!(same_destination(
+            &crate::windows::normalize_windows_path(
+                "\\\\?\\C:\\Users\\Winona\\AppData\\Local\\anix\\NixOS\\"
+            ),
+            destination
+        ));
+        assert!(same_destination(
+            &crate::windows::normalize_windows_path("c:/users/winona/appdata/local/anix/nixos"),
+            destination
+        ));
+        // Any other disk is foreign, including a sibling with a longer name.
+        assert!(!same_destination(
+            &crate::windows::normalize_windows_path("D:\\WSL\\NixOS"),
+            destination
+        ));
+        assert!(!same_destination(
+            &crate::windows::normalize_windows_path(
+                "C:\\Users\\Winona\\AppData\\Local\\anix\\NixOS2"
+            ),
+            destination
+        ));
+    }
+
+    fn tempdir() -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("anix-cli-migrate-{}-{}", std::process::id(), n));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
     fn the_image_is_pinned() {
         assert!(IMAGE_URL.ends_with("2605.7.2/nixos.wsl"));
         assert_eq!(IMAGE_SHA.len(), 64);
@@ -861,7 +995,7 @@ mod tests {
 
     #[test]
     fn the_key_tarball_lists_only_existing_members() {
-        let with = key_members(true);
+        let with = key_members(true, true);
         assert_eq!(
             with,
             vec![
@@ -872,7 +1006,7 @@ mod tests {
             ]
         );
 
-        let without = key_members(false);
+        let without = key_members(false, true);
         assert_eq!(
             without,
             vec![
@@ -882,6 +1016,53 @@ mod tests {
             ]
         );
         assert!(!without.contains(&".ssh/authorized_keys"));
+    }
+
+    #[test]
+    fn a_missing_public_key_is_not_tarred() {
+        // A restore of only keys.txt, mac-builder and secrets.yaml has no
+        // .pub; tarring the missing path would fail the transfer.
+        let members = key_members(false, false);
+        assert_eq!(
+            members,
+            vec![".config/sops/age/keys.txt", ".ssh/mac-builder"]
+        );
+        assert!(!members.contains(&".ssh/mac-builder.pub"));
+    }
+
+    #[test]
+    fn a_restored_private_key_yields_its_public_key() {
+        let home = tempdir();
+        let ssh = home.join(".ssh");
+        fs::create_dir_all(&ssh).unwrap();
+        let private = ssh.join("mac-builder");
+        let generated = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "anix-test", "-f"])
+            .arg(&private)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !generated {
+            // ssh-keygen is unavailable here; the fallback path is still
+            // covered by `a_missing_public_key_is_not_tarred`.
+            return;
+        }
+        let public = ssh.join("mac-builder.pub");
+        let expected = fs::read_to_string(&public).unwrap();
+        fs::remove_file(&public).unwrap();
+
+        let ui = Ui::new(false, true);
+        assert!(ensure_builder_pub(&ui, &home));
+        let derived = fs::read_to_string(&public).unwrap();
+        assert_eq!(derived, expected);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&public).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

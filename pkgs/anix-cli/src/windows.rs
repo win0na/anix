@@ -3,6 +3,7 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Result};
 
 use crate::migrate;
+use crate::proc::{self, Mode};
 use crate::ui::Ui;
 
 /// A single-quoted PowerShell literal. An apostrophe ends the literal unless
@@ -89,6 +90,64 @@ pub fn import_image(
     )
 }
 
+/// The `BasePath` WSL registered for `distro`, from `HKCU:\...\Lxss`.
+///
+/// The registry is authoritative: a distro of the same name may live anywhere,
+/// and only its `BasePath` says whether it is the anix disk. `None` means no
+/// distro of that name is registered; an error means the registry could not be
+/// read, for example because Windows interop is off.
+///
+/// The returned path is normalized with [`normalize_windows_path`], so a direct
+/// string comparison against the destination is valid.
+pub fn distro_base_path(distro: &str) -> Result<Option<String>> {
+    let script = base_path_script(distro);
+    let program = crate::interop::powershell().unwrap_or_else(|| "powershell.exe".to_string());
+    let output = proc::run(
+        &program,
+        &["-NoProfile", "-Command", &script],
+        Mode::Capture,
+    )?;
+    if !output.success() {
+        bail!("could not read the WSL registry: {}", output.stderr.trim());
+    }
+    let text = output.stdout.replace(['\0', '\r'], "");
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(normalize_windows_path(text)))
+}
+
+/// The PowerShell that prints `DistributionName`'s `BasePath`, or nothing when
+/// no distro has that name. Pure, for tests.
+fn base_path_script(distro: &str) -> String {
+    format!(
+        "$root = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss'; \
+         Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue | \
+           ForEach-Object {{ \
+             $entry = Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue; \
+             if ($entry -and $entry.DistributionName -eq {}) {{ $entry.BasePath }} \
+           }} | Select-Object -First 1",
+        ps_single_quote(distro)
+    )
+}
+
+/// Fold a Windows path into one comparable form: no `\\?\` verbatim prefix, no
+/// trailing separator, backslashes only, and lowercase (Windows ignores case).
+pub(crate) fn normalize_windows_path(value: &str) -> String {
+    let mut path = value.trim().replace('/', "\\");
+    while path.len() > 1 && path.ends_with('\\') {
+        path.pop();
+    }
+    if let Some(rest) = path.strip_prefix("\\\\?\\") {
+        path = rest.to_string();
+        while path.len() > 1 && path.ends_with('\\') {
+            path.pop();
+        }
+    }
+    path.to_ascii_lowercase()
+}
+
 /// Windows-side extras the NixOS host wants: interop, firewall, keepalive, and
 /// the Tssh shortcut. Each failure is a warning; the install goes on.
 ///
@@ -170,6 +229,40 @@ fn action_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_base_path_is_normalized_for_comparison() {
+        let expected = "c:\\users\\winona\\appdata\\local\\anix\\nixos";
+        // Lxss writes a verbatim prefix and a trailing separator.
+        assert_eq!(
+            normalize_windows_path("\\\\?\\C:\\Users\\Winona\\AppData\\Local\\anix\\NixOS\\"),
+            expected
+        );
+        // Case and separator style do not change the disk.
+        assert_eq!(
+            normalize_windows_path("C:/Users/Winona/AppData/Local/anix/NixOS"),
+            expected
+        );
+        assert_eq!(
+            normalize_windows_path("  C:\\Users\\Winona\\AppData\\Local\\anix\\NixOS  "),
+            expected
+        );
+        // A different disk stays different.
+        assert_ne!(normalize_windows_path("D:\\WSL\\NixOS"), expected);
+    }
+
+    #[test]
+    fn the_registry_query_matches_the_distro_name() {
+        let script = base_path_script("NixOS");
+        assert!(script.contains("DistributionName -eq 'NixOS'"), "{script}");
+        assert!(script.contains("BasePath"), "{script}");
+        // An apostrophe in a name stays inside the literal.
+        assert!(
+            base_path_script("o'brien").contains("DistributionName -eq 'o''brien'"),
+            "{}",
+            base_path_script("o'brien")
+        );
+    }
 
     #[test]
     fn builds_an_import_with_key_value_pairs_and_yes() {
