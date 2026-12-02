@@ -246,14 +246,17 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
         }
         Plan::SkipDirty => {
             match git_ref.as_deref() {
-                Some(git_ref) => {
-                    ui.warn(&format!("checkout has local changes; not switching to {git_ref}"))
-                }
+                // A requested pin is never silently skipped: installing the
+                // current tree while claiming the pin would run untested code.
+                Some(git_ref) => return Err(pin_error(true, git_available, true, git_ref)),
                 None => ui.warn("checkout has local changes; not pulling"),
             }
             Ok(Some(target))
         }
         Plan::SkipNoGit => {
+            if let Some(git_ref) = git_ref.as_deref() {
+                return Err(pin_error(is_git, git_available, false, git_ref));
+            }
             skip_no_git(ui, &target, is_git, git_available);
             Ok(Some(target))
         }
@@ -298,12 +301,13 @@ fn adopt(ui: &Ui, root: &Path, git_ref: Option<&str>, update_when_unpinned: bool
         Plan::Pull => update_checkout(ui, root),
         Plan::WouldPull => ui.info(&format!("would update {}", root.display())),
         Plan::SkipDirty => match git_ref {
-            Some(git_ref) => {
-                ui.warn(&format!("checkout has local changes; not switching to {git_ref}"))
-            }
+            Some(git_ref) => return Err(pin_error(true, git_available, true, git_ref)),
             None => ui.warn("checkout has local changes; not pulling"),
         },
-        Plan::SkipNoGit => skip_no_git(ui, root, is_git, git_available),
+        Plan::SkipNoGit => match git_ref {
+            Some(git_ref) => return Err(pin_error(is_git, git_available, false, git_ref)),
+            None => skip_no_git(ui, root, is_git, git_available),
+        },
         // Cloning is the managed path's business; an adopted checkout exists.
         _ => {}
     }
@@ -340,6 +344,24 @@ fn update_checkout(ui: &Ui, root: &Path) {
             ui.warn(&format!("could not update the checkout: {error:#}"));
         }
     }
+}
+
+/// Why a requested pin cannot be applied. Skipping it would install whatever
+/// tree happens to be there while the caller believes the pin was honored, so
+/// every one of these is fatal. `dirty` wins: a switch would overwrite the
+/// user's work.
+fn pin_error(is_git: bool, git_available: bool, dirty: bool, git_ref: &str) -> anyhow::Error {
+    if dirty {
+        return anyhow::anyhow!(
+            "checkout has local changes; commit or stash before switching to {git_ref}"
+        );
+    }
+    if is_git && !git_available {
+        return anyhow::anyhow!(
+            "a pinned ANIX_FLAKE needs git on PATH; run nix shell nixpkgs#git -c anix install (cannot switch to {git_ref})"
+        );
+    }
+    anyhow::anyhow!("checkout is not a git checkout; cannot switch to {git_ref}")
 }
 
 /// Why a checkout was not updated: no git on the host, or no repository.
@@ -738,6 +760,35 @@ mod tests {
             plan(false, false, false, false, false, true, Some("3d1e749"), true),
             Plan::WouldClone
         );
+    }
+
+    #[test]
+    fn a_requested_pin_is_never_skipped() {
+        // The table still reports why the tree cannot move; the callers turn
+        // either skip into a fatal error when a ref was requested.
+        assert_eq!(
+            plan(true, true, true, false, true, true, Some("3d1e749"), false),
+            Plan::SkipDirty
+        );
+        assert_eq!(
+            plan(true, true, true, false, false, false, Some("3d1e749"), false),
+            Plan::SkipNoGit
+        );
+        assert_eq!(
+            plan(true, true, false, false, false, true, Some("3d1e749"), false),
+            Plan::SkipNoGit
+        );
+
+        let dirty = pin_error(true, true, true, "3d1e749").to_string();
+        assert!(dirty.contains("commit or stash"), "{dirty}");
+        assert!(dirty.contains("3d1e749"), "{dirty}");
+
+        let no_git = pin_error(true, false, false, "3d1e749").to_string();
+        assert!(no_git.contains("needs git on PATH"), "{no_git}");
+        assert!(no_git.contains("nix shell nixpkgs#git"), "{no_git}");
+
+        let not_git = pin_error(false, true, false, "3d1e749").to_string();
+        assert!(not_git.contains("not a git checkout"), "{not_git}");
     }
 
     /// The github source every case below resolves to.
