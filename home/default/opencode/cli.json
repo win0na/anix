@@ -5,7 +5,7 @@
     "mode": "dark"
   },
   "plugins": [
-    "oh-my-opencode-slim",
+    "oh-my-opencode-slim@latest",
     "./herdr-opencode",
     "./oc-title-strip"
   ],
