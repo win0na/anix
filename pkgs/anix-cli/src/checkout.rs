@@ -198,7 +198,13 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
     let git_available = nix::on_path("git");
     // Only an interrupted clone with an unusable HEAD may be deleted. A valid
     // repo whose worktree was cleaned still holds commits, branches, stashes.
-    let broken = partial && git_available && !clone_has_head(&target);
+    // Without git, HEAD cannot be read, but Plan::Reclone borrows git from
+    // nixpkgs, so a partial tree is still reclonable rather than a bail.
+    let broken = partial_is_broken(
+        partial,
+        git_available,
+        git_available && clone_has_head(&target),
+    );
 
     if (exists && !is_checkout && nonempty(&target) && !partial) || (partial && !broken) {
         bail!(
@@ -439,6 +445,14 @@ fn only_git(path: &Path) -> bool {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     names.len() == 1 && names[0] == ".git"
+}
+
+/// Whether a partial clone (only `.git`) may be removed and cloned again. A
+/// partial tree with a HEAD is a valid repo whose worktree was cleaned, so it
+/// is never removed. Without git, HEAD cannot be read; `Plan::Reclone` borrows
+/// git from nixpkgs, so the partial tree is still reclonable.
+fn partial_is_broken(partial: bool, git_available: bool, has_head: bool) -> bool {
+    partial && (!git_available || !has_head)
 }
 
 /// A usable repo has a HEAD commit; an interrupted clone (only an empty
@@ -796,6 +810,27 @@ mod tests {
         assert_eq!(
             managed(true, true, true, false, false, true, true),
             Plan::WouldPull
+        );
+    }
+
+    #[test]
+    fn a_git_less_partial_clone_is_reclonable() {
+        // No git means HEAD cannot be read, but the partial tree is still an
+        // interrupted clone: the repair borrows git from nixpkgs.
+        assert!(partial_is_broken(true, false, false));
+        assert!(partial_is_broken(true, true, false));
+        // A partial tree with a usable HEAD is a valid repo; never remove it.
+        assert!(!partial_is_broken(true, true, true));
+        assert!(!partial_is_broken(false, false, false));
+
+        let broken = partial_is_broken(true, false, false);
+        assert_eq!(
+            plan(true, false, true, broken, false, false, None, false),
+            Plan::Reclone
+        );
+        assert_eq!(
+            plan(true, false, true, broken, false, false, None, true),
+            Plan::WouldReclone
         );
     }
 
