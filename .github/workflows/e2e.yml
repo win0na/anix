@@ -41,6 +41,19 @@ jobs:
           @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB') | Set-Content -LiteralPath $path -Encoding ascii
           wsl --shutdown
           if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
+      - name: Put WSL data on the large drive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'D:\anix' | Out-Null
+          New-Item -ItemType Directory -Force -Path 'D:\anix-temp' | Out-Null
+          $local = Join-Path $env:LOCALAPPDATA 'anix'
+          if (-not (Test-Path -LiteralPath $local)) {
+            New-Item -ItemType Junction -Path $local -Target 'D:\anix' | Out-Null
+          }
+          "TEMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-PSDrive -Name C,D | Format-Table Name,Used,Free
       - uses: ./.github/actions/ubuntu-wsl
       - name: Install from the Ubuntu console
         shell: pwsh
@@ -86,6 +99,19 @@ jobs:
           @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB') | Set-Content -LiteralPath $path -Encoding ascii
           wsl --shutdown
           if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
+      - name: Put WSL data on the large drive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'D:\anix' | Out-Null
+          New-Item -ItemType Directory -Force -Path 'D:\anix-temp' | Out-Null
+          $local = Join-Path $env:LOCALAPPDATA 'anix'
+          if (-not (Test-Path -LiteralPath $local)) {
+            New-Item -ItemType Junction -Path $local -Target 'D:\anix' | Out-Null
+          }
+          "TEMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-PSDrive -Name C,D | Format-Table Name,Used,Free
       - uses: ./.github/actions/ubuntu-wsl
       - name: Install over SSH without a pty
         shell: pwsh
@@ -169,6 +195,19 @@ jobs:
           @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB') | Set-Content -LiteralPath $path -Encoding ascii
           wsl --shutdown
           if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
+      - name: Put WSL data on the large drive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'D:\anix' | Out-Null
+          New-Item -ItemType Directory -Force -Path 'D:\anix-temp' | Out-Null
+          $local = Join-Path $env:LOCALAPPDATA 'anix'
+          if (-not (Test-Path -LiteralPath $local)) {
+            New-Item -ItemType Junction -Path $local -Target 'D:\anix' | Out-Null
+          }
+          "TEMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-PSDrive -Name C,D | Format-Table Name,Used,Free
       - name: Install from an elevated console
         shell: pwsh
         run: |
@@ -205,6 +244,19 @@ jobs:
           @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB') | Set-Content -LiteralPath $path -Encoding ascii
           wsl --shutdown
           if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
+      - name: Put WSL data on the large drive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'D:\anix' | Out-Null
+          New-Item -ItemType Directory -Force -Path 'D:\anix-temp' | Out-Null
+          $local = Join-Path $env:LOCALAPPDATA 'anix'
+          if (-not (Test-Path -LiteralPath $local)) {
+            New-Item -ItemType Junction -Path $local -Target 'D:\anix' | Out-Null
+          }
+          "TEMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-PSDrive -Name C,D | Format-Table Name,Used,Free
       - name: Enable sshd and the gsudo cache
         shell: pwsh
         run: |
