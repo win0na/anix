@@ -25,7 +25,7 @@ Ubuntu to an encrypted backup first; see [Migration](migration.md).
 On Windows:
 
 ```powershell
-irm https://raw.githubusercontent.com/win0na/anix/main/install.ps1 | iex
+irm "https://raw.githubusercontent.com/win0na/anix/main/install.ps1" | iex
 ```
 
 The script enables WSL, imports the checksum-verified image (550 MB) as
