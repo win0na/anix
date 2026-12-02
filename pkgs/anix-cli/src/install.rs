@@ -108,13 +108,16 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
         backup_tar,
     ) && ui.ask(
         "Export Ubuntu to an encrypted backup before importing NixOS?",
-        false,
+        true,
     )?;
     let migration = if export {
         Migration::Export
     } else {
         migration_choice(ubuntu_wsl, args.migrate)
     };
+    if let Some(error) = fresh_tar_error(ubuntu_wsl, migration, backup_tar) {
+        bail!("{error}");
+    }
 
     if os == "macos" {
         mac(ui, &nix, &secrets, &cfg)
@@ -173,6 +176,9 @@ fn configure(ui: &Ui, root: &Path, cfg: &mut Config) -> Result<()> {
     }
 
     if ui.assume_yes {
+        // `--yes` writes without a prompt, so the login migrate/provision
+        // accept is checked here rather than after the import.
+        crate::migrate::validate_login(&cfg.anix)?;
         ui.info(&describe(cfg));
         return Ok(());
     }
@@ -193,7 +199,7 @@ fn configure(ui: &Ui, root: &Path, cfg: &mut Config) -> Result<()> {
         cfg.mac_host = mac_host;
         cfg.projects_dir = projects;
 
-        if let Err(error) = cfg.validate() {
+        if let Err(error) = crate::migrate::validate_login(&cfg.anix).and_then(|()| cfg.validate()) {
             ui.fail(&format!("{error:#}"));
             if attempt == 2 {
                 return Err(error);
@@ -363,7 +369,11 @@ fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config, no_mac: bool) -> Re
     switch_anix(ui, nix)?;
     let distro = env::var("WSL_DISTRO_NAME").unwrap_or_else(|_| "NixOS".into());
     crate::windows::ensure_extras(ui, nix.root, &cfg.anix, &distro);
-    ensure_code_tunnel(ui)?;
+    // The tunnel is optional and `code` may not be installed; the rest of the
+    // install must not fail with it.
+    if let Err(error) = ensure_code_tunnel(ui) {
+        ui.warn(&format!("code tunnel step skipped: {error:#}"));
+    }
 
     if !ui.dry_run && secrets.file().exists() {
         let installed = Path::new("/etc/nix/mac-builder");
@@ -439,6 +449,18 @@ fn asks_export(
     backup_tar: bool,
 ) -> bool {
     ubuntu_wsl && !migrate_flag && !assume_yes && tty && !dry_run && backup_tar
+}
+
+/// A supplied tar on the fresh branch would be ignored: the fresh flow never
+/// exports, so it must be refused rather than silently dropped. Pure, for
+/// tests.
+fn fresh_tar_error(
+    ubuntu_wsl: bool,
+    migration: Migration,
+    backup_tar: bool,
+) -> Option<&'static str> {
+    (ubuntu_wsl && migration == Migration::Fresh && backup_tar)
+        .then_some("ANIX_BACKUP_TAR is set; rerun with --migrate or unset it")
 }
 
 fn wsl(
@@ -1309,6 +1331,12 @@ fn switch_mac(ui: &Ui, nix: &Nix) -> Result<()> {
 }
 
 fn ensure_code_tunnel(ui: &Ui) -> Result<()> {
+    // A missing `code` is not an install failure: the tunnel is optional, and
+    // the systemd unit is a tolerated one.
+    if !nix::on_path("code") {
+        ui.warn("code is not installed; skipping the optional VS Code tunnel login");
+        return Ok(());
+    }
     let token = match env::var_os("HOME") {
         Some(home) => PathBuf::from(home).join(".vscode/cli/token.json"),
         None => return Ok(()),
@@ -1434,6 +1462,21 @@ mod tests {
     }
 
     #[test]
+    fn a_supplied_tar_is_refused_on_the_fresh_branch() {
+        // The fresh flow never exports, so a tar the caller supplied would be
+        // dropped: refuse it instead.
+        assert_eq!(
+            fresh_tar_error(true, Migration::Fresh, true),
+            Some("ANIX_BACKUP_TAR is set; rerun with --migrate or unset it")
+        );
+        // Export consumes the tar; no tar is the normal fresh flow.
+        assert_eq!(fresh_tar_error(true, Migration::Export, true), None);
+        assert_eq!(fresh_tar_error(true, Migration::Fresh, false), None);
+        // Only the Ubuntu WSL path migrates; elsewhere the variable is inert.
+        assert_eq!(fresh_tar_error(false, Migration::Fresh, true), None);
+    }
+
+    #[test]
     fn the_export_prompt_needs_a_tar() {
         // A distro cannot export itself: with no ANIX_BACKUP_TAR the prompt
         // would lead only to the manual export steps, so it never asks.
@@ -1551,6 +1594,19 @@ mod tests {
         let root = std::env::temp_dir().join(format!("anix-configure-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         configure(&ui, &root, &mut cfg).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn configure_refuses_a_login_migrate_would_reject() {
+        let ui = Ui::new(false, true);
+        let root = std::env::temp_dir().join(format!("anix-configure-root-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        for bad in ["root", ""] {
+            let mut cfg = Config::default();
+            cfg.anix = bad.to_string();
+            assert!(configure(&ui, &root, &mut cfg).is_err(), "{bad:?}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -174,9 +174,21 @@ pub fn ensure_extras(ui: &Ui, root: &Path, user: &str, distro: &str) {
             ui.warn(&format!(
                 "anix: {action_name} failed; rerun {rerun} as administrator"
             ));
+            continue;
+        }
+        // `[interop]` is read by WSL at distro start, so the settings only
+        // apply after a shutdown. The step is the user's to run: it stops
+        // every distro.
+        if action_name == "Interop" {
+            ui.note(INTEROP_SHUTDOWN_NOTE);
         }
     }
 }
+
+/// WSL reads `[interop]` when a distro starts, so the command prints the
+/// shutdown guidance after a successful Interop action. It is not run here:
+/// `wsl --shutdown` stops every distro.
+const INTEROP_SHUTDOWN_NOTE: &str = "run wsl --shutdown from Windows to apply [interop]";
 
 /// The command that reruns one action with the same pairs it was given.
 /// KeepAlive carries `-User`, so a case-sensitive Linux login is not replaced
@@ -382,5 +394,12 @@ mod tests {
             rerun_command("Firewall", &extras_pairs("Firewall", "Winona", "NixOS")),
             "install.ps1 -Action Firewall -Distro NixOS"
         );
+    }
+
+    #[test]
+    fn a_successful_interop_names_the_shutdown_step() {
+        assert!(INTEROP_SHUTDOWN_NOTE.contains("wsl --shutdown"));
+        assert!(INTEROP_SHUTDOWN_NOTE.contains("[interop]"));
+        assert!(INTEROP_SHUTDOWN_NOTE.contains("from Windows"));
     }
 }

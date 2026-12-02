@@ -1,5 +1,5 @@
-use std::env;
 use std::fs;
+use std::path::Path;
 
 use serde::Serialize;
 
@@ -92,15 +92,26 @@ fn hostname() -> String {
     probe("hostname", &[]).unwrap_or_else(|| "unknown".to_string())
 }
 
+/// WSL is decided by the kernel, not by `WSL_DISTRO_NAME`: the variable is
+/// inherited by processes and set by test harnesses, while a plain Linux host
+/// has neither a Microsoft kernel nor the vsock/interop pair WSL2 exposes.
 pub fn is_wsl() -> bool {
-    env::var_os("WSL_DISTRO_NAME").is_some()
-        || ["/proc/sys/kernel/osrelease", "/proc/version"]
-            .iter()
-            .any(|path| {
-                fs::read_to_string(path)
-                    .map(|text| text.to_ascii_lowercase().contains("microsoft"))
-                    .unwrap_or(false)
-            })
+    // The fast e2e job is plain Linux with stubbed Windows tools; install.sh
+    // uses the same marker to skip its plain-host gate.
+    if std::env::var_os("ANIX_E2E_SOURCE").is_some() {
+        return true;
+    }
+    let version = fs::read_to_string("/proc/version").ok();
+    wsl_markers(
+        version.as_deref(),
+        Path::new("/dev/vsock").exists(),
+        Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists(),
+    )
+}
+
+/// The marker rule `install.sh` uses. Pure, for tests.
+fn wsl_markers(version: Option<&str>, vsock: bool, interop: bool) -> bool {
+    version.is_some_and(|text| text.to_ascii_lowercase().contains("microsoft")) || (vsock && interop)
 }
 
 fn release(os: &str) -> Option<String> {
@@ -142,5 +153,20 @@ mod tests {
         assert!(supported_os("linux"));
         assert!(supported_os("macos"));
         assert!(!supported_os("windows"));
+    }
+
+    #[test]
+    fn wsl_needs_a_kernel_marker_not_a_variable() {
+        // A Microsoft kernel is enough on its own (WSL1 has no vsock).
+        assert!(wsl_markers(Some("Linux version 5.15.0-1-microsoft"), false, false));
+        assert!(wsl_markers(Some("Linux ... microsoft-standard-WSL2"), false, false));
+        // WSL2 also exposes the vsock/interop pair.
+        assert!(wsl_markers(Some("Linux version 6.6"), true, true));
+        // One marker without the other is not WSL2, and a bare Linux kernel
+        // with the variable set (which the caller no longer reads) is not WSL.
+        assert!(!wsl_markers(Some("Linux version 6.6"), true, false));
+        assert!(!wsl_markers(Some("Linux version 6.6"), false, true));
+        assert!(!wsl_markers(Some("Linux version 6.6"), false, false));
+        assert!(!wsl_markers(None, false, false));
     }
 }

@@ -111,6 +111,7 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
     }
     let cfg = loaded.config.clone();
     cfg.validate()?;
+    validate_login(&cfg.anix)?;
     if cfg.anix != config::current_user() {
         bail!(
             "run as {}, not {}; keys and secrets belong to that account",
@@ -210,7 +211,7 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
         ),
     }
 
-    if !user_exists(ui, &cfg.anix) {
+    if !user_exists(ui, &cfg.anix)? {
         first_switch(ui, root)?;
     }
 
@@ -412,11 +413,47 @@ fn source_distro_from(name: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
-fn user_exists(_ui: &Ui, user: &str) -> bool {
+/// The Linux login `provision::sanitize_user` produces and the first switch can
+/// use: `[a-z_][a-z0-9_-]*`, never `root` and never empty. `config::validate`
+/// is looser (it also allows dots and other names macOS accepts), so a value it
+/// takes would otherwise reach an import or a prompt as `root`.
+pub(crate) fn validate_login(name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("the Linux user must not be empty");
+    }
+    if name == "root" {
+        bail!("the Linux user must not be root; use your own login");
+    }
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() || first == '_' => {}
+        _ => bail!("the Linux user must start with a lowercase letter or underscore: {name:?}"),
+    }
+    if !chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-') {
+        bail!("the Linux user must use only letters, digits, underscore and dash: {name:?}");
+    }
+    Ok(())
+}
+
+/// Whether an `id -u` probe failure means the account is absent. Anything else
+/// (a missing distro, a missing binary, a killed process) is a probe failure,
+/// not an answer. Pure, for tests.
+fn user_probe_result(success: bool, stderr: &str) -> Result<bool> {
+    if success {
+        return Ok(true);
+    }
+    let text = stderr.to_ascii_lowercase();
+    if text.contains("no such user") || text.contains("unknown user") {
+        return Ok(false);
+    }
+    bail!("could not tell whether the user exists: {stderr}")
+}
+
+fn user_exists(_ui: &Ui, user: &str) -> Result<bool> {
     // `wsl --exec id` searches a PATH without /run/current-system/sw/bin, so a
     // configured host would look userless and the first switch would rerun as
     // the image's `nixos` user, which no longer exists.
-    proc::run(
+    let output = proc::run(
         "wsl.exe",
         &[
             "-d",
@@ -429,8 +466,9 @@ fn user_exists(_ui: &Ui, user: &str) -> bool {
         ],
         Mode::Capture,
     )
-    .map(|output| output.success())
-    .unwrap_or(false)
+    .context("could not run wsl.exe to probe the anix user")?;
+    user_probe_result(output.success(), &output.stderr)
+        .with_context(|| format!("probing {user} in {DISTRO}"))
 }
 
 /// Where the Ubuntu backup comes from. A tar the caller exported is always
@@ -450,6 +488,37 @@ fn backup_source(tar: Option<String>, age_present: bool) -> Option<Backup> {
     }
 }
 
+/// The refusal for an `.age` that does not open with the personal key. It names
+/// the ways forward, or a rerun would reuse the same stale file. Pure, for
+/// tests.
+fn stale_backup_error(path: &Path) -> String {
+    format!(
+        "{} cannot be decrypted with this machine's personal age key; set \
+         ANIX_BACKUP_TAR to a fresh export or remove it, then rerun. A backup \
+         is required before the first switch",
+        path.display()
+    )
+}
+
+/// Whether `age -d` opens the backup with this machine's personal key. The key
+/// file and the archive are quoted arguments, never shell text; stdin is
+/// `/dev/null` so a passphrase-encrypted file fails instead of prompting in an
+/// unattended run.
+fn backup_decrypts(ui: &Ui, nix: &Nix, key: &Path, age_file: &Path) -> Result<()> {
+    let age = nix.tool_path("age", "age")?;
+    let script = format!(
+        "{} -d -i {} {} >/dev/null < /dev/null",
+        quote(&age),
+        quote(&key.display().to_string()),
+        quote(&age_file.display().to_string())
+    );
+    let ran = ui.run("bash", &["-c", &script])?;
+    if !ran.ok() {
+        bail!("age could not decrypt {}", age_file.display());
+    }
+    Ok(())
+}
+
 fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets) -> Result<PathBuf> {
     let profile = powershell(ui, "$env:USERPROFILE")?;
     let default = format!("{profile}\\anix-ubuntu-backup.tar.age");
@@ -465,6 +534,17 @@ fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets) -> Result<PathBuf> {
     let tar_win = match backup_source(tar, age_present) {
         Some(Backup::Tar(tar_win)) => tar_win,
         Some(Backup::Existing) => {
+            // An `.age` from an earlier run may belong to another key or a
+            // passphrase; migrating it unopened would silently keep a backup
+            // that cannot restore this distro.
+            let key = secrets::personal_key()?;
+            if let Err(error) = backup_decrypts(ui, nix, &key, &unix) {
+                ui.warn(&format!(
+                    "the existing backup {} cannot be decrypted: {error:#}",
+                    unix.display()
+                ));
+                bail!("{}", stale_backup_error(&unix));
+            }
             ui.info(&format!("reusing the existing backup: {}", unix.display()));
             return Ok(unix);
         }
@@ -520,16 +600,7 @@ fn windows_destination(ui: &Ui) -> Result<String> {
 fn first_switch(ui: &Ui, root: &Path) -> Result<()> {
     ui.step("first switch");
     let stage = "/tmp/anix";
-    // `/tmp` is a tmpfs and the from-source first switch fills it, which
-    // surfaces as SIGBUS or EIO. `/var/lib/anix-build` and `/var/lib/anix-tmp`
-    // are on the root disk, and their parent `/var/lib` is 0755, not
-    // world-writable: Nix refuses a build directory whose parent is
-    // world-writable, which is why this lives under /var/lib and not
-    // `/var/tmp`. TMPDIR covers nixos-rebuild's own Python temporaries, which
-    // would otherwise still land on the tmpfs `/tmp`.
-    let script = format!(
-        "set -euo pipefail\nrm -rf {stage} && mkdir -p {stage}\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo install -d -m 700 /var/lib/anix-tmp && sudo install -d -m 755 /var/lib/anix-build && sudo env \"PATH=/nix/var/nix/profiles/default/bin:$PATH\" TMPDIR=/var/lib/anix-tmp NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:{stage}#anix --option build-dir /var/lib/anix-build"
-    );
+    let script = first_switch_script(stage);
     let tar = first_switch_tar(root);
     let remote = ui.command(
         "wsl.exe",
@@ -543,6 +614,22 @@ fn first_switch(ui: &Ui, root: &Path) -> Result<()> {
     }
     wsl(ui, &["--terminate", DISTRO])?;
     Ok(())
+}
+
+/// The remote half of the first switch. The stage holds the whole checkout,
+/// `local/` included (config, keys, secrets), so an EXIT trap removes it on
+/// success and on failure alike; the distro is terminated straight after.
+fn first_switch_script(stage: &str) -> String {
+    // `/tmp` is a tmpfs and the from-source first switch fills it, which
+    // surfaces as SIGBUS or EIO. `/var/lib/anix-build` and `/var/lib/anix-tmp`
+    // are on the root disk, and their parent `/var/lib` is 0755, not
+    // world-writable: Nix refuses a build directory whose parent is
+    // world-writable, which is why this lives under /var/lib and not
+    // `/var/tmp`. TMPDIR covers nixos-rebuild's own Python temporaries, which
+    // would otherwise still land on the tmpfs `/tmp`.
+    format!(
+        "set -euo pipefail\nrm -rf {stage} && mkdir -p {stage}\ntrap 'rm -rf {stage}' EXIT\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo install -d -m 700 /var/lib/anix-tmp && sudo install -d -m 755 /var/lib/anix-build && sudo env \"PATH=/nix/var/nix/profiles/default/bin:$PATH\" TMPDIR=/var/lib/anix-tmp NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:{stage}#anix --option build-dir /var/lib/anix-build"
+    )
 }
 
 /// The transient tree only the first switch builds from: `.git` and build
@@ -898,6 +985,65 @@ mod tests {
         assert_eq!(source_distro_from(" Ubuntu ").unwrap(), "Ubuntu");
         assert!(source_distro_from("NixOS").is_err());
         assert!(source_distro_from("").is_err());
+    }
+
+    #[test]
+    fn a_stale_backup_is_named_with_its_ways_forward() {
+        let error = stale_backup_error(Path::new("/mnt/c/backup.tar.age"));
+        assert!(error.contains("/mnt/c/backup.tar.age"), "{error}");
+        assert!(error.contains("personal age key"), "{error}");
+        assert!(error.contains("ANIX_BACKUP_TAR"), "{error}");
+        assert!(error.contains("required before the first switch"), "{error}");
+    }
+
+    #[test]
+    fn the_first_switch_removes_its_stage_on_every_exit() {
+        let script = first_switch_script("/tmp/anix");
+        // The trap covers a failed rebuild as well as a successful one.
+        assert!(
+            script.contains("trap 'rm -rf /tmp/anix' EXIT"),
+            "{script}"
+        );
+        assert!(
+            script.contains("rm -f /tmp/anix/local/secrets/secrets.yaml"),
+            "{script}"
+        );
+        let trap = script.find("trap 'rm -rf /tmp/anix' EXIT").unwrap();
+        let tar = script.find("tar -xf -").unwrap();
+        assert!(trap < tar, "the trap must be armed before the tree lands");
+        let build = script.find("nixos-rebuild boot").unwrap();
+        assert!(trap < build, "{script}");
+    }
+
+    #[test]
+    fn a_login_matches_the_provision_sanitizer() {
+        for name in ["winona", "_svc", "jane-doe", "u123"] {
+            assert!(validate_login(name).is_ok(), "{name}");
+        }
+        for name in ["", "root", "Winona", "jane.doe", "1winona", "-x", "a b"] {
+            assert!(validate_login(name).is_err(), "{name}");
+        }
+        assert!(validate_login("root").unwrap_err().to_string().contains("root"));
+        assert!(validate_login("").unwrap_err().to_string().contains("empty"));
+    }
+
+    #[test]
+    fn a_user_probe_failure_is_not_an_absent_user() {
+        assert_eq!(user_probe_result(true, "").unwrap(), true);
+        assert_eq!(
+            user_probe_result(false, "id: 'winona': no such user").unwrap(),
+            false
+        );
+        // A missing distro or an unusable binary must stop the run with the
+        // output, not look like the image's userless state.
+        let error = user_probe_result(
+            false,
+            "There is no distribution with the supplied name.",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no distribution"), "{error}");
+        assert!(user_probe_result(false, "id: unknown user").is_ok());
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::ui::Ui;
 /// Where `anix install` clones when there is no local checkout.
 const DEFAULT_URL: &str = "https://github.com/win0na/anix.git";
 
-/// Relative to `$HOME`; the same path `scripts/install` uses.
+/// Relative to `$HOME`; the same path `install.sh` uses.
 const MANAGED_RELATIVE: &str = ".config/anix";
 
 /// What `ensure` should do with the managed checkout.
@@ -109,7 +109,36 @@ pub enum Source {
 /// installs the revision it tested rather than whatever `main` holds.
 pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
     let cwd = env::current_dir()?;
-    let (url, git_ref) = match repo_target()? {
+    let target = repo_target()?;
+
+    // An explicit `ANIX_ROOT` wins over a `path:` flake. The pin from a
+    // `github:` flake still applies; a `path:` flake names a checkout the same
+    // way, and following it instead would silently ignore the variable.
+    if let Some(root) = env::var_os("ANIX_ROOT") {
+        let path = PathBuf::from(root);
+        if !looks_like_checkout(&path) {
+            bail!(
+                "ANIX_ROOT={} not anix checkout (needs flake.nix and pkgs/anix-cli)",
+                path.display()
+            );
+        }
+        if windows_mount(crate::probe::is_wsl(), &path) {
+            ui.warn("ANIX_ROOT is on a Windows mount; Nix builds may fail");
+        }
+        let git_ref = match &target {
+            Source::Github { git_ref, .. } => git_ref.clone(),
+            Source::Path(_) => {
+                ui.note("ANIX_ROOT takes precedence over the path in ANIX_FLAKE");
+                None
+            }
+        };
+        // The user pointed at this checkout: apply the pin, but do not follow
+        // `main` there.
+        adopt(ui, &path, git_ref.as_deref(), false)?;
+        return Ok(Some(path));
+    }
+
+    let (url, git_ref) = match target {
         Source::Github { url, git_ref } => (url, git_ref),
         Source::Path(dir) => {
             // A relative flake ref is relative to where the user ran the
@@ -128,23 +157,6 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
             return Ok(Some(dir));
         }
     };
-
-    if let Some(root) = env::var_os("ANIX_ROOT") {
-        let path = PathBuf::from(root);
-        if !looks_like_checkout(&path) {
-            bail!(
-                "ANIX_ROOT={} not anix checkout (needs flake.nix and pkgs/anix-cli)",
-                path.display()
-            );
-        }
-        if windows_mount(crate::probe::is_wsl(), &path) {
-            ui.warn("ANIX_ROOT is on a Windows mount; Nix builds may fail");
-        }
-        // The user pointed at this checkout: apply the pin, but do not follow
-        // `main` there.
-        adopt(ui, &path, git_ref.as_deref(), false)?;
-        return Ok(Some(path));
-    }
 
     let managed = managed_target();
     // A checkout on a Windows mount (a `wsl.exe` run starts in the translated
@@ -397,9 +409,24 @@ fn looks_like_checkout(path: &Path) -> bool {
 }
 
 /// WSL mounts Windows drives below `/mnt`; a Nix build there goes over 9p and
-/// is not safe.
+/// is not safe. `/mnt/wsl` and `/mnt/wslg` are WSL's own tmpfs mounts, not
+/// Windows drives, so they follow the flake's `wsl|wslg` rule and are not
+/// classified as a Windows mount.
 fn windows_mount(wsl: bool, path: &Path) -> bool {
-    wsl && path.starts_with("/mnt")
+    if !wsl {
+        return false;
+    }
+    let text = path.to_string_lossy();
+    if text != "/mnt" && !text.starts_with("/mnt/") {
+        return false;
+    }
+    let name = text
+        .trim_start_matches("/mnt")
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    !matches!(name, "wsl" | "wslg")
 }
 
 /// A clone interrupted before checkout leaves only `.git` in the directory.
@@ -481,11 +508,14 @@ pub fn flake_source(flake: &str) -> Option<Source> {
             if key != "rev" && key != "ref" {
                 continue;
             }
+            // The query is percent-encoded by the caller that built the ref,
+            // so `feature%2Fx` must become `feature/x` before git sees it.
+            let value = percent_decode(value)?;
             // An empty revision is a broken pin, not a request for `main`.
             if value.is_empty() {
                 return None;
             }
-            git_ref = Some(value.to_string());
+            git_ref = Some(value);
             pinned = true;
         }
         if !pinned {
@@ -496,6 +526,36 @@ pub fn flake_source(flake: &str) -> Option<Source> {
         url: format!("https://github.com/{owner}/{repo}.git"),
         git_ref,
     })
+}
+
+/// Percent-decode a flake query value. Nix flake refs use percent encoding,
+/// not `application/x-www-form-urlencoded`, so `+` stays a plus. `None` is a
+/// broken escape, which the caller treats as a broken pin. Pure, for tests.
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            out.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        let high = hex_value(*bytes.get(index + 1)?)?;
+        let low = hex_value(*bytes.get(index + 2)?)?;
+        out.push(high * 16 + low);
+        index += 3;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// A flake ref that names a directory rather than a repository: `nix run`
@@ -931,7 +991,13 @@ mod tests {
         for (wsl, path, expected) in [
             (true, "/mnt/c/x", true),
             (true, "/mnt", true),
-            (true, "/mnt/wsl/x", true),
+            (true, "/mnt/d", true),
+            // WSL's own tmpfs mounts follow the flake's wsl|wslg rule.
+            (true, "/mnt/wsl/x", false),
+            (true, "/mnt/wsl", false),
+            (true, "/mnt/wslg", false),
+            (true, "/mnt/wslg/runtime-dir", false),
+            (true, "/mnt/wslx", true),
             (false, "/mnt/c/x", false),
             (false, "/mnt", false),
             (true, "/home/x", false),
@@ -944,6 +1010,31 @@ mod tests {
                 "windows_mount({wsl}, {path:?})"
             );
         }
+    }
+
+    #[test]
+    fn query_values_are_percent_decoded() {
+        assert_eq!(percent_decode("832d3ef").as_deref(), Some("832d3ef"));
+        assert_eq!(percent_decode("feature%2Fx").as_deref(), Some("feature/x"));
+        assert_eq!(percent_decode("a%20b").as_deref(), Some("a b"));
+        // Percent encoding, not form encoding: a plus is a plus.
+        assert_eq!(percent_decode("a+b").as_deref(), Some("a+b"));
+        // A broken escape is a broken pin, not a literal percent.
+        assert_eq!(percent_decode("%zz"), None);
+        assert_eq!(percent_decode("%2"), None);
+        assert_eq!(percent_decode("%"), None);
+        assert_eq!(percent_decode("%FF"), None);
+
+        let url = "https://github.com/win0na/anix.git";
+        assert_eq!(
+            flake_source("github:win0na/anix?ref=feature%2Fx"),
+            Some(github(url, Some("feature/x")))
+        );
+        assert_eq!(
+            flake_source("github:win0na/anix?rev=832d3ef%2Fsub"),
+            Some(github(url, Some("832d3ef/sub")))
+        );
+        assert_eq!(flake_source("github:win0na/anix?rev=%zz"), None);
     }
 
     #[test]
