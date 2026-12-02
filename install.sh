@@ -28,8 +28,10 @@ for arg in "$@"; do
   esac
 done
 is_wsl() {
-  [[ -n ${WSL_DISTRO_NAME:-} ]] ||
-    grep -qi 'microsoft-standard-WSL2' /proc/version 2>/dev/null
+  # Require a WSL kernel marker: a stray WSL_DISTRO_NAME on a plain Linux
+  # host (CI) is not WSL.
+  grep -qi microsoft /proc/version 2>/dev/null && return 0
+  [[ -e /dev/vsock && -e /proc/sys/fs/binfmt_misc/WSLInterop ]]
 }
 is_wsl2() {
   # WSL2 always exposes /dev/vsock; WSL1 never does. A stock WSL1 kernel is
@@ -42,6 +44,29 @@ is_wsl2() {
   [[ -n ${WSL_DISTRO_NAME:-} && -e /proc/sys/fs/binfmt_misc/WSLInterop ]]
 }
 [[ $os == Darwin || $os == Linux ]] || die "unsupported operating system: $os"
+
+# WSL1 cannot run the CLI: refuse before looking for Nix, so the failure names
+# the fix instead of failing late at the import inside `anix install`. A dry
+# run skips the gate and still prints the plan.
+if [[ $os == Linux && ! -e /etc/NIXOS ]] && is_wsl && ! is_wsl2; then
+  if [[ $dry_run -eq 1 ]]; then
+    say "would require WSL2 with systemd"
+  else
+    die "WSL2 is required; run: wsl --set-version ${WSL_DISTRO_NAME:-<distro>} 2"
+  fi
+fi
+
+# WSL2 needs systemd for `nix run` whether or not Nix is already installed.
+# The check is WSL2-only, so the fast non-WSL CI job skips it.
+if [[ $os == Linux && ! -e /etc/NIXOS ]] && is_wsl && is_wsl2 &&
+  [[ ! -d /run/systemd/system ]]; then
+  if [[ $dry_run -eq 1 ]]; then
+    say "would require WSL2 with systemd"
+  else
+    printf '%s\n' 'add this to /etc/wsl.conf, then run wsl --shutdown from Windows and rerun:' '' '[boot]' 'systemd=true' >&2
+    exit 1
+  fi
+fi
 
 if [[ $os == Darwin ]] && ! xcode-select -p >/dev/null 2>&1; then
   if [[ $dry_run -eq 1 ]]; then
@@ -80,28 +105,16 @@ find_nix() {
 cache="https://anix.cachix.org"
 key="anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k="
 
-# WSL2 needs systemd for `nix run` whether or not Nix is already installed.
-# The check is WSL2-only (/dev/vsock), so the fast non-WSL CI job skips it.
-if [[ $os == Linux && ! -e /etc/NIXOS ]] && is_wsl && is_wsl2 &&
-  [[ ! -d /run/systemd/system ]]; then
-  printf '%s\n' 'add this to /etc/wsl.conf, then run wsl --shutdown from Windows and rerun:' '' '[boot]' 'systemd=true' >&2
-  exit 1
-fi
-
 if find_nix; then
   export NIX_CONFIG="experimental-features = nix-command flakes
 extra-substituters = $cache
 extra-trusted-public-keys = $key"
 else
-  if [[ $os == Linux && ! -e /etc/NIXOS ]]; then
-    is_wsl || die "run this on WSL2, NixOS, or macOS"
-    is_wsl2 || die "WSL2 is required; run: wsl --set-version ${WSL_DISTRO_NAME:-<distro>} 2"
-    # The CLI's Windows interop check needs an elevated token, which a distro
-    # launched from a normal terminal does not carry. Warn, do not die.
-    if is_wsl && grep -qi '^ID=ubuntu' /etc/os-release 2>/dev/null; then
-      printf '\nnote: start this distro from an elevated Windows terminal, or with gsudo,\n' >&2
-      printf 'because the CLI checks Windows interop and that needs an elevated token\n' >&2
-    fi
+  # The CLI's Windows interop check needs an elevated token, which a distro
+  # launched from a normal terminal does not carry. Warn, do not die.
+  if is_wsl && grep -qi '^ID=ubuntu' /etc/os-release 2>/dev/null; then
+    printf '\nnote: start this distro from an elevated Windows terminal, or with gsudo,\n' >&2
+    printf 'because the CLI checks Windows interop and that needs an elevated token\n' >&2
   fi
 
   if [[ $dry_run -eq 1 ]]; then
