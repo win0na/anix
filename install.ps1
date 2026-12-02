@@ -35,9 +35,13 @@ $Flake = $Flake -replace '#.*$', ''
 # Elevation re-downloads install.ps1 when there is no script path, so a pinned
 # -Flake with the default -SelfUrl must fetch that ref, not main. A custom
 # -SelfUrl still wins. A github flake pins with ?rev=/?ref= or a path segment;
-# split the query first so it never lands in the owner/repo regex.
+# split the query first so it never lands in the owner/repo regex. Only a ref
+# raw.githubusercontent.com can serve is resolvable: a pull request ref is not,
+# and path:/https: flakes leave $SelfUrl on main.
 $defaultSelf = 'https://raw.githubusercontent.com/win0na/anix/main/install.ps1'
-if ($SelfUrl -eq $defaultSelf) {
+$selfGiven = $SelfUrl -ne $defaultSelf
+$pinnedOk = $false
+if (-not $selfGiven) {
   $flakePath = $Flake
   $pin = ''
   $queryAt = $Flake.IndexOf('?')
@@ -49,8 +53,11 @@ if ($SelfUrl -eq $defaultSelf) {
   $pinned = [regex]::Match($flakePath, '^github:([^/]+)/([^/]+)(?:/(.+))?$')
   if ($pinned.Success) {
     $pathRef = if ($pinned.Groups[3].Success) { $pinned.Groups[3].Value.Trim('/') } else { '' }
-    $ref = if ($pathRef) { $pathRef } elseif ($pin) { $pin } else { 'main' }
-    $SelfUrl = "https://raw.githubusercontent.com/$($pinned.Groups[1].Value)/$($pinned.Groups[2].Value)/$ref/install.ps1"
+    if ($pathRef -notmatch '^pull/\d+/(?:head|merge)$') {
+      $ref = if ($pathRef) { $pathRef } elseif ($pin) { $pin } else { 'main' }
+      $SelfUrl = "https://raw.githubusercontent.com/$($pinned.Groups[1].Value)/$($pinned.Groups[2].Value)/$ref/install.ps1"
+      $pinnedOk = $true
+    }
   }
 }
 $ErrorActionPreference = 'Stop'
@@ -58,6 +65,16 @@ $ProgressPreference = 'SilentlyContinue'
 $env:WSL_UTF8 = '1'
 function Say([string]$Message) { Write-Host "==> $Message" }
 function Fail([string]$Message) { Write-Host "error: $Message" -ForegroundColor Red; exit 1 }
+# `irm install.ps1 | iex` has no script path, so elevation would re-download
+# $SelfUrl. That URL was rewritten only for a github ref; for path:, https:, or
+# a pull request ref it is still main, so an elevated run would execute main's
+# scripts against a different flake. Make the user save the file instead. A
+# caller that passes -SelfUrl names the revision itself and is left alone.
+if (-not $selfGiven -and -not $pinnedOk -and [string]::IsNullOrWhiteSpace($PSCommandPath)) {
+  Fail "this one-liner cannot pin install.ps1 to $Flake. Save and run the file instead:
+  iwr $defaultSelf -OutFile install.ps1
+  & .\install.ps1 -Action $Action"
+}
 # UAC can run the elevated copy as another administrator. Stop before touching
 # that account's profile, keys, or distro.
 if ($ExpectedSid -and
@@ -477,17 +494,37 @@ function Ensure-SshKey {
       '-q', '-t', 'ed25519', '-N', '""', '-C', "`"anix@$env:COMPUTERNAME`"", '-f', "`"$key`"")
     if ($keygen.ExitCode -ne 0) { Fail "could not create $key" }
   }
-  # A key copied from another machine can arrive without its .pub. Derive it
-  # from the private key so the copy-paste step never prints a missing file.
+  # A stale .pub beside a replaced private key would be printed and authorized.
+  # Whenever the private key exists it is authoritative: derive its public half
+  # with stdin from NUL so an encrypted key fails instead of prompting, and
+  # rewrite a mismatched .pub. Only when derivation is impossible is an existing
+  # non-empty .pub kept, with a warning.
   $pub = "$key.pub"
-  if (-not (Test-Path -LiteralPath $pub) -or (Get-Item -LiteralPath $pub).Length -eq 0) {
-    & $sshKeygen -y -f $key | Set-Content -LiteralPath $pub -Encoding ASCII
-    $derived = ($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath $pub) -and
-      ((Get-Item -LiteralPath $pub).Length -gt 0)
-    if (-not $derived) {
-      Remove-Item -LiteralPath $pub -Force -ErrorAction SilentlyContinue
-      Fail "could not derive $pub; run: ssh-keygen -y -f `"$key`" > `"$pub`""
+  $nullIn = if ($env:OS -eq 'Windows_NT') { 'NUL' } else { '/dev/null' }
+  $derivedOut = [IO.Path]::GetTempFileName()
+  $derivedErr = [IO.Path]::GetTempFileName()
+  $deriveCode = 1
+  try {
+    $derive = Start-Process -FilePath $sshKeygen -Wait -NoNewWindow -PassThru `
+      -ArgumentList @('-y', '-f', "`"$key`"") `
+      -RedirectStandardInput $nullIn -RedirectStandardOutput $derivedOut -RedirectStandardError $derivedErr
+    $deriveCode = $derive.ExitCode
+  } catch {
+    $deriveCode = 1
+  }
+  $derivedKey = if ($deriveCode -eq 0) { (Get-Content -LiteralPath $derivedOut -Raw).Trim() } else { '' }
+  Remove-Item -LiteralPath $derivedOut, $derivedErr -Force -ErrorAction SilentlyContinue
+  $hasPub = (Test-Path -LiteralPath $pub -PathType Leaf) -and ((Get-Item -LiteralPath $pub).Length -gt 0)
+  if ($derivedKey) {
+    $havePub = if ($hasPub) { (Get-Content -LiteralPath $pub -Raw).Trim() } else { '' }
+    if ($havePub -ne $derivedKey) {
+      if ($hasPub) { Write-Warning "replacing $pub with the public half of $key" }
+      Set-Content -LiteralPath $pub -Value $derivedKey -Encoding ASCII
     }
+  } elseif ($hasPub) {
+    Write-Warning "could not derive the public key from $key; keeping the existing $pub"
+  } else {
+    Fail "could not derive $pub; run: ssh-keygen -y -f `"$key`" > `"$pub`""
   }
   $owner = [Security.Principal.WindowsIdentity]::GetCurrent().Name
   # /inheritance:r leaves only the owner's explicit right. A failure here would
@@ -505,12 +542,17 @@ function Test-Wsl {
   & wsl.exe --status *> $null
   $ready = ($LASTEXITCODE -eq 0); $ErrorActionPreference = $saved; $ready
 }
+# Every distro whose /etc/os-release says Ubuntu, in wsl -l order. A stale
+# Ubuntu registered before the real Ubuntu-24.04 must not win just by order;
+# the caller picks the first one that also has a usable login.
 function Find-Ubuntu {
+  $found = New-Object System.Collections.Generic.List[string]
   foreach ($candidate in Get-Distros) {
     $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     $release = & wsl.exe -d $candidate -u root -- cat /etc/os-release 2>$null; $ErrorActionPreference = $saved
-    if ($LASTEXITCODE -eq 0 -and ($release -join "`n") -match 'ID=ubuntu') { return $candidate }
+    if ($LASTEXITCODE -eq 0 -and ($release -join "`n") -match 'ID=ubuntu') { $found.Add($candidate) }
   }
+  $found
 }
 function Invoke-Install {
   # The migration always imports NixOS at %LOCALAPPDATA%\anix\NixOS; a custom
@@ -570,33 +612,38 @@ function Invoke-Install {
       $info = Get-DistroDisk $d
       if ($info) { $diskByDistro[$d] = $info }
     }
-    $ubuntu = Find-Ubuntu
-    if ($ubuntu) {
-      $ubuntuDisk = $diskByDistro[$ubuntu]
-      $flags = '--migrate'
-      if ($Yes) { $flags += ' --yes' }
-      if ($NoMac) { $flags += ' --no-mac' }
+    $ubuntus = @(Find-Ubuntu)
+    if ($ubuntus.Count -gt 0) {
       # --exec without -u runs the distro default, which is root on a fresh
       # Ubuntu; the inner install refuses root. The Windows account name
       # (Winona) and the Ubuntu login (winona) differ, so try -User, its
       # sanitized form, then the distro's default login, and use the first
-      # existing non-root uid. root is never a candidate.
-      $candidates = New-Object System.Collections.Generic.List[string]
-      $seen = New-Object System.Collections.Generic.List[string]
-      foreach ($name in @($User, (ConvertTo-AnixName $User), (Get-DefaultLogin $ubuntu))) {
-        if (-not $name) { continue }
-        if (-not $seen.Contains($name)) { $seen.Add($name) }
-        if ($name -ceq 'root') { continue }
-        if (-not $candidates.Contains($name)) { $candidates.Add($name) }
-      }
+      # existing non-root uid. root is never a candidate. Every Ubuntu is
+      # tried, so a stale distro registered first cannot decide the export.
+      $ubuntu = $null
       $runAs = $null
-      foreach ($name in $candidates) {
-        if (Test-LinuxLogin $ubuntu $name) { $runAs = $name; break }
+      $triedBy = New-Object System.Collections.Generic.List[string]
+      foreach ($candidate in $ubuntus) {
+        $candidates = New-Object System.Collections.Generic.List[string]
+        foreach ($name in @($User, (ConvertTo-AnixName $User), (Get-DefaultLogin $candidate))) {
+          if (-not $name) { continue }
+          if ($name -ceq 'root') { continue }
+          if (-not $candidates.Contains($name)) { $candidates.Add($name) }
+        }
+        $tried = if ($candidates.Count) { $candidates -join ', ' } else { 'none' }
+        $triedBy.Add("${candidate}: $tried")
+        foreach ($name in $candidates) {
+          if (Test-LinuxLogin $candidate $name) { $ubuntu = $candidate; $runAs = $name; break }
+        }
+        if ($ubuntu) { break }
       }
-      if (-not $runAs) {
-        $tried = if ($seen.Count) { $seen -join ', ' } else { 'none' }
-        Fail "the Ubuntu distro has no usable login among: $tried; start it once as your user or pass -User <login>"
+      if (-not $ubuntu) {
+        Fail "no Ubuntu distro has a usable login; tried $($triedBy -join '; '). Start one as your user or pass -User <login>"
       }
+      $ubuntuDisk = $diskByDistro[$ubuntu]
+      $flags = '--migrate'
+      if ($Yes) { $flags += ' --yes' }
+      if ($NoMac) { $flags += ' --no-mac' }
       Say "migrating from $ubuntu as $runAs"
 
       # The inner install.sh must import the same image as this script. Every
@@ -611,8 +658,15 @@ function Invoke-Install {
       $envTar = if ($env:ANIX_BACKUP_TAR) { $env:ANIX_BACKUP_TAR } else { '' }
       if ($envTar -and (Test-Path -LiteralPath $envTar -PathType Leaf) -and
         ((Get-Item -LiteralPath $envTar).Length -gt 0)) {
+        # wslpath cannot convert a relative Windows path, so forward an
+        # absolute one; resolve only after Test-Path accepted it.
+        $envTar = [IO.Path]::GetFullPath($envTar)
         # A tar exported by hand already holds the distro; do not export again
-        # and never delete a tar this script did not create.
+        # and never delete a tar this script did not create. The one exception
+        # is this script's own kept export (the path the failure message
+        # prints): adopt it so a successful rerun removes it.
+        $keptTar = Join-Path $env:TEMP 'anix-ubuntu-backup.tar'
+        if ((Normalize-AnixPath $envTar) -eq (Normalize-AnixPath $keptTar)) { $tar = $envTar }
         Say "using the supplied backup tar $envTar"
         $backupEnv = " ANIX_BACKUP_TAR=$(BashQuote $envTar)"
       } else {
@@ -701,8 +755,10 @@ function Invoke-Install {
         $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($staged))
       }
       if ($b64) {
-        $inner = "printf %s $(BashQuote $b64) | base64 -d > /tmp/anix-install.sh && " +
-          "$imageEnv$backupEnv ANIX_FLAKE=$(BashQuote $Flake) bash /tmp/anix-install.sh $flags"
+        # A fixed /tmp path clobbers a concurrent run's file and is left behind
+        # on failure; use the sibling mktemp + trap pattern.
+        $inner = "f=`$(mktemp); trap 'rm -f `$f' EXIT; printf %s $(BashQuote $b64) | base64 -d > `$f && " +
+          "$imageEnv$backupEnv ANIX_FLAKE=$(BashQuote $Flake) bash `$f $flags"
       } else {
         # `irm | iex` has no script path; fetch the same revision as this
         # script instead of hard-coding main.
@@ -716,12 +772,12 @@ function Invoke-Install {
       $code = $LASTEXITCODE
       # The tar is a local copy made here; keep it after a failure so a retry
       # does not have to export again, and remove it once the inner install is
-      # done with it. A tar the user supplied via ANIX_BACKUP_TAR is never
-      # touched: this script only creates and removes $tar.
+      # done with it. Only $tar is ever touched: a supplied tar other than this
+      # script's own kept export is never assigned to it.
       if ($tar -and $code -eq 0) {
         Remove-Item -LiteralPath $tar -Force -ErrorAction SilentlyContinue
       } elseif ($tar) {
-        Write-Host "kept the Ubuntu export; rerun with ANIX_BACKUP_TAR=`"$tar`" to reuse it"
+        Write-Host "kept the $ubuntu export; rerun with ANIX_BACKUP_TAR=`"$tar`" to reuse it"
       }
       exit $code
     }
@@ -754,11 +810,19 @@ function Invoke-Install {
     }
     # A failed first provision, or Import followed by Install, leaves the
     # distro without the login; probe instead of assuming reuse is done. root's
-    # PATH from wsl --exec has no id, hence the absolute path.
+    # PATH from wsl --exec has no id, hence the absolute path. Only id's own
+    # "no such user" means the login is absent; a distro that cannot start must
+    # not be read as needing provisioning.
     $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    & wsl.exe -d $Distro -u root -- /run/current-system/sw/bin/id -u $anixUser 2>$null | Out-Null
-    $hasUser = ($LASTEXITCODE -eq 0)
+    $idProbeOut = (& wsl.exe -d $Distro -u root -- /run/current-system/sw/bin/id -u $anixUser 2>&1 | Out-String)
+    $idProbe = $LASTEXITCODE
     $ErrorActionPreference = $saved
+    $hasUser = $false
+    if ($idProbe -eq 0) {
+      $hasUser = $true
+    } elseif ($idProbeOut -notmatch 'no such user|unknown user') {
+      Fail "could not start $Distro; run wsl -d $Distro and fix it first"
+    }
     if ($hasUser) {
       $needsProvision = $false
       Say "skipping root provisioning; $Distro already has $anixUser"
@@ -771,6 +835,12 @@ function Invoke-Install {
   $runAs = $User
   if ($needsProvision) {
     Say "provisioning $anixUser in $Distro"
+    # A failed provision leaves /root/.config/anix behind; the next install with
+    # a different -User would then hit "configures X, not Y". The checkout is
+    # disposable: clear it before the run, and again after a success.
+    $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    & wsl.exe -d $Distro -u root -- /run/current-system/sw/bin/rm -rf /root/.config/anix 2>$null | Out-Null
+    $ErrorActionPreference = $saved
     $provision = @('-d', $Distro, '-u', 'root', '--', '/run/current-system/sw/bin/env', "ANIX_FLAKE=$Flake",
       '/run/current-system/sw/bin/nix',
       '--extra-experimental-features', 'nix-command flakes', 'run',
@@ -816,7 +886,14 @@ switch ($Action) {
   'Firewall' { Set-Firewall }
   'KeepAlive' { Set-KeepAlive }
   'Tssh' { Install-Tssh }
-  'Interop' { if (Set-Interop) { Write-Host 'run wsl --shutdown from Windows to apply [interop]' } }
+  # The CLI treats exit 3 as "no change" and skips the wsl --shutdown note.
+  'Interop' {
+    if (Set-Interop) {
+      Write-Host 'run wsl --shutdown from Windows to apply [interop]'
+    } else {
+      exit 3
+    }
+  }
   'Install' { Invoke-Install }
 }
 exit 0
