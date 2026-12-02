@@ -111,8 +111,9 @@ in
     # home-manager) fills it, producing SIGBUS or EIO. /var/lib/anix-build is
     # on the root disk, and its parent /var/lib is 0755, not world-writable:
     # Nix refuses a build directory whose parent is world-writable, which is
-    # why it lives under /var/lib and not /var/tmp. tmpfiles creates it at
-    # boot; the CLI creates it before each rebuild.
+    # why it lives under /var/lib and not /var/tmp. /var/lib/anix-tmp is the
+    # matching TMPDIR. tmpfiles creates both at boot; the CLI creates them
+    # before each rebuild.
     build-dir = "/var/lib/anix-build";
     trusted-users = [ userName ];
     builders-use-substitutes = true;
@@ -164,9 +165,13 @@ in
   # path. nfs-mountd is not allowed to create the export path as root.
   # The Nix build directory's parent must not be world-writable: a
   # world-writable /var/tmp is refused, so it lives under /var/lib. Later
-  # boots need it before any rebuild creates it.
+  # boots need both the build dir and the TMPDIR before any rebuild creates
+  # them; TMPDIR points here because /tmp is a tmpfs.
   systemd.tmpfiles.rules =
-    [ "d /var/lib/anix-build 0755 root root -" ]
+    [
+      "d /var/lib/anix-build 0755 root root -"
+      "d /var/lib/anix-tmp 0700 root root -"
+    ]
     ++ map (dir: "d ${dir} 0755 ${userName} users -") projectsDirs;
 
   # NFSv4 only. rpcbind and mountd still exist in the NixOS module but are

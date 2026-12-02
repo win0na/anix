@@ -355,12 +355,14 @@ fn first_switch(ui: &Ui, root: &Path) -> Result<()> {
     ui.step("first switch");
     let stage = "/tmp/anix";
     // `/tmp` is a tmpfs and the from-source first switch fills it, which
-    // surfaces as SIGBUS or EIO. `/var/lib/anix-build` is on the root disk,
-    // and its parent `/var/lib` is 0755, not world-writable: Nix refuses a
-    // build directory whose parent is world-writable, which is why this
-    // lives under /var/lib and not `/var/tmp`.
+    // surfaces as SIGBUS or EIO. `/var/lib/anix-build` and `/var/lib/anix-tmp`
+    // are on the root disk, and their parent `/var/lib` is 0755, not
+    // world-writable: Nix refuses a build directory whose parent is
+    // world-writable, which is why this lives under /var/lib and not
+    // `/var/tmp`. TMPDIR covers nixos-rebuild's own Python temporaries, which
+    // would otherwise still land on the tmpfs `/tmp`.
     let script = format!(
-        "set -euo pipefail\nrm -rf {stage} && mkdir -p {stage}\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo install -d -m 755 /var/lib/anix-build && sudo env PATH=/nix/var/nix/profiles/default/bin:$PATH NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:{stage}#anix --option build-dir /var/lib/anix-build"
+        "set -euo pipefail\nrm -rf {stage} && mkdir -p {stage}\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo install -d -m 700 /var/lib/anix-tmp && sudo install -d -m 755 /var/lib/anix-build && sudo env \"PATH=/nix/var/nix/profiles/default/bin:$PATH\" TMPDIR=/var/lib/anix-tmp NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:{stage}#anix --option build-dir /var/lib/anix-build"
     );
     let tar = format!(
         "tar -C {} --exclude=./.git --exclude=./result --exclude='./pkgs/*/target' -cf - .",
