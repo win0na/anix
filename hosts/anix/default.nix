@@ -107,6 +107,10 @@ in
 
   nix.settings = {
     experimental-features = [ "nix-command" "flakes" ];
+    # /tmp is a tmpfs and a from-source NixOS build (herdr/vscode/
+    # home-manager) fills it, producing SIGBUS or EIO. /var/tmp is on the
+    # root disk, so keep build scratch space there.
+    build-dir = "/var/tmp/nix-build";
     trusted-users = [ userName ];
     builders-use-substitutes = true;
   };

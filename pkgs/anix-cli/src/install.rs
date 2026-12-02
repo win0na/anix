@@ -1088,7 +1088,22 @@ fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
     }
     ui.step("switching anix");
     let flake = format!("{}#anix", nix.flake());
-    let ran = ui.run("sudo", &["nixos-rebuild", "switch", "--flake", &flake])?;
+    // `/tmp` is a tmpfs and a from-source build fills it, which shows up
+    // as SIGBUS or EIO. `/var/tmp` is on the root disk.
+    let ran = ui.run(
+        "sudo",
+        &[
+            "env",
+            "TMPDIR=/var/tmp",
+            "nixos-rebuild",
+            "switch",
+            "--flake",
+            &flake,
+            "--option",
+            "build-dir",
+            "/var/tmp/nix-build",
+        ],
+    )?;
     match ran.code() {
         Some(0) => Ok(()),
         Some(4) => {

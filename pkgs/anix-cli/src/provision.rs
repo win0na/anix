@@ -39,7 +39,9 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
         let cfg = config_for(&name);
         ui.note(&describe(&cfg));
         ui.note(&format!("would write {}", config::CONFIG_RELATIVE));
-        ui.note("would run nixos-rebuild boot --flake path:<checkout>#anix");
+        ui.note(
+            "would run TMPDIR=/var/tmp nixos-rebuild boot --flake path:<checkout>#anix --option build-dir /var/tmp/nix-build",
+        );
         return Ok(0);
     };
 
@@ -51,7 +53,7 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
             root.join(config::CONFIG_RELATIVE).display()
         ));
         ui.note(&format!(
-            "would run nixos-rebuild boot --flake path:{}#anix",
+            "would run TMPDIR=/var/tmp nixos-rebuild boot --flake path:{}#anix --option build-dir /var/tmp/nix-build",
             root.display()
         ));
         return Ok(0);
@@ -74,8 +76,12 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
         "nixos-rebuild"
     };
     let flake = format!("path:{}#anix", root.display());
+    // `/tmp` is a tmpfs and a from-source NixOS build (herdr/vscode/
+    // home-manager) fills it, which shows up as SIGBUS or EIO. `/var/tmp`
+    // is on the root disk, so point both Nix's build directory and
+    // nixos-rebuild's own temp files there.
     let script = format!(
-        "NIX_CONFIG='experimental-features = nix-command flakes' {} boot --flake {}",
+        "TMPDIR=/var/tmp NIX_CONFIG='experimental-features = nix-command flakes' {} boot --flake {} --option build-dir /var/tmp/nix-build",
         quote(rebuild),
         quote(&flake)
     );

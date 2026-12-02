@@ -354,8 +354,10 @@ fn windows_destination(ui: &Ui) -> Result<String> {
 fn first_switch(ui: &Ui, root: &Path) -> Result<()> {
     ui.step("first switch");
     let stage = "/tmp/anix";
+    // `/tmp` is a tmpfs and the from-source first switch fills it, which
+    // surfaces as SIGBUS or EIO. `/var/tmp` is on the root disk.
     let script = format!(
-        "set -euo pipefail\nrm -rf {stage} && mkdir -p {stage}\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo env PATH=/nix/var/nix/profiles/default/bin:$PATH NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:{stage}#anix"
+        "set -euo pipefail\nrm -rf {stage} && mkdir -p {stage}\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo env TMPDIR=/var/tmp PATH=/nix/var/nix/profiles/default/bin:$PATH NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:{stage}#anix --option build-dir /var/tmp/nix-build"
     );
     let tar = format!(
         "tar -C {} --exclude=./.git --exclude=./result --exclude='./pkgs/*/target' -cf - .",
