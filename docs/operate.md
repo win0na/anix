@@ -5,24 +5,23 @@ Flags are in [Reference](reference.md).
 
 ## Install and update
 
-Rerun `anix install` to update: it fast-forwards a clean checkout, ignoring
-untracked files (`install.status`), asks again, and switches. `--yes` takes the
-defaults; `--dry-run` prints the plan. On Ubuntu WSL, `anix install` imports
-NixOS beside Ubuntu; `--migrate` exports first. On NixOS-WSL, after the switch
-`anix install` runs `Interop`, `Firewall`, `KeepAlive`, and `Tssh` through the
-staged `%LOCALAPPDATA%\anix\install.ps1`; failures warn; rerun one as
-administrator with `-Action KeepAlive -User <LOGIN>`. `[interop]` keeps
-`appendWindowsPath=false`: the Windows PATH is not on the NixOS PATH by design;
-`anix interop --fix` writes the block.
+Rerun `anix install` to update: it fast-forwards a clean checkout, ignores untracked
+files, asks unless `--yes`, and switches; `--dry-run` prints the plan. On Ubuntu WSL,
+`--migrate` encrypts that backup, then imports NixOS; its tmux install runs `--yes`
+and never prompts. It prints the attach command; `install.status` holds the numeric
+result, nonzero on failure. On NixOS-WSL it runs `Interop`, `Firewall`, `KeepAlive`,
+and `Tssh` through the staged script; failures warn; rerun it as administrator with
+`-Action KeepAlive -User <LOGIN>`. `[interop]` keeps `appendWindowsPath=false`: the
+Windows PATH is not on the NixOS PATH; `anix interop --fix` writes it.
 
 ## Connecting
 
 `tssh` (`trzsz-ssh`) is the preferred interactive client. Home Manager installs
 it on anix and amac; Windows uses `winget install trzsz.tssh`. Profiles: anix
 `winona@anix` 4597 (tsshd/UDP), APC `winni@apc` 3695 (SSH), amac
-`winona@amac` 22 (tsshd/UDP). tsshd starts per session over a normal SSH login;
-keep tssh-only options such as `UdpMode yes` in `~/.ssh/password`, not
-`~/.ssh/config`; use `ssh` for scripts and builds.
+`winona@amac` 22 (tsshd/UDP). tsshd starts per SSH login; keep tssh-only
+options such as `UdpMode yes` in `~/.ssh/password`, not `~/.ssh/config`; use `ssh`
+for scripts and builds.
 
 ## Rebuild
 
@@ -45,8 +44,8 @@ home or `/mnt/<name>`, not `/mnt/wsl`; hidden segments and names such as
 The Mac mounts at `/Users/<MAC_USER>/<basename>`. A launchd daemon runs
 `anix mount-src` every five minutes with `WorkingDirectory` and `ANIX_ROOT` in
 the checkout, logging to `/var/log/anix-nfs.log`. Mount now with
-`sudo anix mount-src`; `anix projects` moves home directories there and leaves
-a symlink. `nix.distributedBuilds` uses amac as the only builder over
+`sudo ANIX_ROOT=<checkout> <path-to-anix> mount-src`; `anix projects` moves home there
+and leaves a symlink. `nix.distributedBuilds` uses amac as the only builder over
 `ssh-ng` with `/etc/nix/mac-builder`. Intel cannot build `aarch64-darwin`;
 Apple silicon builds `x86_64-darwin` only under Rosetta.
 

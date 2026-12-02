@@ -40,10 +40,10 @@ anix ios           # build an iOS app on the Mac
 ```
 
 `anix install` owns the checkout, imports NixOS beside Ubuntu on WSL, and
-`--migrate` keeps the backup `install.ps1 -Migrate` exports. `anix mount-src`
-and `anix projects` share the project root, `anix apw` backs up secrets, and
-`anix herdr` and `anix ttt` wire the editor. Every command takes `--yes` and
-`--dry-run`.
+`--migrate` encrypts the backup `install.ps1 -Migrate` exports from Windows; a
+manual export goes in `ANIX_BACKUP_TAR`. `anix mount-src` and `anix projects`
+share the project root, `anix apw` backs up secrets, and `anix herdr` and
+`anix ttt` wire the editor. Every command takes `--yes` and `--dry-run`.
 
 ## Requirements
 

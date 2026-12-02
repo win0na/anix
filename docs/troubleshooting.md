@@ -23,11 +23,11 @@ mount.
 
 ## The install is still running
 
-`anix install` runs the first switch in tmux `anix-install` and writes its exit
-status to `~/.config/anix/install.status`. `cat` that file for 0; attach with
-`tmux attach -t anix-install`, or from Windows
+`anix install` runs the first switch in tmux `anix-install` with `--yes` and
+writes its exit status to `~/.config/anix/install.status`. `cat` it: `0`
+means success, another number a failed exit, and `started` means running.
+Attach with `tmux attach -t anix-install`, or from Windows
 `wsl -d NixOS -u USER --exec /run/current-system/sw/bin/tmux attach -t anix-install`.
-A missing file means it is still running or never started.
 
 ## The Windows SSH key
 
