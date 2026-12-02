@@ -56,7 +56,20 @@ mkdir -p "$home"
 export HOME=$home ANIX_E2E_DISTRO=$name ANIX_E2E_DISTRO_USER=${user:-root}
 export PATH="$ANIX_E2E_STUBS:$PATH"
 if [[ ${1:-} == id || ${1##*/} == id ]]; then
-  [[ -e $distros/$name/users/$2 ]] && { echo 1000; exit 0; }
+  # install.ps1 and the CLI probe `id -u <name>` (or `id <name> -u`) to tell a
+  # userless image from a reused one; answer from the distro's users/ dir.
+  shift
+  lookup=""
+  for arg in "$@"; do
+    case "$arg" in
+      -*) ;;
+      *) [[ -n $lookup ]] || lookup=$arg ;;
+    esac
+  done
+  if [[ -z $lookup || -e $distros/$name/users/$lookup ]]; then
+    echo 1000
+    exit 0
+  fi
   exit 1
 fi
 if [[ $* == *nfsd* ]]; then

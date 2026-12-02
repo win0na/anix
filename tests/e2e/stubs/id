@@ -1,15 +1,29 @@
 #!/usr/bin/env bash
-# The console check compares `id -u <mac user>` with /dev/console.
+# `id` for the E2E: `id -u` answers with the fixture uid the console check
+# compares; a named probe (`id -u <name>` or `id <name> -u`) goes to the host
+# id, so a real account resolves and a missing one fails.
 set -u
-if [[ ${1:-} == -un ]]; then
-  IFS=: read -r -a dirs <<<"$PATH"
-  for dir in "${dirs[@]}"; do
-    [[ $dir == "$ANIX_E2E_STUBS" ]] && continue
-    [[ -x $dir/id ]] && exec "$dir/id" "$@"
-  done
+want_uid=0
+operand=""
+for arg in "$@"; do
+  case "$arg" in
+    -u) want_uid=1 ;;
+    -un) break ;;
+    -*) ;;
+    *) [[ -n $operand ]] || operand=$arg ;;
+  esac
+done
+
+if [[ $want_uid == 1 && -z $operand ]]; then
+  printf '%s\n' "${ANIX_E2E_MAC_UID:-1000}"
+  exit 0
 fi
 
-case "${1:-}" in
-  -u) printf '%s\n' "${ANIX_E2E_MAC_UID:-1000}" ;;
-  *) exit 0 ;;
-esac
+IFS=: read -r -a dirs <<<"$PATH"
+for dir in "${dirs[@]}"; do
+  [[ $dir == "$ANIX_E2E_STUBS" ]] && continue
+  if [[ -x $dir/id ]]; then
+    exec "$dir/id" "$@"
+  fi
+done
+exit 0
