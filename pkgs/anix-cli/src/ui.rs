@@ -131,9 +131,16 @@ impl Ui {
         proc::run_with(program, &refs, Mode::Capture, env)
     }
 
-    /// Ask a yes/no question. Defaults apply under `--yes` and off a tty.
+    /// Whether a question can be asked at all. A dry run must never block a
+    /// bare host on a prompt, and `--yes` answers everything with the default.
+    fn may_prompt(&self) -> bool {
+        !self.dry_run && !self.assume_yes
+    }
+
+    /// Ask a yes/no question. Defaults apply under `--yes`, `--dry-run`, and
+    /// off a tty.
     pub fn ask(&self, question: &str, default: bool) -> Result<bool> {
-        if self.assume_yes || !io::stdin().is_terminal() {
+        if !self.may_prompt() || !io::stdin().is_terminal() {
             return Ok(default);
         }
         let hint = if default { "[Y/n]" } else { "[y/N]" };
@@ -152,7 +159,7 @@ impl Ui {
 
     /// Ask for a line, with a default. Printing the value is the caller's job.
     pub fn ask_text(&self, label: &str, default: &str) -> Result<String> {
-        if self.assume_yes || !io::stdin().is_terminal() {
+        if !self.may_prompt() || !io::stdin().is_terminal() {
             return Ok(default.to_string());
         }
         print!("{label} [{default}]: ");
@@ -301,6 +308,20 @@ mod tests {
         let ran = ui.run("sh", &["-c", "exit 9"]).unwrap();
         assert!(ran.ok());
         assert_eq!(ran.code(), Some(0));
+    }
+
+    #[test]
+    fn a_dry_run_takes_the_default_without_prompting() {
+        assert!(!Ui::new(true, false).may_prompt());
+        assert!(!Ui::new(true, true).may_prompt());
+        assert!(!Ui::new(false, true).may_prompt());
+        assert!(Ui::new(false, false).may_prompt());
+        // A dry run on a bare host must not block on the age-key or tunnel
+        // questions; both return their default.
+        let ui = Ui::new(true, false);
+        assert!(ui.ask("Encrypt the backup?", true).unwrap());
+        assert!(!ui.ask("Encrypt the backup?", false).unwrap());
+        assert_eq!(ui.ask_text("Tunnel host", "none").unwrap(), "none");
     }
 
     #[test]
