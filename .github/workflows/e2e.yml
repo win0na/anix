@@ -438,8 +438,11 @@ jobs:
 
   windows-migrate:
     # The real `install.ps1 -Migrate` path: Ubuntu imported first, then the PS1
-    # finds it and runs `install.sh --migrate` inside it. Schedule/dispatch only,
-    # like the other full-platform jobs.
+    # finds it and runs `install.sh --migrate` inside it. Schedule/dispatch only
+    # because the export is multi-GB; the PR `windows` job covers the fresh
+    # import path. The `asks_export` table
+    # (migration_defaults_to_fresh_except_an_explicit_flag) is platform-free and
+    # runs with the rest of the Rust suite in `check`, not on this runner.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
     # The post-install wait can add 60 minutes to the inner NixOS build.
@@ -481,8 +484,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $flake = "github:win0na/anix/$env:GITHUB_SHA#anix"
           # -Migrate finds the Ubuntu distro and runs install.sh --migrate inside
-          # it as winona, forwarding the image pin the inner command needs.
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Install -Migrate -User winona -Yes -NoMac -Flake $flake
+          # it, forwarding the image pin the inner command needs. `Winona` is
+          # deliberately not the Ubuntu login `winona`, so the PS1's
+          # $User -> ConvertTo-AnixName probe has to find the real account.
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Install -Migrate -User Winona -Yes -NoMac -Flake $flake
           if ($LASTEXITCODE -ne 0) { throw "the migrate install failed with $LASTEXITCODE" }
       - name: Wait for the install inside NixOS
         shell: pwsh
@@ -515,6 +520,34 @@ jobs:
           $ErrorActionPreference = 'Stop'
           wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && test "$(cat ~/.config/anix/install.status)" = 0'
           if ($LASTEXITCODE -ne 0) { throw "the migration did not reach the NixOS distro" }
+      - name: Assert the Ubuntu backup decrypts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $age = Join-Path $env:USERPROFILE 'anix-ubuntu-backup.tar.age'
+          if (-not (Test-Path -LiteralPath $age -PathType Leaf)) { throw "the Ubuntu backup $age is missing" }
+          $size = (Get-Item -LiteralPath $age).Length
+          if ($size -le 0) { throw "the Ubuntu backup $age is empty" }
+          Write-Host "the Ubuntu backup is $size bytes"
+          $inner = @'
+          set -euo pipefail
+          key="$HOME/.config/sops/age/keys.txt"
+          test -s "$key" || { echo "the install left no personal age key at $key" >&2; exit 1; }
+          backup="$(wslpath -u '__AGE__')"
+          test -s "$backup" || { echo "the Ubuntu backup $backup is missing or empty" >&2; exit 1; }
+          # Decrypt in the Ubuntu login that owns the key and list the whole tar;
+          # head reads the list file, so a short preview cannot SIGPIPE tar.
+          nix --extra-experimental-features 'nix-command flakes' \
+            shell nixpkgs#age -c age -d -i "$key" "$backup" | tar -tf - > /tmp/anix-backup.list
+          head -n 5 /tmp/anix-backup.list
+          echo "the Ubuntu backup decrypts: $(wc -l < /tmp/anix-backup.list) entries"
+          '@
+          $inner = $inner.Replace('__AGE__', $age)
+          # A Windows here-string keeps CRLF; bash rejects the CR before set -e.
+          $inner = $inner -replace "`r`n", "`n" -replace "`r", "`n"
+          $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($inner))
+          wsl -d Ubuntu -u winona --exec bash -lc "echo $encoded | base64 -d > /tmp/anix-backup.sh && exec bash /tmp/anix-backup.sh"
+          if ($LASTEXITCODE -ne 0) { throw "the Ubuntu backup did not decrypt with $LASTEXITCODE" }
       - name: Assert the Windows extras
         shell: pwsh
         run: |
