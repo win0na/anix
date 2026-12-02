@@ -98,8 +98,25 @@ jobs:
             experimental-features = nix-command flakes
             extra-substituters = https://${{ vars.CACHIX_CACHE || 'anix' }}.cachix.org
             extra-trusted-public-keys = ${{ vars.CACHIX_PUBLIC_KEY || 'anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k=' }}
+      - name: Create a throwaway age key
+        run: |
+          mkdir -p "$HOME/.config/sops/age"
+          nix shell nixpkgs#age -c age-keygen -o "$HOME/.config/sops/age/keys.txt"
+          chmod 600 "$HOME/.config/sops/age/keys.txt"
       - name: Check the CLI on macOS
-        run: nix run .#anix -- doctor
+        run: |
+          set +e
+          nix run .#anix -- doctor --json > "$RUNNER_TEMP/doctor.json"
+          code=$?
+          set -e
+          # A bare checkout has no local/secrets, which doctor reports as a
+          # human step (exit 3), not a failure. Fail only on a failed check.
+          if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then
+            cat "$RUNNER_TEMP/doctor.json"
+            exit "$code"
+          fi
+          jq -e 'all(.checks[]; .status != "fail")' "$RUNNER_TEMP/doctor.json" >/dev/null
+          jq -r '.checks[] | "\(.status)\t\(.id)\t\(.summary)"' "$RUNNER_TEMP/doctor.json"
       - name: Adapter self-test
         run: nix run .#anix -- apw self-test
 
