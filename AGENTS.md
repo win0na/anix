@@ -42,16 +42,16 @@ configurations. Platform support and versions are in [README.md](README.md).
 `type(scope): summary`, lowercase, imperative, no period. The body says why.
 
 ```text
-fix(migrate): export the Ubuntu distro, not the target
+fix(install): export the Ubuntu distro, not the target
 ```
 
 One concern per commit. No formatter or clippy gate is configured, so keep a
 repo-wide `cargo fmt` or other drive-by formatting out of a focused change.
 
-Commits are signed. `commit.gpgsign` and `user.signingkey` are set globally for
-`winnie@winneon.moe`, and the public key is on the GitHub account. Keep the
-private key in `~/.gnupg`, never in the repository. `git commit -S` is the
-explicit form; verify with `git log --show-signature -1`.
+Commits are signed. Set `commit.gpgsign` and `user.signingkey` for your Git
+identity, and keep the public key on the GitHub account. Keep the private key
+in `~/.gnupg`, never in the repository. `git commit -S` is the explicit form;
+verify with `git log --show-signature -1`.
 
 ## Push
 
