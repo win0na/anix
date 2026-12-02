@@ -45,6 +45,19 @@ is_wsl2() {
 }
 [[ $os == Darwin || $os == Linux ]] || die "unsupported operating system: $os"
 
+# A plain Linux host is not a target: it would get a root Nix daemon and then a
+# CLI with nothing to configure. Refuse before find_nix so no daemon lands. The
+# fast e2e stub job is plain Linux but sets ANIX_E2E_SOURCE, and that escape
+# keeps the stub honest without weakening the gate for a real host.
+if [[ $os == Linux && ! -e /etc/NIXOS ]] && ! is_wsl &&
+  [[ -z ${ANIX_E2E_SOURCE:-} ]]; then
+  if [[ $dry_run -eq 1 ]]; then
+    say "would require WSL2, NixOS, or macOS"
+    exit 0
+  fi
+  die "run this on WSL2, NixOS, or macOS"
+fi
+
 # WSL1 cannot run the CLI: refuse before looking for Nix, so the failure names
 # the fix instead of failing late at the import inside `anix install`. A dry
 # run skips the gate and still prints the plan.
@@ -105,18 +118,19 @@ find_nix() {
 cache="https://anix.cachix.org"
 key="anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k="
 
+# The CLI's Windows interop check needs an elevated token, which a distro
+# launched from a normal terminal does not carry. Warn whenever the CLI will
+# run, whether Nix is already here or about to be installed. Never fatal.
+if is_wsl && grep -qi '^ID=ubuntu' /etc/os-release 2>/dev/null; then
+  printf '\nnote: start this distro from an elevated Windows terminal, or with gsudo,\n' >&2
+  printf 'because the CLI checks Windows interop and that needs an elevated token\n' >&2
+fi
+
 if find_nix; then
   export NIX_CONFIG="experimental-features = nix-command flakes
 extra-substituters = $cache
 extra-trusted-public-keys = $key"
 else
-  # The CLI's Windows interop check needs an elevated token, which a distro
-  # launched from a normal terminal does not carry. Warn, do not die.
-  if is_wsl && grep -qi '^ID=ubuntu' /etc/os-release 2>/dev/null; then
-    printf '\nnote: start this distro from an elevated Windows terminal, or with gsudo,\n' >&2
-    printf 'because the CLI checks Windows interop and that needs an elevated token\n' >&2
-  fi
-
   if [[ $dry_run -eq 1 ]]; then
     say "would install Nix, then run anix install --dry-run"
     say "would clone ${ANIX_REPO_URL:-https://github.com/win0na/anix.git} to $HOME/.config/anix"
