@@ -262,7 +262,8 @@ function Invoke-Install {
   if ($Migrate) {
     $ubuntu = Find-Ubuntu
     if ($ubuntu) {
-      $flags = '--migrate --yes'
+      $flags = '--migrate'
+      if ($Yes) { $flags += ' --yes' }
       if ($NoMac) { $flags += ' --no-mac' }
       Say "migrating from $ubuntu"
       & wsl.exe -d $ubuntu -- bash -lc "curl -fsSL https://raw.githubusercontent.com/win0na/anix/main/install.sh | bash -s -- $flags"
@@ -298,7 +299,8 @@ function Invoke-Install {
   Say "running anix install as $anixUser"
   $install = @('-d', $Distro, '-u', $anixUser, '--', '/run/current-system/sw/bin/nix',
     '--extra-experimental-features', 'nix-command flakes', 'run',
-    'github:win0na/anix#anix', '--', 'install', '--yes')
+    'github:win0na/anix#anix', '--', 'install')
+  if ($Yes) { $install += '--yes' }
   if ($NoMac) { $install += '--no-mac' }
   & wsl.exe @install | Out-Host
   if ($LASTEXITCODE -ne 0) { Fail 'anix install failed; rerun it inside the distro' }
