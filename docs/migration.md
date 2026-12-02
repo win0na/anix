@@ -7,8 +7,9 @@ Moves an existing Ubuntu WSL install to NixOS-WSL with an encrypted backup. Run
 
 Need `local/anix.toml` matching the user; `anix interop` must report elevated
 (start from an elevated terminal or `gsudo wsl -d Ubuntu`; see [Install](install.md#over-ssh)).
-`-Migrate` resolves the Ubuntu login from `-User`, then its sanitized Linux form,
-then the distro default, and fails naming the candidates.
+`-Migrate` tries every Ubuntu distro in `wsl -l` order and migrates the first
+whose login exists among `-User`, its sanitized form, and the distro default
+(never root); with none it fails naming each distro and the logins tried.
 
 ## Run it
 
@@ -20,18 +21,17 @@ A running distro cannot export itself. `-Migrate` stops Ubuntu, exports it to
 `%TEMP%\anix-ubuntu-backup.tar`, passes `ANIX_BACKUP_TAR` to the inner install,
 and removes that tar only after the inner exits 0; on failure it keeps the tar
 and prints `ANIX_BACKUP_TAR=...`, so a rerun skips the export. The CLI encrypts
-it with age and never deletes a supplied tar; a supplied tar makes the export
-prompt default to yes, and a fresh install refuses it. `install.ps1` reuses an
-existing `.age` only when it is newer than the Ubuntu disk.
+it with age and never deletes a caller-supplied tar; the script removes only its
+own kept `%TEMP%\anix-ubuntu-backup.tar` on success. A supplied tar defaults yes;
+an existing `.age` is reused when newer than the Ubuntu disk.
 
 1. Encrypts the tar to `%USERPROFILE%\anix-ubuntu-backup.tar.age` with the personal age key
 2. Imports the pinned image as `NixOS` unless it already exists
 3. Copies the checkout including `.git`, the keys, and the project directories,
    keeping an existing checkout and its `local/`; originals stay until unregister
 4. Runs a first switch as root when the user is missing, then `anix install` in
-   tmux `anix-install` with `--yes`, so it never re-prompts. It writes the inner
-   exit code to `~/.config/anix/install.status`: numeric at the end, and nonzero
-   when the install failed
+   tmux `anix-install` with `--yes`, so it never re-prompts; the inner exit code
+   lands in `~/.config/anix/install.status`, nonzero when the install failed
 
 Attach with `tmux attach -t anix-install`, or from Windows
 `wsl -d NixOS -u USER --exec /run/current-system/sw/bin/tmux attach -t anix-install`; the migration prints it.
@@ -56,5 +56,5 @@ prints the name): `wsl --unregister Ubuntu`.
 
 The export is not resumable; a kept tar from a failed inner run is reusable via
 the printed `ANIX_BACKUP_TAR`. A rerun reuses a completed `.age`, skips the
-import, keeps the checkout and its `local/`, and provisions the login if missing;
-the transferred `.git` lets the next `anix install` fast-forward.
+import, keeps the checkout, its `local/`, and a non-empty NixOS `authorized_keys`,
+and provisions a missing login; the transferred `.git` lets `anix install` fast-forward.

@@ -7,19 +7,20 @@ Flags are in [Reference](reference.md).
 
 Rerun `anix install` to update: it fast-forwards a clean checkout, asks unless
 `--yes`, and switches; `--dry-run` prints the plan. On Ubuntu WSL, `--migrate`
-encrypts that backup, then imports NixOS; its tmux install runs `--yes`.
-`install.status` holds the result, nonzero on failure.
+encrypts that backup and imports NixOS; its tmux install runs `--yes`.
+`install.status` holds the result, nonzero on failure. A rerun is idempotent,
+keeping `local/anix.toml` and a non-empty NixOS `authorized_keys`.
 On NixOS-WSL it runs `Interop`, `Firewall`, `KeepAlive`, and `Tssh` through the
 staged script; failures warn; rerun as administrator with `-Action KeepAlive
--User <LOGIN>`. `[interop]` keeps `appendWindowsPath=false`; when the block changes,
+-User <LOGIN>`. `[interop]` keeps `appendWindowsPath=false`; when the block changed,
 `Interop` and the CLI extras print `run wsl --shutdown from Windows to apply
 [interop]`, and the install asks before shutting down (`-Yes` consents; redirected
-input fails). `--fix` restarts under gsudo when not elevated,
+input fails). `--fix` restarts under gsudo,
 or prints the manual block and exits 1.
 
 ## Connecting
 
-`tssh` (`trzsz-ssh`) is the preferred interactive client. Home Manager installs
+`tssh` (`trzsz-ssh`) is the preferred client. Home Manager installs
 it; Windows uses `winget install trzsz.tssh`. Profiles: anix
 `winona@anix` 4597 (tsshd/UDP), APC `winni@apc` 3695 (SSH), amac
 `winona@amac` 22 (tsshd/UDP). tsshd starts per SSH login; keep tssh-only options
@@ -74,8 +75,8 @@ select it with `SOPS_AGE_KEY_FILE`.
 
 ## Mac access
 
-The Mac desktop is Screen Sharing on port 5900. `anix mac screen-sharing`
-reports state; `--enable` asks for the admin password, `--disable` turns it off.
+Screen Sharing is on port 5900; `anix mac screen-sharing`
+reports state, `--enable` asks for the admin password, and `--disable` turns it off.
 Point Rootshell's client at `<MAC_HOST>` as `<MAC_USER>`.
 
 Activation disables sleep and hibernation, wakes on network, and restarts after
@@ -83,8 +84,8 @@ power failure; a macOS update resets these, and the next switch restores them.
 
 ## Services
 
-The `code-tunnel` service starts when `~/.vscode/cli/token.json` exists. Log in
-with `VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github`.
+The `code-tunnel` service starts when `~/.vscode/cli/token.json` exists. Log in:
+`VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github`.
 Named `anix`, it installs `extensions-remote.txt`.
 
 Apple Passwords is Linux only: `anix apw install`, then `anix apw login`;
@@ -94,5 +95,5 @@ Apple Passwords is Linux only: `anix apw install`, then `anix apw login`;
 ## Smoke
 
 `anix doctor` checks platform, interop, host, checkout, config, user, nix, git,
-age key, and secrets. `doctor <host>` names another machine; use
+keys, and secrets. `doctor <host>` names another machine; use
 `systemctl status` and `anix mount-src`.

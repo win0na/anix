@@ -18,13 +18,13 @@ clones `ANIX_REPO_URL` to `~/.config/anix`, fast-forwards a clean checkout, igno
 `ANIX_FLAKE` (`github:owner/repo/ref#anix`) wins; `ANIX_REPO_REF` overrides it. `--yes` takes defaults, `--dry-run`
 prints the plan, `--no-mac` skips the Mac.
 
-On Ubuntu WSL, start from an elevated Windows terminal or with `gsudo wsl -d Ubuntu`. It
+On Ubuntu WSL, start elevated or with `gsudo wsl -d Ubuntu`. It
 stops when systemd is off, prints the `/etc/wsl.conf` block, then `wsl --shutdown`. It imports
 NixOS beside Ubuntu and copies the checkout, `local/`, and keys, not `~/src`; `--migrate`
 encrypts the tar `install.ps1 -Migrate` exported, or refuses with the manual `wsl --terminate`
-and `wsl --export` steps ([Migration](migration.md)); a supplied tar prompts yes and is never deleted.
+and `wsl --export` steps ([Migration](migration.md)); a supplied tar defaults yes and is never deleted except its own kept export.
 
-On a fresh Mac, run `anix install` first, or copy the age key and `local/`, then `./install.sh`; `--dry-run [--yes]` needs neither.
+On a fresh Mac, run `anix install` first, or copy the age key and `local/`, then `./install.sh`; `--dry-run` needs neither, takes defaults, and never prompts.
 
 On Windows:
 
@@ -33,18 +33,18 @@ irm "https://raw.githubusercontent.com/win0na/anix/main/install.ps1" | iex
 ```
 
 The script self-elevates through gsudo, enables WSL, writes `[interop]` with `appendWindowsPath=false`,
-shuts WSL down once, imports the pinned, SHA-256-checked image as `NixOS` under
-`%LOCALAPPDATA%\anix`, provisions your login as root, then runs `anix install` as that user.
-A custom `-ImageUrl` needs its own `-ImageSha256`; the default pair is pinned. An existing
-`NixOS` is reused only at the anix destination, else fails "not the anix disk; unregister it or
-choose another name", and an unbootable one says `wsl -d NixOS`. A reused distro skips the
-import; `-Action Install` provisions a missing login, but `-Action Import` only reuses or
-imports the distro and cannot repair. When `[interop]` changes it asks before `wsl --shutdown`;
-`-Yes` consents, and redirected input fails with the manual step. `-Migrate` resolves the
-Ubuntu login from `-User`, then its sanitized Linux form, then the distro default, and fails
-naming the candidates. Actions are `Install`, `Import`, `Firewall`, `KeepAlive`, `Tssh`,
-`Interop`; flags are `-Distro`, `-Destination`, `-ImageUrl`, `-ImageSha256`, `-User`, `-Yes`,
-`-Migrate`, `-NoMac`, `-Flake`. Failures warn; `-Yes` needs the saved form.
+imports the pinned, SHA-256-checked image as `NixOS` under `%LOCALAPPDATA%\anix`, provisions your
+login, then runs `anix install`. A custom `-ImageUrl` needs its own `-ImageSha256`. An existing
+`NixOS` is reused only at the anix destination, else fails "not the anix disk; unregister it or choose
+another name"; an unbootable one says `wsl -d NixOS`. A reused distro skips the import; `-Action
+Install` provisions a missing login, `-Action Import` does not. When `[interop]` changes it asks
+before `wsl --shutdown`; `-Yes` consents. `-Migrate` uses the first Ubuntu distro with a login among
+`-User`, its sanitized form, and the distro default (never root), else fails naming each distro and
+login tried. A `path:`, `https:`, or PR-ref `-Flake` without `-SelfUrl` needs the
+saved script: `irm | iex` refuses and prints the `iwr ... -OutFile install.ps1` form.
+Actions are `Install`, `Import`, `Firewall`, `KeepAlive`, `Tssh`, `Interop`; flags are `-Distro`,
+`-Destination`, `-ImageUrl`, `-ImageSha256`, `-User`, `-Yes`, `-Migrate`, `-NoMac`, `-Flake`.
+Failures warn.
 
 `anix install` asks for both logins, the Mac host, the project root, time zone, and pasted keys,
 writes the keys and secrets, then switches and offers to prepare the Mac; `--yes` skips
