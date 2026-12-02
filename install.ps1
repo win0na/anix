@@ -27,7 +27,20 @@ $existing = @($env:PSModulePath -split ';' | Where-Object {
 })
 $env:PSModulePath = (@($builtin) + $existing | Select-Object -Unique) -join ';'
 if (-not $Flake) { $Flake = 'github:win0na/anix' }
-$Flake = $Flake -replace '#anix$', ''
+$Flake = $Flake -replace '#.*$', ''
+# Elevation re-downloads install.ps1 when there is no script path, so a pinned
+# -Flake with the default -SelfUrl must fetch that ref, not main. A custom
+# -SelfUrl still wins.
+$defaultSelf = 'https://raw.githubusercontent.com/win0na/anix/main/install.ps1'
+if ($SelfUrl -eq $defaultSelf) {
+  $pinned = [regex]::Match($Flake, '^github:([^/]+)/([^/]+)(?:/(.+))?$')
+  if ($pinned.Success) {
+    $ref = if ($pinned.Groups[3].Success) { $pinned.Groups[3].Value.Trim('/') } else { 'main' }
+    if ($ref) {
+      $SelfUrl = "https://raw.githubusercontent.com/$($pinned.Groups[1].Value)/$($pinned.Groups[2].Value)/$ref/install.ps1"
+    }
+  }
+}
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $env:WSL_UTF8 = '1'
@@ -48,9 +61,18 @@ function Test-Admin {
 function Get-Distros {
   $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   [Console]::OutputEncoding = [Text.Encoding]::UTF8
-  $names = & wsl.exe -l -q 2>$null
+  # A shutdown can make wsl -l -q briefly print nothing; an empty list is not
+  # proof that a distro is absent. Probe again before believing it.
+  $names = @()
+  for ($i = 0; $i -lt 3; $i++) {
+    $names = @(& wsl.exe -l -q 2>$null |
+      ForEach-Object { ($_ -replace "[\uFEFF\uFFFD`0]", '').Trim() } |
+      Where-Object { $_ })
+    if ($names.Count -gt 0) { break }
+    if ($i -lt 2) { Start-Sleep -Seconds 1 }
+  }
   $ErrorActionPreference = $saved
-  @($names | ForEach-Object { ($_ -replace "[\uFEFF\uFFFD`0]", '').Trim() } | Where-Object { $_ })
+  $names
 }
 function Clear-AnixDir([string]$Path) {
   for ($i = 0; $i -lt 10; $i++) {
@@ -59,13 +81,15 @@ function Clear-AnixDir([string]$Path) {
   }
   -not (Test-Path -LiteralPath $Path)
 }
-function Test-AnixDiskDir([string]$Path) {
-  if (-not (Test-Path -LiteralPath $Path)) { return $true }
+function Test-AnixDisk([string]$Path) {
   if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $false }
+  # A qualifying disk file wins even if stray files sit beside it: a real disk
+  # is never "safe to clear". Only a directory with no such file is false.
   foreach ($item in @(Get-ChildItem -LiteralPath $Path -Force)) {
-    if ($item.PSIsContainer -or $item.Name -notin @('ext4.vhdx', 'disk') -or $item.Length -lt 1MB) { return $false }
+    if ($item.PSIsContainer) { continue }
+    if ($item.Name -in @('ext4.vhdx', 'disk') -and $item.Length -ge 1MB) { return $true }
   }
-  $true
+  $false
 }
 function ConvertTo-AnixName([string]$Name) {
   $n = $Name
@@ -195,12 +219,11 @@ function Invoke-Import {
   }
   $created = -not (Test-Path -LiteralPath $dest)
   if (-not $created) {
-    if (Test-AnixDiskDir $dest) {
-      if (-not (Clear-AnixDir $dest)) { throw "could not remove $dest; close anything using it and rerun" }
-      $created = $true
-    } else {
-      throw "destination $dest is not empty and is not a WSL disk; move it aside, then rerun"
+    if (Test-AnixDisk $dest) {
+      Fail "a WSL disk already exists at $dest; run wsl --unregister $Distro (if registered) or move it aside"
     }
+    if (-not (Clear-AnixDir $dest)) { throw "could not remove $dest; close anything using it and rerun" }
+    $created = $true
   }
   $image = Get-Image; [IO.Directory]::CreateDirectory($dest) | Out-Null
   Say "importing $Distro"
@@ -309,6 +332,11 @@ function Invoke-Install {
       exit 3010
     }
     if ($LASTEXITCODE -ne 0) { Fail "wsl --install failed with exit code $LASTEXITCODE" }
+    # A 0 here can still mean the feature is enabled but pending a reboot;
+    # fail before the 1.5 GB image download, not after it.
+    if (-not (Test-Wsl)) {
+      Fail 'Windows needs a restart; rerun install.ps1 after it restarts'
+    }
   }
   Ensure-SshKey; Set-Interop
   # [interop] and the rest of .wslconfig only apply to a fresh WSL VM, so shut
@@ -323,7 +351,23 @@ function Invoke-Install {
       $flags = '--migrate'
       if ($Yes) { $flags += ' --yes' }
       if ($NoMac) { $flags += ' --no-mac' }
-      Say "migrating from $ubuntu"
+      # --exec without -u runs the distro default, which is root on a fresh
+      # Ubuntu; the inner install refuses root. Probe the Windows login first,
+      # then fail rather than migrate as the wrong user. root's PATH has no id,
+      # hence the absolute paths.
+      $runAs = $User
+      $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+      & wsl.exe -d $ubuntu -u $runAs -- /run/current-system/sw/bin/id -u $runAs 2>$null | Out-Null
+      if ($LASTEXITCODE -ne 0) {
+        & wsl.exe -d $ubuntu -u $runAs -- /usr/bin/id -u $runAs 2>$null | Out-Null
+      }
+      $ErrorActionPreference = $saved
+      if ($LASTEXITCODE -ne 0) {
+        Fail "the Ubuntu distro has no $runAs login; start it once as that user or pass -User"
+      }
+      Say "migrating from $ubuntu as $runAs"
+      # The inner install.sh must import the same image as this script.
+      $imageEnv = "ANIX_IMAGE_URL='$ImageUrl' ANIX_IMAGE_SHA='$ImageSha256'"
       # Prefer the install.sh staged next to this script (or the repo root), so
       # the inner run uses the same revision as the CLI. base64 keeps the shell
       # bytes intact; the argument must avoid double quotes because PowerShell
@@ -335,17 +379,17 @@ function Invoke-Install {
       }
       if ($b64) {
         $inner = "printf '%s' '$b64' | base64 -d > /tmp/anix-install.sh && " +
-          "ANIX_FLAKE='$Flake' bash /tmp/anix-install.sh $flags"
+          "$imageEnv ANIX_FLAKE='$Flake' bash /tmp/anix-install.sh $flags"
       } else {
         # `irm | iex` has no script path; fetch the same revision as this
         # script instead of hard-coding main.
         $url = $SelfUrl -replace 'install\.ps1$', 'install.sh'
         $inner = "f=`$(mktemp); trap 'rm -f `$f' EXIT; curl -fsSL '$url' -o `$f && " +
-          "ANIX_FLAKE='$Flake' bash `$f $flags"
+          "$imageEnv ANIX_FLAKE='$Flake' bash `$f $flags"
       }
       # --exec keeps stdin on the console, so an interactive inner install can
       # still prompt.
-      & wsl.exe -d $ubuntu --exec bash -lc $inner
+      & wsl.exe -d $ubuntu -u $runAs --exec bash -lc $inner
       exit $LASTEXITCODE
     }
     Write-Warning 'no Ubuntu WSL distro to migrate; installing fresh'
@@ -391,6 +435,11 @@ function Invoke-Install {
       $lines | Select-Object -Last 15 | ForEach-Object { Write-Host $_ }
       Fail "provisioning $anixUser failed; see the output above"
     }
+    # The root provision builds /root/.config/anix; a second Windows user on
+    # this distro would inherit that checkout. Remove only that path.
+    $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    & wsl.exe -d $Distro -u root -- /run/current-system/sw/bin/rm -rf /root/.config/anix 2>$null | Out-Null
+    $ErrorActionPreference = $saved
     & wsl.exe --terminate $Distro | Out-Null
     $runAs = $anixUser
   } else {

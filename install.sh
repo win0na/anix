@@ -32,7 +32,10 @@ is_wsl() {
     grep -qi 'microsoft-standard-WSL2' /proc/version 2>/dev/null
 }
 is_wsl2() {
-  grep -qi 'microsoft-standard-WSL2' /proc/version 2>/dev/null
+  grep -qi 'microsoft-standard-WSL2' /proc/version 2>/dev/null && return 0
+  # A custom kernel string is still WSL2: the distro name and the interop
+  # binfmt handler are enough. WSL1 has neither.
+  [[ -n ${WSL_DISTRO_NAME:-} && -e /proc/sys/fs/binfmt_misc/WSLInterop ]]
 }
 [[ $os == Darwin || $os == Linux ]] || die "unsupported operating system: $os"
 
@@ -85,6 +88,12 @@ else
       printf '%s\n' 'add this to /etc/wsl.conf, then run wsl --shutdown from Windows and rerun:' '' '[boot]' 'systemd=true' >&2
       exit 1
     fi
+    # The CLI's Windows interop check needs an elevated token, which a distro
+    # launched from a normal terminal does not carry. Warn, do not die.
+    if is_wsl && grep -qi '^ID=ubuntu' /etc/os-release 2>/dev/null; then
+      printf '\nnote: start this distro from an elevated Windows terminal, or with gsudo,\n' >&2
+      printf 'because the CLI checks Windows interop and that needs an elevated token\n' >&2
+    fi
   fi
 
   if [[ $dry_run -eq 1 ]]; then
@@ -119,7 +128,7 @@ else
   find_nix || die "Nix is installed but not on PATH; open a new shell and rerun"
 fi
 
-flake=${ANIX_FLAKE:-github:win0na/anix}; flake=${flake%#anix}
+flake=${ANIX_FLAKE:-github:win0na/anix}; flake=${flake%%#*}
 export ANIX_FLAKE="$flake"
 exec nix --extra-experimental-features 'nix-command flakes' \
   run "$flake#anix" -- install "$@"
