@@ -10,7 +10,11 @@ e2e_setup() {
   rm -rf "$fx"
   mkdir -p "$fx"
   mkdir -p "$fx/repo"
-  tar -C "${ANIX_E2E_SOURCE:?}" --exclude=.git --exclude=result --exclude='pkgs/*/target' --exclude=./secrets/secrets.yaml -cf - . |
+  # `local/` is the developer's live config and secrets; the fixture writes its
+  # own below. Excluding it also keeps that material out of the copy the flake
+  # sends to the world-readable store.
+  tar -C "${ANIX_E2E_SOURCE:?}" --exclude=.git --exclude=result --exclude='pkgs/*/target' \
+    --exclude=./local --exclude=./secrets/secrets.yaml -cf - . |
     tar -xf - -C "$fx/repo"
   cd "$fx/repo" || return 1
   git init -q -b personal
@@ -95,6 +99,21 @@ TOML
 }
 
 e2e_repo() { printf '%s\n' "$fx/repo"; }
+
+# A fingerprint of the parts of the developer's checkout a real install would
+# mutate: `local/` (config, keys, secrets) and `.git/config` (core.hooksPath).
+# ANIX_FLAKE names the fixture copy, so a test run must leave these alone.
+e2e_source_mutations() {
+  local dir=${ANIX_E2E_SOURCE:?}
+  {
+    if [[ -d $dir/local ]]; then
+      (cd "$dir/local" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum)
+    fi
+    if [[ -f $dir/.git/config ]]; then
+      sha256sum "$dir/.git/config"
+    fi
+  } | sha256sum | cut -d' ' -f1
+}
 
 e2e_distro_home() {
   printf '%s\n' "$ANIX_E2E_WSL_ROOT/distros/$1/home/$E2E_USER"

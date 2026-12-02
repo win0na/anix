@@ -70,6 +70,9 @@ if [[ ${1:-} == id || ${1##*/} == id ]]; then
     echo 1000
     exit 0
   fi
+  # Real `id` writes this to stderr; the CLI reads it as "the user is absent",
+  # while a silent exit 1 is a probe failure it refuses to guess about.
+  echo "id: '$lookup': no such user" >&2
   exit 1
 fi
 if [[ $* == *nfsd* ]]; then

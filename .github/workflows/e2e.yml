@@ -28,7 +28,10 @@ jobs:
         run: ./tests/e2e/run.sh tests/e2e/*.bats --print-output-on-failure
 
   ubuntu:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # The real Ubuntu-WSL migration runs on every pull request too: the inner
+    # install's interop extra and the migrated distro are what the stubs only
+    # approximate. The SSH and PS1-migrate lanes stay schedule-only.
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
     # The post-install wait can add 60 minutes to the inner NixOS build.
     timeout-minutes: 300
@@ -106,6 +109,24 @@ jobs:
           $ErrorActionPreference = 'Stop'
           wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && test "$(cat ~/.config/anix/install.status)" = 0'
           if ($LASTEXITCODE -ne 0) { throw "the fresh install did not reach the NixOS distro" }
+      - name: Assert the interop settings
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The inner install's `anix install` runs install.ps1 -Action Interop,
+          # which rewrites [interop]. The CLI prints the `wsl --shutdown` note
+          # only when PowerShell is unreachable, so the file is what this job
+          # can assert; the PS1 guidance has its own test.
+          $path = Join-Path $env:USERPROFILE '.wslconfig'
+          if (-not (Test-Path -LiteralPath $path)) { throw "$path is missing after the install" }
+          $wslconfig = Get-Content -LiteralPath $path -Raw
+          # Set-Interop writes CRLF; `$` lands after the `\r` in .NET, so allow it.
+          if ($wslconfig -notmatch '(?m)^\[interop\]\r?$') {
+            throw "$path has no [interop] section"
+          }
+          if ($wslconfig -notmatch '(?m)^appendWindowsPath=false\r?$') {
+            throw "$path does not set appendWindowsPath=false"
+          }
       - name: Show the WSL state on failure
         if: failure()
         continue-on-error: true
@@ -228,6 +249,17 @@ jobs:
       - name: Run the macOS install path
         working-directory: ${{ github.workspace }}
         run: ANIX_FLAKE="path:${{ github.workspace }}#anix" ./install.sh --dry-run --yes
+      - name: Rerun the macOS install path
+        working-directory: ${{ github.workspace }}
+        run: |
+          # A dry run writes nothing, so a second one must be a clean rerun: the
+          # same exit code and no local/anix.toml, hook, or checkout change. A
+          # configured host is what proves the state-preserving rerun, and this
+          # job starts from a bare checkout.
+          ANIX_FLAKE="path:${{ github.workspace }}#anix" ./install.sh --dry-run --yes
+          git diff --quiet
+          test -z "$(git status --porcelain)"
+          test ! -e local/anix.toml
       - name: Check the CLI on macOS
         run: |
           set +e
@@ -246,8 +278,10 @@ jobs:
         run: nix run .#anix -- apw self-test
 
   windows:
-    # The only job that runs install.ps1 on every pull request. The other
-    # platform jobs stay on schedule/dispatch to keep the cost bounded.
+    # The only job that runs install.ps1's fresh import on every pull request.
+    # The `ubuntu` job also runs on PRs (the Ubuntu migration); the SSH lanes
+    # and the PS1 -Migrate lane stay on schedule/dispatch to keep the cost
+    # bounded.
     if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
     timeout-minutes: 240

@@ -5,8 +5,11 @@
 setup() {
   load lib
   e2e_setup
-  # Exercise this checkout through `nix run` instead of github:win0na/anix.
-  export ANIX_FLAKE="path:$ANIX_E2E_SOURCE#anix"
+  # Point the flake at the fixture copy, not ANIX_E2E_SOURCE: `anix install`
+  # writes local/anix.toml, reads local/secrets, and sets core.hooksPath in the
+  # checkout the flake names. A real install must never touch the developer's
+  # own `local/`. ANIX_E2E_SOURCE stays set for install.sh's plain-host escape.
+  export ANIX_FLAKE="path:$(e2e_repo)#anix"
 }
 
 @test "install imports NixOS by default without exporting Ubuntu" {
@@ -15,6 +18,8 @@ setup() {
   if [[ -e /etc/NIXOS ]]; then
     skip "this path runs on Ubuntu WSL, not NixOS"
   fi
+  local source_state
+  source_state=$(e2e_source_mutations)
   run ./install.sh --yes
   [ "$status" -eq 0 ]
   echo "$output" | grep -q "no Ubuntu export"
@@ -23,6 +28,8 @@ setup() {
   assert_file "$(e2e_distro_home NixOS)/.ssh/authorized_keys"
   [ ! -e "$(e2e_distro_home NixOS)/src/proj-one" ]
   [ ! -e "$fx/win/Users/e2e/anix-ubuntu-backup.tar.age" ]
+  # The config, secrets, and hooks landed in the fixture, not the source tree.
+  [ "$(e2e_source_mutations)" = "$source_state" ]
 }
 
 @test "without a tty and without --yes the config prompts stop" {

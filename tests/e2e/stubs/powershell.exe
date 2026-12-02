@@ -16,7 +16,20 @@ done
 if [[ -n $cmd ]]; then
   case "$cmd" in
     *Lxss*|*DistributionName*|*BasePath*)
-      printf '%s\r\n' "${ANIX_E2E_WIN_DISTRO_PATH:-C:\\Users\\e2e\\AppData\\Local\\anix\\NixOS}"
+      # The registry only holds a distro that was registered. The stub keeps
+      # every distro under $ANIX_E2E_WSL_ROOT/distros (where `-File Import`
+      # creates it), so report a BasePath only for one that is there. No output
+      # means the CLI reads the distro as Absent and actually imports it; a
+      # path in ANIX_E2E_WIN_DISTRO_PATH models a distro on another disk.
+      distro=""
+      if [[ $cmd == *DistributionName* ]]; then
+        distro=${cmd#*DistributionName -eq }
+        distro=${distro#\'}
+        distro=${distro%%\'*}
+      fi
+      if [[ -n $distro && -d ${ANIX_E2E_WSL_ROOT:?}/distros/$distro ]]; then
+        printf '%s\r\n' "${ANIX_E2E_WIN_DISTRO_PATH:-C:\\Users\\e2e\\AppData\\Local\\anix\\$distro}"
+      fi
       exit 0 ;;
     *USERPROFILE*) printf '%s\r\n' "${ANIX_E2E_WIN_HOME:?}"; exit 0 ;;
     *LOCALAPPDATA*) printf '%s\r\n' "${ANIX_E2E_WIN_LOCALAPPDATA:-C:\\Users\\e2e\\AppData\\Local}"; exit 0 ;;
