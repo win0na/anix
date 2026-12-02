@@ -32,6 +32,14 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
     ui.info(&format!(
         "provisioning Linux user {name} (Windows user {raw})"
     ));
+    // A distro that already has this login is provisioned; rerunning here
+    // would overwrite a working checkout. The user runs the normal install.
+    if user_exists(&name) {
+        ui.fail(&format!(
+            "the user {name} already exists; run anix install as that user"
+        ));
+        return Ok(1);
+    }
 
     let _ = nix::find();
 
@@ -45,13 +53,22 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
         return Ok(0);
     };
 
-    let cfg = config_for(&name);
+    // A checkout reached through ANIX_ROOT may already hold the real config;
+    // keep it (when it belongs to this user) instead of resetting it to the
+    // fresh-image defaults.
+    let (cfg, source) = choose_config(&name, &config::load_from(&root))?;
     if ui.dry_run {
         ui.note(&describe(&cfg));
-        ui.note(&format!(
-            "would write {}",
-            root.join(config::CONFIG_RELATIVE).display()
-        ));
+        match source {
+            ConfigSource::Existing => ui.note(&format!(
+                "would keep {}",
+                root.join(config::CONFIG_RELATIVE).display()
+            )),
+            ConfigSource::New => ui.note(&format!(
+                "would write {}",
+                root.join(config::CONFIG_RELATIVE).display()
+            )),
+        }
         ui.note(&format!(
             "would run install -d -m 700 /var/lib/anix-tmp && install -d -m 755 /var/lib/anix-build && TMPDIR=/var/lib/anix-tmp nixos-rebuild boot --flake path:{}#anix --option build-dir /var/lib/anix-build",
             root.display()
@@ -66,7 +83,14 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
     }
 
     cfg.validate()?;
-    install::write_config(ui, &root, &cfg)?;
+    if source == ConfigSource::New {
+        install::write_config(ui, &root, &cfg)?;
+    } else {
+        ui.info(&format!(
+            "keeping {}",
+            root.join(config::CONFIG_RELATIVE).display()
+        ));
+    }
 
     // `nix::find` may add only the nix profile, which need not carry
     // nixos-rebuild; prefer the running system's copy when it exists.
@@ -106,6 +130,44 @@ fn describe(cfg: &Config) -> String {
         "anix = {}, amac = {}, projectsDir = {}, timeZone = {}",
         cfg.anix, cfg.amac, cfg.projects_dir, cfg.time_zone
     )
+}
+
+/// Whether `id -u <name>` resolves: the account already exists.
+fn user_exists(name: &str) -> bool {
+    proc::probe("id", &["-u", name]).is_some()
+}
+
+/// Where the config being provisioned came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigSource {
+    /// A `local/anix.toml` already in the checkout, kept as it is.
+    Existing,
+    /// No config yet, so the fresh-image defaults are written.
+    New,
+}
+
+/// Keep a checkout's existing config when it belongs to `name`, so time zone
+/// and project settings survive; only an empty checkout gets defaults. A
+/// config naming another account is a refusal, not an overwrite.
+fn choose_config(name: &str, loaded: &config::Loaded) -> Result<(Config, ConfigSource)> {
+    if loaded.path.is_none() {
+        let cfg = config_for(name);
+        cfg.validate()?;
+        return Ok((cfg, ConfigSource::New));
+    }
+    if let Some(error) = &loaded.error {
+        bail!("{}: {error}", config::CONFIG_RELATIVE);
+    }
+    let cfg = loaded.config.clone();
+    cfg.validate()?;
+    if cfg.anix != name {
+        bail!(
+            "{} configures {}, not {name}; move it aside before provisioning",
+            config::CONFIG_RELATIVE,
+            cfg.anix
+        );
+    }
+    Ok((cfg, ConfigSource::Existing))
 }
 
 /// Turn a Windows account name into a Linux login. A `DOMAIN\name` prefix and
@@ -232,5 +294,65 @@ mod tests {
         assert_eq!(cfg.projects_dir, "/home/john-doe/src");
         assert_eq!(cfg.time_zone, "UTC");
         cfg.validate().unwrap();
+    }
+
+    fn loaded(anix: &str, time_zone: &str) -> config::Loaded {
+        let mut cfg = Config::default();
+        cfg.anix = anix.to_string();
+        cfg.amac = anix.to_string();
+        cfg.projects_dir = format!("/home/{anix}/src");
+        cfg.time_zone = time_zone.to_string();
+        config::Loaded {
+            config: cfg,
+            path: Some(Path::new("/root/.config/anix/local/anix.toml").to_path_buf()),
+            root: None,
+            error: None,
+            time_zone_set: true,
+        }
+    }
+
+    #[test]
+    fn an_empty_checkout_gets_the_fresh_image_defaults() {
+        let none = config::Loaded {
+            config: Config::default(),
+            path: None,
+            root: None,
+            error: None,
+            time_zone_set: false,
+        };
+        let (cfg, source) = choose_config("john-doe", &none).unwrap();
+        assert_eq!(source, ConfigSource::New);
+        assert_eq!(cfg, config_for("john-doe"));
+    }
+
+    #[test]
+    fn an_existing_config_for_the_same_user_is_kept() {
+        let (cfg, source) =
+            choose_config("john-doe", &loaded("john-doe", "Europe/Berlin")).unwrap();
+        assert_eq!(source, ConfigSource::Existing);
+        // A rerun must not reset the time zone chosen by the user's install.
+        assert_eq!(cfg.time_zone, "Europe/Berlin");
+    }
+
+    #[test]
+    fn a_config_for_another_user_is_a_refusal() {
+        let error = choose_config("john-doe", &loaded("someone-else", "UTC")).unwrap_err();
+        assert!(error.to_string().contains("someone-else"), "{error}");
+        assert!(error.to_string().contains("john-doe"), "{error}");
+    }
+
+    #[test]
+    fn a_broken_config_is_a_refusal() {
+        let mut broken = loaded("john-doe", "UTC");
+        broken.error = Some("could not parse".to_string());
+        assert!(choose_config("john-doe", &broken).is_err());
+    }
+
+    #[test]
+    fn an_existing_user_is_not_provisioned_again() {
+        // `id -u` resolves for root on every host, so the check does not
+        // depend on USER/LOGNAME (unset in the Nix build sandbox).
+        assert!(user_exists("root"));
+        assert!(!user_exists("anix-no-such-user-7f3a"));
     }
 }

@@ -17,7 +17,6 @@ pub const DISTRO: &str = "NixOS";
 const IMAGE_URL: &str =
     "https://github.com/nix-community/NixOS-WSL/releases/download/2605.7.2/nixos.wsl";
 const IMAGE_SHA: &str = "e7180ad555fdcb8e1e057e2ef056de467603a5e502ff8531053738371be3f6b9";
-const INSTALL_URL: &str = "https://raw.githubusercontent.com/win0na/anix/main/install.sh";
 
 /// Which path this run takes: keep a copy of Ubuntu, or import beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,14 +131,23 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
     }
 
     ui.step("preparing Windows");
-    let destination = windows_destination(ui)?;
-    if !crate::windows::import_image(ui, root, DISTRO, &destination, IMAGE_URL, IMAGE_SHA)? {
-        bail!("the Windows import failed; read the install.ps1 output above");
+    if distro_exists(ui) {
+        // Re-provisioning a registered distro would fail (the PS1 refuses to
+        // import over it); go straight to the user and first-switch steps so
+        // an interactive rerun finishes.
+        ui.note(&format!(
+            "{DISTRO} already exists; skipping the import and keeping its state"
+        ));
+    } else {
+        let destination = windows_destination(ui)?;
+        if !crate::windows::import_image(ui, root, DISTRO, &destination, IMAGE_URL, IMAGE_SHA)? {
+            bail!("the Windows import failed; read the install.ps1 output above");
+        }
+        if !distro_exists(ui) {
+            bail!("{DISTRO} was not created; read the install.ps1 output above");
+        }
+        ui.ok(&format!("{DISTRO} exists"));
     }
-    if !distro_exists(ui) {
-        bail!("{DISTRO} was not created; read the install.ps1 output above");
-    }
-    ui.ok(&format!("{DISTRO} exists"));
 
     if !user_exists(ui, &cfg.anix) {
         first_switch(ui, root)?;
@@ -214,20 +222,43 @@ pub(crate) fn ensure_windows_tools(ui: &Ui) -> Result<()> {
     if nix::on_path("wsl.exe") && nix::on_path("powershell.exe") {
         return Ok(());
     }
-    let path = env::var_os("PATH").unwrap_or_default();
-    let mut paths = env::split_paths(&path).collect::<Vec<_>>();
-    for dir in [
-        "/mnt/c/Windows/System32",
-        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0",
-    ] {
-        paths.push(PathBuf::from(dir));
+    // `interop::powershell` already searches every mounted drive, so reuse its
+    // result instead of hard-coding `/mnt/c`: a Windows install on another
+    // drive (D:) is just as valid. Its `System32` sibling also holds
+    // `wsl.exe` and `cmd.exe` (for winget).
+    let mut extra: Vec<PathBuf> = Vec::new();
+    if let Some(found) = interop::powershell() {
+        let powershell = PathBuf::from(found);
+        if let Some(dir) = powershell.parent() {
+            extra.push(dir.to_path_buf());
+        }
+        if let Some(system32) = system32_dir(&powershell) {
+            extra.push(system32);
+        }
     }
-    env::set_var("PATH", env::join_paths(paths)?);
+    if !extra.is_empty() {
+        let path = env::var_os("PATH").unwrap_or_default();
+        let mut paths = env::split_paths(&path).collect::<Vec<_>>();
+        paths.extend(extra);
+        env::set_var("PATH", env::join_paths(paths)?);
+    }
     if !nix::on_path("wsl.exe") || !nix::on_path("powershell.exe") {
         ui.fail("wsl.exe and powershell.exe are not reachable from WSL");
         bail!("windows tools missing")
     }
     Ok(())
+}
+
+/// `.../Windows/System32/WindowsPowerShell/v1.0/powershell.exe` -> the
+/// `System32` that also holds `wsl.exe` and `cmd.exe`.
+fn system32_dir(powershell: &Path) -> Option<PathBuf> {
+    powershell
+        .ancestors()
+        .find(|dir| {
+            dir.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("System32"))
+        })
+        .map(Path::to_path_buf)
 }
 
 pub(crate) fn powershell(ui: &Ui, script: &str) -> Result<String> {
@@ -364,10 +395,7 @@ fn first_switch(ui: &Ui, root: &Path) -> Result<()> {
     let script = format!(
         "set -euo pipefail\nrm -rf {stage} && mkdir -p {stage}\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo install -d -m 700 /var/lib/anix-tmp && sudo install -d -m 755 /var/lib/anix-build && sudo env \"PATH=/nix/var/nix/profiles/default/bin:$PATH\" TMPDIR=/var/lib/anix-tmp NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:{stage}#anix --option build-dir /var/lib/anix-build"
     );
-    let tar = format!(
-        "tar -C {} --exclude=./.git --exclude=./result --exclude='./pkgs/*/target' -cf - .",
-        quote(&root.display().to_string())
-    );
+    let tar = first_switch_tar(root);
     let remote = ui.command(
         "wsl.exe",
         &[
@@ -382,27 +410,56 @@ fn first_switch(ui: &Ui, root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn transfer_checkout(ui: &Ui, root: &Path, user: &str) -> Result<()> {
-    ui.step("transferring the checkout");
-    let script = r#"set -euo pipefail
+/// The transient tree only the first switch builds from: `.git` and build
+/// output do not belong in it.
+fn first_switch_tar(root: &Path) -> String {
+    format!(
+        "tar -C {} --exclude=./.git --exclude=./result --exclude='./pkgs/*/target' -cf - .",
+        quote(&root.display().to_string())
+    )
+}
+
+/// The migration tarball. Unlike the first-switch tree, `.git` travels with
+/// the checkout so the copy in NixOS can fast-forward on the next run.
+fn checkout_tar(root: &Path) -> String {
+    format!(
+        "tar -C {} --exclude=./result --exclude='./pkgs/*/target' -cf - .",
+        quote(&root.display().to_string())
+    )
+}
+
+/// Remote half of the checkout transfer. A destination with a usable
+/// `.git/HEAD` is kept whole, so its `local/` state and secrets survive and
+/// `anix install` fast-forwards it from git; only a checkout-less destination
+/// is replaced.
+const KEEP_CHECKOUT: &str = r#"set -euo pipefail
 stage="$HOME/.config/anix.stage.$$"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage"
 tar -xf - -C "$stage"
 if [ -s "$HOME/.config/anix/.git/HEAD" ]; then
   rm -rf "$stage"
-  echo "keeping the existing checkout"
+  echo 'keeping the existing checkout; its local state and secrets are preserved'
 else
   rm -rf "$HOME/.config/anix"
   mv "$stage" "$HOME/.config/anix"
 fi"#;
-    let tar = format!(
-        "tar -C {} --exclude=./.git --exclude=./result --exclude='./pkgs/*/target' -cf - .",
-        quote(&root.display().to_string())
-    );
+
+fn transfer_checkout(ui: &Ui, root: &Path, user: &str) -> Result<()> {
+    ui.step("transferring the checkout");
+    let tar = checkout_tar(root);
     let remote = ui.command(
         "wsl.exe",
-        &["-d", DISTRO, "-u", user, "--exec", "bash", "-lc", script],
+        &[
+            "-d",
+            DISTRO,
+            "-u",
+            user,
+            "--exec",
+            "bash",
+            "-lc",
+            KEEP_CHECKOUT,
+        ],
     );
     let ran = ui.run("sh", &["-c", &format!("{tar} | {remote}")])?;
     if !ran.ok() {
@@ -506,11 +563,17 @@ fn requires_config(dry_run: bool, has_config: bool) -> bool {
     !dry_run && !has_config
 }
 
-/// The inner `anix install` line, with the flags this run was given.
-fn install_command(assume_yes: bool, no_mac: bool) -> String {
-    let mut command = format!(
-        "cd \"$HOME/.config/anix\" && f=$(mktemp) && trap 'rm -f \"$f\"' EXIT && curl -fsSL {INSTALL_URL} -o \"$f\" && bash \"$f\""
+/// The inner `anix install` line, run from the transferred checkout rather
+/// than re-fetching `main`. The outer flake is forwarded (when set) so CI's
+/// pinned revision is the one the inner install builds.
+fn install_command(assume_yes: bool, no_mac: bool, flake: Option<&str>) -> String {
+    let mut command = String::from(
+        "cd \"$HOME/.config/anix\" && if [ ! -f install.sh ]; then echo 'install.sh is missing from the transferred checkout; rerun anix install' >&2; exit 1; fi && ",
     );
+    if let Some(flake) = flake {
+        command.push_str(&format!("ANIX_FLAKE={} ", quote(flake)));
+    }
+    command.push_str("bash install.sh");
     if assume_yes {
         command.push_str(" --yes");
     }
@@ -520,11 +583,22 @@ fn install_command(assume_yes: bool, no_mac: bool) -> String {
     command
 }
 
+/// Wrap the install so its exit status lands in `install.status` even when it
+/// fails; the tmux session stays up and CI waits on the file.
+fn status_script(command: &str) -> String {
+    format!(
+        "if ( {command} ); then rc=0; else rc=$?; fi; echo \"$rc\" > \"$HOME/.config/anix/install.status\""
+    )
+}
+
 fn start_install(ui: &Ui, cfg: &Config, assume_yes: bool, no_mac: bool) -> Result<()> {
     ui.step("starting anix install inside NixOS");
-    let command = install_command(assume_yes, no_mac);
+    let flake = env::var("ANIX_FLAKE")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let command = status_script(&install_command(assume_yes, no_mac, flake.as_deref()));
     let script = format!(
-        "set -euo pipefail\nif tmux has-session -t anix-install 2>/dev/null; then\necho 'anix-install already exists; attach with: tmux attach -t anix-install'\nexit 0\nfi\ntmux new-session -d -s anix-install -c \"$HOME/.config/anix\" '{}'\necho 'started tmux session anix-install'",
+        "set -euo pipefail\nif tmux has-session -t anix-install 2>/dev/null; then\necho 'anix-install already exists; attach with: tmux attach -t anix-install'\nexit 0\nfi\nrm -f \"$HOME/.config/anix/install.status\"\ntmux new-session -d -s anix-install -c \"$HOME/.config/anix\" '{}'\necho 'started tmux session anix-install'",
         command.replace('\'', "'\\''")
     );
     let ran = run_in(ui, &cfg.anix, &script)?;
@@ -558,28 +632,86 @@ mod tests {
 
     #[test]
     fn the_inner_install_gets_the_flags() {
-        let plain = install_command(false, false);
-        assert!(
-            plain.contains("raw.githubusercontent.com/win0na/anix/main/install.sh"),
-            "{plain}"
-        );
-        assert!(plain.contains("mktemp"), "{plain}");
-        assert!(plain.contains("trap 'rm -f \"$f\"' EXIT"), "{plain}");
-        assert!(plain.contains("bash \"$f\""), "{plain}");
-        assert!(!plain.contains("exec bash"), "{plain}");
+        let plain = install_command(false, false, None);
+        assert!(plain.starts_with("cd \"$HOME/.config/anix\""), "{plain}");
+        assert!(plain.contains("install.sh"), "{plain}");
+        assert!(plain.contains("[ ! -f install.sh ]"), "{plain}");
+        assert!(plain.contains("is missing"), "{plain}");
+        assert!(!plain.contains("curl"), "{plain}");
+        assert!(!plain.contains("raw.githubusercontent.com"), "{plain}");
         assert!(!plain.contains("--yes"), "{plain}");
         assert!(!plain.contains("--no-mac"), "{plain}");
 
-        let yes = install_command(true, false);
-        assert!(yes.contains(" --yes"), "{yes}");
+        let yes = install_command(true, false, None);
+        assert!(yes.contains("bash install.sh --yes"), "{yes}");
         assert!(!yes.contains("--no-mac"), "{yes}");
 
-        let quiet = install_command(false, true);
-        assert!(quiet.contains(" --no-mac"), "{quiet}");
+        let quiet = install_command(false, true, None);
+        assert!(quiet.contains("bash install.sh --no-mac"), "{quiet}");
         assert!(!quiet.contains("--yes"), "{quiet}");
 
-        let both = install_command(true, true);
-        assert!(both.contains(" --yes --no-mac"), "{both}");
+        let both = install_command(true, true, None);
+        assert!(both.contains("bash install.sh --yes --no-mac"), "{both}");
+    }
+
+    #[test]
+    fn the_inner_install_forwards_the_outer_flake() {
+        let flake = "github:win0na/anix?rev=abc123#anix";
+        let command = install_command(false, false, Some(flake));
+        assert!(
+            command.contains(&format!("ANIX_FLAKE={} bash install.sh", quote(flake))),
+            "{command}"
+        );
+        assert!(command.contains("ANIX_FLAKE='github:win0na/anix?rev=abc123#anix'"));
+        // No flake in the outer process, no variable in the inner one.
+        assert!(!install_command(false, false, None).contains("ANIX_FLAKE"));
+    }
+
+    #[test]
+    fn the_status_file_is_written_even_when_the_install_fails() {
+        let command = install_command(false, false, None);
+        let wrapped = status_script(&command);
+        assert!(wrapped.contains("[ ! -f install.sh ]"), "{wrapped}");
+        assert!(wrapped.contains("if ( cd "), "{wrapped}");
+        assert!(wrapped.contains("else rc=$?"), "{wrapped}");
+        assert!(
+            wrapped.contains("echo \"$rc\" > \"$HOME/.config/anix/install.status\""),
+            "{wrapped}"
+        );
+    }
+
+    #[test]
+    fn the_migration_tar_keeps_git_but_the_first_switch_does_not() {
+        let root = Path::new("/home/winona/.config/anix");
+        let transfer = checkout_tar(root);
+        assert!(!transfer.contains("--exclude=./.git"), "{transfer}");
+        assert!(
+            transfer.contains("tar -C /home/winona/.config/anix"),
+            "{transfer}"
+        );
+
+        let first = first_switch_tar(root);
+        assert!(first.contains("--exclude=./.git"), "{first}");
+    }
+
+    #[test]
+    fn an_existing_checkout_is_kept_whole() {
+        assert!(KEEP_CHECKOUT.contains("[ -s \"$HOME/.config/anix/.git/HEAD\" ]"));
+        // The destination is removed only in the branch that found no HEAD.
+        let keep = KEEP_CHECKOUT.split("else").next().unwrap();
+        assert!(!keep.contains("rm -rf \"$HOME/.config/anix\""), "{keep}");
+        assert!(keep.contains("keeping the existing checkout"), "{keep}");
+        assert!(keep.contains("secrets are preserved"), "{keep}");
+    }
+
+    #[test]
+    fn system32_is_derived_from_a_powershell_path() {
+        let ps = Path::new("/mnt/d/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
+        assert_eq!(
+            system32_dir(ps).as_deref(),
+            Some(Path::new("/mnt/d/Windows/System32"))
+        );
+        assert_eq!(system32_dir(Path::new("/usr/bin/pwsh")), None);
     }
 
     #[test]
