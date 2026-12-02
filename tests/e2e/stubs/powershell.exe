@@ -65,16 +65,14 @@ log() {
 
 case "$action" in
   Import)
-    # Import carries no -User; the image is provisioned for the harness user.
-    # Creating the user up front means the CLI finds it and skips the
-    # first-switch/provision path, which needs a real NixOS image. That gap is
-    # deliberate: the real windows job runs install.ps1 and covers provisioning.
+    # A fresh image has no non-root user. Import only registers the distro and
+    # the first switch (nixos-rebuild) creates the user, so the fast job covers
+    # that path; the real Windows jobs run install.ps1 against the real image.
     user=${ANIX_E2E_USER:-${E2E_USER:-winona}}
     dir=$ANIX_E2E_WSL_ROOT/distros/$distro
     mkdir -p "$dir/home/$user" "$dir/users" "$dir/root"
-    touch "$dir/users/$user"
     log "imported $distro for $user destination=$destination image=$image_url sha=$image_sha256 yes=$yes migrate=$migrate no_mac=$no_mac"
     ;;
-  KeepAlive|Interop) log "$action $distro $user" ;;
+  Firewall|KeepAlive|Tssh|Interop) log "$action $distro $user" ;;
 esac
 exit 0

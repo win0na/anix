@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # Record the switch and install the builder key where sops would.
 set -u
+# nixos-rebuild creates the configured user in the running system. The fixture
+# imports a fresh image with no user, so the first switch is what creates it.
+if [[ -n ${ANIX_E2E_DISTRO:-} && -n ${ANIX_E2E_WSL_ROOT:-} && -n ${E2E_USER:-} ]]; then
+  dir=$ANIX_E2E_WSL_ROOT/distros/$ANIX_E2E_DISTRO
+  mkdir -p "$dir/home/$E2E_USER" "$dir/users"
+  touch "$dir/users/$E2E_USER"
+fi
 sys=${ANIX_E2E_SYSTEM:?}
 mkdir -p "$sys/etc/nix"
 if [[ -s $HOME/.ssh/mac-builder ]]; then

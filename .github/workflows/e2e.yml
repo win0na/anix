@@ -225,6 +225,9 @@ jobs:
       - name: Check this revision on macOS
         working-directory: ${{ github.workspace }}
         run: ./scripts/check.sh
+      - name: Run the macOS install path
+        working-directory: ${{ github.workspace }}
+        run: ANIX_FLAKE="path:${{ github.workspace }}#anix" ./install.sh --dry-run --yes
       - name: Check the CLI on macOS
         run: |
           set +e
@@ -271,6 +274,17 @@ jobs:
           "TEMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "TMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Get-PSDrive -Name C,D | Format-Table Name,Used,Free
+      - name: Import the NixOS image without a user
+        shell: pwsh
+        env:
+          ANIX_FLAKE: "github:win0na/anix/${{ github.sha }}#anix"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $flake = "github:win0na/anix/$env:GITHUB_SHA#anix"
+          # The same destination the CLI uses, so the Install step reuses it.
+          $destination = Join-Path $env:LOCALAPPDATA 'anix\NixOS'
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Import -Distro NixOS -Destination $destination -Yes -Flake $flake
+          if ($LASTEXITCODE -ne 0) { throw "the image import failed with $LASTEXITCODE" }
       - name: Install from an elevated console
         shell: pwsh
         env:
@@ -279,8 +293,27 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
           if (-not $admin) { throw "the runner is not elevated; the console job needs an administrator token" }
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Install -Distro NixOS -User winona -Yes -NoMac
+          $flake = "github:win0na/anix/$env:GITHUB_SHA#anix"
+          # Reuse the imported distro: it has no user yet, so the install must
+          # provision winona instead of assuming a previous run did.
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Install -Distro NixOS -User winona -Yes -NoMac -Flake $flake
           if ($LASTEXITCODE -ne 0) { throw "the console install failed with $LASTEXITCODE" }
+      - name: Assert the Windows extras
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-ScheduledTask -TaskName 'anix-wsl' -ErrorAction SilentlyContinue)) {
+            throw "the anix-wsl logon task is missing"
+          }
+          if (-not (Get-NetFirewallHyperVRule -Name 'WSL-nfsd-2049' -ErrorAction SilentlyContinue)) {
+            throw "the WSL-nfsd-2049 firewall rule is missing"
+          }
+          wsl -d NixOS -u winona -- test -s /home/winona/.ssh/authorized_keys
+          if ($LASTEXITCODE -ne 0) { throw "winona's authorized_keys is missing" }
+          $wslconfig = Get-Content (Join-Path $env:USERPROFILE '.wslconfig') -Raw
+          if ($wslconfig -notmatch 'appendWindowsPath=false') {
+            throw ".wslconfig does not set appendWindowsPath=false"
+          }
       - name: Check the installed host
         shell: pwsh
         run: |
@@ -349,6 +382,17 @@ jobs:
           Get-Content "$key.pub" | Add-Content $adminKeys
           icacls $adminKeys /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
           Add-Content -Path $env:GITHUB_ENV -Value "ANIX_CI_KEY=$key"
+      - name: Import the NixOS image without a user
+        shell: pwsh
+        env:
+          ANIX_FLAKE: "github:win0na/anix/${{ github.sha }}#anix"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $flake = "github:win0na/anix/$env:GITHUB_SHA#anix"
+          # The same destination the CLI uses, so the SSH install reuses it.
+          $destination = Join-Path $env:LOCALAPPDATA 'anix\NixOS'
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Import -Distro NixOS -Destination $destination -Yes -Flake $flake
+          if ($LASTEXITCODE -ne 0) { throw "the image import failed with $LASTEXITCODE" }
       - name: Install NixOS-WSL over SSH
         shell: pwsh
         run: |
@@ -362,6 +406,22 @@ jobs:
           # No pty, no administrator token: install.ps1 must restart under gsudo.
           ssh -i $env:ANIX_CI_KEY -o StrictHostKeyChecking=no -o BatchMode=yes runneradmin@localhost $command
           if ($LASTEXITCODE -ne 0) { throw "the SSH install failed with $LASTEXITCODE" }
+      - name: Assert the Windows extras
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-ScheduledTask -TaskName 'anix-wsl' -ErrorAction SilentlyContinue)) {
+            throw "the anix-wsl logon task is missing"
+          }
+          if (-not (Get-NetFirewallHyperVRule -Name 'WSL-nfsd-2049' -ErrorAction SilentlyContinue)) {
+            throw "the WSL-nfsd-2049 firewall rule is missing"
+          }
+          wsl -d NixOS -u winona -- test -s /home/winona/.ssh/authorized_keys
+          if ($LASTEXITCODE -ne 0) { throw "winona's authorized_keys is missing" }
+          $wslconfig = Get-Content (Join-Path $env:USERPROFILE '.wslconfig') -Raw
+          if ($wslconfig -notmatch 'appendWindowsPath=false') {
+            throw ".wslconfig does not set appendWindowsPath=false"
+          }
       - name: Check the installed host
         shell: pwsh
         run: |

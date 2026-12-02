@@ -9,6 +9,11 @@ case "$*" in
     mkdir -p "${ANIX_E2E_SYSTEM:?}/root/.ssh"
     exit 0
     ;;
+  # The first switch creates the Nix build dirs on the real root disk. The
+  # fixture only records the switch, so the stub accepts them unprivileged.
+  "install -d -m 700 /var/lib/anix-tmp"|"install -d -m 755 /var/lib/anix-build")
+    exit 0
+    ;;
   "tee -a /root/.ssh/known_hosts")
     mkdir -p "$ANIX_E2E_SYSTEM/root/.ssh"
     cat >"$ANIX_E2E_SYSTEM/root/.ssh/known_hosts"

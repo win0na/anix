@@ -16,7 +16,7 @@ setup() {
   run env ANIX_E2E_ADMIN=False "$ANIX_CLI" interop
   [ "$status" -eq 3 ]
   [[ $output == *"not elevated"* ]]
-  [[ $output == *"gsudo cache on"* ]]
+  [[ $output == *"gsudo wsl -d"* ]]
 }
 
 @test "not elevated --fix names gsudo" {
