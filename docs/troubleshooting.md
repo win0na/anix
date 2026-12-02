@@ -37,19 +37,21 @@ A missing file means it is still running or never started.
 
 - **No terminal for the config prompts.** `anix: no terminal for the config prompts`: the values are printed above the error; rerun with `--yes`, or connect with `ssh -t`.
 - **Nix on Ubuntu WSL.** `install.sh` exits 1 when systemd is off, printing the
-  `/etc/wsl.conf` block; add it, run `wsl --shutdown` from Windows, rerun.
+  `/etc/wsl.conf` block; add it, run `wsl --shutdown`, rerun.
 - **The Windows import.** `install.ps1` checks the image SHA-256, then imports.
   Read the console or SSH output, then rerun.
+- **A Windows extra.** It warns and names the action; rerun as administrator
+  with `install.ps1 -Action KeepAlive -User <linux login>`.
 - **The first NixOS switch.** Usually DNS or a missing `local/anix.toml`. Rerun
   `anix install`; the switch is idempotent.
 
 ## The NixOS user is missing
 
 `install.ps1` provisions the login on import with `anix install --provision-user
-NAME` as root; a reused distro keeps its account. Rerun `install.ps1 -Action
-Install` when the account is gone. Provisioning refuses a checkout that already
-has secrets, and an existing login fails with `the user NAME already exists; run
-anix install as that user`.
+NAME` as root. A reused distro checks for it and provisions when missing, so
+`-Action Import` then `-Action Install`, or a rerun after a failed provision,
+repairs it. Provisioning refuses a checkout with secrets; an existing login
+fails with `the user NAME already exists; run anix install as that user`.
 
 ## C: is too small for the distro
 
@@ -69,10 +71,11 @@ run `sops --config local/.sops.yaml updatekeys -y local/secrets/secrets.yaml`.
 the key and writes `local/mac-builder.pub`. `Permission denied` when attaching
 to anix means the device key is not in `~/.ssh/authorized_keys`.
 
+On a fresh Mac, copy `~/.config/sops/age/keys.txt` and `local/` from anix, or run `anix install` on anix first; `./install.sh --dry-run` works without them.
+
 ## Invalid project directory
 
-`invalid project directory`. `projectsDir` rejects `/`, `..`, hidden segments,
-and names such as `Documents`; use `src` or an absolute path under your home.
+`invalid project directory`. `projectsDir` rejects `/`, `..`, hidden segments, and names like `Documents`; use `src` or an absolute path under your home.
 
 ## sudo rejected mac-login-password
 
@@ -85,15 +88,12 @@ The stored value is not the Mac login password. Replace it with
 
 - **Screen Sharing did not answer.** Enable it in Sharing settings, then rerun.
 - **Command Line Tools are missing.** `xcode-select --install`, then rerun.
-- **FileVault did not start decrypting.** Run `sudo fdesetup disable` in a
-  Screen Sharing session, then rerun.
-- **Auto-login is not verified.** `sysadminctl -secureTokenStatus <MAC_USER>`;
-  FileVault must be off and the account needs a secure token.
+- **FileVault did not start decrypting.** Run `sudo fdesetup disable` in a Screen Sharing session, then rerun.
+- **Auto-login is not verified.** `sysadminctl -secureTokenStatus <MAC_USER>`; FileVault must be off and the account needs a secure token.
 - **The first Mac switch fails.** Read
-  `/Users/<MAC_USER>/anix-first-switch/first-switch.log` and approve App
-  Management; over SSH also allow full disk access for remote users.
-- **SSH is refused.** `reached the Mac, but SSH authentication was refused`:
-  turn on Remote Login and check the Mac host resolves on the tailnet.
+  `/Users/<MAC_USER>/anix-first-switch/first-switch.log`; approve App Management,
+  and over SSH allow full disk access for remote users.
+- **SSH is refused.** `reached the Mac, but SSH authentication was refused`: turn on Remote Login and check the Mac host resolves on the tailnet.
 
 ## The NFS mount is missing
 

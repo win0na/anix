@@ -1,16 +1,17 @@
 # Operate
 
-Commands for a working pair. Run anix commands on anix and Mac commands on the
-Mac. Flags are in [Reference](reference.md).
+Commands for a working pair: anix commands on anix, Mac commands on the Mac.
+Flags are in [Reference](reference.md).
 
 ## Install and update
 
-Rerun `anix install` to update: it fast-forwards a clean checkout, asks again,
-and switches. `--yes` takes the defaults; `--dry-run` prints the plan. On Ubuntu
-WSL, `anix install` imports NixOS beside Ubuntu; `--migrate` exports first. On
-NixOS-WSL, after the switch `anix install` runs `Interop`, `Firewall`,
-`KeepAlive`, and `Tssh` through the staged `%LOCALAPPDATA%\anix\install.ps1`;
-failures warn; rerun one as administrator with `-Action`. `[interop]` keeps
+Rerun `anix install` to update: it fast-forwards a clean checkout, ignoring
+untracked files (`install.status`), asks again, and switches. `--yes` takes the
+defaults; `--dry-run` prints the plan. On Ubuntu WSL, `anix install` imports
+NixOS beside Ubuntu; `--migrate` exports first. On NixOS-WSL, after the switch
+`anix install` runs `Interop`, `Firewall`, `KeepAlive`, and `Tssh` through the
+staged `%LOCALAPPDATA%\anix\install.ps1`; failures warn; rerun one as
+administrator with `-Action KeepAlive -User <LOGIN>`. `[interop]` keeps
 `appendWindowsPath=false`: the Windows PATH is not on the NixOS PATH by design;
 `anix interop --fix` writes the block.
 
@@ -21,7 +22,7 @@ it on anix and amac; Windows uses `winget install trzsz.tssh`. Profiles: anix
 `winona@anix` 4597 (tsshd/UDP), APC `winni@apc` 3695 (SSH), amac
 `winona@amac` 22 (tsshd/UDP). tsshd starts per session over a normal SSH login;
 keep tssh-only options such as `UdpMode yes` in `~/.ssh/password`, not
-`~/.ssh/config`; use `ssh` for scripts, builds, and `anix mac`.
+`~/.ssh/config`; use `ssh` for scripts and builds.
 
 ## Rebuild
 
@@ -42,10 +43,10 @@ home or `/mnt/<name>`, not `/mnt/wsl`; hidden segments and names such as
 `Downloads` are rejected.
 
 The Mac mounts at `/Users/<MAC_USER>/<basename>`. A launchd daemon runs
-`anix mount-src` every five minutes with `WorkingDirectory` and `ANIX_ROOT` set
-to the checkout, logging to `/var/log/anix-nfs.log`. Mount now with
-`sudo anix mount-src`; `anix projects` moves projects from the home directory
-and leaves a symlink. `nix.distributedBuilds` uses amac as the only builder over
+`anix mount-src` every five minutes with `WorkingDirectory` and `ANIX_ROOT` in
+the checkout, logging to `/var/log/anix-nfs.log`. Mount now with
+`sudo anix mount-src`; `anix projects` moves home directories there and leaves
+a symlink. `nix.distributedBuilds` uses amac as the only builder over
 `ssh-ng` with `/etc/nix/mac-builder`. Intel cannot build `aarch64-darwin`;
 Apple silicon builds `x86_64-darwin` only under Rosetta.
 
@@ -63,8 +64,8 @@ builds over `ssh amac`, with derived data in `/tmp`, not NFS.
 | `local/.sops.yaml` | public recipients and creation rules |
 
 `secrets.yaml` holds `mac-builder-key`, `cachix-token`, and
-`mac-login-password`; the last is the Mac `sudo` and auto-login password. Edit
-with `sops local/secrets/secrets.yaml`.
+`mac-login-password`; the last is the Mac `sudo` and auto-login password; use
+`sops local/secrets/secrets.yaml`.
 
 Declare a new value under `sops.secrets` in the host's `sops.nix`, then rebuild;
 `sops --config local/.sops.yaml updatekeys -y local/secrets/secrets.yaml`
@@ -85,7 +86,7 @@ switch restores them.
 
 The `code-tunnel` service starts when `~/.vscode/cli/token.json` exists. Log in
 with `VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github`.
-The tunnel is named `anix` and installs `extensions-remote.txt`.
+It is named `anix` and installs `extensions-remote.txt`.
 
 Apple Passwords is Linux only: `anix apw install`, then `anix apw login`;
 `anix apw sync` pushes the personal key. The binary needs `glibc`,
