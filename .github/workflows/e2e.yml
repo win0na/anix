@@ -28,9 +28,12 @@ jobs:
         run: ./tests/e2e/run.sh tests/e2e/*.bats --print-output-on-failure
 
   ubuntu:
-    # The real Ubuntu-WSL migration runs on every pull request too: the inner
-    # install's interop extra and the migrated distro are what the stubs only
-    # approximate. The SSH and PS1-migrate lanes stay schedule-only.
+    # Every pull request runs a fresh Ubuntu-WSL import: install.sh is started
+    # from the Ubuntu console without --migrate or ANIX_BACKUP_TAR, so there is
+    # no export to migrate. What the stubs only approximate is covered here: the
+    # real Ubuntu distro, the inner NixOS-WSL import, and the install's interop
+    # extra. The real `install.ps1 -Migrate` export stays on windows-migrate, and
+    # the SSH lanes stay schedule-only.
     if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
     # The post-install wait can add 60 minutes to the inner NixOS build.
@@ -354,6 +357,24 @@ jobs:
           $ErrorActionPreference = 'Stop'
           wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && ./scripts/check.sh'
           if ($LASTEXITCODE -ne 0) { throw "check.sh failed in the new distro with $LASTEXITCODE" }
+      - name: Rerun the install on the provisioned host
+        shell: pwsh
+        timeout-minutes: 45
+        env:
+          ANIX_FLAKE: "github:win0na/anix/${{ github.sha }}#anix"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $flake = "github:win0na/anix/$env:GITHUB_SHA#anix"
+          $config = '/home/winona/.config/anix/local/anix.toml'
+          $before = (wsl -d NixOS -u winona -- sha256sum $config | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $before) { throw "could not hash $config before the rerun" }
+          # docs/operate.md makes a rerun the update path, so the same command
+          # must succeed on a provisioned distro and leave the config alone.
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Install -Distro NixOS -User winona -Yes -NoMac -Flake $flake
+          if ($LASTEXITCODE -ne 0) { throw "the install rerun failed with $LASTEXITCODE" }
+          $after = (wsl -d NixOS -u winona -- sha256sum $config | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $after) { throw "could not hash $config after the rerun" }
+          if ($before -ne $after) { throw "the install rerun changed $config" }
       - name: Show the WSL state on failure
         if: failure()
         continue-on-error: true
@@ -558,6 +579,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # The migration deletes the tar it exported to $env:TEMP once the inner
+          # install succeeds; only the encrypted copy should survive.
+          $tar = Join-Path $env:TEMP 'anix-ubuntu-backup.tar'
+          if (Test-Path -LiteralPath $tar) { throw "the migration left its temporary export $tar behind" }
           $age = Join-Path $env:USERPROFILE 'anix-ubuntu-backup.tar.age'
           if (-not (Test-Path -LiteralPath $age -PathType Leaf)) { throw "the Ubuntu backup $age is missing" }
           $size = (Get-Item -LiteralPath $age).Length

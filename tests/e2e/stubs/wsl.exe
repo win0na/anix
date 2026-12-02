@@ -29,10 +29,6 @@ case "$action" in
     ;;
   export)
     [[ -d $distros/$name ]] || exit 1
-    if [[ ${ANIX_E2E_EXPORT:-ok} == fail ]]; then
-      echo "export failed" >&2
-      exit 1
-    fi
     if [[ $dest == - || -z $dest ]]; then
       tar -C "$distros/$name" -cf - .
     else

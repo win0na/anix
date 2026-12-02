@@ -3,12 +3,11 @@
 # stubs: the export tar, the distro registry, and a refused disk.
 #
 # Not covered here: `install.ps1 -Migrate`, which exports Ubuntu from Windows
-# with `wsl --export` (tests/e2e/stubs/wsl.exe models a failure through
-# ANIX_E2E_EXPORT=fail), runs the inner install, then keeps its temporary tar
-# when that install fails and deletes it on success (install.ps1:640-650).
-# PowerShell and a real WSL registry cannot run on the Linux runner, and the
-# powershell stub only logs `-File` actions, so F1's PS1 test owns the tar
-# retention; these cases cover what the CLI itself can reach.
+# with `wsl --export`, runs the inner install, then keeps its temporary tar
+# when that install fails and deletes it on success (install.ps1:721-725).
+# PowerShell and a real WSL registry cannot run on the Linux runner, so the
+# windows-migrate job asserts the tar is gone after a successful migration;
+# these cases cover what the CLI itself can reach.
 
 setup() {
   load lib
