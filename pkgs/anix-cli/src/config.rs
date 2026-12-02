@@ -433,11 +433,9 @@ pub struct Loaded {
     pub time_zone_set: bool,
 }
 
-/// Walk up from `start` to the checkout that holds `flake.nix`.
-pub fn find_root(start: &Path) -> Option<PathBuf> {
-    if let Some(root) = env::var_os("ANIX_ROOT") {
-        return Some(PathBuf::from(root));
-    }
+/// Walk up from `start` to the checkout that holds `flake.nix`, ignoring
+/// `ANIX_ROOT`.
+pub fn find_root_above(start: &Path) -> Option<PathBuf> {
     let mut dir = Some(start);
     while let Some(current) = dir {
         if current.join("flake.nix").is_file() {
@@ -446,6 +444,14 @@ pub fn find_root(start: &Path) -> Option<PathBuf> {
         dir = current.parent();
     }
     None
+}
+
+/// Walk up from `start` to the checkout that holds `flake.nix`.
+pub fn find_root(start: &Path) -> Option<PathBuf> {
+    if let Some(root) = env::var_os("ANIX_ROOT") {
+        return Some(PathBuf::from(root));
+    }
+    find_root_above(start)
 }
 
 /// The checkout to read: the flake above `start`, else `$HOME/.config/anix`.

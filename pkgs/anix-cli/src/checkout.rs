@@ -88,12 +88,22 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
                 path.display()
             );
         }
+        if windows_mount(crate::probe::is_wsl(), &path) {
+            ui.warn("ANIX_ROOT is on a Windows mount; Nix builds may fail");
+        }
         return Ok(Some(path));
     }
 
-    if let Some(root) = crate::config::find_root(&cwd) {
+    // A checkout on a Windows mount (a `wsl.exe` run starts in the translated
+    // Windows workspace) is never adopted: Nix cannot build from 9p safely.
+    let mut ignored: Option<PathBuf> = None;
+    if let Some(root) = crate::config::find_root_above(&cwd) {
         if looks_like_checkout(&root) {
-            return Ok(Some(root));
+            if windows_mount(crate::probe::is_wsl(), &root) {
+                ignored = Some(root);
+            } else {
+                return Ok(Some(root));
+            }
         }
         // A foreign flake above the cwd is not this project, so it is not a
         // place to write `local/anix.toml` or git hooks.
@@ -103,6 +113,13 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
         bail!("HOME is not set; cannot find or clone the anix checkout");
     };
     let target = PathBuf::from(home).join(MANAGED_RELATIVE);
+    if let Some(root) = ignored {
+        ui.note(&format!(
+            "ignoring the checkout at {} (Windows mount); using {}",
+            root.display(),
+            target.display()
+        ));
+    }
     let exists = target.exists();
     let is_checkout = looks_like_checkout(&target);
     let is_git = target.join(".git").exists();
@@ -187,6 +204,12 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
 /// copied tree has no `.git`, so `.git` is not the test.
 fn looks_like_checkout(path: &Path) -> bool {
     path.join("flake.nix").is_file() && path.join("pkgs/anix-cli").is_dir()
+}
+
+/// WSL mounts Windows drives below `/mnt`; a Nix build there goes over 9p and
+/// is not safe.
+fn windows_mount(wsl: bool, path: &Path) -> bool {
+    wsl && path.starts_with("/mnt")
 }
 
 /// A clone interrupted before checkout leaves only `.git` in the directory.
@@ -327,6 +350,26 @@ mod tests {
             plan(true, true, true, false, false, true, true),
             Plan::WouldPull
         );
+    }
+
+    #[test]
+    fn a_windows_mount_is_only_on_wsl() {
+        for (wsl, path, expected) in [
+            (true, "/mnt/c/x", true),
+            (true, "/mnt", true),
+            (true, "/mnt/wsl/x", true),
+            (false, "/mnt/c/x", false),
+            (false, "/mnt", false),
+            (true, "/home/x", false),
+            (true, "/mntx", false),
+            (false, "/home/x", false),
+        ] {
+            assert_eq!(
+                windows_mount(wsl, Path::new(path)),
+                expected,
+                "windows_mount({wsl}, {path:?})"
+            );
+        }
     }
 
     #[test]
