@@ -5,26 +5,42 @@ use anyhow::{anyhow, bail, Result};
 use crate::migrate;
 use crate::ui::Ui;
 
-/// Copy the checkout's `install.ps1` to `%LOCALAPPDATA%\anix` and return the
-/// Windows path. The script handles its own UAC/gsudo elevation.
+/// A single-quoted PowerShell literal. An apostrophe ends the literal unless
+/// it is doubled, so a checkout such as `/tmp/o'brien` stays one argument.
+fn ps_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Copy the checkout's `install.ps1` and `install.sh` to `%LOCALAPPDATA%\anix`
+/// and return the Windows path of the script. The script handles its own
+/// UAC/gsudo elevation, and its `-Migrate` action reads the staged `install.sh`.
 ///
 /// The WSL user cannot write the Windows profile over 9p, so the copy must run
 /// on the Windows side rather than through `std::fs`.
 pub fn stage(ui: &Ui, root: &Path) -> Result<String> {
     let source = root.join("install.ps1");
+    let shell_source = root.join("install.sh");
     if !source.is_file() {
         bail!("install.ps1 is missing from the checkout");
+    }
+    if !shell_source.is_file() {
+        bail!("install.sh is missing from the checkout");
     }
     migrate::ensure_windows_tools(ui)?;
     let windows_source = crate::proc::probe("wslpath", &["-w", &source.display().to_string()])
         .ok_or_else(|| anyhow!("wslpath could not convert {}", source.display()))?;
+    let windows_shell =
+        crate::proc::probe("wslpath", &["-w", &shell_source.display().to_string()])
+            .ok_or_else(|| anyhow!("wslpath could not convert {}", shell_source.display()))?;
     let local = migrate::powershell(ui, "$env:LOCALAPPDATA")?;
     let script = format!(
-        "$d = Join-Path $env:LOCALAPPDATA 'anix'; New-Item -ItemType Directory -Force -Path $d | Out-Null; Copy-Item -LiteralPath '{windows_source}' -Destination (Join-Path $d 'install.ps1') -Force"
+        "$d = Join-Path $env:LOCALAPPDATA 'anix'; New-Item -ItemType Directory -Force -Path $d | Out-Null; Copy-Item -LiteralPath {} -Destination (Join-Path $d 'install.ps1') -Force; Copy-Item -LiteralPath {} -Destination (Join-Path $d 'install.sh') -Force",
+        ps_single_quote(&windows_source),
+        ps_single_quote(&windows_shell),
     );
     let ran = ui.run("powershell.exe", &["-NoProfile", "-Command", &script])?;
     if !ran.ok() {
-        bail!("could not stage install.ps1 into %LOCALAPPDATA%");
+        bail!("could not stage install.ps1 and install.sh into %LOCALAPPDATA%");
     }
     Ok(format!("{local}\\anix\\install.ps1"))
 }
@@ -81,21 +97,33 @@ pub fn ensure_extras(ui: &Ui, root: &Path, user: &str) {
     }
     for action_name in ["Interop", "Firewall", "KeepAlive", "Tssh"] {
         let pairs = extras_pairs(action_name, user);
+        let rerun = rerun_command(action_name, &pairs);
         let ran = match action(ui, root, action_name, &pairs) {
             Ok(ran) => ran,
             Err(error) => {
                 ui.warn(&format!(
-                    "anix: {action_name} failed ({error:#}); rerun install.ps1 -Action {action_name} as administrator"
+                    "anix: {action_name} failed ({error:#}); rerun {rerun} as administrator"
                 ));
                 continue;
             }
         };
         if !ran {
             ui.warn(&format!(
-                "anix: {action_name} failed; rerun install.ps1 -Action {action_name} as administrator"
+                "anix: {action_name} failed; rerun {rerun} as administrator"
             ));
         }
     }
+}
+
+/// The command that reruns one action with the same pairs it was given.
+/// KeepAlive carries `-User`, so a case-sensitive Linux login is not replaced
+/// by the Windows account name when the task is retried by hand.
+fn rerun_command(action: &str, pairs: &[(&str, &str)]) -> String {
+    let mut command = format!("install.ps1 -Action {action}");
+    for (key, value) in pairs {
+        command.push_str(&format!(" -{key} {value}"));
+    }
+    command
 }
 
 /// The `-Key value` pairs for one action. KeepAlive needs the Linux login so
@@ -212,5 +240,28 @@ mod tests {
     fn the_script_is_one_argument() {
         let args = action_args("C:\\a b\\install.ps1", "Interop", &[], &[]);
         assert_eq!(args[4], "C:\\a b\\install.ps1");
+    }
+
+    #[test]
+    fn an_apostrophe_is_doubled_inside_a_single_quoted_literal() {
+        assert_eq!(ps_single_quote("/tmp/o'brien"), "'/tmp/o''brien'");
+        // A Windows path without a quote is wrapped as-is.
+        assert_eq!(
+            ps_single_quote("C:\\Users\\a b\\install.ps1"),
+            "'C:\\Users\\a b\\install.ps1'"
+        );
+    }
+
+    #[test]
+    fn the_keepalive_rerun_keeps_the_linux_user() {
+        let pairs = extras_pairs("KeepAlive", "Winona");
+        assert_eq!(
+            rerun_command("KeepAlive", &pairs),
+            "install.ps1 -Action KeepAlive -User Winona"
+        );
+        assert_eq!(
+            rerun_command("Firewall", &extras_pairs("Firewall", "Winona")),
+            "install.ps1 -Action Firewall"
+        );
     }
 }

@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -53,6 +53,16 @@ fn on_path(program: &str) -> Option<String> {
         .map(|dir| dir.join(program))
         .find(|candidate| candidate.is_file())
         .map(|candidate| candidate.display().to_string())
+}
+
+/// The `--fix` invocation named the way it can actually run here: a bare
+/// `anix` exists only after the command is installed.
+fn fix_command(installed: bool) -> String {
+    if installed {
+        "anix interop --fix".to_string()
+    } else {
+        "nix run github:win0na/anix#anix -- interop --fix".to_string()
+    }
 }
 
 /// `NixOS-WSL` identifies itself with `/etc/NIXOS`, not `os-release`.
@@ -151,16 +161,21 @@ fn evaluate(ui: &Ui, fix: bool) -> Result<u8> {
         }
         Some(windows) => {
             ui.fail(&summary(&windows));
-            ui.note("Windows interop runs, but SSH cannot raise UAC");
             if fix {
                 fix_elevation(ui)?;
+            } else if env::var_os("SSH_CONNECTION").is_some() {
+                ui.note(&format!("start it with gsudo: gsudo wsl -d {}", distro()));
+                ui.note(&format!(
+                    "or run: {}",
+                    fix_command(on_path("anix").is_some())
+                ));
             } else {
-                ui.note("on Windows, open PowerShell as Administrator and run:");
-                ui.note("  wsl --shutdown");
-                ui.note(&format!("  wsl -d {}", distro()));
-                ui.note("or cache one elevation at the machine (gsudo cache on), then:");
+                ui.note("start this distro from an elevated Windows terminal, or use gsudo:");
                 ui.note(&format!("  gsudo wsl -d {}", distro()));
-                ui.note("or run: anix interop --fix");
+                ui.note(&format!(
+                    "or run: {}",
+                    fix_command(on_path("anix").is_some())
+                ));
             }
             Ok(3)
         }
@@ -281,13 +296,36 @@ fn apply_fix(ui: &Ui) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&path, updated).with_context(|| format!("could not write {}", path.display()))?;
+        write_atomic(&path, &updated)?;
         ui.ok(&format!("wrote {}", path.display()));
     }
     ui.note("in Windows, run this, then start the distro again:");
     ui.note("  wsl --shutdown");
     ui.note(&format!("  wsl -d {}", distro()));
     Ok(())
+}
+
+/// Write `contents` to a sibling temp, flush it, then rename over `path`, so a
+/// crash cannot leave a truncated `.wslconfig`. The temp is removed on error.
+fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+    let mut temp_name = path.as_os_str().to_owned();
+    temp_name.push(".tmp");
+    let temp = PathBuf::from(temp_name);
+    let written = (|| -> Result<()> {
+        let mut file = fs::File::create(&temp)
+            .with_context(|| format!("could not write {}", temp.display()))?;
+        file.write_all(contents.as_bytes())
+            .with_context(|| format!("could not write {}", temp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("could not write {}", temp.display()))?;
+        fs::rename(&temp, path)
+            .with_context(|| format!("could not replace {}", path.display()))?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    written
 }
 
 /// Read the config file, where a missing file is an empty one.
@@ -461,6 +499,40 @@ mod tests {
     fn a_missing_file_reads_as_empty() {
         let path = tempdir().join(".wslconfig");
         assert_eq!(read_existing(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn writes_the_config_through_a_temp() {
+        let dir = tempdir();
+        let path = dir.join(".wslconfig");
+        fs::write(&path, "[wsl2]\nmemory=24GB\n").unwrap();
+        super::write_atomic(&path, "[interop]\nenabled=true\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[interop]\nenabled=true\n"
+        );
+        assert!(!dir.join(".wslconfig.tmp").exists());
+    }
+
+    #[test]
+    fn a_failed_write_removes_the_temp() {
+        let dir = tempdir();
+        let path = dir.join(".wslconfig");
+        // A non-empty directory cannot be replaced by a file rename.
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), "x").unwrap();
+        assert!(super::write_atomic(&path, "[interop]\n").is_err());
+        assert!(!dir.join(".wslconfig.tmp").exists());
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn the_fix_hint_uses_the_flake_when_anix_is_not_installed() {
+        assert_eq!(super::fix_command(true), "anix interop --fix");
+        assert_eq!(
+            super::fix_command(false),
+            "nix run github:win0na/anix#anix -- interop --fix"
+        );
     }
 
     #[test]
