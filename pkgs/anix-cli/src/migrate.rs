@@ -402,17 +402,34 @@ fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets, source: &str) -> Result<
         fs::create_dir_all(parent)?;
     }
     let partial = format!("{}.partial", unix.display());
+    // Streaming the export on stdout (`wsl.exe --export ... -`) is not
+    // supported by every WSL build. Export to a file on the Windows temp drive
+    // and encrypt that from WSL; the encrypted backup still lands on the path
+    // the user chose.
+    let temp_win = powershell(ui, "$env:TEMP")?;
+    let temp_win = temp_win.trim_end_matches('\\');
+    let tar_win = format!("{temp_win}\\anix-ubuntu-backup.tar");
+    let tar_unix = PathBuf::from(wslpath_u(ui, &tar_win)?);
+    let _ = fs::remove_file(&tar_unix);
+    let exported = ui.run("wsl.exe", &["--export", source, tar_win.as_str()])?;
+    if !exported.ok() {
+        let _ = fs::remove_file(&tar_unix);
+        bail!("wsl --export failed; no backup was written");
+    }
+    let tar = tar_unix.display().to_string();
     let script = format!(
-        "set -euo pipefail\nwsl.exe --export {} - | {} -r {} -o {}",
-        quote(source),
+        "set -euo pipefail\n{} -r {} -o {} < {}",
         quote(&age),
         quote(&recipient),
-        quote(&partial)
+        quote(&partial),
+        quote(&tar)
     );
-    let ran = ui.run("bash", &["-c", &script])?;
-    if !ran.ok() {
+    let ran = ui.run("bash", &["-c", &script]);
+    // The temp tar holds the whole distro; remove it whatever age did.
+    let _ = fs::remove_file(&tar_unix);
+    if !ran?.ok() {
         let _ = fs::remove_file(&partial);
-        bail!("wsl --export or age failed; no backup was written");
+        bail!("age failed; no backup was written");
     }
     fs::rename(&partial, &unix)?;
     Ok(unix)
@@ -652,12 +669,13 @@ fn status_script(command: &str) -> String {
 }
 
 /// The remote shell that starts the install in tmux. The status file is reset
-/// to a numeric failure sentinel before tmux starts, so a session that dies
-/// before the inner script writes leaves a failure code instead of no file;
-/// the already-running branch returns above the reset and keeps its status.
+/// to a non-numeric `started` marker before tmux starts, so a session that dies
+/// before the inner script writes leaves a marker that no waiter mistakes for a
+/// finished status; the already-running branch returns above the reset and
+/// keeps its status.
 fn install_session_script(command: &str) -> String {
     format!(
-        "set -euo pipefail\nif tmux has-session -t anix-install 2>/dev/null; then\necho 'anix-install already exists; attach with: tmux attach -t anix-install'\nexit 0\nfi\nrm -f \"$HOME/.config/anix/install.status\"\necho 1 > \"$HOME/.config/anix/install.status\"\ntmux new-session -d -s anix-install -c \"$HOME/.config/anix\" '{}'\necho 'started tmux session anix-install'",
+        "set -euo pipefail\nif tmux has-session -t anix-install 2>/dev/null; then\necho 'anix-install already exists; attach with: tmux attach -t anix-install'\nexit 0\nfi\nrm -f \"$HOME/.config/anix/install.status\"\necho started > \"$HOME/.config/anix/install.status\"\ntmux new-session -d -s anix-install -c \"$HOME/.config/anix\" '{}'\necho 'started tmux session anix-install'",
         command.replace('\'', "'\\''")
     )
 }
@@ -762,11 +780,13 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_session_leaves_a_failure_sentinel() {
+    fn a_dead_session_leaves_a_started_marker() {
         let script = install_session_script("true");
         let sentinel = script
-            .find("echo 1 > \"$HOME/.config/anix/install.status\"")
+            .find("echo started > \"$HOME/.config/anix/install.status\"")
             .expect("sentinel write");
+        // Numeric markers look finished to a waiter on install.status.
+        assert!(!script.contains("echo 1 >"), "{script}");
         let tmux = script.find("tmux new-session").expect("tmux start");
         assert!(sentinel < tmux, "sentinel must be written before tmux: {script}");
         // The already-running branch returns before any reset, so a live

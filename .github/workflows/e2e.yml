@@ -83,18 +83,18 @@ jobs:
           $status = '/home/winona/.config/anix/install.status'
           $deadline = (Get-Date).AddMinutes(60)
           # The tmux session starts the install detached and returns at once;
-          # install.status is the only proof that the inner run finished.
+          # only a numeric install.status proves the inner run finished, so the
+          # pre-tmux `started` marker must not end the wait.
+          $code = $null
           while ((Get-Date) -lt $deadline) {
-            wsl -d NixOS -u winona -- cat $status
-            if ($LASTEXITCODE -eq 0) { break }
+            $text = (wsl -d NixOS -u winona -- cat $status 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and $text -match '^\d+$') { $code = $text; break }
             Start-Sleep -Seconds 30
           }
-          wsl -d NixOS -u winona -- cat $status
-          if ($LASTEXITCODE -ne 0) {
+          if ($null -eq $code) {
             wsl -d NixOS -u winona --exec bash -lc 'tmux capture-pane -p -t anix-install 2>/dev/null || echo "no anix-install pane left to capture"'
-            throw "the install inside NixOS wrote no install.status within 60 minutes"
+            throw "the install inside NixOS wrote no finished install.status within 60 minutes"
           }
-          $code = (wsl -d NixOS -u winona -- cat $status | Out-String).Trim()
           if ($code -ne '0') {
             wsl -d NixOS -u winona --exec bash -lc 'tmux capture-pane -p -t anix-install 2>/dev/null || echo "no anix-install pane left to capture"'
             throw "the install inside NixOS failed with status $code"
@@ -172,18 +172,18 @@ jobs:
           $status = '/home/winona/.config/anix/install.status'
           $deadline = (Get-Date).AddMinutes(60)
           # The tmux session starts the install detached and returns at once;
-          # install.status is the only proof that the inner run finished.
+          # only a numeric install.status proves the inner run finished, so the
+          # pre-tmux `started` marker must not end the wait.
+          $code = $null
           while ((Get-Date) -lt $deadline) {
-            wsl -d NixOS -u winona -- cat $status
-            if ($LASTEXITCODE -eq 0) { break }
+            $text = (wsl -d NixOS -u winona -- cat $status 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and $text -match '^\d+$') { $code = $text; break }
             Start-Sleep -Seconds 30
           }
-          wsl -d NixOS -u winona -- cat $status
-          if ($LASTEXITCODE -ne 0) {
+          if ($null -eq $code) {
             wsl -d NixOS -u winona --exec bash -lc 'tmux capture-pane -p -t anix-install 2>/dev/null || echo "no anix-install pane left to capture"'
-            throw "the install inside NixOS wrote no install.status within 60 minutes"
+            throw "the install inside NixOS wrote no finished install.status within 60 minutes"
           }
-          $code = (wsl -d NixOS -u winona -- cat $status | Out-String).Trim()
           if ($code -ne '0') {
             wsl -d NixOS -u winona --exec bash -lc 'tmux capture-pane -p -t anix-install 2>/dev/null || echo "no anix-install pane left to capture"'
             throw "the install inside NixOS failed with status $code"
@@ -492,18 +492,18 @@ jobs:
           $status = '/home/winona/.config/anix/install.status'
           $deadline = (Get-Date).AddMinutes(60)
           # The tmux session starts the install detached and returns at once;
-          # install.status is the only proof that the inner run finished.
+          # only a numeric install.status proves the inner run finished, so the
+          # pre-tmux `started` marker must not end the wait.
+          $code = $null
           while ((Get-Date) -lt $deadline) {
-            wsl -d NixOS -u winona -- cat $status
-            if ($LASTEXITCODE -eq 0) { break }
+            $text = (wsl -d NixOS -u winona -- cat $status 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and $text -match '^\d+$') { $code = $text; break }
             Start-Sleep -Seconds 30
           }
-          wsl -d NixOS -u winona -- cat $status
-          if ($LASTEXITCODE -ne 0) {
+          if ($null -eq $code) {
             wsl -d NixOS -u winona --exec bash -lc 'tmux capture-pane -p -t anix-install 2>/dev/null || echo "no anix-install pane left to capture"'
-            throw "the install inside NixOS wrote no install.status within 60 minutes"
+            throw "the install inside NixOS wrote no finished install.status within 60 minutes"
           }
-          $code = (wsl -d NixOS -u winona -- cat $status | Out-String).Trim()
           if ($code -ne '0') {
             wsl -d NixOS -u winona --exec bash -lc 'tmux capture-pane -p -t anix-install 2>/dev/null || echo "no anix-install pane left to capture"'
             throw "the install inside NixOS failed with status $code"
@@ -536,5 +536,6 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: |
+          wsl -l -v
           Get-PSDrive -Name C,D -ErrorAction SilentlyContinue | Format-Table Name,Used,Free
           wsl -d NixOS -u root --exec bash -lc 'df -h / /nix/store /tmp; free -h; dmesg | tail -60; du -sh /nix/store 2>/dev/null'
