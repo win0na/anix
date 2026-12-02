@@ -13,10 +13,9 @@ param(
   [string]$User = $env:USERNAME,
   [string]$SelfUrl = 'https://raw.githubusercontent.com/win0na/anix/main/install.ps1'
 )
-# WSL interop can pass a Linux PSModulePath; restore the built-in modules.
-if ($env:PSModulePath -notmatch 'WindowsPowerShell') {
-  $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
-}
+# WSL interop can pass a Linux PSModulePath (whose path contains
+# "WindowsPowerShell"), so always use the built-in Windows modules.
+$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $env:WSL_UTF8 = '1'
