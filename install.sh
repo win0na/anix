@@ -32,9 +32,13 @@ is_wsl() {
     grep -qi 'microsoft-standard-WSL2' /proc/version 2>/dev/null
 }
 is_wsl2() {
-  grep -qi 'microsoft-standard-WSL2' /proc/version 2>/dev/null && return 0
-  # A custom kernel string is still WSL2: the distro name and the interop
-  # binfmt handler are enough. WSL1 has neither.
+  # WSL2 always exposes /dev/vsock; WSL1 never does. A stock WSL1 kernel is
+  # *-Microsoft, so the distro name and interop handler cannot outvote it.
+  [[ -e /dev/vsock ]] && return 0
+  local release
+  release=$(uname -r)
+  [[ $release == *-Microsoft ]] && return 1
+  # A custom WSL2 kernel still has the distro name and interop handler.
   [[ -n ${WSL_DISTRO_NAME:-} && -e /proc/sys/fs/binfmt_misc/WSLInterop ]]
 }
 [[ $os == Darwin || $os == Linux ]] || die "unsupported operating system: $os"
@@ -76,6 +80,14 @@ find_nix() {
 cache="https://anix.cachix.org"
 key="anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k="
 
+# WSL2 needs systemd for `nix run` whether or not Nix is already installed.
+# The check is WSL2-only (/dev/vsock), so the fast non-WSL CI job skips it.
+if [[ $os == Linux && ! -e /etc/NIXOS ]] && is_wsl && is_wsl2 &&
+  [[ ! -d /run/systemd/system ]]; then
+  printf '%s\n' 'add this to /etc/wsl.conf, then run wsl --shutdown from Windows and rerun:' '' '[boot]' 'systemd=true' >&2
+  exit 1
+fi
+
 if find_nix; then
   export NIX_CONFIG="experimental-features = nix-command flakes
 extra-substituters = $cache
@@ -84,10 +96,6 @@ else
   if [[ $os == Linux && ! -e /etc/NIXOS ]]; then
     is_wsl || die "run this on WSL2, NixOS, or macOS"
     is_wsl2 || die "WSL2 is required; run: wsl --set-version ${WSL_DISTRO_NAME:-<distro>} 2"
-    if [[ ! -d /run/systemd/system ]]; then
-      printf '%s\n' 'add this to /etc/wsl.conf, then run wsl --shutdown from Windows and rerun:' '' '[boot]' 'systemd=true' >&2
-      exit 1
-    fi
     # The CLI's Windows interop check needs an elevated token, which a distro
     # launched from a normal terminal does not carry. Warn, do not die.
     if is_wsl && grep -qi '^ID=ubuntu' /etc/os-release 2>/dev/null; then
