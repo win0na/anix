@@ -355,9 +355,11 @@ fn first_switch(ui: &Ui, root: &Path) -> Result<()> {
     ui.step("first switch");
     let stage = "/tmp/anix";
     // `/tmp` is a tmpfs and the from-source first switch fills it, which
-    // surfaces as SIGBUS or EIO. `/var/tmp` is on the root disk.
+    // surfaces as SIGBUS or EIO. A 0700 `/var/tmp/anix-nix` is on the root
+    // disk and private: Nix refuses a world-writable TMPDIR, so the shared
+    // `/var/tmp` cannot be used directly.
     let script = format!(
-        "set -euo pipefail\nrm -rf {stage} && mkdir -p {stage}\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo env TMPDIR=/var/tmp PATH=/nix/var/nix/profiles/default/bin:$PATH NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:{stage}#anix --option build-dir /var/tmp/nix-build"
+        "set -euo pipefail\nrm -rf {stage} && mkdir -p {stage}\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo install -d -m 700 /var/tmp/anix-nix && sudo env TMPDIR=/var/tmp/anix-nix PATH=/nix/var/nix/profiles/default/bin:$PATH NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:{stage}#anix --option build-dir /var/tmp/anix-nix"
     );
     let tar = format!(
         "tar -C {} --exclude=./.git --exclude=./result --exclude='./pkgs/*/target' -cf - .",

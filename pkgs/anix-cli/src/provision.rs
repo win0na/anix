@@ -40,7 +40,7 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
         ui.note(&describe(&cfg));
         ui.note(&format!("would write {}", config::CONFIG_RELATIVE));
         ui.note(
-            "would run TMPDIR=/var/tmp nixos-rebuild boot --flake path:<checkout>#anix --option build-dir /var/tmp/nix-build",
+            "would run install -d -m 700 /var/tmp/anix-nix && TMPDIR=/var/tmp/anix-nix nixos-rebuild boot --flake path:<checkout>#anix --option build-dir /var/tmp/anix-nix",
         );
         return Ok(0);
     };
@@ -53,7 +53,7 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
             root.join(config::CONFIG_RELATIVE).display()
         ));
         ui.note(&format!(
-            "would run TMPDIR=/var/tmp nixos-rebuild boot --flake path:{}#anix --option build-dir /var/tmp/nix-build",
+            "would run install -d -m 700 /var/tmp/anix-nix && TMPDIR=/var/tmp/anix-nix nixos-rebuild boot --flake path:{}#anix --option build-dir /var/tmp/anix-nix",
             root.display()
         ));
         return Ok(0);
@@ -77,11 +77,11 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
     };
     let flake = format!("path:{}#anix", root.display());
     // `/tmp` is a tmpfs and a from-source NixOS build (herdr/vscode/
-    // home-manager) fills it, which shows up as SIGBUS or EIO. `/var/tmp`
-    // is on the root disk, so point both Nix's build directory and
-    // nixos-rebuild's own temp files there.
+    // home-manager) fills it, which shows up as SIGBUS or EIO. A 0700
+    // `/var/tmp/anix-nix` is on the root disk and private: Nix refuses a
+    // world-writable TMPDIR, so the shared `/var/tmp` cannot be used directly.
     let script = format!(
-        "TMPDIR=/var/tmp NIX_CONFIG='experimental-features = nix-command flakes' {} boot --flake {} --option build-dir /var/tmp/nix-build",
+        "install -d -m 700 /var/tmp/anix-nix && TMPDIR=/var/tmp/anix-nix NIX_CONFIG='experimental-features = nix-command flakes' {} boot --flake {} --option build-dir /var/tmp/anix-nix",
         quote(rebuild),
         quote(&flake)
     );

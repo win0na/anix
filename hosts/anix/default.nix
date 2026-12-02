@@ -108,9 +108,11 @@ in
   nix.settings = {
     experimental-features = [ "nix-command" "flakes" ];
     # /tmp is a tmpfs and a from-source NixOS build (herdr/vscode/
-    # home-manager) fills it, producing SIGBUS or EIO. /var/tmp is on the
-    # root disk, so keep build scratch space there.
-    build-dir = "/var/tmp/nix-build";
+    # home-manager) fills it, producing SIGBUS or EIO. /var/tmp/anix-nix is
+    # on the root disk and private: Nix refuses a world-writable TMPDIR, so
+    # the shared /var/tmp cannot be the build directory. tmpfiles creates it
+    # at boot; the CLI creates it before each rebuild.
+    build-dir = "/var/tmp/anix-nix";
     trusted-users = [ userName ];
     builders-use-substitutes = true;
   };
@@ -159,9 +161,11 @@ in
   # Create the project root and every relative parent with the anix user's
   # ownership. An absolute root must already exist; this never chowns a system
   # path. nfs-mountd is not allowed to create the export path as root.
-  systemd.tmpfiles.rules = map
-    (dir: "d ${dir} 0755 ${userName} users -")
-    projectsDirs;
+  # The Nix build directory is root-owned and 0700: a world-writable one is
+  # refused, and later boots need it before any rebuild creates it.
+  systemd.tmpfiles.rules =
+    [ "d /var/tmp/anix-nix 0700 root root -" ]
+    ++ map (dir: "d ${dir} 0755 ${userName} users -") projectsDirs;
 
   # NFSv4 only. rpcbind and mountd still exist in the NixOS module but are
   # never opened in the firewall.

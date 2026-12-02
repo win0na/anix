@@ -1089,19 +1089,25 @@ fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
     ui.step("switching anix");
     let flake = format!("{}#anix", nix.flake());
     // `/tmp` is a tmpfs and a from-source build fills it, which shows up
-    // as SIGBUS or EIO. `/var/tmp` is on the root disk.
+    // as SIGBUS or EIO. A 0700 `/var/tmp/anix-nix` is on the root disk and
+    // private: Nix refuses a world-writable TMPDIR, so the shared `/var/tmp`
+    // cannot be used directly. Root creates it before the rebuild.
+    let made = ui.run("sudo", &["install", "-d", "-m", "700", "/var/tmp/anix-nix"])?;
+    if !made.ok() {
+        bail!("could not create /var/tmp/anix-nix for the Nix build directory");
+    }
     let ran = ui.run(
         "sudo",
         &[
             "env",
-            "TMPDIR=/var/tmp",
+            "TMPDIR=/var/tmp/anix-nix",
             "nixos-rebuild",
             "switch",
             "--flake",
             &flake,
             "--option",
             "build-dir",
-            "/var/tmp/nix-build",
+            "/var/tmp/anix-nix",
         ],
     )?;
     match ran.code() {
