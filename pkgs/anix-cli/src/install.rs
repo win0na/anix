@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
-use std::io::IsTerminal;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{IsTerminal, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,6 +16,10 @@ use crate::secrets::Secrets;
 use crate::ui::Ui;
 
 pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
+    if let Some(name) = &args.provision_user {
+        return crate::provision::run(ui, name);
+    }
+
     if current_uid() == 0 {
         ui.fail("run as your user, not root");
         ui.note("sudo puts the checkout, keys, and secrets under /root");
@@ -280,7 +284,7 @@ fn confirm_time_zone(ui: &Ui, cfg: &mut Config, time_zone_set: bool) -> Result<(
     Ok(())
 }
 
-fn write_config(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
+pub(crate) fn write_config(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
     let path = root.join(config::CONFIG_RELATIVE);
     let body = toml::to_string(cfg).context("could not format the config")?;
     let contents = format!(
@@ -325,9 +329,13 @@ fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config, no_mac: bool) -> Re
     secrets.ensure_recovery_key()?;
     ensure_host_key(ui)?;
     ensure_authorized_keys(ui)?;
+    if let Err(error) = ensure_windows_authorized_keys(ui) {
+        ui.warn(&format!("could not merge Windows SSH keys: {error:#}"));
+    }
     ensure_host_recipient(ui, secrets)?;
 
     switch_anix(ui, nix)?;
+    crate::windows::ensure_extras(ui, nix.root, &cfg.anix);
     ensure_code_tunnel(ui)?;
 
     if !ui.dry_run && secrets.file().exists() {
@@ -793,6 +801,122 @@ fn ensure_authorized_keys(ui: &Ui) -> Result<()> {
         ui.info("no keys added");
     }
     Ok(())
+}
+
+/// Merge the invoking Windows account's SSH public keys into this user's
+/// `authorized_keys`. WSL only, and never fatal: a missing drive or an empty
+/// profile just leaves the generated key to be added on the next run.
+fn ensure_windows_authorized_keys(ui: &Ui) -> Result<()> {
+    if !crate::probe::is_wsl() || ui.dry_run {
+        return Ok(());
+    }
+    let Some(home) = env::var_os("HOME") else {
+        return Ok(());
+    };
+    let path = PathBuf::from(home).join(".ssh/authorized_keys");
+
+    // wslpath and powershell live in the Windows directories, which the NixOS
+    // PATH may not carry; extending it is what makes the profile resolvable.
+    if crate::migrate::ensure_windows_tools(ui).is_err() {
+        ui.note("could not resolve the Windows profile; skipping SSH key merge");
+        return Ok(());
+    }
+    let profile = crate::migrate::powershell(ui, "$env:USERPROFILE")
+        .and_then(|windows| crate::migrate::wslpath_u(ui, &windows))
+        .map(PathBuf::from);
+    let profile = match profile {
+        Ok(profile) => profile,
+        Err(_) => {
+            ui.note("could not resolve the Windows profile; skipping SSH key merge");
+            return Ok(());
+        }
+    };
+
+    let candidates = windows_public_keys(&profile.join(".ssh"));
+    if candidates.is_empty() {
+        ui.note("no Windows SSH public keys found; generated key will be added on the next run");
+        return Ok(());
+    }
+
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let (merged, added) = merge_keys(&existing, &candidates);
+    if added == 0 {
+        ui.info("Windows SSH keys already authorized");
+        return Ok(());
+    }
+    let dir = path.parent().context("authorized_keys has no parent")?;
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(merged.as_bytes())?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    ui.info(&format!(
+        "merged {added} Windows key(s) into {}",
+        path.display()
+    ));
+    Ok(())
+}
+
+/// Every non-empty line of every `*.pub` in one Windows profile's `.ssh`.
+/// Other profiles under `C:\Users` are deliberately ignored: only the account
+/// invoking the install may authorize keys. An unreadable directory is empty.
+fn windows_public_keys(ssh: &Path) -> Vec<String> {
+    let mut keys = Vec::new();
+    let Ok(files) = fs::read_dir(ssh) else {
+        return keys;
+    };
+    for file in files.flatten() {
+        let path = file.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("pub") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if !line.is_empty() {
+                keys.push(line.to_string());
+            }
+        }
+    }
+    keys
+}
+
+/// Merge candidate public keys into an `authorized_keys` body. Blank and
+/// comment lines are skipped, a key already present (by type and body) is not
+/// repeated, and the result keeps one trailing newline. Returns the new body
+/// and the number of keys added. Pure, for tests.
+fn merge_keys(existing: &str, candidates: &[String]) -> (String, usize) {
+    let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
+    let mut added = 0;
+    for candidate in candidates {
+        let key = candidate.trim();
+        if key.is_empty() || key.starts_with('#') {
+            continue;
+        }
+        let already = lines.iter().any(|line| {
+            let line = line.trim();
+            !line.is_empty()
+                && !line.starts_with('#')
+                && key_material(line) == key_material(key)
+        });
+        if already {
+            continue;
+        }
+        lines.push(key.to_string());
+        added += 1;
+    }
+    let mut body = lines.join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    (body, added)
 }
 
 /// Collapse the whitespace in a pasted key so it matches the file format.
@@ -1325,6 +1449,37 @@ mod tests {
     }
 
     #[test]
+    fn merges_windows_keys_without_duplicates() {
+        let existing = "# devices\nssh-ed25519 AAAA one\n";
+        let candidates = vec![
+            "ssh-ed25519 AAAA one".to_string(),
+            "  ssh-rsa BBBB two  ".to_string(),
+            "".to_string(),
+            "# a comment".to_string(),
+            "ssh-rsa BBBB two".to_string(),
+            "ssh-rsa CCCC three".to_string(),
+        ];
+        let (merged, added) = merge_keys(existing, &candidates);
+        assert_eq!(added, 2);
+        assert_eq!(
+            merged,
+            "# devices\nssh-ed25519 AAAA one\nssh-rsa BBBB two\nssh-rsa CCCC three\n"
+        );
+        assert!(merged.ends_with('\n'));
+    }
+
+    #[test]
+    fn merging_into_an_empty_file_keeps_one_trailing_newline() {
+        let (merged, added) = merge_keys("", &["ssh-ed25519 AAAA one".to_string()]);
+        assert_eq!(added, 1);
+        assert_eq!(merged, "ssh-ed25519 AAAA one\n");
+
+        let (empty, added) = merge_keys("", &[]);
+        assert_eq!(added, 0);
+        assert_eq!(empty, "");
+    }
+
+    #[test]
     fn appends_one_key_per_line_with_tight_modes() {
         let dir = std::env::temp_dir().join(format!("anix-keys-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1347,6 +1502,24 @@ mod tests {
                 & 0o777,
             0o700
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_invoking_profile_keys_are_scanned() {
+        let dir = std::env::temp_dir().join(format!("anix-win-keys-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mine = dir.join("me/.ssh");
+        let other = dir.join("other/.ssh");
+        fs::create_dir_all(&mine).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(mine.join("id_ed25519.pub"), "ssh-ed25519 AAAA mine\n").unwrap();
+        fs::write(other.join("id_ed25519.pub"), "ssh-ed25519 BBBB other\n").unwrap();
+        fs::write(mine.join("known_hosts"), "not a key\n").unwrap();
+
+        let keys = windows_public_keys(&mine);
+        assert_eq!(keys, vec!["ssh-ed25519 AAAA mine".to_string()]);
+        assert!(!keys.iter().any(|key| key.contains("BBBB")));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

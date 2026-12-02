@@ -53,6 +53,7 @@ Install or update this host
 | --- | --- | --- |
 | `--migrate` |  | Export Ubuntu before importing NixOS (Ubuntu WSL only) |
 | `--no-mac` |  | Skip preparing the Mac after the switch |
+| `--provision-user <NAME>` |  | Provision the first non-root user in a fresh NixOS-WSL image (root only) |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
 

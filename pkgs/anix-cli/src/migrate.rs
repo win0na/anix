@@ -17,7 +17,7 @@ pub const DISTRO: &str = "NixOS";
 const IMAGE_URL: &str =
     "https://github.com/nix-community/NixOS-WSL/releases/download/2605.7.2/nixos.wsl";
 const IMAGE_SHA: &str = "e7180ad555fdcb8e1e057e2ef056de467603a5e502ff8531053738371be3f6b9";
-const INSTALL_URL: &str = "https://raw.githubusercontent.com/win0na/anix/main/scripts/install";
+const INSTALL_URL: &str = "https://raw.githubusercontent.com/win0na/anix/main/install.sh";
 
 /// Which path this run takes: keep a copy of Ubuntu, or import beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,9 +131,13 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
         ui.note("no Ubuntu export; rerun anix install --migrate if you need a backup first");
     }
 
-    stage_and_run_helper(ui, root, &cfg)?;
+    ui.step("preparing Windows");
+    let destination = windows_destination(ui)?;
+    if !crate::windows::import_image(ui, root, DISTRO, &destination, IMAGE_URL, IMAGE_SHA)? {
+        bail!("the Windows import failed; read the install.ps1 output above");
+    }
     if !distro_exists(ui) {
-        bail!("{DISTRO} was not created; read the helper log under %TEMP%\\anix");
+        bail!("{DISTRO} was not created; read the install.ps1 output above");
     }
     ui.ok(&format!("{DISTRO} exists"));
 
@@ -206,7 +210,7 @@ fn decryption_message(error: &anyhow::Error, file: &Path) -> Option<String> {
     ))
 }
 
-fn ensure_windows_tools(ui: &Ui) -> Result<()> {
+pub(crate) fn ensure_windows_tools(ui: &Ui) -> Result<()> {
     if nix::on_path("wsl.exe") && nix::on_path("powershell.exe") {
         return Ok(());
     }
@@ -226,7 +230,7 @@ fn ensure_windows_tools(ui: &Ui) -> Result<()> {
     Ok(())
 }
 
-fn powershell(ui: &Ui, script: &str) -> Result<String> {
+pub(crate) fn powershell(ui: &Ui, script: &str) -> Result<String> {
     let output = ui.capture("powershell.exe", &["-NoProfile", "-Command", script])?;
     if !output.success() {
         bail!("powershell failed: {}", output.stderr.trim());
@@ -234,7 +238,7 @@ fn powershell(ui: &Ui, script: &str) -> Result<String> {
     Ok(output.stdout.replace("\r", "").trim().to_string())
 }
 
-fn wslpath_u(ui: &Ui, windows: &str) -> Result<String> {
+pub(crate) fn wslpath_u(ui: &Ui, windows: &str) -> Result<String> {
     let output = ui.capture("wslpath", &["-u", windows])?;
     if !output.success() {
         bail!("wslpath could not convert {windows}");
@@ -340,57 +344,11 @@ fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets, source: &str) -> Result<
     Ok(unix)
 }
 
-fn stage_and_run_helper(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
-    let temp = powershell(ui, "$env:TEMP")?;
-    let stage_win = format!("{temp}\\anix");
-    let stage = PathBuf::from(wslpath_u(ui, &stage_win)?);
-    fs::create_dir_all(&stage)?;
-    let source = root.join("scripts/bootstrap-windows.ps1");
-    let target = stage.join("bootstrap-windows.ps1");
-    fs::copy(&source, &target).with_context(|| format!("could not copy {}", source.display()))?;
-    let helper = format!("{stage_win}\\bootstrap-windows.ps1");
-
-    let args = vec![
-        "-DistroName".to_string(),
-        DISTRO.to_string(),
-        "-AnixUser".to_string(),
-        cfg.anix.clone(),
-        "-MacUser".to_string(),
-        cfg.amac.clone(),
-        "-MacHost".to_string(),
-        cfg.mac_host.clone(),
-        "-ProjectsDir".to_string(),
-        cfg.projects_dir.clone(),
-        "-ImageUrl".to_string(),
-        IMAGE_URL.to_string(),
-        "-ImageSha256".to_string(),
-        IMAGE_SHA.to_string(),
-        "-Yes".to_string(),
-        "-SkipWslUpdate".to_string(),
-        "-NoShutdown".to_string(),
-        "-NoFirstSwitch".to_string(),
-        "-NoClone".to_string(),
-        "-NoBootstrap".to_string(),
-        "-NoMac".to_string(),
-    ];
-
-    ui.step("preparing Windows");
-    // Elevation is a prerequisite checked before the plan, so the helper runs
-    // in this already-elevated interop. No UAC prompt to show over SSH.
-    let mut command = vec![
-        "-NoProfile".to_string(),
-        "-ExecutionPolicy".to_string(),
-        "Bypass".to_string(),
-        "-File".to_string(),
-        helper,
-    ];
-    command.extend(args);
-    let refs: Vec<&str> = command.iter().map(String::as_str).collect();
-    let ran = ui.run("powershell.exe", &refs)?;
-    if !ran.ok() {
-        bail!("the Windows helper failed; read the log under %TEMP%\\anix");
-    }
-    Ok(())
+/// Where the PS1 puts the new distro: `%LOCALAPPDATA%\anix\<DISTRO>`, resolved
+/// on this machine rather than hard-coding a user path.
+fn windows_destination(ui: &Ui) -> Result<String> {
+    let local = powershell(ui, "$env:LOCALAPPDATA")?;
+    Ok(format!("{local}\\anix\\{DISTRO}"))
 }
 
 fn first_switch(ui: &Ui, root: &Path) -> Result<()> {
@@ -594,7 +552,10 @@ mod tests {
     #[test]
     fn the_inner_install_gets_the_flags() {
         let plain = install_command(false, false);
-        assert!(plain.contains("scripts/install"), "{plain}");
+        assert!(
+            plain.contains("raw.githubusercontent.com/win0na/anix/main/install.sh"),
+            "{plain}"
+        );
         assert!(plain.contains("mktemp"), "{plain}");
         assert!(plain.contains("trap 'rm -f \"$f\"' EXIT"), "{plain}");
         assert!(plain.contains("bash \"$f\""), "{plain}");

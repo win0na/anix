@@ -65,6 +65,10 @@ pub struct InstallArgs {
     /// Skip preparing the Mac after the switch.
     #[arg(long)]
     pub no_mac: bool,
+
+    /// Provision the first non-root user in a fresh NixOS-WSL image (root only).
+    #[arg(long, value_name = "NAME", conflicts_with = "migrate")]
+    pub provision_user: Option<String>,
 }
 
 #[derive(Debug, Args)]

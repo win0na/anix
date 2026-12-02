@@ -40,14 +40,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $inner = @'
           set -euo pipefail
-          curl -fsSL "https://raw.githubusercontent.com/win0na/anix/__SHA__/scripts/install" -o /tmp/install.sh
-          exec script -qec 'bash /tmp/install.sh' /dev/null
+          curl -fsSL "https://raw.githubusercontent.com/win0na/anix/__SHA__/install.sh" -o /tmp/install.sh
+          exec bash /tmp/install.sh --yes --no-mac
           '@
           $inner = $inner.Replace('__SHA__', $env:GITHUB_SHA)
           $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($inner))
-          # Four config prompts take their defaults, then "n" to the Mac offer.
-          $answers = ("`n" * 12) + "n`n"
-          $answers | wsl -d Ubuntu -u winona --exec bash -lc "echo $encoded | base64 -d > /tmp/anix-step.sh && exec bash /tmp/anix-step.sh"
+          # --yes takes every default, so the console needs no prompt answers.
+          wsl -d Ubuntu -u winona --exec bash -lc "echo $encoded | base64 -d > /tmp/anix-step.sh && exec bash /tmp/anix-step.sh"
           if ($LASTEXITCODE -ne 0) { throw "the console install failed with $LASTEXITCODE" }
       - name: Check the migrated distro
         shell: pwsh
@@ -73,7 +72,7 @@ jobs:
           set -euo pipefail
           /usr/sbin/sshd
           sleep 2
-          su - winona -c "cd ~/.config/anix && ssh -o StrictHostKeyChecking=no -o BatchMode=yes -i ~/.ssh/id_ed25519 localhost 'export PATH=/mnt/c/Windows/System32:/mnt/c/Windows/System32/WindowsPowerShell/v1.0:\$PATH; cd ~/.config/anix && exec ./scripts/install --yes'"
+          su - winona -c "cd ~/.config/anix && ssh -o StrictHostKeyChecking=no -o BatchMode=yes -i ~/.ssh/id_ed25519 localhost 'export PATH=/mnt/c/Windows/System32:/mnt/c/Windows/System32/WindowsPowerShell/v1.0:\$PATH; cd ~/.config/anix && export ANIX_FLAKE=path:\$HOME/.config/anix#anix && exec ./install.sh --yes'"
           '@
           $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($inner))
           wsl -d Ubuntu -u root --exec bash -lc "echo $encoded | base64 -d > /tmp/anix-step.sh && exec bash /tmp/anix-step.sh"
@@ -116,9 +115,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
           if (-not $admin) { throw "the runner is not elevated; the console job needs an administrator token" }
-          $repo = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git"
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\scripts\bootstrap-windows.ps1" -Yes -SkipWslUpdate -NoShutdown -NoMac -SkipFirewall -DistroName NixOS -AnixUser winona -MacUser winona -ProjectsDir src -NetworkingMode nat -RepoUrl $repo
-          if ($LASTEXITCODE -ne 0) { throw "the console bootstrap failed with $LASTEXITCODE" }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Install -Distro NixOS -User winona -Yes -NoMac
+          if ($LASTEXITCODE -ne 0) { throw "the console install failed with $LASTEXITCODE" }
       - name: Check the installed host
         shell: pwsh
         run: |
@@ -163,22 +161,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $file = Join-Path $env:GITHUB_WORKSPACE 'scripts\bootstrap-windows.ps1'
-          $repo = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git"
+          $file = Join-Path $env:GITHUB_WORKSPACE 'install.ps1'
           $command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$file`" " +
-            "-Yes -SkipWslUpdate -NoShutdown -NoMac -SkipFirewall -DistroName NixOS " +
-            "-AnixUser winona -MacUser winona -ProjectsDir src -NetworkingMode nat " +
-            "-RepoUrl `"$repo`""
-          # No pty, no administrator token: the script must restart under gsudo.
+            "-Action Install -Distro NixOS -User winona -Yes -NoMac"
+          # No pty, no administrator token: install.ps1 must restart under gsudo.
           ssh -i $env:ANIX_CI_KEY -o StrictHostKeyChecking=no -o BatchMode=yes runneradmin@localhost $command
-          if ($LASTEXITCODE -ne 0) { throw "the SSH bootstrap failed with $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { throw "the SSH install failed with $LASTEXITCODE" }
       - name: Check the installed host
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && ./scripts/check.sh'
           if ($LASTEXITCODE -ne 0) { throw "check.sh failed in the new distro with $LASTEXITCODE" }
-      - name: Show the Windows helper log
-        if: failure()
-        shell: pwsh
-        run: Get-Content "$env:TEMP\anix\anix-bootstrap-windows.log"

@@ -46,9 +46,21 @@ runs:
         chmod 700 /home/$user/.ssh
         chmod 600 /home/$user/.ssh/authorized_keys
         chown -R ${user}:${user} /home/$user/.ssh
+        # install.sh installs Nix with the daemon and refuses to run without
+        # systemd; the base image ships no /etc/wsl.conf.
+        if [ -e /etc/wsl.conf ]; then
+          grep -Eq '^[[:space:]]*systemd[[:space:]]*=[[:space:]]*true' /etc/wsl.conf ||
+            printf '\n[boot]\nsystemd=true\n' >> /etc/wsl.conf
+        else
+          printf '[boot]\nsystemd=true\n' > /etc/wsl.conf
+        fi
         "@
 
         $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($setup))
         # Write the script to a file so the WSL process stdin stays the caller's.
         wsl -d $distro -u root --exec bash -lc "echo $encoded | base64 -d > /tmp/anix-step.sh && exec bash /tmp/anix-step.sh"
         if ($LASTEXITCODE -ne 0) { throw "Ubuntu setup failed with $LASTEXITCODE" }
+
+        # Boot the distro again so the new [boot] systemd=true takes effect.
+        wsl.exe --shutdown
+        if ($LASTEXITCODE -ne 0) { throw "wsl --shutdown failed with $LASTEXITCODE" }

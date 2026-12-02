@@ -12,7 +12,8 @@ Validate the repository without installing anything:
   - run bash -n on every file in scripts/
   - run bash -n on the E2E helper and stubs
   - run shellcheck on every scripts/ file from PATH or nixpkgs
-  - parse scripts/bootstrap-windows.ps1 with pwsh
+  - run bash -n and shellcheck on install.sh
+  - parse install.ps1 with pwsh
   - run the brew-shim Rust tests
   - run the anix-cli Rust tests
   - compare docs/reference.md with `anix help --markdown`
@@ -143,18 +144,29 @@ while IFS= read -r -d '' file; do
   fi
 done < <(find "$repo_root/scripts" -maxdepth 2 -type f ! -name '*.ps1' -print0)
 
-echo "==> pwsh parse scripts/bootstrap-windows.ps1"
+echo "==> bash -n install.sh"
+bash -n "$repo_root/install.sh" || fail "syntax error in install.sh"
+
+echo "==> shellcheck install.sh"
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck "$repo_root/install.sh" || fail "shellcheck failed for install.sh"
+else
+  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#shellcheck -c \
+    shellcheck "$repo_root/install.sh" || fail "shellcheck failed for install.sh"
+fi
+
+echo "==> pwsh parse install.ps1"
 if command -v pwsh >/dev/null 2>&1; then
   pwsh_bin=pwsh
 else
   pwsh_bin=""
 fi
 if [[ -n $pwsh_bin ]]; then
-  "$pwsh_bin" -NoProfile -Command '$e = $null; $t = $null; [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "scripts/bootstrap-windows.ps1"), [ref]$t, [ref]$e) | Out-Null; if ($e) { $e | ForEach-Object { Write-Error $_ }; exit 1 }' ||
-    fail "PowerShell parse failed for scripts/bootstrap-windows.ps1"
+  "$pwsh_bin" -NoProfile -Command '$e = $null; $t = $null; [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "install.ps1"), [ref]$t, [ref]$e) | Out-Null; if ($e) { $e | ForEach-Object { Write-Error $_ }; exit 1 }' ||
+    fail "PowerShell parse failed for install.ps1"
 else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#powershell -c pwsh -NoProfile -Command '$e = $null; $t = $null; [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "scripts/bootstrap-windows.ps1"), [ref]$t, [ref]$e) | Out-Null; if ($e) { $e | ForEach-Object { Write-Error $_ }; exit 1 }' ||
-    fail "PowerShell parse failed for scripts/bootstrap-windows.ps1"
+  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#powershell -c pwsh -NoProfile -Command '$e = $null; $t = $null; [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "install.ps1"), [ref]$t, [ref]$e) | Out-Null; if ($e) { $e | ForEach-Object { Write-Error $_ }; exit 1 }' ||
+    fail "PowerShell parse failed for install.ps1"
 fi
 
 echo "==> cargo test pkgs/brew-shim"

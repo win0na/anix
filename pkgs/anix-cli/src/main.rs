@@ -23,9 +23,11 @@ mod migrate;
 mod nix;
 mod probe;
 mod proc;
+mod provision;
 mod secrets;
 mod ssh;
 mod ui;
+mod windows;
 
 use cli::{Cli, Command};
 use config::Config;

@@ -1,19 +1,21 @@
 #!/usr/bin/env bats
-# The install shim over a real SSH session. No pty is allocated, which is the
-# case the no-tty gate exists for.
+# The curl entry point over a real SSH session. No pty is allocated, which is
+# the case the no-tty gate exists for.
 
 setup() {
   load lib
   e2e_setup
+  # Exercise this checkout through `nix run` instead of github:win0na/anix.
+  export ANIX_FLAKE="path:$ANIX_E2E_SOURCE#anix"
 }
 
 @test "install imports NixOS by default without exporting Ubuntu" {
-  # scripts/install only takes the Ubuntu path when /etc/NIXOS is absent; on a
-  # NixOS-WSL host the install imports NixOS instead and writes no distro home.
+  # install.sh backs up Ubuntu only when --migrate asks for it; the default
+  # fresh path imports NixOS and writes no distro home into the fixture.
   if [[ -e /etc/NIXOS ]]; then
     skip "this path runs on Ubuntu WSL, not NixOS"
   fi
-  run ./scripts/install --yes
+  run ./install.sh --yes
   [ "$status" -eq 0 ]
   echo "$output" | grep -q "no Ubuntu export"
 
@@ -24,7 +26,7 @@ setup() {
 }
 
 @test "without a tty and without --yes the config prompts stop" {
-  run ./scripts/install
+  run ./install.sh
   [ "$status" -eq 1 ]
   echo "$output" | grep -q "no terminal for the config prompts"
   echo "$output" | grep -q "anix = $E2E_USER"

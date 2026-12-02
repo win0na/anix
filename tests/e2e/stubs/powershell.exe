@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Minimal powershell.exe: the environment queries migrate reads, plus a stub
-# for scripts/bootstrap-windows.ps1 that registers the distribution.
+# Minimal powershell.exe: the environment queries the install reads, plus a
+# stub for install.ps1 that registers the imported distribution.
 set -u
 cmd=""
 file=""
@@ -16,29 +16,62 @@ done
 if [[ -n $cmd ]]; then
   case "$cmd" in
     *USERPROFILE*) printf '%s\r\n' "${ANIX_E2E_WIN_HOME:?}"; exit 0 ;;
+    *LOCALAPPDATA*) printf '%s\r\n' "${ANIX_E2E_WIN_LOCALAPPDATA:-C:\\Users\\e2e\\AppData\\Local}"; exit 0 ;;
     *TEMP*) printf '%s\r\n' "${ANIX_E2E_WIN_TEMP:?}"; exit 0 ;;
     *Administrator*) printf '%s\r\n' "${ANIX_E2E_ADMIN:-True}"; exit 0 ;;
     *) exit 1 ;;
   esac
 fi
 case "$file" in
-  *bootstrap-windows.ps1)
-    distro=NixOS
-    user=nixos
-    while (($#)); do
-      case "$1" in
-        -DistroName) distro=$2; shift 2 ;;
-        -AnixUser) user=$2; shift 2 ;;
-        *) shift ;;
-      esac
-    done
+  *install.ps1) ;;
+  *) exit 1 ;;
+esac
+
+action=Install
+distro=NixOS
+destination=""
+user=""
+image_url=""
+image_sha256=""
+yes=0
+migrate=0
+no_mac=0
+while (($#)); do
+  case "$1" in
+    -Action) action=$2; shift 2 ;;
+    -Distro) distro=$2; shift 2 ;;
+    -Destination) destination=$2; shift 2 ;;
+    -User) user=$2; shift 2 ;;
+    -ImageUrl) image_url=$2; shift 2 ;;
+    -ImageSha256) image_sha256=$2; shift 2 ;;
+    -Yes) yes=1; shift ;;
+    -Migrate) migrate=1; shift ;;
+    -NoMac) no_mac=1; shift ;;
+    *) shift ;;
+  esac
+done
+
+# ANIX_E2E_WIN_TEMP is a Windows path; map C: onto the fixture's win root.
+win_temp=${ANIX_E2E_WIN_TEMP:-C:\\Users\\e2e\\AppData\\Local\\Temp}
+unix_temp=${win_temp//\\//}
+if [[ $unix_temp == [Cc]:* ]]; then
+  unix_temp=$ANIX_E2E_WIN_ROOT/${unix_temp:2}
+fi
+logdir=$unix_temp/anix
+log() {
+  mkdir -p "$logdir"
+  printf '%s\n' "$*" >>"$logdir/anix-install.log"
+}
+
+case "$action" in
+  Import)
+    # Import carries no -User; the image is provisioned for the harness user.
+    user=${ANIX_E2E_USER:-${E2E_USER:-winona}}
     dir=$ANIX_E2E_WSL_ROOT/distros/$distro
     mkdir -p "$dir/home/$user" "$dir/users" "$dir/root"
     touch "$dir/users/$user"
-    logdir=$ANIX_E2E_WIN_ROOT/Users/e2e/AppData/Local/Temp/anix
-    mkdir -p "$logdir"
-    printf 'stub helper: imported %s for %s\n' "$distro" "$user" >"$logdir/anix-bootstrap-windows.log"
-    exit 0
+    log "imported $distro for $user destination=$destination image=$image_url sha=$image_sha256 yes=$yes migrate=$migrate no_mac=$no_mac"
     ;;
+  KeepAlive|Interop) log "$action $distro $user" ;;
 esac
-exit 1
+exit 0

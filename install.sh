@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Install Nix if missing, then run `anix install` from the public flake.
+set -euo pipefail
+if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+  echo "error: run as your user, not root" >&2
+  echo "sudo puts the checkout, keys, and secrets under /root" >&2
+  exit 1
+fi
+usage() {
+  cat <<'EOF'
+Usage: install.sh [options]
+
+Installs Nix when missing, then runs `anix install`; options pass through.
+EOF
+}
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+say() { printf '\n==> %s\n' "$*"; }
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+os=$(uname -s)
+dry_run=0
+for arg in "$@"; do
+  [[ $arg == --dry-run ]] && dry_run=1
+done
+is_wsl() {
+  [[ -n ${WSL_DISTRO_NAME:-} ]] ||
+    grep -qi 'microsoft-standard-WSL2' /proc/version 2>/dev/null
+}
+[[ $os == Darwin || $os == Linux ]] || die "unsupported operating system: $os"
+
+if [[ $os == Darwin ]] && ! xcode-select -p >/dev/null 2>&1; then
+  if [[ $dry_run -eq 1 ]]; then
+    say "would install the Xcode command line tools"
+  else
+    say "installing the Xcode command line tools"
+    xcode-select --install || true
+    printf 'finish the installer, then rerun\n'
+    exit 1
+  fi
+fi
+find_nix() {
+  command -v nix >/dev/null 2>&1 && return 0
+  local dir
+  for dir in "$HOME/.nix-profile/bin" /nix/var/nix/profiles/default/bin \
+    /run/current-system/sw/bin; do
+    [[ -x $dir/nix ]] && { PATH="$dir:$PATH"; export PATH; return 0; }
+  done
+  return 1
+}
+
+cache="https://anix.cachix.org"
+key="anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k="
+
+if find_nix; then
+  export NIX_CONFIG="experimental-features = nix-command flakes
+extra-substituters = $cache
+extra-trusted-public-keys = $key"
+else
+  if [[ $os == Linux && ! -e /etc/NIXOS ]]; then
+    is_wsl || die "run this on WSL2, NixOS, or macOS"
+    if [[ ! -d /run/systemd/system ]]; then
+      printf '%s\n' 'add this to /etc/wsl.conf, then run wsl --shutdown from Windows and rerun:' '' '[boot]' 'systemd=true' >&2
+      exit 1
+    fi
+  fi
+
+  if [[ $dry_run -eq 1 ]]; then
+    say "would install Nix"
+    exit 0
+  fi
+
+  if [[ $os == Linux ]]; then
+    missing=()
+    command -v curl >/dev/null 2>&1 || missing+=(curl)
+    command -v xz >/dev/null 2>&1 || missing+=(xz-utils)
+    if ((${#missing[@]})); then
+      command -v apt-get >/dev/null 2>&1 || die "install ${missing[*]} and rerun"
+      sudo apt-get update
+      sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}"
+    fi
+  fi
+
+  say "installing Nix"
+  installer=$(mktemp "${TMPDIR:-/tmp}/anix-nix-install.XXXXXX")
+  conf=$(mktemp "${TMPDIR:-/tmp}/anix-nix-conf.XXXXXX")
+  trap 'rm -f "$installer" "$conf"' EXIT
+  printf 'extra-substituters = %s\nextra-trusted-public-keys = %s\n' \
+    "$cache" "$key" >"$conf"
+  curl --proto '=https' --tlsv1.2 -fsSL https://nixos.org/nix/install \
+    -o "$installer" || die "could not download the Nix installer"
+  sh "$installer" --daemon --yes --nix-extra-conf-file "$conf" ||
+    die "the Nix installer failed"
+  rm -f "$installer" "$conf"
+  find_nix || die "Nix is installed but not on PATH; open a new shell and rerun"
+fi
+
+flake=${ANIX_FLAKE:-github:win0na/anix}; flake=${flake%#anix}
+exec nix --extra-experimental-features 'nix-command flakes' \
+  run "$flake#anix" -- install "$@"
