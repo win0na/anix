@@ -107,7 +107,10 @@ fn run() -> Result<u8> {
 
 fn context() -> Result<(PathBuf, Config)> {
     let cwd = std::env::current_dir()?;
-    let root = config::find_root(&cwd).context("run this from the anix checkout")?;
+    // The same resolution `anix install` and `anix doctor` use: the flake
+    // above the cwd, else `$HOME/.config/anix`. A run from `$HOME` (the Launch
+    // Daemon's `mount-src`) still finds the checkout.
+    let root = config::checkout_root(&cwd).context("no anix checkout; run anix install first")?;
     let loaded = config::load_from(&root);
     if let Some(error) = loaded.error {
         anyhow::bail!("local/anix.toml: {error}");

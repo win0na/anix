@@ -98,11 +98,18 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
         ui.warn("--migrate only applies to Ubuntu WSL; continuing with a normal install");
     }
     let tty = std::io::stdin().is_terminal();
-    let export = asks_export(ubuntu_wsl, args.migrate, ui.assume_yes, tty, ui.dry_run)
-        && ui.ask(
-            "Export Ubuntu to an encrypted backup before importing NixOS?",
-            false,
-        )?;
+    let backup_tar = env::var_os("ANIX_BACKUP_TAR").is_some_and(|value| !value.is_empty());
+    let export = asks_export(
+        ubuntu_wsl,
+        args.migrate,
+        ui.assume_yes,
+        tty,
+        ui.dry_run,
+        backup_tar,
+    ) && ui.ask(
+        "Export Ubuntu to an encrypted backup before importing NixOS?",
+        false,
+    )?;
     let migration = if export {
         Migration::Export
     } else {
@@ -420,15 +427,18 @@ fn migration_choice(ubuntu_wsl: bool, migrate_flag: bool) -> Migration {
 }
 
 /// Whether the export prompt should run. A dry run never asks; `--migrate`,
-/// `--yes`, and a missing tty are decided without a prompt.
+/// `--yes`, and a missing tty are decided without a prompt. Neither is a
+/// missing `ANIX_BACKUP_TAR`: a distro cannot export itself, so the answer
+/// could only lead to the manual export steps.
 fn asks_export(
     ubuntu_wsl: bool,
     migrate_flag: bool,
     assume_yes: bool,
     tty: bool,
     dry_run: bool,
+    backup_tar: bool,
 ) -> bool {
-    ubuntu_wsl && !migrate_flag && !assume_yes && tty && !dry_run
+    ubuntu_wsl && !migrate_flag && !assume_yes && tty && !dry_run && backup_tar
 }
 
 fn wsl(
@@ -512,7 +522,11 @@ fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
         match env::current_exe() {
             Ok(exe) => {
                 let exe = exe.display().to_string();
-                let ran = ui.run("sudo", &[exe.as_str(), "mount-src"])?;
+                // sudo resets the environment, so `ANIX_ROOT` has to be a
+                // command-line assignment; the mount then resolves the same
+                // checkout even when the caller is in `$HOME`.
+                let root = format!("ANIX_ROOT={}", nix.root.display());
+                let ran = ui.run("sudo", &[root.as_str(), exe.as_str(), "mount-src"])?;
                 if !ran.ok() {
                     ui.warn(
                         "NFS mount failed; run: sudo anix mount-src (the LaunchDaemon retries)",
@@ -1411,12 +1425,25 @@ mod tests {
         assert_eq!(migration_choice(true, false), Migration::Fresh);
         // The prompt settings decide only whether to ask, never the default.
         // A dry run never asks, even on an interactive Ubuntu WSL host.
-        assert!(!asks_export(true, false, false, true, true));
-        assert!(asks_export(true, false, false, true, false));
-        assert!(!asks_export(true, true, false, true, false));
-        assert!(!asks_export(true, false, true, true, false));
-        assert!(!asks_export(true, false, false, false, false));
-        assert!(!asks_export(false, false, false, true, false));
+        assert!(!asks_export(true, false, false, true, true, true));
+        assert!(asks_export(true, false, false, true, false, true));
+        assert!(!asks_export(true, true, false, true, false, true));
+        assert!(!asks_export(true, false, true, true, false, true));
+        assert!(!asks_export(true, false, false, false, false, true));
+        assert!(!asks_export(false, false, false, true, false, true));
+    }
+
+    #[test]
+    fn the_export_prompt_needs_a_tar() {
+        // A distro cannot export itself: with no ANIX_BACKUP_TAR the prompt
+        // would lead only to the manual export steps, so it never asks.
+        assert!(!asks_export(true, false, false, true, false, false));
+        // With a tar to encrypt, an interactive Ubuntu WSL run can ask.
+        assert!(asks_export(true, false, false, true, false, true));
+        // The flag, --yes and the tty rules still win over the tar.
+        assert!(!asks_export(true, true, false, true, false, true));
+        assert!(!asks_export(true, false, true, true, false, true));
+        assert!(!asks_export(true, false, false, false, false, true));
     }
 
     #[test]

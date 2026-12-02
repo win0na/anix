@@ -203,7 +203,7 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
     } else {
         ui.note("projects were not copied; add them to the new distro yourself");
     }
-    start_install(ui, &cfg, ui.assume_yes, no_mac)?;
+    start_install(ui, &cfg, no_mac)?;
 
     ui.step("done");
     ui.note(&format!(
@@ -320,6 +320,19 @@ pub(crate) fn wslpath_u(ui: &Ui, windows: &str) -> Result<String> {
     Ok(output.stdout.trim().to_string())
 }
 
+/// A path is already usable when it starts at the root; only a Windows path
+/// needs `wslpath`, which turns `/mnt/c/...` into a drive path and back.
+fn is_posix_path(path: &str) -> bool {
+    path.starts_with('/')
+}
+
+fn unix_path(ui: &Ui, path: &str) -> Result<PathBuf> {
+    if is_posix_path(path) {
+        return Ok(PathBuf::from(path));
+    }
+    Ok(PathBuf::from(wslpath_u(ui, path)?))
+}
+
 fn wsl(ui: &Ui, args: &[&str]) -> Result<Ran> {
     let mut all = vec!["-d".to_string(), DISTRO.to_string()];
     all.extend(args.iter().map(|arg| arg.to_string()));
@@ -380,14 +393,50 @@ fn user_exists(_ui: &Ui, user: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// Where the Ubuntu backup comes from. A tar the caller exported is always
+/// encrypted again, so a stale `.age` cannot pass for this run's backup; only
+/// a run with no tar reuses the `.age` an earlier run wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Backup {
+    Tar(String),
+    Existing,
+}
+
+fn backup_source(tar: Option<String>, age_present: bool) -> Option<Backup> {
+    match tar {
+        Some(tar) if !tar.trim().is_empty() => Some(Backup::Tar(tar)),
+        _ if age_present => Some(Backup::Existing),
+        _ => None,
+    }
+}
+
 fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets) -> Result<PathBuf> {
     let profile = powershell(ui, "$env:USERPROFILE")?;
     let default = format!("{profile}\\anix-ubuntu-backup.tar.age");
     let windows = ui.ask_text("Ubuntu backup path", &default)?;
-    let unix = PathBuf::from(wslpath_u(ui, &windows)?);
-    if unix.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-        ui.info(&format!("existing backup: {}", unix.display()));
-        return Ok(unix);
+    let unix = unix_path(ui, &windows)?;
+    let age_present = unix.metadata().map(|m| m.len() > 0).unwrap_or(false);
+    // A running distro cannot export itself, and every WSL build refuses that
+    // from inside; install.ps1 -Migrate terminates the distro and exports it
+    // from Windows, then points ANIX_BACKUP_TAR at the tar. Here we only
+    // encrypt it, so `anix install --migrate` inside Ubuntu fails with the
+    // manual export steps instead of a bare `wsl --export` refusal.
+    let tar = env::var_os("ANIX_BACKUP_TAR").map(|value| value.to_string_lossy().into_owned());
+    let tar_win = match backup_source(tar, age_present) {
+        Some(Backup::Tar(tar_win)) => tar_win,
+        Some(Backup::Existing) => {
+            ui.info(&format!("reusing the existing backup: {}", unix.display()));
+            return Ok(unix);
+        }
+        None => bail!(
+            "ANIX_BACKUP_TAR is not set; a running distro cannot export itself. Run \
+             install.ps1 -Migrate from Windows, or run `wsl --terminate <distro> && \
+             wsl --export <distro> <tar>` and set ANIX_BACKUP_TAR to that tar"
+        ),
+    };
+    let tar_unix = unix_path(ui, &tar_win)?;
+    if !tar_unix.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        bail!("ANIX_BACKUP_TAR {tar_win} is missing or empty; export Ubuntu from Windows first");
     }
     if !ui.ask(
         &format!("Encrypt the Ubuntu backup to {} before migrating?", unix.display()),
@@ -402,23 +451,6 @@ fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets) -> Result<PathBuf> {
         fs::create_dir_all(parent)?;
     }
     let partial = format!("{}.partial", unix.display());
-    // A running distro cannot export itself, and every WSL build refuses that
-    // from inside; install.ps1 -Migrate terminates the distro and exports it
-    // from Windows, then points ANIX_BACKUP_TAR at the tar. Here we only
-    // encrypt it, so `anix install --migrate` inside Ubuntu fails with the
-    // manual export steps instead of a bare `wsl --export` refusal.
-    let tar_win = match env::var_os("ANIX_BACKUP_TAR") {
-        Some(value) if !value.is_empty() => value.to_string_lossy().into_owned(),
-        _ => bail!(
-            "ANIX_BACKUP_TAR is not set; a running distro cannot export itself. Run \
-             install.ps1 -Migrate from Windows, or run `wsl --terminate <distro> && \
-             wsl --export <distro> <tar>` and set ANIX_BACKUP_TAR to that tar"
-        ),
-    };
-    let tar_unix = PathBuf::from(wslpath_u(ui, &tar_win)?);
-    if !tar_unix.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-        bail!("ANIX_BACKUP_TAR {tar_win} is missing or empty; export Ubuntu from Windows first");
-    }
     let tar = tar_unix.display().to_string();
     let script = format!(
         "set -euo pipefail\n{} -r {} -o {} < {}",
@@ -428,9 +460,8 @@ fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets) -> Result<PathBuf> {
         quote(&tar)
     );
     let ran = ui.run("bash", &["-c", &script]);
-    // The temp tar holds the whole distro; remove it whatever age did. The PS1
-    // removes its copy too, so an already-gone file is fine.
-    let _ = fs::remove_file(&tar_unix);
+    // ANIX_BACKUP_TAR belongs to the caller: install.ps1 removes its own temp
+    // after a successful export, and a manual export is theirs to keep.
     if !ran?.ok() {
         let _ = fs::remove_file(&partial);
         bail!("age failed; no backup was written");
@@ -647,17 +678,19 @@ fn requires_config(dry_run: bool, has_config: bool) -> bool {
 /// The inner `anix install` line, run from the transferred checkout rather
 /// than re-fetching `main`. The outer flake is forwarded (when set) so CI's
 /// pinned revision is the one the inner install builds.
-fn install_command(assume_yes: bool, no_mac: bool, flake: Option<&str>) -> String {
+///
+/// `--yes` is always passed. The outer run already wrote `local/anix.toml`
+/// (or accepted the values), and the tmux pane gives the inner script a pty,
+/// so without it `configure` and `confirm_time_zone` would block on a prompt
+/// in a session nobody is watching.
+fn install_command(no_mac: bool, flake: Option<&str>) -> String {
     let mut command = String::from(
         "cd \"$HOME/.config/anix\" && if [ ! -f install.sh ]; then echo 'install.sh is missing from the transferred checkout; rerun anix install' >&2; exit 1; fi && ",
     );
     if let Some(flake) = flake {
         command.push_str(&format!("ANIX_FLAKE={} ", quote(flake)));
     }
-    command.push_str("bash install.sh");
-    if assume_yes {
-        command.push_str(" --yes");
-    }
+    command.push_str("bash install.sh --yes");
     if no_mac {
         command.push_str(" --no-mac");
     }
@@ -684,12 +717,12 @@ fn install_session_script(command: &str) -> String {
     )
 }
 
-fn start_install(ui: &Ui, cfg: &Config, assume_yes: bool, no_mac: bool) -> Result<()> {
+fn start_install(ui: &Ui, cfg: &Config, no_mac: bool) -> Result<()> {
     ui.step("starting anix install inside NixOS");
     let flake = env::var("ANIX_FLAKE")
         .ok()
         .filter(|value| !value.trim().is_empty());
-    let command = status_script(&install_command(assume_yes, no_mac, flake.as_deref()));
+    let command = status_script(&install_command(no_mac, flake.as_deref()));
     let script = install_session_script(&command);
     let ran = run_in(ui, &cfg.anix, &script)?;
     if !ran.ok() {
@@ -734,45 +767,70 @@ mod tests {
     }
 
     #[test]
+    fn a_supplied_tar_replaces_a_stale_age() {
+        // The caller exported this run's tar: encrypt it, even when an `.age`
+        // from an earlier run is already there.
+        assert_eq!(
+            backup_source(Some("/mnt/c/backup.tar".into()), true),
+            Some(Backup::Tar("/mnt/c/backup.tar".into()))
+        );
+        assert_eq!(
+            backup_source(Some("/mnt/c/backup.tar".into()), false),
+            Some(Backup::Tar("/mnt/c/backup.tar".into()))
+        );
+        // No tar: reuse a non-empty `.age`, or stop with the manual steps.
+        assert_eq!(backup_source(None, true), Some(Backup::Existing));
+        assert_eq!(backup_source(None, false), None);
+        // A blank variable is no tar at all, so it cannot mask a dead end.
+        assert_eq!(backup_source(Some("  ".into()), true), Some(Backup::Existing));
+        assert_eq!(backup_source(Some(String::new()), false), None);
+    }
+
+    #[test]
+    fn a_posix_backup_path_skips_wslpath() {
+        assert!(is_posix_path("/mnt/c/backup.tar.age"));
+        assert!(is_posix_path("/tmp/backup.tar"));
+        assert!(!is_posix_path("C:\\Users\\winona\\backup.tar.age"));
+        assert!(!is_posix_path("\\\\wsl$\\Ubuntu\\home"));
+    }
+
+    #[test]
     fn the_inner_install_gets_the_flags() {
-        let plain = install_command(false, false, None);
+        let plain = install_command(false, None);
         assert!(plain.starts_with("cd \"$HOME/.config/anix\""), "{plain}");
         assert!(plain.contains("install.sh"), "{plain}");
         assert!(plain.contains("[ ! -f install.sh ]"), "{plain}");
         assert!(plain.contains("is missing"), "{plain}");
         assert!(!plain.contains("curl"), "{plain}");
         assert!(!plain.contains("raw.githubusercontent.com"), "{plain}");
-        assert!(!plain.contains("--yes"), "{plain}");
+        // The tmux pane has a pty, so the inner install always answers yes:
+        // the config came from the outer run and a prompt would block forever.
+        assert!(plain.contains("bash install.sh --yes"), "{plain}");
         assert!(!plain.contains("--no-mac"), "{plain}");
 
-        let yes = install_command(true, false, None);
-        assert!(yes.contains("bash install.sh --yes"), "{yes}");
-        assert!(!yes.contains("--no-mac"), "{yes}");
-
-        let quiet = install_command(false, true, None);
-        assert!(quiet.contains("bash install.sh --no-mac"), "{quiet}");
-        assert!(!quiet.contains("--yes"), "{quiet}");
-
-        let both = install_command(true, true, None);
-        assert!(both.contains("bash install.sh --yes --no-mac"), "{both}");
+        let no_mac = install_command(true, None);
+        assert!(
+            no_mac.contains("bash install.sh --yes --no-mac"),
+            "{no_mac}"
+        );
     }
 
     #[test]
     fn the_inner_install_forwards_the_outer_flake() {
         let flake = "github:win0na/anix?rev=abc123#anix";
-        let command = install_command(false, false, Some(flake));
+        let command = install_command(false, Some(flake));
         assert!(
             command.contains(&format!("ANIX_FLAKE={} bash install.sh", quote(flake))),
             "{command}"
         );
         assert!(command.contains("ANIX_FLAKE='github:win0na/anix?rev=abc123#anix'"));
         // No flake in the outer process, no variable in the inner one.
-        assert!(!install_command(false, false, None).contains("ANIX_FLAKE"));
+        assert!(!install_command(false, None).contains("ANIX_FLAKE"));
     }
 
     #[test]
     fn the_status_file_is_written_even_when_the_install_fails() {
-        let command = install_command(false, false, None);
+        let command = install_command(false, None);
         let wrapped = status_script(&command);
         assert!(wrapped.contains("[ ! -f install.sh ]"), "{wrapped}");
         assert!(wrapped.contains("if ( cd "), "{wrapped}");
