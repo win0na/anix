@@ -26,8 +26,6 @@ pub enum Command {
     Install(InstallArgs),
     /// Prepare the Mac over SSH and start its first switch.
     Mac(MacArgs),
-    /// Migrate Ubuntu WSL to NixOS-WSL.
-    Migrate,
     /// Read and write Apple Passwords through apw.
     Apw(crate::apw::Args),
     /// Herdr shortcuts, IDE layout, and plugins.
@@ -60,12 +58,9 @@ pub struct InteropArgs {
 
 #[derive(Debug, Args)]
 pub struct InstallArgs {
-    /// Import NixOS beside Ubuntu without exporting Ubuntu first.
-    ///
-    /// Only meaningful inside Ubuntu WSL. `scripts/install` sets it, because
-    /// the export needs about twice the size of the distro in free space.
+    /// Export Ubuntu before importing NixOS (Ubuntu WSL only).
     #[arg(long)]
-    pub fresh: bool,
+    pub migrate: bool,
 
     /// Skip preparing the Mac after the switch.
     #[arg(long)]

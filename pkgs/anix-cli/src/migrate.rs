@@ -26,11 +26,7 @@ pub enum Flow {
     Fresh,
 }
 
-pub fn run(ui: &Ui, mode: Flow) -> Result<u8> {
-    run_with(ui, mode, false)
-}
-
-pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool) -> Result<u8> {
+pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
     if uid() == 0 {
         ui.fail("run as your user, not root");
         return Ok(1);
@@ -40,7 +36,7 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool) -> Result<u8> {
         return Ok(1);
     }
     if !crate::probe::is_wsl() {
-        ui.fail("anix migrate runs inside Ubuntu WSL2");
+        ui.fail("run anix install inside Ubuntu WSL2");
         return Ok(1);
     }
     let source = match source_distro() {
@@ -51,7 +47,7 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool) -> Result<u8> {
                 .unwrap_or(true)
             {
                 ui.fail(
-                    "WSL_DISTRO_NAME is not set; run this inside the source distro, for example: WSL_DISTRO_NAME=Ubuntu anix migrate",
+                    "WSL_DISTRO_NAME is not set; run this inside the source distro, for example: WSL_DISTRO_NAME=Ubuntu anix install",
                 );
             } else {
                 ui.fail(&error.to_string());
@@ -68,9 +64,8 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool) -> Result<u8> {
     ensure_windows_tools(ui)?;
     nix::require(ui)?;
 
-    let root = checkout_root(ui)?;
-    let loaded = config::load_from(&root);
-    if loaded.path.is_none() {
+    let loaded = config::load_from(root);
+    if requires_config(ui.dry_run, loaded.path.is_some()) {
         bail!(
             "{} is missing; create it with anix and amac before migrating",
             root.join(config::CONFIG_RELATIVE).display()
@@ -89,7 +84,7 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool) -> Result<u8> {
         );
     }
 
-    let nix = Nix::new(ui, &root, "anix");
+    let nix = Nix::new(ui, root, "anix");
     let secrets = Secrets::new(&nix);
 
     if !ui.dry_run {
@@ -133,20 +128,20 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool) -> Result<u8> {
         let backup = export_ubuntu(ui, &nix, &secrets, &source)?;
         ui.info(&format!("backup: {}", backup.display()));
     } else {
-        ui.note("no Ubuntu export; run anix migrate if you need a backup first");
+        ui.note("no Ubuntu export; rerun anix install --migrate if you need a backup first");
     }
 
-    stage_and_run_helper(ui, &root, &cfg)?;
+    stage_and_run_helper(ui, root, &cfg)?;
     if !distro_exists(ui) {
         bail!("{DISTRO} was not created; read the helper log under %TEMP%\\anix");
     }
     ui.ok(&format!("{DISTRO} exists"));
 
     if !user_exists(ui, &cfg.anix) {
-        first_switch(ui, &root)?;
+        first_switch(ui, root)?;
     }
 
-    transfer_checkout(ui, &root, &cfg.anix)?;
+    transfer_checkout(ui, root, &cfg.anix)?;
     transfer_keys(ui, &cfg.anix)?;
     if mode == Flow::Migrate {
         transfer_projects(ui, &cfg)?;
@@ -176,21 +171,6 @@ fn uid() -> u32 {
     proc::probe("id", &["-u"])
         .and_then(|value| value.parse().ok())
         .unwrap_or(1)
-}
-
-fn checkout_root(ui: &Ui) -> Result<PathBuf> {
-    let cwd = env::current_dir()?;
-    if let Some(root) = config::find_root(&cwd) {
-        return Ok(root);
-    }
-    if let Some(home) = env::var_os("HOME") {
-        let target = PathBuf::from(home).join(".config/anix");
-        if target.join("flake.nix").is_file() {
-            return Ok(target);
-        }
-    }
-    ui.fail("no checkout found; run this from ~/.config/anix");
-    bail!("no checkout")
 }
 
 fn secrets_material(secrets: &Secrets) -> bool {
@@ -286,14 +266,14 @@ fn distro_exists(_ui: &Ui) -> bool {
 
 fn source_distro() -> Result<String> {
     let name = env::var("WSL_DISTRO_NAME")
-        .context("WSL_DISTRO_NAME is not set; for example: WSL_DISTRO_NAME=Ubuntu anix migrate")?;
+        .context("WSL_DISTRO_NAME is not set; for example: WSL_DISTRO_NAME=Ubuntu anix install")?;
     source_distro_from(&name)
 }
 
 fn source_distro_from(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() {
-        bail!("WSL_DISTRO_NAME is empty; for example: WSL_DISTRO_NAME=Ubuntu anix migrate");
+        bail!("WSL_DISTRO_NAME is empty; for example: WSL_DISTRO_NAME=Ubuntu anix install");
     }
     if name == DISTRO {
         bail!("already inside {DISTRO}; run anix install instead");
@@ -431,7 +411,7 @@ fn first_switch(ui: &Ui, root: &Path) -> Result<()> {
     );
     let ran = ui.run("sh", &["-c", &format!("{tar} | {remote}")])?;
     if !ran.ok() {
-        bail!("the first switch failed; rerun anix migrate");
+        bail!("the first switch failed; rerun anix install");
     }
     wsl(ui, &["--terminate", DISTRO])?;
     Ok(())
@@ -555,9 +535,17 @@ fn transfer_projects(ui: &Ui, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// A fresh checkout has no `local/anix.toml`. Only a real run needs it; a dry
+/// run prints the plan without touching secrets.
+fn requires_config(dry_run: bool, has_config: bool) -> bool {
+    !dry_run && !has_config
+}
+
 /// The inner `anix install` line, with the flags this run was given.
 fn install_command(assume_yes: bool, no_mac: bool) -> String {
-    let mut command = format!("cd \"$HOME/.config/anix\" && exec bash <(curl -fsSL {INSTALL_URL})");
+    let mut command = format!(
+        "cd \"$HOME/.config/anix\" && f=$(mktemp) && trap 'rm -f \"$f\"' EXIT && curl -fsSL {INSTALL_URL} -o \"$f\" && bash \"$f\""
+    );
     if assume_yes {
         command.push_str(" --yes");
     }
@@ -606,7 +594,11 @@ mod tests {
     #[test]
     fn the_inner_install_gets_the_flags() {
         let plain = install_command(false, false);
-        assert!(plain.ends_with("scripts/install)"), "{plain}");
+        assert!(plain.contains("scripts/install"), "{plain}");
+        assert!(plain.contains("mktemp"), "{plain}");
+        assert!(plain.contains("trap 'rm -f \"$f\"' EXIT"), "{plain}");
+        assert!(plain.contains("bash \"$f\""), "{plain}");
+        assert!(!plain.contains("exec bash"), "{plain}");
         assert!(!plain.contains("--yes"), "{plain}");
         assert!(!plain.contains("--no-mac"), "{plain}");
 
@@ -620,6 +612,14 @@ mod tests {
 
         let both = install_command(true, true);
         assert!(both.contains(" --yes --no-mac"), "{both}");
+    }
+
+    #[test]
+    fn a_missing_config_only_blocks_a_real_run() {
+        assert!(requires_config(false, false));
+        assert!(!requires_config(true, false));
+        assert!(!requires_config(false, true));
+        assert!(!requires_config(true, true));
     }
 
     #[test]

@@ -178,7 +178,6 @@ mod tests {
             "## Command reference",
             "### `anix install`",
             "### `anix mac`",
-            "### `anix migrate`",
             "### `anix apw`",
             "### `anix herdr`",
             "### `anix ttt`",

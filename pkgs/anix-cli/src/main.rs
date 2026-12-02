@@ -8,6 +8,7 @@ use clap::{CommandFactory, Parser};
 mod apw;
 mod apw_install;
 mod cache;
+mod checkout;
 mod cli;
 mod commands;
 mod config;
@@ -79,7 +80,6 @@ fn run() -> Result<u8> {
                 },
             ),
         },
-        Command::Migrate => migrate::run(&ui, migrate::Flow::Migrate),
         Command::Apw(args) => apw::run(&ui, args),
         Command::Herdr(args) => editor::run_herdr(&ui, args),
         Command::Ttt(args) => editor::run_ttt(&ui, args),

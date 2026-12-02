@@ -25,7 +25,6 @@ anix [OPTIONS] <COMMAND>
 | `anix version` | Print the version |
 | `anix install` | Install or update this host |
 | `anix mac` | Prepare the Mac over SSH and start its first switch |
-| `anix migrate` | Migrate Ubuntu WSL to NixOS-WSL |
 | `anix apw` | Read and write Apple Passwords through apw |
 | `anix herdr` | Herdr shortcuts, IDE layout, and plugins |
 | `anix ttt` | Open files in a Mac editor |
@@ -52,7 +51,7 @@ Install or update this host
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `--fresh` |  | Import NixOS beside Ubuntu without exporting Ubuntu first |
+| `--migrate` |  | Export Ubuntu before importing NixOS (Ubuntu WSL only) |
 | `--no-mac` |  | Skip preparing the Mac after the switch |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
@@ -80,15 +79,6 @@ Inspect or toggle Screen Sharing on the Mac
 | --- | --- | --- |
 | `--enable` |  | Enable Screen Sharing |
 | `--disable` |  | Stop and disable Screen Sharing |
-| `--yes` |  | Accept defaults and never prompt |
-| `--dry-run` |  | Print the plan without changing anything |
-
-### `anix migrate`
-
-Migrate Ubuntu WSL to NixOS-WSL
-
-| Argument | Default | What it does |
-| --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
 
@@ -401,7 +391,6 @@ Build and install an iOS app on the Mac
 | `--configuration <CONFIGURATION>` | `Release` |  |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
-
 
 <!-- cli:end -->
 

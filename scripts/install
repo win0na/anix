@@ -23,9 +23,6 @@ From Ubuntu WSL or macOS:
 Options are passed to `anix install`:
   --yes      Accept defaults and never prompt.
   --dry-run  Print the plan without changing anything.
-  --fresh    Import NixOS beside Ubuntu without exporting Ubuntu first.
-             scripts/install adds it on WSL, where the export needs about
-             twice the distro size in free space.
   --no-mac   Skip preparing the Mac after the switch.
   -h, --help Show this help.
 EOF
@@ -183,8 +180,8 @@ case "${1:-}" in
   -h|--help) usage; exit 0 ;;
 esac
 
-# `anix migrate --fresh` copies the checkout without .git, so .git is not the
-# test for an existing one; flake.nix and the CLI crate are.
+# A copied checkout has no .git, so .git is not the test for an existing one;
+# flake.nix and the CLI crate are.
 is_checkout() { [[ -f $1/flake.nix && -d $1/pkgs/anix-cli ]]; }
 
 clone_repo() {
@@ -200,11 +197,9 @@ clone_repo() {
     shell nixpkgs#git -c git clone "$url" "$dest"
 }
 
-fresh=0
 dry_run=0
 for arg in "$@"; do
   case "$arg" in
-    --fresh) fresh=1 ;;
     --dry-run) dry_run=1 ;;
   esac
 done
@@ -214,7 +209,6 @@ case "$(uname -s)" in
   Linux)
     if is_wsl_ubuntu; then
       [[ $dry_run -eq 1 ]] || ensure_windows_admin
-      [[ $fresh -eq 1 ]] || set -- "$@" --fresh
     elif [[ ! -e /etc/NIXOS ]]; then
       die "run this on WSL2, NixOS, or macOS"
     fi

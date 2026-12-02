@@ -37,12 +37,8 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
 
     if let Some(error) = nixos_host_error(os, is_nixos(), crate::probe::is_wsl()) {
         ui.fail(error);
-        ui.note("the anix configuration targets NixOS-WSL; use Ubuntu WSL with anix migrate");
+        ui.note("the anix configuration targets NixOS-WSL; run anix install inside Ubuntu WSL");
         return Ok(1);
-    }
-
-    if args.fresh && !(os == "linux" && !is_nixos()) {
-        bail!("--fresh imports NixOS beside Ubuntu; it only applies inside Ubuntu WSL");
     }
 
     if os == "linux"
@@ -53,10 +49,15 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
         return interop::check(ui);
     }
 
-    let Some(root) = checkout_root(ui)? else {
-        return Ok(1);
-    };
     nix::require(ui)?;
+
+    let Some(root) = crate::checkout::ensure(ui)? else {
+        // A dry run with no checkout: describe the rest of the plan, change
+        // nothing, and leave the clone to the real run.
+        ui.note(&describe(&Config::default()));
+        ui.note("configuration, time zone, and host phases run after the clone");
+        return Ok(0);
+    };
 
     let loaded = config::load_from(&root);
     if let Some(error) = &loaded.error {
@@ -80,7 +81,7 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     }
 
     write_config(ui, &root, &cfg)?;
-    if gitops::is_checkout(&root) {
+    if !ui.dry_run && gitops::is_checkout(&root) {
         let _ = crate::commands::hooks(&root);
     }
 
@@ -88,12 +89,28 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     let nix = Nix::new(ui, &root, host);
     let secrets = Secrets::new(&nix);
 
+    let ubuntu_wsl = os == "linux" && !is_nixos();
+    if !ubuntu_wsl && args.migrate {
+        ui.warn("--migrate only applies to Ubuntu WSL; continuing with a normal install");
+    }
+    let tty = std::io::stdin().is_terminal();
+    let export = asks_export(ubuntu_wsl, args.migrate, ui.assume_yes, tty, ui.dry_run)
+        && ui.ask(
+            "Export Ubuntu to an encrypted backup before importing NixOS?",
+            false,
+        )?;
+    let migration = if export {
+        Migration::Export
+    } else {
+        migration_choice(ubuntu_wsl, args.migrate)
+    };
+
     if os == "macos" {
         mac(ui, &nix, &secrets, &cfg)
     } else if is_nixos() {
         anix(ui, &nix, &secrets, &cfg, args.no_mac)
     } else {
-        wsl(ui, &nix, &secrets, &cfg, args.fresh, args.no_mac)
+        wsl(ui, &nix, &secrets, &cfg, &root, migration, args.no_mac)
     }
 }
 
@@ -132,21 +149,6 @@ fn warn_intel(ui: &Ui) {
     }
     ui.warn("this Mac is Intel (x86_64). nixpkgs 26.05 is the last release that");
     ui.warn("supports x86_64-darwin, so Nix security updates stop after 2026.");
-}
-
-fn checkout_root(ui: &Ui) -> Result<Option<PathBuf>> {
-    let cwd = env::current_dir()?;
-    if let Some(root) = config::find_root(&cwd) {
-        return Ok(Some(root));
-    }
-    if let Some(home) = env::var_os("HOME") {
-        let target = PathBuf::from(home).join(".config/anix");
-        if target.join("flake.nix").is_file() {
-            return Ok(Some(target));
-        }
-    }
-    ui.fail("no checkout found; clone the repository and rerun");
-    Ok(None)
 }
 
 fn configure(ui: &Ui, root: &Path, cfg: &mut Config) -> Result<()> {
@@ -339,7 +341,9 @@ fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config, no_mac: bool) -> Re
 
     if no_mac {
         ui.note("Mac phase skipped (--no-mac); run `anix mac` when the Mac is reachable.");
-    } else if !ui.dry_run && ui.assume_yes && !has_mac_password(ui, secrets) {
+    } else if ui.dry_run {
+        ui.note("would offer to prepare the Mac; run anix mac");
+    } else if ui.assume_yes && !has_mac_password(ui, secrets) {
         ui.note("Mac phase skipped: mac-login-password is empty.");
         ui.note("run `anix install` without --yes to store it and prepare the Mac.");
     } else if ui.ask("Prepare the Mac now?", true)? {
@@ -370,12 +374,42 @@ pub fn prepare(ui: &Ui, secrets: &Secrets) -> Result<()> {
     Ok(())
 }
 
+/// Whether the WSL path keeps Ubuntu (`Export`) or imports beside it (`Fresh`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Migration {
+    Fresh,
+    Export,
+}
+
+/// The migration decision for a run. Pure; the interactive prompt that can
+/// upgrade `Fresh` to `Export` is handled by `asks_export` in the caller.
+fn migration_choice(ubuntu_wsl: bool, migrate_flag: bool) -> Migration {
+    if ubuntu_wsl && migrate_flag {
+        Migration::Export
+    } else {
+        Migration::Fresh
+    }
+}
+
+/// Whether the export prompt should run. A dry run never asks; `--migrate`,
+/// `--yes`, and a missing tty are decided without a prompt.
+fn asks_export(
+    ubuntu_wsl: bool,
+    migrate_flag: bool,
+    assume_yes: bool,
+    tty: bool,
+    dry_run: bool,
+) -> bool {
+    ubuntu_wsl && !migrate_flag && !assume_yes && tty && !dry_run
+}
+
 fn wsl(
     ui: &Ui,
     _nix: &Nix,
     _secrets: &Secrets,
     cfg: &Config,
-    fresh: bool,
+    root: &Path,
+    migration: Migration,
     no_mac: bool,
 ) -> Result<u8> {
     if cfg.anix != config::current_user() {
@@ -385,12 +419,11 @@ fn wsl(
             config::current_user()
         );
     }
-    let mode = if fresh {
-        crate::migrate::Flow::Fresh
-    } else {
-        crate::migrate::Flow::Migrate
+    let mode = match migration {
+        Migration::Export => crate::migrate::Flow::Migrate,
+        Migration::Fresh => crate::migrate::Flow::Fresh,
     };
-    crate::migrate::run_with(ui, mode, no_mac)
+    crate::migrate::run_with(ui, mode, no_mac, root)
 }
 
 fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
@@ -1146,6 +1179,24 @@ mod tests {
         assert_eq!(nixos_host_error("linux", false, true), None);
         assert_eq!(nixos_host_error("linux", false, false), None);
         assert_eq!(nixos_host_error("macos", false, false), None);
+    }
+
+    #[test]
+    fn migration_defaults_to_fresh_except_an_explicit_flag() {
+        // Only Ubuntu WSL migrates; elsewhere the flag is ignored.
+        assert_eq!(migration_choice(false, true), Migration::Fresh);
+        assert_eq!(migration_choice(false, false), Migration::Fresh);
+        // --migrate exports on Ubuntu WSL; otherwise fresh.
+        assert_eq!(migration_choice(true, true), Migration::Export);
+        assert_eq!(migration_choice(true, false), Migration::Fresh);
+        // The prompt settings decide only whether to ask, never the default.
+        // A dry run never asks, even on an interactive Ubuntu WSL host.
+        assert!(!asks_export(true, false, false, true, true));
+        assert!(asks_export(true, false, false, true, false));
+        assert!(!asks_export(true, true, false, true, false));
+        assert!(!asks_export(true, false, true, true, false));
+        assert!(!asks_export(true, false, false, false, false));
+        assert!(!asks_export(false, false, false, true, false));
     }
 
     #[test]

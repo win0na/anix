@@ -16,6 +16,8 @@ pub fn find() -> bool {
         candidates.push(PathBuf::from(home).join(".nix-profile/bin"));
     }
     candidates.push(PathBuf::from("/nix/var/nix/profiles/default/bin"));
+    // NixOS-WSL keeps its nix here and the login shell may not export it.
+    candidates.push(PathBuf::from("/run/current-system/sw/bin"));
     for dir in candidates {
         if dir.join("nix").is_file() {
             let mut path = dir.into_os_string();
