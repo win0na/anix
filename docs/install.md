@@ -9,7 +9,7 @@ on Windows, and 5 GB of disk, plus twice the Ubuntu distro size to migrate; Nix 
 On Ubuntu WSL, NixOS-WSL, or macOS:
 
 ```sh
-bash -o pipefail -c 'f=$(mktemp); trap "rm -f $f" EXIT; curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh" -o "$f" && bash "$f"'
+bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")
 ```
 
 The script refuses root; without Nix, a WSL1 distro (`/dev/vsock` absent or a

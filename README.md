@@ -8,7 +8,7 @@ Mac. One CLI keeps their keys and secrets and runs the daily commands.
 On Ubuntu WSL, NixOS-WSL, or macOS:
 
 ```sh
-bash -o pipefail -c 'f=$(mktemp); trap "rm -f $f" EXIT; curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh" -o "$f" && bash "$f"'
+bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")
 ```
 
 On Windows, in PowerShell:
