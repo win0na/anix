@@ -58,13 +58,14 @@ pub fn rebuild(ui: &Ui, root: &Path, host: Option<&str>, cfg: &Config) -> Result
             }
             let flake = format!("{}#anix", nix.flake());
             // `/tmp` is a tmpfs and a from-source build fills it, which
-            // shows up as SIGBUS or EIO. A 0700 `/var/tmp/anix-nix` is on
-            // the root disk and private: Nix refuses a world-writable
-            // TMPDIR, so the shared `/var/tmp` cannot be used directly.
+            // shows up as SIGBUS or EIO. `/var/lib/anix-build` is on the root
+            // disk, and its parent `/var/lib` is 0755, not world-writable:
+            // Nix refuses a build directory whose parent is world-writable,
+            // which is why this lives under /var/lib and not `/var/tmp`.
             let made =
-                ui.run("sudo", &["install", "-d", "-m", "700", "/var/tmp/anix-nix"])?;
+                ui.run("sudo", &["install", "-d", "-m", "755", "/var/lib/anix-build"])?;
             if !made.ok() {
-                bail!("could not create /var/tmp/anix-nix for the Nix build directory");
+                bail!("could not create /var/lib/anix-build for the Nix build directory");
             }
             let ran = ui.run(
                 "sudo",
@@ -75,7 +76,7 @@ pub fn rebuild(ui: &Ui, root: &Path, host: Option<&str>, cfg: &Config) -> Result
                     &flake,
                     "--option",
                     "build-dir",
-                    "/var/tmp/anix-nix",
+                    "/var/lib/anix-build",
                 ],
             )?;
             Ok(if ran.ok() { 0 } else { 1 })

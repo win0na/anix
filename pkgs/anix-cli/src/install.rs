@@ -1089,12 +1089,13 @@ fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
     ui.step("switching anix");
     let flake = format!("{}#anix", nix.flake());
     // `/tmp` is a tmpfs and a from-source build fills it, which shows up
-    // as SIGBUS or EIO. A 0700 `/var/tmp/anix-nix` is on the root disk and
-    // private: Nix refuses a world-writable TMPDIR, so the shared `/var/tmp`
-    // cannot be used directly. Root creates it before the rebuild.
-    let made = ui.run("sudo", &["install", "-d", "-m", "700", "/var/tmp/anix-nix"])?;
+    // as SIGBUS or EIO. `/var/lib/anix-build` is on the root disk, and its
+    // parent `/var/lib` is 0755, not world-writable: Nix refuses a build
+    // directory whose parent is world-writable, which is why this lives
+    // under /var/lib and not `/var/tmp`. Root creates it before the rebuild.
+    let made = ui.run("sudo", &["install", "-d", "-m", "755", "/var/lib/anix-build"])?;
     if !made.ok() {
-        bail!("could not create /var/tmp/anix-nix for the Nix build directory");
+        bail!("could not create /var/lib/anix-build for the Nix build directory");
     }
     let ran = ui.run(
         "sudo",
@@ -1105,7 +1106,7 @@ fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
             &flake,
             "--option",
             "build-dir",
-            "/var/tmp/anix-nix",
+            "/var/lib/anix-build",
         ],
     )?;
     match ran.code() {

@@ -108,11 +108,12 @@ in
   nix.settings = {
     experimental-features = [ "nix-command" "flakes" ];
     # /tmp is a tmpfs and a from-source NixOS build (herdr/vscode/
-    # home-manager) fills it, producing SIGBUS or EIO. /var/tmp/anix-nix is
-    # on the root disk and private: Nix refuses a world-writable TMPDIR, so
-    # the shared /var/tmp cannot be the build directory. tmpfiles creates it
-    # at boot; the CLI creates it before each rebuild.
-    build-dir = "/var/tmp/anix-nix";
+    # home-manager) fills it, producing SIGBUS or EIO. /var/lib/anix-build is
+    # on the root disk, and its parent /var/lib is 0755, not world-writable:
+    # Nix refuses a build directory whose parent is world-writable, which is
+    # why it lives under /var/lib and not /var/tmp. tmpfiles creates it at
+    # boot; the CLI creates it before each rebuild.
+    build-dir = "/var/lib/anix-build";
     trusted-users = [ userName ];
     builders-use-substitutes = true;
   };
@@ -161,10 +162,11 @@ in
   # Create the project root and every relative parent with the anix user's
   # ownership. An absolute root must already exist; this never chowns a system
   # path. nfs-mountd is not allowed to create the export path as root.
-  # The Nix build directory is root-owned and 0700: a world-writable one is
-  # refused, and later boots need it before any rebuild creates it.
+  # The Nix build directory's parent must not be world-writable: a
+  # world-writable /var/tmp is refused, so it lives under /var/lib. Later
+  # boots need it before any rebuild creates it.
   systemd.tmpfiles.rules =
-    [ "d /var/tmp/anix-nix 0700 root root -" ]
+    [ "d /var/lib/anix-build 0755 root root -" ]
     ++ map (dir: "d ${dir} 0755 ${userName} users -") projectsDirs;
 
   # NFSv4 only. rpcbind and mountd still exist in the NixOS module but are
