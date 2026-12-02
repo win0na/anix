@@ -94,7 +94,7 @@ pub enum Source {
         url: String,
         git_ref: Option<String>,
     },
-    /// `path:<dir>`: use that checkout as it is.
+    /// `path:<dir>`, `.`, `./…` or an absolute path: use that checkout as it is.
     Path(PathBuf),
 }
 
@@ -112,9 +112,12 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
     let (url, git_ref) = match repo_target()? {
         Source::Github { url, git_ref } => (url, git_ref),
         Source::Path(dir) => {
+            // A relative flake ref is relative to where the user ran the
+            // command; resolve it once so later steps do not depend on the cwd.
+            let dir = fs::canonicalize(&dir).unwrap_or(dir);
             if !looks_like_checkout(&dir) {
                 bail!(
-                    "ANIX_FLAKE=path:{} is not an anix checkout (needs flake.nix and pkgs/anix-cli)",
+                    "ANIX_FLAKE={} is not an anix checkout (needs flake.nix and pkgs/anix-cli)",
                     dir.display()
                 );
             }
@@ -139,7 +142,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
         }
         // The user pointed at this checkout: apply the pin, but do not follow
         // `main` there.
-        adopt(ui, &path, git_ref.as_deref(), false);
+        adopt(ui, &path, git_ref.as_deref(), false)?;
         return Ok(Some(path));
     }
 
@@ -158,7 +161,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
                 let is_managed = managed
                     .as_ref()
                     .is_some_and(|target| same_path(&root, target));
-                adopt(ui, &root, git_ref.as_deref(), is_managed);
+                adopt(ui, &root, git_ref.as_deref(), is_managed)?;
                 return Ok(Some(root));
             }
         }
@@ -237,7 +240,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
         }
         Plan::Checkout => {
             if let Some(git_ref) = git_ref.as_deref() {
-                switch_to(ui, &target, git_ref);
+                switch_to(ui, &target, git_ref)?;
             }
             Ok(Some(target))
         }
@@ -262,14 +265,14 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
 /// pin the checkout is updated only when `update_when_unpinned` says so: the
 /// managed `$HOME/.config/anix` follows `main`, a checkout the user pointed at
 /// is left alone.
-fn adopt(ui: &Ui, root: &Path, git_ref: Option<&str>, update_when_unpinned: bool) {
+fn adopt(ui: &Ui, root: &Path, git_ref: Option<&str>, update_when_unpinned: bool) -> Result<()> {
     let is_git = root.join(".git").exists();
     let git_available = nix::on_path("git");
     if git_ref.is_none() && !update_when_unpinned {
         if is_git && !git_available {
             ui.note("git not on PATH; not updating");
         }
-        return;
+        return Ok(());
     }
     let dirty = is_git && git_available && gitops::dirty(root);
     match plan(
@@ -284,7 +287,7 @@ fn adopt(ui: &Ui, root: &Path, git_ref: Option<&str>, update_when_unpinned: bool
     ) {
         Plan::Checkout => {
             if let Some(git_ref) = git_ref {
-                switch_to(ui, root, git_ref);
+                switch_to(ui, root, git_ref)?;
             }
         }
         Plan::WouldCheckout => {
@@ -304,19 +307,22 @@ fn adopt(ui: &Ui, root: &Path, git_ref: Option<&str>, update_when_unpinned: bool
         // Cloning is the managed path's business; an adopted checkout exists.
         _ => {}
     }
+    Ok(())
 }
 
-/// Detach the checkout at `git_ref`, or say it would.
-fn switch_to(ui: &Ui, root: &Path, git_ref: &str) {
+/// Detach the checkout at `git_ref`, or say it would. A failure is fatal: the
+/// install must not proceed on the old tree while claiming the pin.
+fn switch_to(ui: &Ui, root: &Path, git_ref: &str) -> Result<()> {
     if ui.dry_run {
         ui.info(&format!("would check out {git_ref}"));
-        return;
+        return Ok(());
     }
     match gitops::switch_ref(root, git_ref) {
-        Ok(()) => ui.info(&format!("checked out {git_ref}")),
-        Err(error) => ui.warn(&format!(
-            "could not switch to {git_ref}; using the current copy: {error:#}"
-        )),
+        Ok(()) => {
+            ui.info(&format!("checked out {git_ref}"));
+            Ok(())
+        }
+        Err(error) => bail!("could not switch to {git_ref}: {error:#}"),
     }
 }
 
@@ -416,9 +422,10 @@ fn nonempty(path: &Path) -> bool {
 /// URL and the revision to check out; the fragment selects the flake output
 /// (`#anix`), not a revision. The remaining path is a ref in full, so
 /// `pull/12/head` and `feature/x` survive. A query `rev`/`ref` wins over the
-/// path. `path:<dir>` names a checkout instead. Anything else, or a query that
-/// names no revision, returns None so the caller refuses the pin rather than
-/// installing `main`. Pure, for tests.
+/// path. `path:<dir>` names a checkout instead, and so do the local forms `nix
+/// run` accepts: `.`, `./…`, `../…` and an absolute path. Anything else, or a
+/// query that names no revision, returns None so the caller refuses the pin
+/// rather than installing `main`. Pure, for tests.
 pub fn flake_source(flake: &str) -> Option<Source> {
     let source = flake.split('#').next()?;
     if let Some(dir) = source.strip_prefix("path:") {
@@ -426,6 +433,9 @@ pub fn flake_source(flake: &str) -> Option<Source> {
             return None;
         }
         return Some(Source::Path(PathBuf::from(dir)));
+    }
+    if let Some(dir) = local_path(source) {
+        return Some(Source::Path(dir));
     }
     let rest = source.strip_prefix("github:")?;
     let (path, query) = match rest.split_once('?') {
@@ -466,6 +476,22 @@ pub fn flake_source(flake: &str) -> Option<Source> {
     })
 }
 
+/// A flake ref that names a directory rather than a repository: `nix run`
+/// accepts `.`, `./checkout` and `/abs/checkout`, so the install must too. A
+/// query has no meaning on a path, so one is refused rather than folded into
+/// the directory name.
+fn local_path(source: &str) -> Option<PathBuf> {
+    let is_local = source == "."
+        || source == ".."
+        || source.starts_with("./")
+        || source.starts_with("../")
+        || source.starts_with('/');
+    if !is_local || source.contains('?') {
+        return None;
+    }
+    Some(PathBuf::from(source))
+}
+
 /// The checkout to install from: the `path:` checkout or the github repo and
 /// ref that `ANIX_FLAKE` names. A set `ANIX_FLAKE` that names neither is an
 /// error, because installing `main` instead would run a revision the pin did
@@ -497,7 +523,8 @@ fn repo_target() -> Result<Source> {
         }),
         Some(source @ Source::Path(_)) => Ok(source),
         None => bail!(
-            "ANIX_FLAKE={flake} is neither github:owner/repo[/ref] nor path:<checkout>; \
+            "ANIX_FLAKE={flake} is neither github:owner/repo[/ref], a local checkout \
+             (., ./dir, /abs/dir), nor path:<checkout>; \
              pin with ANIX_FLAKE=github:owner/repo/<ref> or ANIX_REPO_REF=<ref>"
         ),
     }
@@ -567,9 +594,9 @@ fn git(ui: &Ui, args: &[&str]) -> Result<proc::Output> {
 }
 
 /// Detach a fresh clone at `git_ref`. The clone usually holds every branch, so
-/// a commit on one resolves without a fetch; a pull-request merge commit may
-/// not, so fetch it and retry once. A failure stops the install: an empty clone
-/// is not a usable checkout.
+/// a commit on one resolves without a fetch; a pull-request ref (`pull/12/head`)
+/// does not exist as a local ref at all, so fetch it and check out the fetched
+/// object. A failure stops the install: an empty clone is not a usable checkout.
 fn checkout_at(ui: &Ui, target: &Path, git_ref: &str) -> Result<()> {
     let dest = target.display().to_string();
     let first = git(ui, &["-C", dest.as_str(), "checkout", "--detach", git_ref])?;
@@ -582,22 +609,36 @@ fn checkout_at(ui: &Ui, target: &Path, git_ref: &str) -> Result<()> {
                 git_message(&fetch)
             );
         }
-        let retry = git(ui, &["-C", dest.as_str(), "checkout", "--detach", git_ref])?;
+        // The fetched object is named only by FETCH_HEAD; repeating the ref
+        // name would fail the same way the first try did.
+        let retry = git(
+            ui,
+            &["-C", dest.as_str(), "checkout", "--detach", "FETCH_HEAD"],
+        )?;
         if !retry.success() {
-            bail!("could not check out {git_ref}: {}", git_message(&retry));
+            bail!(
+                "fetched {git_ref} but could not check out FETCH_HEAD: {} (before the fetch: {})",
+                git_message(&retry),
+                git_message(&first)
+            );
         }
     }
     ui.info(&format!("checked out {git_ref}"));
     Ok(())
 }
 
-/// What git said, so the error does not hide it.
+/// What git said, so the error does not hide it. A captured command may put its
+/// complaint on stdout, and a command that succeeded says nothing: both must
+/// read as themselves, not as an exit status.
 fn git_message(output: &proc::Output) -> String {
     let stderr = output.stderr.trim();
-    if !stderr.is_empty() {
-        return stderr.to_string();
+    let stdout = output.stdout.trim();
+    let text = if !stderr.is_empty() { stderr } else { stdout };
+    if !text.is_empty() {
+        return text.to_string();
     }
     match output.status.code() {
+        Some(0) => "git succeeded without a message".to_string(),
         Some(code) => format!("git exited with status {code}"),
         None => "git was killed by a signal".to_string(),
     }
@@ -775,6 +816,32 @@ mod tests {
     }
 
     #[test]
+    fn a_local_flake_ref_is_a_checkout() {
+        // `nix run` accepts these, so the install must not refuse them.
+        assert_eq!(flake_source("."), Some(Source::Path(PathBuf::from("."))));
+        assert_eq!(
+            flake_source(".#anix"),
+            Some(Source::Path(PathBuf::from(".")))
+        );
+        assert_eq!(
+            flake_source("./checkout#anix"),
+            Some(Source::Path(PathBuf::from("./checkout")))
+        );
+        assert_eq!(
+            flake_source("../checkout#anix"),
+            Some(Source::Path(PathBuf::from("../checkout")))
+        );
+        assert_eq!(
+            flake_source("/abs/checkout#anix"),
+            Some(Source::Path(PathBuf::from("/abs/checkout")))
+        );
+        // A query names no revision on a directory, so it is still refused,
+        // and an unknown host is not a local path either.
+        assert_eq!(flake_source("./checkout?rev=832d3ef"), None);
+        assert_eq!(flake_source("gitlab:owner/repo"), None);
+    }
+
+    #[test]
     fn a_flake_source_that_is_not_github_or_a_path_is_refused() {
         // A path flake is a checkout, not a clone, and the fragment is dropped.
         assert_eq!(
@@ -848,5 +915,86 @@ mod tests {
         fs::write(dir.join("flake.nix"), "").unwrap();
         assert!(!only_git(&dir));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Run git in `dir` (the cwd when None) and report whether it succeeded.
+    fn run_git(dir: Option<&Path>, args: &[&str]) -> bool {
+        let mut all: Vec<String> = Vec::new();
+        if let Some(dir) = dir {
+            all.push("-C".to_string());
+            all.push(dir.display().to_string());
+        }
+        all.extend(args.iter().map(|arg| arg.to_string()));
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        proc::run("git", &refs, Mode::Capture)
+            .map(|output| output.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn a_pull_request_ref_is_checked_out_from_fetch_head() {
+        // The CI ref is served as `refs/pull/12/head`, not a branch: a clone
+        // does not have it, so only the fetch can supply the object.
+        if proc::run("git", &["--version"], Mode::Capture).is_err() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("anix-pullref-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let origin = base.join("origin.git");
+        let work = base.join("work");
+        let clone = base.join("clone");
+        let path = |path: &Path| path.display().to_string();
+        assert!(run_git(None, &["init", "--bare", &path(&origin)]));
+        assert!(run_git(None, &["init", &path(&work)]));
+        fs::write(work.join("flake.nix"), "").unwrap();
+        assert!(run_git(Some(&work), &["add", "."]));
+        assert!(run_git(
+            Some(&work),
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-m",
+                "one",
+            ]
+        ));
+        assert!(run_git(
+            Some(&work),
+            &["push", &path(&origin), "HEAD:refs/heads/main"]
+        ));
+        assert!(run_git(
+            Some(&work),
+            &["push", &path(&origin), "HEAD:refs/pull/12/head"]
+        ));
+        assert!(run_git(
+            Some(&origin),
+            &["symbolic-ref", "HEAD", "refs/heads/main"]
+        ));
+        assert!(run_git(None, &["clone", &path(&origin), &path(&clone)]));
+        assert!(
+            !run_git(
+                Some(&clone),
+                &["rev-parse", "--verify", "refs/pull/12/head"]
+            ),
+            "the clone must not already hold the pull ref"
+        );
+
+        let ui = Ui::new(false, false);
+        checkout_at(&ui, &clone, "pull/12/head").expect("the fetched ref must be checked out");
+        assert_eq!(
+            proc::run(
+                "git",
+                &["-C", &path(&clone), "rev-parse", "--abbrev-ref", "HEAD"],
+                Mode::Capture
+            )
+            .unwrap()
+            .stdout
+            .trim(),
+            "HEAD"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }
