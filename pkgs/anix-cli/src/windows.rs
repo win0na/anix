@@ -51,6 +51,13 @@ pub fn action(ui: &Ui, root: &Path, action: &str, args: &[(&str, &str)]) -> Resu
     run_action(ui, root, action, args, &[])
 }
 
+/// Run one action and report its exit code; `None` means the process was
+/// killed. Interop distinguishes 0 (changed) from 3 (unchanged), so its caller
+/// cannot reduce the status to a bool.
+fn action_code(ui: &Ui, root: &Path, action: &str, args: &[(&str, &str)]) -> Result<Option<i32>> {
+    run_action_code(ui, root, action, args, &[])
+}
+
 fn run_action(
     ui: &Ui,
     root: &Path,
@@ -58,11 +65,43 @@ fn run_action(
     pairs: &[(&str, &str)],
     switches: &[&str],
 ) -> Result<bool> {
+    Ok(run_action_code(ui, root, action, pairs, switches)?.is_some_and(|code| code == 0))
+}
+
+fn run_action_code(
+    ui: &Ui,
+    root: &Path,
+    action: &str,
+    pairs: &[(&str, &str)],
+    switches: &[&str],
+) -> Result<Option<i32>> {
     let script = stage(ui, root)?;
-    let all = action_args(&script, action, pairs, switches);
+    let args = action_args(&script, action, pairs, switches);
+    // The elevated run always gets the digest of the file `stage` copied, so a
+    // swap between the copy and the run is refused instead of trusted.
+    let all = with_staged_hash(args, staged_sha256(root));
     let refs: Vec<&str> = all.iter().map(String::as_str).collect();
     let ran = ui.run("powershell.exe", &refs)?;
-    Ok(ran.ok())
+    Ok(ran.code())
+}
+
+/// SHA-256 of `root/install.ps1`, the byte-for-byte source `stage()` copies.
+/// `sha256sum` prints the digest first; a host without it falls back to no
+/// check rather than failing the action.
+fn staged_sha256(root: &Path) -> Option<String> {
+    let script = root.join("install.ps1").display().to_string();
+    let output = proc::probe("sha256sum", &[script.as_str()])?;
+    output.split_whitespace().next().map(str::to_string)
+}
+
+/// Append `-StagedSha256 <hash>` when a digest is available. The PS1 checks
+/// the parameter only when it is non-empty, so no empty value is ever passed.
+fn with_staged_hash(mut args: Vec<String>, sha: Option<String>) -> Vec<String> {
+    if let Some(sha) = sha {
+        args.push("-StagedSha256".to_string());
+        args.push(sha);
+    }
+    args
 }
 
 /// Import the pinned image as `distro` beside the source distro. The script
@@ -154,6 +193,10 @@ pub(crate) fn normalize_windows_path(value: &str) -> String {
 /// `distro` is the real WSL distro name. `install.ps1` defaults `-Distro` to
 /// `NixOS`, so a renamed or differently named distro would otherwise get a
 /// KeepAlive task pointing at a distro that does not exist.
+///
+/// Interop has a three-way contract: exit 0 means `.wslconfig` changed and the
+/// shutdown note applies, exit 3 means it was already set (success, no note),
+/// and anything else is a failure. The other actions only report success.
 pub fn ensure_extras(ui: &Ui, root: &Path, user: &str, distro: &str) {
     if ui.dry_run || !crate::probe::is_wsl() {
         return;
@@ -161,6 +204,32 @@ pub fn ensure_extras(ui: &Ui, root: &Path, user: &str, distro: &str) {
     for action_name in ["Interop", "Firewall", "KeepAlive", "Tssh"] {
         let pairs = extras_pairs(action_name, user, distro);
         let rerun = rerun_command(action_name, &pairs);
+        if action_name == "Interop" {
+            let code = match action_code(ui, root, action_name, &pairs) {
+                Ok(code) => code,
+                Err(error) => {
+                    ui.warn(&format!(
+                        "anix: {action_name} failed ({error:#}); rerun {rerun} as administrator"
+                    ));
+                    continue;
+                }
+            };
+            match interop_outcome(code) {
+                InteropOutcome::Changed => {
+                    // `[interop]` is read by WSL at distro start, so the
+                    // settings only apply after a shutdown. The step is the
+                    // user's to run: it stops every distro.
+                    ui.note(INTEROP_SHUTDOWN_NOTE);
+                }
+                InteropOutcome::Unchanged => {}
+                InteropOutcome::Failed => {
+                    ui.warn(&format!(
+                        "anix: {action_name} failed; rerun {rerun} as administrator"
+                    ));
+                }
+            }
+            continue;
+        }
         let ran = match action(ui, root, action_name, &pairs) {
             Ok(ran) => ran,
             Err(error) => {
@@ -174,14 +243,25 @@ pub fn ensure_extras(ui: &Ui, root: &Path, user: &str, distro: &str) {
             ui.warn(&format!(
                 "anix: {action_name} failed; rerun {rerun} as administrator"
             ));
-            continue;
         }
-        // `[interop]` is read by WSL at distro start, so the settings only
-        // apply after a shutdown. The step is the user's to run: it stops
-        // every distro.
-        if action_name == "Interop" {
-            ui.note(INTEROP_SHUTDOWN_NOTE);
-        }
+    }
+}
+
+/// How Interop's exit status reads: 0 changed `.wslconfig` (the shutdown note
+/// applies), 3 was already set (success), everything else failed. Pure, for
+/// tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InteropOutcome {
+    Changed,
+    Unchanged,
+    Failed,
+}
+
+fn interop_outcome(code: Option<i32>) -> InteropOutcome {
+    match code {
+        Some(0) => InteropOutcome::Changed,
+        Some(3) => InteropOutcome::Unchanged,
+        _ => InteropOutcome::Failed,
     }
 }
 
@@ -401,5 +481,45 @@ mod tests {
         assert!(INTEROP_SHUTDOWN_NOTE.contains("wsl --shutdown"));
         assert!(INTEROP_SHUTDOWN_NOTE.contains("[interop]"));
         assert!(INTEROP_SHUTDOWN_NOTE.contains("from Windows"));
+    }
+
+    #[test]
+    fn interop_exit_three_is_success_without_the_note() {
+        assert_eq!(interop_outcome(Some(0)), InteropOutcome::Changed);
+        // 3 means `.wslconfig` was already set: success, but no shutdown note.
+        assert_eq!(interop_outcome(Some(3)), InteropOutcome::Unchanged);
+        assert_eq!(interop_outcome(Some(1)), InteropOutcome::Failed);
+        assert_eq!(interop_outcome(None), InteropOutcome::Failed);
+    }
+
+    #[test]
+    fn the_staged_hash_is_appended_to_the_action_args() {
+        let base = action_args("C:\\anix\\install.ps1", "Interop", &[], &[]);
+        // No sha256sum on the host: the arguments are untouched.
+        assert_eq!(with_staged_hash(base.clone(), None), base);
+        // Otherwise every action, not only the elevated retry, is checked.
+        let hashed = with_staged_hash(base, Some("a".repeat(64)));
+        assert_eq!(hashed[hashed.len() - 2], "-StagedSha256");
+        assert_eq!(hashed.last().unwrap(), &"a".repeat(64));
+    }
+
+    #[test]
+    fn the_staged_script_hash_is_the_first_field() {
+        let dir = std::env::temp_dir().join(format!(
+            "anix-cli-windows-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("install.ps1"), "Write-Output hi\n").unwrap();
+        // sha256sum may be absent on the test host; skip the digest check and
+        // still prove a missing script yields no value.
+        if let Some(sha) = staged_sha256(&dir) {
+            assert_eq!(sha.len(), 64, "{sha}");
+            assert!(sha.chars().all(|c| c.is_ascii_hexdigit()), "{sha}");
+        }
+        assert_eq!(staged_sha256(&dir.join("missing")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
