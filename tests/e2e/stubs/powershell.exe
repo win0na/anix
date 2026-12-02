@@ -66,6 +66,9 @@ log() {
 case "$action" in
   Import)
     # Import carries no -User; the image is provisioned for the harness user.
+    # Creating the user up front means the CLI finds it and skips the
+    # first-switch/provision path, which needs a real NixOS image. That gap is
+    # deliberate: the real windows job runs install.ps1 and covers provisioning.
     user=${ANIX_E2E_USER:-${E2E_USER:-winona}}
     dir=$ANIX_E2E_WSL_ROOT/distros/$distro
     mkdir -p "$dir/home/$user" "$dir/users" "$dir/root"

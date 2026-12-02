@@ -31,3 +31,22 @@ setup() {
   echo "$output" | grep -q "no terminal for the config prompts"
   echo "$output" | grep -q "anix = $E2E_USER"
 }
+
+@test "migrate --dry-run prints the Ubuntu export plan" {
+  if [[ -e /etc/NIXOS ]]; then
+    skip "the export plan runs on Ubuntu WSL, not NixOS"
+  fi
+  run ./install.sh --migrate --dry-run --yes
+  [ "$status" -eq 0 ]
+  echo "$output" | grep -q "would export Ubuntu, import the image, transfer the checkout"
+}
+
+@test "migrate outside Ubuntu WSL warns and continues" {
+  if [[ ! -e /etc/NIXOS ]] || ! grep -qi microsoft /proc/version 2>/dev/null; then
+    skip "the warning runs on NixOS-WSL, not Ubuntu"
+  fi
+  run ./install.sh --migrate --dry-run --yes
+  [ "$status" -eq 0 ]
+  echo "$output" | grep -q -- "--migrate only applies to Ubuntu WSL"
+  echo "$output" | grep -q "would run sudo nixos-rebuild switch"
+}

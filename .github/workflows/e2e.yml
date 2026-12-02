@@ -30,7 +30,8 @@ jobs:
   ubuntu:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
-    timeout-minutes: 240
+    # The post-install wait can add 60 minutes to the inner NixOS build.
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v5
       - name: Raise the WSL2 build limits
@@ -62,6 +63,9 @@ jobs:
           $inner = @'
           set -euo pipefail
           curl -fsSL "https://raw.githubusercontent.com/win0na/anix/__SHA__/install.sh" -o /tmp/install.sh
+          # The outer CLI passes this to the install it starts in NixOS, so the
+          # inner `nix run` also builds the tested revision, not main.
+          export ANIX_FLAKE='github:win0na/anix/__SHA__#anix'
           exec bash /tmp/install.sh --yes --no-mac
           '@
           $inner = $inner.Replace('__SHA__', $env:GITHUB_SHA)
@@ -71,11 +75,36 @@ jobs:
           # --yes takes every default, so the console needs no prompt answers.
           wsl -d Ubuntu -u winona --exec bash -lc "echo $encoded | base64 -d > /tmp/anix-step.sh && exec bash /tmp/anix-step.sh"
           if ($LASTEXITCODE -ne 0) { throw "the console install failed with $LASTEXITCODE" }
+      - name: Wait for the install inside NixOS
+        shell: pwsh
+        timeout-minutes: 65
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $status = '/home/winona/.config/anix/install.status'
+          $deadline = (Get-Date).AddMinutes(60)
+          # The tmux session starts the install detached and returns at once;
+          # install.status is the only proof that the inner run finished.
+          while ((Get-Date) -lt $deadline) {
+            wsl -d NixOS -u winona -- cat $status
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds 30
+          }
+          wsl -d NixOS -u winona -- cat $status
+          if ($LASTEXITCODE -ne 0) {
+            wsl -d NixOS -u winona --exec bash -lc 'tmux capture-pane -p -t anix-install 2>/dev/null || echo "no anix-install pane left to capture"'
+            throw "the install inside NixOS wrote no install.status within 60 minutes"
+          }
+          $code = (wsl -d NixOS -u winona -- cat $status | Out-String).Trim()
+          if ($code -ne '0') {
+            wsl -d NixOS -u winona --exec bash -lc 'tmux capture-pane -p -t anix-install 2>/dev/null || echo "no anix-install pane left to capture"'
+            throw "the install inside NixOS failed with status $code"
+          }
+          Write-Host "the install inside NixOS finished with status $code"
       - name: Check the migrated distro
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && tmux has-session -t anix-install'
+          wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && test "$(cat ~/.config/anix/install.status)" = 0'
           if ($LASTEXITCODE -ne 0) { throw "the fresh install did not reach the NixOS distro" }
       - name: Show the WSL state on failure
         if: failure()
@@ -88,7 +117,8 @@ jobs:
   ubuntu-ssh:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
-    timeout-minutes: 240
+    # The post-install wait can add 60 minutes to the inner NixOS build.
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v5
       - name: Raise the WSL2 build limits
@@ -117,8 +147,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          wsl -d Ubuntu -u winona --exec bash -lc 'mkdir -p ~/.config && git clone --depth 1 https://github.com/win0na/anix.git ~/.config/anix'
-          if ($LASTEXITCODE -ne 0) { throw "git clone in the Ubuntu distro failed" }
+          $sha = $env:GITHUB_SHA
+          # Check out the tested revision, not main: install.sh and the
+          # `path:` flake below both read this checkout.
+          wsl -d Ubuntu -u winona --exec bash -lc "mkdir -p ~/.config && git init -q ~/.config/anix && git -C ~/.config/anix remote add origin https://github.com/win0na/anix.git && git -C ~/.config/anix fetch -q --depth 1 origin $sha && git -C ~/.config/anix checkout -q FETCH_HEAD"
+          if ($LASTEXITCODE -ne 0) { throw "git checkout $sha in the Ubuntu distro failed" }
           $inner = @'
           set -euo pipefail
           mkdir -p /run/sshd
@@ -131,11 +164,36 @@ jobs:
           $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($inner))
           wsl -d Ubuntu -u root --exec bash -lc "echo $encoded | base64 -d > /tmp/anix-step.sh && exec bash /tmp/anix-step.sh"
           if ($LASTEXITCODE -ne 0) { throw "the SSH install failed with $LASTEXITCODE" }
+      - name: Wait for the install inside NixOS
+        shell: pwsh
+        timeout-minutes: 65
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $status = '/home/winona/.config/anix/install.status'
+          $deadline = (Get-Date).AddMinutes(60)
+          # The tmux session starts the install detached and returns at once;
+          # install.status is the only proof that the inner run finished.
+          while ((Get-Date) -lt $deadline) {
+            wsl -d NixOS -u winona -- cat $status
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds 30
+          }
+          wsl -d NixOS -u winona -- cat $status
+          if ($LASTEXITCODE -ne 0) {
+            wsl -d NixOS -u winona --exec bash -lc 'tmux capture-pane -p -t anix-install 2>/dev/null || echo "no anix-install pane left to capture"'
+            throw "the install inside NixOS wrote no install.status within 60 minutes"
+          }
+          $code = (wsl -d NixOS -u winona -- cat $status | Out-String).Trim()
+          if ($code -ne '0') {
+            wsl -d NixOS -u winona --exec bash -lc 'tmux capture-pane -p -t anix-install 2>/dev/null || echo "no anix-install pane left to capture"'
+            throw "the install inside NixOS failed with status $code"
+          }
+          Write-Host "the install inside NixOS finished with status $code"
       - name: Check the migrated distro
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && tmux has-session -t anix-install'
+          wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && test "$(cat ~/.config/anix/install.status)" = 0'
           if ($LASTEXITCODE -ne 0) { throw "the fresh install did not reach the NixOS distro" }
       - name: Show the WSL state on failure
         if: failure()
@@ -164,6 +222,9 @@ jobs:
           mkdir -p "$HOME/.config/sops/age"
           nix shell nixpkgs#age -c age-keygen -o "$HOME/.config/sops/age/keys.txt"
           chmod 600 "$HOME/.config/sops/age/keys.txt"
+      - name: Check this revision on macOS
+        working-directory: ${{ github.workspace }}
+        run: ./scripts/check.sh
       - name: Check the CLI on macOS
         run: |
           set +e
@@ -182,7 +243,9 @@ jobs:
         run: nix run .#anix -- apw self-test
 
   windows:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # The only job that runs install.ps1 on every pull request. The other
+    # platform jobs stay on schedule/dispatch to keep the cost bounded.
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
     timeout-minutes: 240
     steps:
@@ -210,6 +273,8 @@ jobs:
           Get-PSDrive -Name C,D | Format-Table Name,Used,Free
       - name: Install from an elevated console
         shell: pwsh
+        env:
+          ANIX_FLAKE: "github:win0na/anix/${{ github.sha }}#anix"
         run: |
           $ErrorActionPreference = 'Stop'
           $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -289,8 +354,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $file = Join-Path $env:GITHUB_WORKSPACE 'install.ps1'
+          # The SSH child starts with a fresh environment, so pass the tested
+          # revision explicitly instead of relying on ANIX_FLAKE inheritance.
+          $flake = "github:win0na/anix/$env:GITHUB_SHA#anix"
           $command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$file`" " +
-            "-Action Install -Distro NixOS -User winona -Yes -NoMac"
+            "-Action Install -Distro NixOS -User winona -Yes -NoMac -Flake `"$flake`""
           # No pty, no administrator token: install.ps1 must restart under gsudo.
           ssh -i $env:ANIX_CI_KEY -o StrictHostKeyChecking=no -o BatchMode=yes runneradmin@localhost $command
           if ($LASTEXITCODE -ne 0) { throw "the SSH install failed with $LASTEXITCODE" }
