@@ -103,11 +103,20 @@ fi
 
 echo "==> activation fragment: amac-intel"
 fragment="$tmp_dir/macports-activation.sh"
+# macOS ships bash 3.2, which rejects [[ -v ]]; run the fragment through nixpkgs
+# bash there so the check matches what the generation script targets.
+bash_syntax_check() {
+  if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then
+    bash -n "$1"
+  else
+    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#bash -c bash -n "$1"
+  fi
+}
 printf '#!/usr/bin/env bash\n' >"$fragment"
 nix "${nix_flags[@]}" eval --raw \
   ".#darwinConfigurations.amac-intel.config.system.activationScripts.postActivation.text" >>"$fragment" ||
   fail "could not evaluate the Intel activation fragment"
-bash -n "$fragment" || fail "syntax error in the Intel activation fragment"
+bash_syntax_check "$fragment" || fail "syntax error in the Intel activation fragment"
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck -s bash "$fragment" || fail "shellcheck failed for the Intel activation fragment"
 else

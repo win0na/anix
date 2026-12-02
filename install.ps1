@@ -14,14 +14,16 @@ param(
   [string]$Flake = $env:ANIX_FLAKE,
   [string]$SelfUrl = 'https://raw.githubusercontent.com/win0na/anix/main/install.ps1'
 )
-# WSL interop can pass a Linux PSModulePath (whose path contains
-# "WindowsPowerShell"), so keep the existing entries and append the built-in
-# Windows module directories, deduped; replacing the list breaks NetSecurity and
-# ScheduledTasks under pwsh 7.
-$env:PSModulePath = (@($env:PSModulePath -split ';') + @(
+# WSL interop passes a Linux PSModulePath, which Windows PowerShell 5.1 cannot
+# use. Keep the built-ins first and only existing Windows entries, so
+# Get-FileHash, Get-NetFirewallRule, and Get-ScheduledTask resolve.
+$builtin = @(
     (Join-Path $PSHOME 'Modules'),
-    (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules')) |
-  Where-Object { $_ } | Select-Object -Unique) -join ';'
+    (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'))
+$existing = @($env:PSModulePath -split ';' | Where-Object {
+    $_ -and -not $_.StartsWith('/') -and (Test-Path -LiteralPath $_)
+})
+$env:PSModulePath = (@($builtin) + $existing | Select-Object -Unique) -join ';'
 if (-not $Flake) { $Flake = 'github:win0na/anix' }
 $Flake = $Flake -replace '#anix$', ''
 $ErrorActionPreference = 'Stop'
