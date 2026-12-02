@@ -11,11 +11,19 @@ param(
   [string]$ImageUrl = 'https://github.com/nix-community/NixOS-WSL/releases/download/2605.7.2/nixos.wsl',
   [string]$ImageSha256 = 'e7180ad555fdcb8e1e057e2ef056de467603a5e502ff8531053738371be3f6b9',
   [string]$User = $env:USERNAME,
+  [string]$Flake = $env:ANIX_FLAKE,
   [string]$SelfUrl = 'https://raw.githubusercontent.com/win0na/anix/main/install.ps1'
 )
 # WSL interop can pass a Linux PSModulePath (whose path contains
-# "WindowsPowerShell"), so always use the built-in Windows modules.
-$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
+# "WindowsPowerShell"), so keep the existing entries and append the built-in
+# Windows module directories, deduped; replacing the list breaks NetSecurity and
+# ScheduledTasks under pwsh 7.
+$env:PSModulePath = (@($env:PSModulePath -split ';') + @(
+    (Join-Path $PSHOME 'Modules'),
+    (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules')) |
+  Where-Object { $_ } | Select-Object -Unique) -join ';'
+if (-not $Flake) { $Flake = 'github:win0na/anix' }
+$Flake = $Flake -replace '#anix$', ''
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $env:WSL_UTF8 = '1'
@@ -78,27 +86,33 @@ function Invoke-Elevated {
 or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH."
   }
   $scriptPath = $PSCommandPath
+  $tempScript = $null
   if ([string]::IsNullOrWhiteSpace($scriptPath)) {
-    # `irm ... | iex` has no script path. Save the published copy so the
-    # elevated child can run a real file; the piped text is not recoverable.
-    $scriptPath = Join-Path $env:TEMP 'anix-install.ps1'
+    # `irm ... | iex` has no script path. Save the published copy to a unique
+    # temp .ps1 file so a concurrent run cannot overwrite it, and pass -File.
+    $stem = [IO.Path]::GetTempFileName()
+    $tempScript = [IO.Path]::ChangeExtension($stem, '.ps1')
+    Remove-Item -LiteralPath $stem -Force -ErrorAction SilentlyContinue
+    $scriptPath = $tempScript
     Say "saving install.ps1 to $scriptPath for elevation"
     try {
       $text = Invoke-RestMethod -Uri $SelfUrl
       Set-Content -LiteralPath $scriptPath -Value $text -Encoding UTF8
     } catch {
+      Remove-Item -LiteralPath $tempScript -Force -ErrorAction SilentlyContinue
       Fail "could not save install.ps1 for elevation: $($_.Exception.Message)"
     }
   }
   $forward = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath,
     '-Action', $Action, '-Distro', $Distro, '-Destination', $Destination,
-    '-ImageUrl', $ImageUrl, '-ImageSha256', $ImageSha256, '-User', $User)
+    '-ImageUrl', $ImageUrl, '-ImageSha256', $ImageSha256, '-User', $User, '-Flake', $Flake)
   if ($Yes) { $forward += '-Yes' }
   if ($Migrate) { $forward += '-Migrate' }
   if ($NoMac) { $forward += '-NoMac' }
   Say 'restarting elevated with gsudo'
   & $gsudo -- powershell.exe @forward
   $code = $LASTEXITCODE
+  if ($tempScript) { Remove-Item -LiteralPath $tempScript -Force -ErrorAction SilentlyContinue }
   if ($null -eq $code) { $code = 1 }
   exit $code
 }
@@ -198,10 +212,10 @@ function Set-Firewall {
   }
 }
 function Set-KeepAlive {
-  $name = ConvertTo-AnixName $User
+  # -User is the Linux login the CLI resolved; use it verbatim.
   try {
     $taskAction = New-ScheduledTaskAction -Execute 'wsl.exe' `
-      -Argument "-d `"$Distro`" -u `"$name`" --exec /run/current-system/sw/bin/sleep infinity"
+      -Argument "-d `"$Distro`" -u `"$User`" --exec /run/current-system/sw/bin/sleep infinity"
     $trigger = New-ScheduledTaskTrigger -AtLogOn
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-ScheduledTaskPrincipal -UserId $identity.User.Value -LogonType Interactive
@@ -247,6 +261,7 @@ function Ensure-SshKey {
   $owner = [Security.Principal.WindowsIdentity]::GetCurrent().Name
   & icacls.exe $key /inheritance:r /grant:r "${owner}:(R,W)" | Out-Null
   Say "SSH key: $key.pub"
+  Get-Content -LiteralPath "$key.pub" | Write-Host
 }
 function Test-Wsl {
   if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { return $false }
@@ -275,6 +290,12 @@ function Invoke-Install {
     if ($LASTEXITCODE -ne 0) { Fail "wsl --install failed with exit code $LASTEXITCODE" }
   }
   Ensure-SshKey; Set-Interop
+  # [interop] and the rest of .wslconfig only apply to a fresh WSL VM, so shut
+  # down once here, before any import or install starts.
+  Say 'shutting down WSL so the interop settings apply'
+  $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  & wsl.exe --shutdown | Out-Null
+  $ErrorActionPreference = $saved
   if ($Migrate) {
     $ubuntu = Find-Ubuntu
     if ($ubuntu) {
@@ -282,11 +303,19 @@ function Invoke-Install {
       if ($Yes) { $flags += ' --yes' }
       if ($NoMac) { $flags += ' --no-mac' }
       Say "migrating from $ubuntu"
-      & wsl.exe -d $ubuntu -- bash -lc "curl -fsSL https://raw.githubusercontent.com/win0na/anix/main/install.sh | bash -s -- $flags"
+      # Run from a temp file, not `curl | bash -s`, so an interactive ps1 keeps
+      # the console and the inner installer can prompt. The argument must avoid
+      # double quotes: PowerShell 5.1 splits them before wsl.exe sees them.
+      $inner = "f=`$(mktemp); trap 'rm -f `$f' EXIT; " +
+        "curl -fsSL 'https://raw.githubusercontent.com/win0na/anix/main/install.sh' -o `$f && " +
+        "ANIX_FLAKE='$Flake' bash `$f $flags"
+      & wsl.exe -d $ubuntu --exec bash -lc $inner
       exit $LASTEXITCODE
     }
     Write-Warning 'no Ubuntu WSL distro to migrate; installing fresh'
   }
+  $imported = $false
+  $anixUser = ConvertTo-AnixName $User
   if ((Get-Distros) -contains $Distro) {
     if (-not $Yes) {
       if ([Console]::IsInputRedirected) { Fail "$Distro exists; rerun with -Yes to reuse it" }
@@ -296,26 +325,36 @@ function Invoke-Install {
         exit 1
       }
     }
+    Say "skipping root provisioning; $Distro already has its user"
   } else {
     Invoke-Import
+    $imported = $true
   }
-  $anixUser = ConvertTo-AnixName $User
-  Say "provisioning $anixUser in $Distro"
-  $provision = @('-d', $Distro, '-u', 'root', '--', '/run/current-system/sw/bin/nix',
-    '--extra-experimental-features', 'nix-command flakes', 'run',
-    'github:win0na/anix#anix', '--', 'install', '--provision-user', $anixUser, '--yes')
-  $lines = New-Object System.Collections.Generic.List[string]
-  $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'; & wsl.exe @provision 2>&1 | ForEach-Object { $lines.Add([string]$_); Write-Host $_ }; $ErrorActionPreference = $saved
-  if ($LASTEXITCODE -ne 0) {
-    Write-Host ''
-    $lines | Select-Object -Last 15 | ForEach-Object { Write-Host $_ }
-    Fail "provisioning $anixUser failed; see the output above"
+  $runAs = $User
+  if ($imported) {
+    Say "provisioning $anixUser in $Distro"
+    $provision = @('-d', $Distro, '-u', 'root', '--', '/run/current-system/sw/bin/nix',
+      '--extra-experimental-features', 'nix-command flakes', 'run',
+      "$Flake#anix", '--', 'install', '--provision-user', $anixUser, '--yes')
+    $lines = New-Object System.Collections.Generic.List[string]
+    $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'; & wsl.exe @provision 2>&1 | ForEach-Object { $lines.Add([string]$_); Write-Host $_ }; $ErrorActionPreference = $saved
+    if ($LASTEXITCODE -ne 0) {
+      Write-Host ''
+      $lines | Select-Object -Last 15 | ForEach-Object { Write-Host $_ }
+      Fail "provisioning $anixUser failed; see the output above"
+    }
+    & wsl.exe --terminate $Distro | Out-Null
+    $runAs = $anixUser
+  } else {
+    # A reused distro keeps the account it already has; prefer -User, else the
+    # sanitized name a previous provision created.
+    & wsl.exe -d $Distro -u root -- id -u $runAs *> $null
+    if ($LASTEXITCODE -ne 0) { $runAs = $anixUser }
   }
-  & wsl.exe --terminate $Distro | Out-Null
-  Say "running anix install as $anixUser"
-  $install = @('-d', $Distro, '-u', $anixUser, '--', '/run/current-system/sw/bin/nix',
+  Say "running anix install as $runAs"
+  $install = @('-d', $Distro, '-u', $runAs, '--', '/run/current-system/sw/bin/nix',
     '--extra-experimental-features', 'nix-command flakes', 'run',
-    'github:win0na/anix#anix', '--', 'install')
+    "$Flake#anix", '--', 'install')
   if ($Yes) { $install += '--yes' }
   if ($NoMac) { $install += '--no-mac' }
   & wsl.exe @install | Out-Host

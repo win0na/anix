@@ -20,8 +20,12 @@ case "${1:-}" in
 esac
 os=$(uname -s)
 dry_run=0
+yes=0
 for arg in "$@"; do
-  [[ $arg == --dry-run ]] && dry_run=1
+  case $arg in
+    --dry-run) dry_run=1 ;;
+    --yes) yes=1 ;;
+  esac
 done
 is_wsl() {
   [[ -n ${WSL_DISTRO_NAME:-} ]] ||
@@ -35,8 +39,22 @@ if [[ $os == Darwin ]] && ! xcode-select -p >/dev/null 2>&1; then
   else
     say "installing the Xcode command line tools"
     xcode-select --install || true
-    printf 'finish the installer, then rerun\n'
-    exit 1
+    if [[ $yes -eq 1 ]]; then
+      tries=0
+      while ((tries < 180)) && ! xcode-select -p >/dev/null 2>&1; do
+        sleep 5
+        tries=$((tries + 1))
+      done
+      if xcode-select -p >/dev/null 2>&1; then
+        say "the Xcode command line tools are installed"
+      else
+        say "timed out waiting for the Xcode command line tools"
+        exit 1
+      fi
+    else
+      printf 'finish the installer, then rerun\n'
+      exit 1
+    fi
   fi
 fi
 find_nix() {
@@ -66,7 +84,7 @@ else
   fi
 
   if [[ $dry_run -eq 1 ]]; then
-    say "would install Nix"
+    say "would install Nix, then run anix install --dry-run"
     exit 0
   fi
 
