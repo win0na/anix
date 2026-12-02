@@ -1,12 +1,14 @@
 # Migration
 
 Moves an existing Ubuntu WSL install to NixOS-WSL with an encrypted backup. Run
-`install.ps1 -Migrate` from Windows; it stops and exports Ubuntu, then migrates.
+`install.ps1 -Migrate` from Windows; the piped `irm | iex` form cannot pass parameters.
 
 ## Before you start
 
 Need `local/anix.toml` matching the user; `anix interop` must report elevated
 (start from an elevated terminal or `gsudo wsl -d Ubuntu`; see [Install](install.md#over-ssh)).
+`-Migrate` resolves the Ubuntu login from `-User`, then its sanitized Linux form,
+then the distro default, and fails naming the candidates.
 
 ## Run it
 
@@ -14,14 +16,13 @@ Need `local/anix.toml` matching the user; `anix interop` must report elevated
 iwr "https://raw.githubusercontent.com/win0na/anix/main/install.ps1" -OutFile install.ps1; & .\install.ps1 -Migrate
 ```
 
-The piped `irm | iex` form cannot pass script parameters.
-
 A running distro cannot export itself. `-Migrate` stops Ubuntu, exports it to
 `%TEMP%\anix-ubuntu-backup.tar`, passes `ANIX_BACKUP_TAR` to the inner install,
-and removes that tar only after a successful run; on failure it keeps the tar
+and removes that tar only after the inner exits 0; on failure it keeps the tar
 and prints `ANIX_BACKUP_TAR=...`, so a rerun skips the export. The CLI encrypts
-it with age and never deletes a supplied tar; `install.ps1` reuses an existing
-`.age` only when it is newer than the Ubuntu disk.
+it with age and never deletes a supplied tar; a supplied tar makes the export
+prompt default to yes, and a fresh install refuses it. `install.ps1` reuses an
+existing `.age` only when it is newer than the Ubuntu disk.
 
 1. Encrypts the tar to `%USERPROFILE%\anix-ubuntu-backup.tar.age` with the personal age key
 2. Imports the pinned image as `NixOS` unless it already exists
@@ -55,5 +56,5 @@ prints the name): `wsl --unregister Ubuntu`.
 
 The export is not resumable; a kept tar from a failed inner run is reusable via
 the printed `ANIX_BACKUP_TAR`. A rerun reuses a completed `.age`, skips the
-import, keeps the checkout and its `local/`, and provisions the login if
-missing. The transferred `.git` lets the next `anix install` fast-forward.
+import, keeps the checkout and its `local/`, and provisions the login if missing;
+the transferred `.git` lets the next `anix install` fast-forward.

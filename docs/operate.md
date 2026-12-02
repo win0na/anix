@@ -6,22 +6,24 @@ Flags are in [Reference](reference.md).
 ## Install and update
 
 Rerun `anix install` to update: it fast-forwards a clean checkout, asks unless
-`--yes`, and switches; `--dry-run` prints the plan. On Ubuntu WSL,
-`--migrate` encrypts that backup, then imports NixOS; its tmux install runs `--yes`.
-It prints the attach command; `install.status` holds the numeric
-result, nonzero on failure. On NixOS-WSL it runs `Interop`, `Firewall`, `KeepAlive`,
-and `Tssh` through the staged script; failures warn; rerun as administrator with
-`-Action KeepAlive -User <LOGIN>`. `[interop]` keeps `appendWindowsPath=false`;
-`--fix` restarts under gsudo when not elevated, or prints the manual block and exits 1.
+`--yes`, and switches; `--dry-run` prints the plan. On Ubuntu WSL, `--migrate`
+encrypts that backup, then imports NixOS; its tmux install runs `--yes`.
+`install.status` holds the result, nonzero on failure.
+On NixOS-WSL it runs `Interop`, `Firewall`, `KeepAlive`, and `Tssh` through the
+staged script; failures warn; rerun as administrator with `-Action KeepAlive
+-User <LOGIN>`. `[interop]` keeps `appendWindowsPath=false`; when the block changes,
+`Interop` and the CLI extras print `run wsl --shutdown from Windows to apply
+[interop]`, and the install asks before shutting down (`-Yes` consents; redirected
+input fails). `--fix` restarts under gsudo when not elevated,
+or prints the manual block and exits 1.
 
 ## Connecting
 
 `tssh` (`trzsz-ssh`) is the preferred interactive client. Home Manager installs
 it; Windows uses `winget install trzsz.tssh`. Profiles: anix
 `winona@anix` 4597 (tsshd/UDP), APC `winni@apc` 3695 (SSH), amac
-`winona@amac` 22 (tsshd/UDP). tsshd starts per SSH login; keep tssh-only
-options in `~/.ssh/password`, not `~/.ssh/config`; use `ssh`
-for scripts and builds.
+`winona@amac` 22 (tsshd/UDP). tsshd starts per SSH login; keep tssh-only options
+in `~/.ssh/password`, not `~/.ssh/config`; use `ssh` for scripts and builds.
 
 ## Rebuild
 
@@ -36,14 +38,12 @@ Rebuild both after changing `local/anix.toml` or a shared module. `anix` follows
 
 ## Projects and builds
 
-anix exports `<PROJECT_DIR>` over NFSv4 to the tailnet. A relative root lives
-at `/home/<ANIX_USER>/<PROJECT_DIR>`; an absolute one must sit under the anix
-home or `/mnt/<drive>/<path>` (not a bare `/mnt/<drive>` or `/mnt/wsl*`);
+anix exports `<PROJECT_DIR>` over NFSv4. A relative root lives at
+`/home/<ANIX_USER>/<PROJECT_DIR>`; an absolute one under the anix home or `/mnt/<drive>/<path>`;
 hidden segments and names such as `Downloads` are rejected.
 
 The Mac mounts at `/Users/<MAC_USER>/<basename>`. A launchd daemon runs
-`anix mount-src` every five minutes with `WorkingDirectory` and `ANIX_ROOT` in
-the checkout, logging to `/var/log/anix-nfs.log`. Mount with
+`anix mount-src` every five minutes, logging to `/var/log/anix-nfs.log`. Mount with
 `sudo ANIX_ROOT=<checkout> <path-to-anix> mount-src`; `anix projects` moves home there
 and leaves a symlink. `nix.distributedBuilds` uses amac as the only builder over
 `ssh-ng` with `/etc/nix/mac-builder`. Intel cannot build `aarch64-darwin`;
@@ -59,7 +59,7 @@ builds over `ssh amac`, with derived data in `/tmp`, not NFS.
 | --- | --- |
 | `~/.config/sops/age/keys.txt` | personal age key |
 | `~/.ssh/mac-builder` | host-to-host builder key |
-| `~/.ssh/mac-builder.pub` | derived public half; back it up too |
+| `~/.ssh/mac-builder.pub` | derived with `ssh-keygen -y`; back it up too |
 | `local/secrets/secrets.yaml` | encrypted values, gitignored like `local/` |
 | `local/.sops.yaml` | public recipients and creation rules |
 
@@ -78,15 +78,14 @@ The Mac desktop is Screen Sharing on port 5900. `anix mac screen-sharing`
 reports state; `--enable` asks for the admin password, `--disable` turns it off.
 Point Rootshell's client at `<MAC_HOST>` as `<MAC_USER>`.
 
-Activation disables sleep and hibernation and enables wake on network and
-restart after power failure; a macOS update can reset these, and the next
-switch restores them.
+Activation disables sleep and hibernation, wakes on network, and restarts after
+power failure; a macOS update resets these, and the next switch restores them.
 
 ## Services
 
 The `code-tunnel` service starts when `~/.vscode/cli/token.json` exists. Log in
 with `VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github`.
-It is named `anix` and installs `extensions-remote.txt`.
+Named `anix`, it installs `extensions-remote.txt`.
 
 Apple Passwords is Linux only: `anix apw install`, then `anix apw login`;
 `anix apw sync` pushes the personal key. The binary needs `glibc`,
@@ -96,4 +95,4 @@ Apple Passwords is Linux only: `anix apw install`, then `anix apw login`;
 
 `anix doctor` checks platform, interop, host, checkout, config, user, nix, git,
 age key, and secrets. `doctor <host>` names another machine; use
-`systemctl status` and `anix mount-src` for services and the mount.
+`systemctl status` and `anix mount-src`.
