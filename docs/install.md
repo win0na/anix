@@ -1,60 +1,53 @@
 # Install
 
-Installs anix on Windows, Ubuntu WSL, NixOS, or macOS, locally or over SSH.
-Needs Ubuntu 24.04 or newer on WSL2, Windows 11 with WSL2, NixOS, or macOS
+Installs anix on Windows, Ubuntu WSL, NixOS-WSL, or macOS, locally or over SSH.
+Needs Ubuntu 24.04 or newer on WSL2, Windows 11 with WSL2, NixOS-WSL, or macOS
 15 or newer, plus administrator rights on Windows and 5 GB of disk. Nix is not required.
 
 ## Local
 
-On Ubuntu WSL, NixOS, or macOS:
+On Ubuntu WSL, NixOS-WSL, or macOS:
 
 ```sh
-bash <(curl -fsSL https://raw.githubusercontent.com/win0na/anix/main/scripts/install)
+bash <(curl -fsSL https://raw.githubusercontent.com/win0na/anix/main/install.sh)
 ```
 
-The script installs Nix, clones the repository to `~/.config/anix`, and runs
-`anix install`. `--yes` accepts the defaults; `--dry-run` prints the plan.
+The script installs Nix when missing, then runs `anix install` from the public
+flake, which clones or fast-forwards `~/.config/anix`, writes the config, and
+switches the host. On Ubuntu WSL, installing Nix stops when systemd is off and
+prints the `/etc/wsl.conf` line to add. `--yes` accepts the defaults,
+`--dry-run` prints the plan, and `--no-mac` skips the Mac phase.
 
-On Ubuntu WSL it passes `--fresh`: NixOS is imported beside Ubuntu, and the
-checkout, `local/`, and your keys are copied. `~/src` is not. Run
-`anix migrate` first for an encrypted export of the whole distro.
+On Ubuntu WSL it imports NixOS beside Ubuntu by default and copies the
+checkout, `local/`, and your keys; `~/src` is not copied. `--migrate` exports
+Ubuntu to an encrypted backup first; see [Migration](migration.md).
 
-On Windows, in an elevated PowerShell:
-
-```powershell
-irm https://raw.githubusercontent.com/win0na/anix/main/scripts/bootstrap-windows.ps1 | iex
-```
-
-The script enables WSL, downloads the pinned image (550 MB), creates the Linux
-user, writes `local/anix.toml`, and starts the installer in tmux; the first
-switch can take 20 minutes. `anix install` asks for the Linux user, macOS short
-name, Mac SSH host, project root, and time zone, offers to authorize pasted SSH
-keys (blank finishes), then writes the keys and secrets, switches the host, and
-offers to prepare the Mac. `--no-mac` skips that; `--yes` skips the prompts and
-tunnel login. If Windows has no SSH key, the script creates one and prints it.
-
-## Over SSH
-
-The one-line commands are the same; an SSH session cannot answer a UAC prompt.
-
-### Windows
-
-Cache one elevation, save the script, and run it with `-Yes`:
+On Windows:
 
 ```powershell
-choco install gsudo -y
-gsudo config CacheDuration 03:00:00
-gsudo cache on
-iwr https://raw.githubusercontent.com/win0na/anix/main/scripts/bootstrap-windows.ps1 -OutFile "$env:TEMP\anix.ps1"
+iwr https://raw.githubusercontent.com/win0na/anix/main/install.ps1 -OutFile "$env:TEMP\anix.ps1"
 & "$env:TEMP\anix.ps1" -Yes
 ```
 
-### Ubuntu WSL
+The script enables WSL, imports the checksum-verified image (550 MB) as
+`NixOS`, provisions your Linux user as root, then runs `anix install` as that
+user; the first switch can take 20 minutes. It must be a file, not a pipe,
+because it restarts elevated with gsudo. `-Action` runs one step, `-Yes` skips
+prompts, and `-Migrate` exports an existing Ubuntu WSL first.
 
-From an elevated PowerShell, run `wsl --shutdown` and `wsl -d Ubuntu`, then
-reconnect; the installer checks interop, and `anix interop` repeats it.
+`anix install` asks for the two logins, the Mac SSH host, the project root,
+and the time zone, offers to authorize pasted keys (blank finishes), writes
+the keys and secrets, switches, and offers to prepare the Mac. `--yes` skips
+the prompts and tunnel login; a missing Windows SSH key is created and printed.
 
-Without a tty it prints the four values and exits 1; use `--yes` or `ssh -t`.
+## Over SSH
 
-`local/` stays gitignored; back up `~/.config/sops/age/keys.txt`. Run
-`anix doctor` next.
+The commands are the same; an SSH session cannot answer a UAC prompt. Install
+gsudo (`winget install gerardog.gsudo`), cache one elevation with
+`gsudo cache on`, and run the saved script with `-Yes`. From an elevated
+PowerShell, run `wsl --shutdown` and `wsl -d Ubuntu`, then reconnect; the
+installer checks interop, and `anix interop` repeats it.
+
+Without a tty the prompts print their values and exit 1; use `--yes` or
+`ssh -t`. `local/` stays gitignored; back up `~/.config/sops/age/keys.txt`.
+Run `anix doctor` next.

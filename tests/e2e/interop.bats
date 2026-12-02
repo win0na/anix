@@ -28,7 +28,10 @@ setup() {
 @test "interop off exits 1 and names the wslconfig block" {
   run env PATH=/usr/bin:/bin "$ANIX_CLI" interop
   [ "$status" -eq 1 ]
-  [[ $output == *"did not run"* ]]
+  # Status 1 means the lookup failed: interop off, or on but powershell.exe
+  # unreachable through PATH and /mnt. Every branch names powershell.exe and
+  # prints the [interop] fix block.
+  [[ $output == *"powershell.exe"* ]]
   [[ $output == *"[interop]"* ]]
 }
 

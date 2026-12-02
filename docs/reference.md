@@ -432,10 +432,10 @@ Logins accept letters, digits, dot, underscore, and dash. `projectsDir` rejects 
 
 ## Scripts
 
-Three shell files remain, all bootstrap-level.
+The root bootstraps and the repository gate:
 
 | Script | Purpose |
 | --- | --- |
-| `scripts/install` | The `curl` entry point: installs Nix, gets the checkout, runs `anix install` |
-| `scripts/bootstrap-windows.ps1` | Enables WSL, imports NixOS, then hands off to the same install path |
+| `install.sh` | Installs Nix when missing, then runs `anix install` from the public flake; options pass through |
+| `install.ps1` | Windows actions the CLI drives: enable WSL, import the pinned image, provision the user, firewall, keep-alive, tssh, interop |
 | `scripts/check.sh` | Repository gate: evaluations, lint, unit tests, reference drift |

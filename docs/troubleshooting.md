@@ -4,25 +4,24 @@ Failures with a known fix.
 
 ## Nix is missing
 
-`anix: nix is not on PATH`. Run `scripts/install`, or add `~/.nix-profile/bin`
-to `PATH`.
+`anix: nix is not on PATH`. Run `install.sh`, or add `~/.nix-profile/bin` to
+`PATH`.
 
 ## Windows interop is not elevated
 
-`anix: Windows interop is not elevated`. Run `anix interop`; `--fix` caches
-one elevation and restarts the distro. From an elevated PowerShell run
-`wsl --shutdown`, then `wsl -d Ubuntu`. With a cached elevation,
-`gsudo wsl -d Ubuntu` works over SSH.
+`anix: Windows interop is not elevated`. `anix interop --fix` caches one
+elevation and restarts the distro; from an elevated PowerShell, run
+`wsl --shutdown` and `wsl -d Ubuntu`, or `gsudo wsl -d Ubuntu` over SSH.
 
 ## The Windows helper needs administrator rights
 
-It exits 1 when SSH cannot show UAC. At the machine: `choco install gsudo -y`,
-`gsudo config CacheDuration 03:00:00`, `gsudo cache on`.
+It restarts itself elevated with gsudo, installing it through winget when
+missing. Over SSH there is no UAC prompt: cache one with `gsudo cache on`.
 
 ## No terminal for the config prompts
 
-`anix: no terminal for the config prompts`. The four values are printed above
-the error; rerun with `--yes`, or connect with `ssh -t`.
+`anix: no terminal for the config prompts`. The values are printed above the
+error; rerun with `--yes`, or connect with `ssh -t`.
 
 ## The SSH session dropped
 
@@ -31,16 +30,19 @@ the error; rerun with `--yes`, or connect with `ssh -t`.
 
 ## The generated SSH key was not printed again
 
-`%USERPROFILE%\.ssh\anix_client` prints once and is never overwritten. Delete
-`anix_client` and `anix_client.pub` and rerun, or add your own key to
-`~/.ssh/authorized_keys`.
+`%USERPROFILE%\.ssh\id_ed25519.pub` prints once and is never overwritten.
+Delete `id_ed25519` and `id_ed25519.pub` and rerun, or add your own key.
 
 ## The install failed
 
-- **The Windows helper.** Read `%TEMP%\anix\anix-bootstrap-windows.log`;
-  unregister a half-created distro with `wsl --unregister NixOS` first.
-- **The first NixOS switch.** Read the error: usually DNS or a missing
-  `local/anix.toml`. Rerun `anix install`; the switch is idempotent.
+- **Nix on Ubuntu WSL.** `install.sh` exits 1 when systemd is off, printing the
+  `/etc/wsl.conf` block; add it, run `wsl --shutdown` from Windows, rerun.
+- **The Windows import.** `install.ps1` checks the pinned image checksum, then
+  imports. Read the console or SSH output, then rerun.
+- **Provisioning the user.** `anix install --provision-user` runs as root and
+  refuses a checkout that already has secrets; rerun `install.ps1 -Action Install`.
+- **The first NixOS switch.** Usually DNS or a missing `local/anix.toml`. Rerun
+  `anix install`; the switch is idempotent.
 
 ## Secrets do not decrypt
 
@@ -74,18 +76,16 @@ printf '%s' 'THE_MAC_PASSWORD' | jq -Rs . | \
 
 ## anix mac stopped
 
-- **Screen Sharing did not answer.** Enable it in Sharing settings, then rerun;
-  if launchctl is refused, enable Remote Management once.
-- **Command Line Tools are missing.** Run `xcode-select --install` over Screen
-  Sharing, then rerun.
-- **FileVault did not start decrypting.** Root cannot enter the password; run
-  `sudo fdesetup disable` in a Screen Sharing session, then rerun.
+- **Screen Sharing did not answer.** Enable it in Sharing settings, then rerun.
+- **Command Line Tools are missing.** `xcode-select --install`, then rerun.
+- **FileVault did not start decrypting.** Run `sudo fdesetup disable` in a
+  Screen Sharing session, then rerun.
 - **Auto-login is not verified.** `sysadminctl -secureTokenStatus <MAC_USER>`;
   FileVault must be off and the account needs a secure token.
 - **The first Mac switch fails.** Read
   `/Users/<MAC_USER>/anix-first-switch/first-switch.log` and approve App
-  Management. A switch over SSH also needs Remote Login's "Allow full disk
-  access for remote users"; without it, run it from the Mac's Terminal.
+  Management. Over SSH it also needs Remote Login's "Allow full disk access
+  for remote users"; else run it from the Mac's Terminal.
 
 ## Permission denied when attaching to anix
 
