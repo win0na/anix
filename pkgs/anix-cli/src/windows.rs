@@ -1,24 +1,31 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 
 use crate::migrate;
 use crate::ui::Ui;
 
 /// Copy the checkout's `install.ps1` to `%LOCALAPPDATA%\anix` and return the
 /// Windows path. The script handles its own UAC/gsudo elevation.
+///
+/// The WSL user cannot write the Windows profile over 9p, so the copy must run
+/// on the Windows side rather than through `std::fs`.
 pub fn stage(ui: &Ui, root: &Path) -> Result<String> {
     let source = root.join("install.ps1");
     if !source.is_file() {
         bail!("install.ps1 is missing from the checkout");
     }
     migrate::ensure_windows_tools(ui)?;
+    let windows_source = crate::proc::probe("wslpath", &["-w", &source.display().to_string()])
+        .ok_or_else(|| anyhow!("wslpath could not convert {}", source.display()))?;
     let local = migrate::powershell(ui, "$env:LOCALAPPDATA")?;
-    let target_dir = PathBuf::from(migrate::wslpath_u(ui, &local)?).join("anix");
-    fs::create_dir_all(&target_dir)?;
-    let target = target_dir.join("install.ps1");
-    fs::copy(&source, &target).with_context(|| format!("could not copy {}", source.display()))?;
+    let script = format!(
+        "$d = Join-Path $env:LOCALAPPDATA 'anix'; New-Item -ItemType Directory -Force -Path $d | Out-Null; Copy-Item -LiteralPath '{windows_source}' -Destination (Join-Path $d 'install.ps1') -Force"
+    );
+    let ran = ui.run("powershell.exe", &["-NoProfile", "-Command", &script])?;
+    if !ran.ok() {
+        bail!("could not stage install.ps1 into %LOCALAPPDATA%");
+    }
     Ok(format!("{local}\\anix\\install.ps1"))
 }
 
