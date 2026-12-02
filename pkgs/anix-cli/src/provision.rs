@@ -1,11 +1,12 @@
 use std::path::Path;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::config::{self, Config};
 use crate::install;
+use crate::migrate;
 use crate::nix;
-use crate::proc;
+use crate::proc::{self, Mode};
 use crate::ui::{quote, Ui};
 
 /// Create the first non-root user in a fresh NixOS-WSL image, write its
@@ -34,7 +35,7 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
     ));
     // A distro that already has this login is provisioned; rerunning here
     // would overwrite a working checkout. The user runs the normal install.
-    if user_exists(&name) {
+    if user_exists(&name)? {
         ui.fail(&format!(
             "the user {name} already exists; run anix install as that user"
         ));
@@ -133,8 +134,28 @@ fn describe(cfg: &Config) -> String {
 }
 
 /// Whether `id -u <name>` resolves: the account already exists.
-fn user_exists(name: &str) -> bool {
-    proc::probe("id", &["-u", name]).is_some()
+///
+/// NixOS has no `/usr/bin/id`, and a fresh image's `wsl --exec` PATH does not
+/// contain `/run/current-system/sw/bin`, so the running system's copy is tried
+/// absolutely first and `id` second. A probe that cannot run is not an absent
+/// account: only `no such user`/`unknown user` means absent, so a broken distro
+/// cannot re-provision over an existing login.
+fn user_exists(name: &str) -> Result<bool> {
+    let mut last_error = None;
+    for program in ["/run/current-system/sw/bin/id", "id"] {
+        let output = match proc::run(program, &["-u", name], Mode::Capture) {
+            Ok(output) => output,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
+        return migrate::user_probe_result(output.success(), &output.stderr)
+            .with_context(|| format!("probing {name}"));
+    }
+    Err(last_error
+        .expect("at least one id probe was attempted")
+        .context(format!("probing {name}")))
 }
 
 /// Where the config being provisioned came from.
@@ -352,7 +373,9 @@ mod tests {
     fn an_existing_user_is_not_provisioned_again() {
         // `id -u` resolves for root on every host, so the check does not
         // depend on USER/LOGNAME (unset in the Nix build sandbox).
-        assert!(user_exists("root"));
-        assert!(!user_exists("anix-no-such-user-7f3a"));
+        assert!(user_exists("root").unwrap());
+        // Only "no such user" reads as absent; a probe failure is an error,
+        // never an absent login that would be provisioned over.
+        assert!(!user_exists("anix-no-such-user-7f3a").unwrap());
     }
 }

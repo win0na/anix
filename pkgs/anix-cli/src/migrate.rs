@@ -438,7 +438,7 @@ pub(crate) fn validate_login(name: &str) -> Result<()> {
 /// Whether an `id -u` probe failure means the account is absent. Anything else
 /// (a missing distro, a missing binary, a killed process) is a probe failure,
 /// not an answer. Pure, for tests.
-fn user_probe_result(success: bool, stderr: &str) -> Result<bool> {
+pub(crate) fn user_probe_result(success: bool, stderr: &str) -> Result<bool> {
     if success {
         return Ok(true);
     }
@@ -628,7 +628,7 @@ fn first_switch_script(stage: &str) -> String {
     // `/var/tmp`. TMPDIR covers nixos-rebuild's own Python temporaries, which
     // would otherwise still land on the tmpfs `/tmp`.
     format!(
-        "set -euo pipefail\nrm -rf {stage} && mkdir -p {stage}\ntrap 'rm -rf {stage}' EXIT\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo install -d -m 700 /var/lib/anix-tmp && sudo install -d -m 755 /var/lib/anix-build && sudo env \"PATH=/nix/var/nix/profiles/default/bin:$PATH\" TMPDIR=/var/lib/anix-tmp NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:{stage}#anix --option build-dir /var/lib/anix-build"
+        "set -euo pipefail\nrm -rf {stage} && install -d -m 700 {stage}\ntrap 'rm -rf {stage}' EXIT\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo install -d -m 700 /var/lib/anix-tmp && sudo install -d -m 755 /var/lib/anix-build && sudo env \"PATH=/nix/var/nix/profiles/default/bin:$PATH\" TMPDIR=/var/lib/anix-tmp NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:{stage}#anix --option build-dir /var/lib/anix-build"
     )
 }
 
@@ -652,14 +652,15 @@ fn checkout_tar(root: &Path) -> String {
 
 /// Remote half of the checkout transfer. A destination with a usable
 /// `.git/HEAD` is kept whole, so its `local/` state and secrets survive and
-/// `anix install` fast-forwards it from git; only a checkout-less destination
-/// is replaced.
+/// `anix install` fast-forwards it from git. A git-less checkout that still has
+/// a `local/` directory is kept too: NixOS-side config and secrets must not be
+/// thrown away. Only a tree with neither is replaced.
 const KEEP_CHECKOUT: &str = r#"set -euo pipefail
 stage="$HOME/.config/anix.stage.$$"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage"
 tar -xf - -C "$stage"
-if [ -s "$HOME/.config/anix/.git/HEAD" ]; then
+if [ -s "$HOME/.config/anix/.git/HEAD" ] || [ -d "$HOME/.config/anix/local" ]; then
   rm -rf "$stage"
   echo 'keeping the existing checkout; its local state and secrets are preserved'
 else
@@ -708,7 +709,14 @@ test -s "$HOME/.ssh/mac-builder""#;
     // the first tar's partial archive down the pipe and end the remote
     // extraction, so only one tar runs.
     let has_authorized = Path::new(&home).join(".ssh/authorized_keys").is_file();
-    let members = key_members(has_authorized, has_pub)
+    // sshd in NixOS is key-only on 4597. A rerun must not replace keys the
+    // user added there with the Ubuntu source's older file, so the member is
+    // only sent when the destination has nothing to keep.
+    let dest_has_authorized = has_authorized && destination_has_authorized(ui, user);
+    if dest_has_authorized {
+        ui.note(&format!("keeping the existing authorized_keys in {DISTRO}"));
+    }
+    let members = key_members(has_authorized, has_pub, dest_has_authorized)
         .iter()
         .map(|member| quote(member))
         .collect::<Vec<_>>()
@@ -778,15 +786,45 @@ fn set_private_mode(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether the destination already holds a non-empty `authorized_keys`. sshd is
+/// key-only, so replacing that file would lock the user out of keys added on the
+/// NixOS side. A probe failure reads as absent: the remote tar that follows
+/// would fail too, and the current overwrite behavior is then unchanged.
+fn destination_has_authorized(ui: &Ui, user: &str) -> bool {
+    if ui.dry_run {
+        return false;
+    }
+    ui.capture(
+        "wsl.exe",
+        &[
+            "-d",
+            DISTRO,
+            "-u",
+            user,
+            "--exec",
+            "bash",
+            "-lc",
+            "test -s \"$HOME/.ssh/authorized_keys\"",
+        ],
+    )
+    .map(|output| output.success())
+    .unwrap_or(false)
+}
+
 /// The files `transfer_keys` sends. `authorized_keys` only travels when the
-/// source has one; the rest are created by the prepare step. `mac-builder.pub`
-/// is left out when it could neither be found nor derived.
-fn key_members(has_authorized: bool, has_pub: bool) -> Vec<&'static str> {
+/// source has one and the destination has no non-empty file to keep; the rest
+/// are created by the prepare step. `mac-builder.pub` is left out when it could
+/// neither be found nor derived.
+fn key_members(
+    has_authorized: bool,
+    has_pub: bool,
+    dest_has_authorized: bool,
+) -> Vec<&'static str> {
     let mut members = vec![".config/sops/age/keys.txt", ".ssh/mac-builder"];
     if has_pub {
         members.push(".ssh/mac-builder.pub");
     }
-    if has_authorized {
+    if has_authorized && !dest_has_authorized {
         members.push(".ssh/authorized_keys");
     }
     members
@@ -999,11 +1037,11 @@ mod tests {
     #[test]
     fn the_first_switch_removes_its_stage_on_every_exit() {
         let script = first_switch_script("/tmp/anix");
-        // The trap covers a failed rebuild as well as a successful one.
-        assert!(
-            script.contains("trap 'rm -rf /tmp/anix' EXIT"),
-            "{script}"
-        );
+        // The stage holds local/anix.toml and local/mac-builder.pub; it must
+        // not be readable by other users while it exists.
+        assert!(script.contains("install -d -m 700 /tmp/anix"), "{script}");
+        assert!(!script.contains("mkdir -p /tmp/anix"), "{script}");
+        assert!(script.contains("trap 'rm -rf /tmp/anix' EXIT"), "{script}");
         assert!(
             script.contains("rm -f /tmp/anix/local/secrets/secrets.yaml"),
             "{script}"
@@ -1141,7 +1179,7 @@ mod tests {
 
     #[test]
     fn the_key_tarball_lists_only_existing_members() {
-        let with = key_members(true, true);
+        let with = key_members(true, true, false);
         assert_eq!(
             with,
             vec![
@@ -1152,7 +1190,7 @@ mod tests {
             ]
         );
 
-        let without = key_members(false, true);
+        let without = key_members(false, true, false);
         assert_eq!(
             without,
             vec![
@@ -1165,10 +1203,28 @@ mod tests {
     }
 
     #[test]
+    fn a_non_empty_destination_authorized_keys_is_kept() {
+        // sshd is key-only, so replacing the destination's file would drop
+        // keys added on the NixOS side.
+        let kept = key_members(true, true, true);
+        assert!(!kept.contains(&".ssh/authorized_keys"));
+        assert_eq!(
+            kept,
+            vec![
+                ".config/sops/age/keys.txt",
+                ".ssh/mac-builder",
+                ".ssh/mac-builder.pub",
+            ]
+        );
+        // With nothing at the destination the source file still travels.
+        assert!(key_members(true, true, false).contains(&".ssh/authorized_keys"));
+    }
+
+    #[test]
     fn a_missing_public_key_is_not_tarred() {
         // A restore of only keys.txt, mac-builder and secrets.yaml has no
         // .pub; tarring the missing path would fail the transfer.
-        let members = key_members(false, false);
+        let members = key_members(false, false, false);
         assert_eq!(
             members,
             vec![".config/sops/age/keys.txt", ".ssh/mac-builder"]
@@ -1228,7 +1284,8 @@ mod tests {
     #[test]
     fn an_existing_checkout_is_kept_whole() {
         assert!(KEEP_CHECKOUT.contains("[ -s \"$HOME/.config/anix/.git/HEAD\" ]"));
-        // The destination is removed only in the branch that found no HEAD.
+        // A git-less checkout with NixOS-side local/ edits is kept too.
+        assert!(KEEP_CHECKOUT.contains("[ -d \"$HOME/.config/anix/local\" ]"));
         let keep = KEEP_CHECKOUT.split("else").next().unwrap();
         assert!(!keep.contains("rm -rf \"$HOME/.config/anix\""), "{keep}");
         assert!(keep.contains("keeping the existing checkout"), "{keep}");
