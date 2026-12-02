@@ -52,6 +52,8 @@ jobs:
           exec bash /tmp/install.sh --yes --no-mac
           '@
           $inner = $inner.Replace('__SHA__', $env:GITHUB_SHA)
+          # A Windows here-string keeps CRLF; bash rejects the CR before set -e.
+          $inner = $inner -replace "`r`n", "`n" -replace "`r", "`n"
           $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($inner))
           # --yes takes every default, so the console needs no prompt answers.
           wsl -d Ubuntu -u winona --exec bash -lc "echo $encoded | base64 -d > /tmp/anix-step.sh && exec bash /tmp/anix-step.sh"
@@ -62,11 +64,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && tmux has-session -t anix-install'
           if ($LASTEXITCODE -ne 0) { throw "the fresh install did not reach the NixOS distro" }
-      - name: Show the WSL kernel log on failure
+      - name: Show the WSL state on failure
         if: failure()
         continue-on-error: true
         shell: pwsh
-        run: wsl -d NixOS -u root -- dmesg | Select-Object -Last 60
+        run: |
+          Get-PSDrive -Name C,D -ErrorAction SilentlyContinue | Format-Table Name,Used,Free
+          wsl -d NixOS -u root --exec bash -lc 'df -h / /nix/store /tmp; free -h; dmesg | tail -60; du -sh /nix/store 2>/dev/null'
 
   ubuntu-ssh:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -95,6 +99,8 @@ jobs:
           sleep 2
           su - winona -c "cd ~/.config/anix && ssh -o StrictHostKeyChecking=no -o BatchMode=yes -i ~/.ssh/id_ed25519 localhost 'export PATH=/mnt/c/Windows/System32:/mnt/c/Windows/System32/WindowsPowerShell/v1.0:\$PATH; cd ~/.config/anix && export ANIX_FLAKE=path:\$HOME/.config/anix#anix && exec ./install.sh --yes'"
           '@
+          # A Windows here-string keeps CRLF; bash rejects the CR before set -e.
+          $inner = $inner -replace "`r`n", "`n" -replace "`r", "`n"
           $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($inner))
           wsl -d Ubuntu -u root --exec bash -lc "echo $encoded | base64 -d > /tmp/anix-step.sh && exec bash /tmp/anix-step.sh"
           if ($LASTEXITCODE -ne 0) { throw "the SSH install failed with $LASTEXITCODE" }
@@ -104,11 +110,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && tmux has-session -t anix-install'
           if ($LASTEXITCODE -ne 0) { throw "the fresh install did not reach the NixOS distro" }
-      - name: Show the WSL kernel log on failure
+      - name: Show the WSL state on failure
         if: failure()
         continue-on-error: true
         shell: pwsh
-        run: wsl -d NixOS -u root -- dmesg | Select-Object -Last 60
+        run: |
+          Get-PSDrive -Name C,D -ErrorAction SilentlyContinue | Format-Table Name,Used,Free
+          wsl -d NixOS -u root --exec bash -lc 'df -h / /nix/store /tmp; free -h; dmesg | tail -60; du -sh /nix/store 2>/dev/null'
 
   macos:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -174,11 +182,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && ./scripts/check.sh'
           if ($LASTEXITCODE -ne 0) { throw "check.sh failed in the new distro with $LASTEXITCODE" }
-      - name: Show the WSL kernel log on failure
+      - name: Show the WSL state on failure
         if: failure()
         continue-on-error: true
         shell: pwsh
-        run: wsl -d NixOS -u root -- dmesg | Select-Object -Last 60
+        run: |
+          Get-PSDrive -Name C,D -ErrorAction SilentlyContinue | Format-Table Name,Used,Free
+          wsl -d NixOS -u root --exec bash -lc 'df -h / /nix/store /tmp; free -h; dmesg | tail -60; du -sh /nix/store 2>/dev/null'
 
   windows-ssh:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -237,8 +247,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && ./scripts/check.sh'
           if ($LASTEXITCODE -ne 0) { throw "check.sh failed in the new distro with $LASTEXITCODE" }
-      - name: Show the WSL kernel log on failure
+      - name: Show the WSL state on failure
         if: failure()
         continue-on-error: true
         shell: pwsh
-        run: wsl -d NixOS -u root -- dmesg | Select-Object -Last 60
+        run: |
+          Get-PSDrive -Name C,D -ErrorAction SilentlyContinue | Format-Table Name,Used,Free
+          wsl -d NixOS -u root --exec bash -lc 'df -h / /nix/store /tmp; free -h; dmesg | tail -60; du -sh /nix/store 2>/dev/null'
