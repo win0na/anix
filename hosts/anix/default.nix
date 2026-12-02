@@ -82,6 +82,7 @@ in
     fff-mcp
     git
     gh
+    gnupg
     go
     gopls
     herdr
