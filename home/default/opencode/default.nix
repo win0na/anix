@@ -1,6 +1,8 @@
 { lib, pkgs, ... }:
 
 {
+  imports = [ ./service.nix ];
+
   xdg.enable = true;
 
   xdg.configFile = {
