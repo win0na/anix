@@ -157,9 +157,16 @@ pub fn validate_projects_dir(config: &Config) -> Result<()> {
             .any(|root| value.strip_prefix(&format!("{root}/")).is_some());
         let under_mnt = value.starts_with("/mnt/") && {
             let drive = value[5..].split('/').next().unwrap_or("");
+            // A drive root (`/mnt/c`, `/mnt/c/`) is not a project root; the
+            // Windows mount must name a directory under the drive.
+            let after_drive = value
+                .get(6..)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|rest| !rest.is_empty());
             drive.len() == 1
                 && drive.chars().all(|c| c.is_ascii_alphabetic())
                 && !matches!(drive.to_ascii_lowercase().as_str(), "wsl" | "wslg")
+                && after_drive
         };
         if !under_home && !under_mnt {
             bail!("projectsDir must be under {anix_home} or {amac_home} or /mnt/<name>: {value}");
@@ -797,6 +804,18 @@ mod tests {
     fn accepts_a_drive_path() {
         let cfg = config("anix", "amac", "/mnt/c/src");
         assert!(validate_projects_dir(&cfg).is_ok());
+    }
+
+    #[test]
+    fn rejects_a_bare_drive_root() {
+        // The flake requires a segment under the single-letter drive: the
+        // mount itself is not a place to put projects.
+        for value in ["/mnt/c", "/mnt/c/", "/mnt/d"] {
+            assert!(
+                validate_projects_dir(&config("anix", "amac", value)).is_err(),
+                "{value:?} should be rejected"
+            );
+        }
     }
 
     #[test]

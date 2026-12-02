@@ -50,8 +50,8 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct InteropArgs {
-    /// Write the `[interop]` block, or restart the distro under gsudo when the
-    /// Windows token is not elevated.
+    /// Restart the distro under gsudo when the Windows token is not elevated,
+    /// or print the manual [interop] steps.
     #[arg(long)]
     pub fix: bool,
 }

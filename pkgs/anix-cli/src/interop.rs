@@ -1,9 +1,8 @@
 use std::env;
 use std::fs;
-use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::Result;
 
 use crate::cli::InteropArgs;
 use crate::proc::{self, Mode};
@@ -11,6 +10,11 @@ use crate::ui::Ui;
 
 /// Reads the Windows user and whether that token is elevated.
 const PROBE: &str = r#"$id=[Security.Principal.WindowsIdentity]::GetCurrent(); $p=New-Object Security.Principal.WindowsPrincipal($id); "$($id.Name) $($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))""#;
+
+/// The `[interop]` block a host needs. `--fix` cannot write it when PowerShell
+/// cannot run (there is no way to find `%USERPROFILE%`), so it prints these
+/// lines; `install.ps1` writes the same block from Windows.
+const WSL_CONFIG_INTEROP: [&str; 3] = ["[interop]", "enabled=true", "appendWindowsPath=false"];
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Windows {
@@ -53,6 +57,40 @@ fn on_path(program: &str) -> Option<String> {
         .map(|dir| dir.join(program))
         .find(|candidate| candidate.is_file())
         .map(|candidate| candidate.display().to_string())
+}
+
+/// The `gsudo.exe` this host can run. NixOS-WSL sets `appendWindowsPath=false`,
+/// so the Windows PATH is absent and a bare lookup misses gsudo even where it
+/// is installed; fall back to its per-machine directory on every mounted drive.
+fn gsudo() -> Option<String> {
+    if let Some(found) = on_path("gsudo.exe") {
+        return Some(found);
+    }
+    for entry in fs::read_dir("/mnt").ok()?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let mut chars = name.chars();
+        let (Some(drive), None) = (chars.next(), chars.next()) else {
+            continue;
+        };
+        if !drive.is_ascii_alphabetic() {
+            continue;
+        }
+        let candidate = gsudo_candidate(&entry.path());
+        if candidate.is_file() {
+            return Some(candidate.display().to_string());
+        }
+    }
+    None
+}
+
+/// Where the gsudo installer puts its launcher on a Windows drive.
+fn gsudo_candidate(drive: &Path) -> PathBuf {
+    drive
+        .join("Program Files")
+        .join("gsudo")
+        .join("Current")
+        .join("gsudo.exe")
 }
 
 /// The `--fix` invocation named the way it can actually run here: a bare
@@ -187,25 +225,19 @@ fn evaluate(ui: &Ui, fix: bool) -> Result<u8> {
                     ui.fail("off; interop is disabled and powershell.exe is not reachable");
                 }
                 ui.note("it is not on PATH, and no /mnt/<drive>/Windows/System32/WindowsPowerShell/v1.0 has it");
-                ui.note("check that Windows is mounted at /mnt/c, and set this in");
-                ui.note("%USERPROFILE%\\.wslconfig, then run `wsl --shutdown`:");
-                ui.note("  [interop]");
-                ui.note("  enabled=true");
-                ui.note("  appendWindowsPath=false");
-                ui.note("`anix interop --fix` cannot repair a lookup failure");
             } else {
                 ui.fail("off; powershell.exe did not run");
-                if fix {
-                    apply_fix(ui)?;
-                } else {
-                    ui.note("in Windows, add this to %USERPROFILE%\\.wslconfig:");
-                    ui.note("  [interop]");
-                    ui.note("  enabled=true");
-                    ui.note("  appendWindowsPath=false");
-                    ui.note("then run `wsl --shutdown` and start the distro again");
-                    ui.note("or run: anix interop --fix");
-                }
             }
+            // `--fix` cannot repair this from inside the distro: without a
+            // running PowerShell there is no %USERPROFILE% to locate
+            // .wslconfig from. Print the block for the user to paste instead
+            // of pretending a write happened.
+            ui.note("in Windows, add this to %USERPROFILE%\\.wslconfig:");
+            ui.note(&format!("  {}", WSL_CONFIG_INTEROP[0]));
+            ui.note(&format!("  {}", WSL_CONFIG_INTEROP[1]));
+            ui.note(&format!("  {}", WSL_CONFIG_INTEROP[2]));
+            ui.note("then run `wsl --shutdown` and start the distro again");
+            ui.note("`anix interop --fix` cannot edit .wslconfig while powershell.exe cannot run");
             Ok(1)
         }
     }
@@ -224,14 +256,19 @@ fn fix_elevation(ui: &Ui) -> Result<()> {
     }
     let remote =
         env::var_os("SSH_CONNECTION").is_some() || env::var_os("SSH_TTY").is_some();
-    let gsudo = ui
-        .capture("gsudo.exe", &["--version"])
-        .map(|output| output.success())
-        .unwrap_or(false);
-    if !gsudo {
+    let Some(gsudo) = gsudo() else {
         ui.note("gsudo is not installed on Windows");
         ui.note("at the machine: winget install gerardog.gsudo");
         ui.note("then run `gsudo cache on`, and rerun: anix interop --fix");
+        return Ok(());
+    };
+    let usable = ui
+        .capture(&gsudo, &["--version"])
+        .map(|output| output.success())
+        .unwrap_or(false);
+    if !usable {
+        ui.note(&format!("could not run {gsudo}"));
+        ui.note("start this distro from an elevated Windows terminal instead");
         return Ok(());
     }
     if remote {
@@ -240,7 +277,7 @@ fn fix_elevation(ui: &Ui) -> Result<()> {
         ui.note("then rerun `anix interop --fix`; it restarts the distro under gsudo");
         return Ok(());
     }
-    let cached = ui.run("gsudo.exe", &["cache", "on"])?;
+    let cached = ui.run(&gsudo, &["cache", "on"])?;
     if !cached.ok() {
         ui.note("gsudo could not cache an elevation; run `gsudo cache on` at the machine");
         return Ok(());
@@ -256,7 +293,7 @@ fn fix_elevation(ui: &Ui) -> Result<()> {
         distro()
     );
     let ran = ui.run(
-        "gsudo.exe",
+        &gsudo,
         &[
             "-n",
             "--",
@@ -275,160 +312,9 @@ fn fix_elevation(ui: &Ui) -> Result<()> {
     Ok(())
 }
 
-fn apply_fix(ui: &Ui) -> Result<()> {
-    let path = wslconfig_path(ui)?;
-    let existing = read_existing(&path)?;
-    let updated = ensure_interop(&existing);
-    if updated == existing {
-        ui.info(&format!("{} already enables interop", path.display()));
-    } else if ui.dry_run {
-        ui.info(&format!(
-            "would write the [interop] block to {}",
-            path.display()
-        ));
-    } else {
-        if !ui.ask(
-            &format!("write the [interop] block to {}?", path.display()),
-            true,
-        )? {
-            return Ok(());
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        write_atomic(&path, &updated)?;
-        ui.ok(&format!("wrote {}", path.display()));
-    }
-    ui.note("in Windows, run this, then start the distro again:");
-    ui.note("  wsl --shutdown");
-    ui.note(&format!("  wsl -d {}", distro()));
-    Ok(())
-}
-
-/// Write `contents` to a sibling temp, flush it, then rename over `path`, so a
-/// crash cannot leave a truncated `.wslconfig`. The temp is removed on error.
-fn write_atomic(path: &Path, contents: &str) -> Result<()> {
-    let mut temp_name = path.as_os_str().to_owned();
-    temp_name.push(".tmp");
-    let temp = PathBuf::from(temp_name);
-    let written = (|| -> Result<()> {
-        let mut file = fs::File::create(&temp)
-            .with_context(|| format!("could not write {}", temp.display()))?;
-        file.write_all(contents.as_bytes())
-            .with_context(|| format!("could not write {}", temp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("could not write {}", temp.display()))?;
-        fs::rename(&temp, path)
-            .with_context(|| format!("could not replace {}", path.display()))?;
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    written
-}
-
-/// Read the config file, where a missing file is an empty one.
-///
-/// Any other error bails: a UTF-16 or unreadable file must never be rewritten
-/// as if it were empty, which would drop its settings.
-fn read_existing(path: &Path) -> Result<String> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(String::new()),
-        Err(err) => Err(err).with_context(|| format!("could not read {}", path.display())),
-    }
-}
-
-fn wslconfig_path(ui: &Ui) -> Result<PathBuf> {
-    let powershell = powershell().context(
-        "powershell.exe is not on PATH or under /mnt/<drive>; cannot find %USERPROFILE%",
-    )?;
-    let profile = ui.capture(&powershell, &["-NoProfile", "-Command", "$env:USERPROFILE"])?;
-    if !profile.success() {
-        bail!("could not read %USERPROFILE%");
-    }
-    let windows = profile.stdout.replace('\r', "").trim().to_string();
-    let output = ui.capture("wslpath", &["-u", &windows])?;
-    if !output.success() {
-        bail!("wslpath could not convert {windows}");
-    }
-    Ok(PathBuf::from(output.stdout.trim()).join(".wslconfig"))
-}
-
-/// Add or repair the `[interop]` section, preserving the file's line endings.
-///
-/// `appendWindowsPath` stays `false`, matching `install.ps1`: the Windows PATH
-/// is not on the NixOS PATH by design, and `powershell()` falls back to the
-/// mounted drives when the lookup fails.
-fn ensure_interop(text: &str) -> String {
-    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(|line| line.trim_end_matches('\r').to_string())
-        .collect();
-    match lines
-        .iter()
-        .position(|line| line.trim().eq_ignore_ascii_case("[interop]"))
-    {
-        Some(_) => {
-            set_interop_key(&mut lines, "enabled", "true");
-            set_interop_key(&mut lines, "appendWindowsPath", "false");
-        }
-        None => {
-            if lines.last().is_some_and(|line| !line.trim().is_empty()) {
-                lines.push(String::new());
-            }
-            lines.push("[interop]".to_string());
-            lines.push("enabled=true".to_string());
-            lines.push("appendWindowsPath=false".to_string());
-        }
-    }
-
-    let mut out = lines.join(newline);
-    out.push_str(newline);
-    out
-}
-
-/// Set one `key=value` line inside the existing `[interop]` section, replacing
-/// a value in place or adding the line after the section's last setting.
-fn set_interop_key(lines: &mut Vec<String>, key: &str, value: &str) {
-    let Some(start) = lines
-        .iter()
-        .position(|line| line.trim().eq_ignore_ascii_case("[interop]"))
-    else {
-        return;
-    };
-    let end = lines[start + 1..]
-        .iter()
-        .position(|line| line.trim().starts_with('['))
-        .map(|offset| start + 1 + offset)
-        .unwrap_or(lines.len());
-    let setting = format!("{key}={value}");
-    let found = lines[start + 1..end].iter().position(|line| {
-        line.split('=')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .eq_ignore_ascii_case(key)
-    });
-    if let Some(offset) = found {
-        lines[start + 1 + offset] = setting;
-        return;
-    }
-    let last_setting = lines[start + 1..end]
-        .iter()
-        .rposition(|line| line.contains('=') && !line.trim_start().starts_with('#'))
-        .map(|offset| start + 1 + offset);
-    let at = last_setting.map(|index| index + 1).unwrap_or(start + 1);
-    lines.insert(at, setting);
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{ensure_interop, parse, read_existing};
-    use std::fs;
-    use std::path::PathBuf;
+    use super::parse;
 
     #[test]
     fn reads_the_windows_user_and_state() {
@@ -443,87 +329,6 @@ mod tests {
         assert!(!parse("False").unwrap().elevated);
         assert!(parse("garbage").is_none());
         assert!(parse("").is_none());
-    }
-
-    #[test]
-    fn adds_the_section_when_missing() {
-        let text = ensure_interop("[wsl2]\nmemory=24GB\n");
-        assert!(text.contains(
-            "[wsl2]\nmemory=24GB\n\n[interop]\nenabled=true\nappendWindowsPath=false\n"
-        ));
-    }
-
-    #[test]
-    fn repairs_an_existing_section() {
-        let text = ensure_interop("[interop]\nenabled=false\nappendWindowsPath=true\n");
-        assert_eq!(
-            text,
-            "[interop]\nenabled=true\nappendWindowsPath=false\n"
-        );
-    }
-
-    #[test]
-    fn the_emitted_block_matches_the_installer() {
-        let text = ensure_interop("");
-        assert_eq!(text, "[interop]\nenabled=true\nappendWindowsPath=false\n");
-        // A second pass changes nothing.
-        assert_eq!(ensure_interop(&text), text);
-        assert!(!text.contains("appendWindowsPath=true"));
-    }
-
-    #[test]
-    fn adds_enabled_inside_the_section() {
-        let text = ensure_interop("[wsl2]\n[interop]\n# local\n[general]\n");
-        assert!(
-            text.contains("[interop]\nenabled=true\nappendWindowsPath=false\n# local\n"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn keeps_an_existing_section_order_and_comments() {
-        let text = ensure_interop("[interop]\n# note\nenabled=true\nappendWindowsPath=true\n");
-        assert_eq!(
-            text,
-            "[interop]\n# note\nenabled=true\nappendWindowsPath=false\n"
-        );
-    }
-
-    #[test]
-    fn keeps_crlf() {
-        let text = ensure_interop("[wsl2]\r\nmemory=24GB\r\n");
-        assert!(text.contains("\r\n[interop]\r\nenabled=true\r\nappendWindowsPath=false\r\n"));
-    }
-
-    #[test]
-    fn a_missing_file_reads_as_empty() {
-        let path = tempdir().join(".wslconfig");
-        assert_eq!(read_existing(&path).unwrap(), "");
-    }
-
-    #[test]
-    fn writes_the_config_through_a_temp() {
-        let dir = tempdir();
-        let path = dir.join(".wslconfig");
-        fs::write(&path, "[wsl2]\nmemory=24GB\n").unwrap();
-        super::write_atomic(&path, "[interop]\nenabled=true\n").unwrap();
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "[interop]\nenabled=true\n"
-        );
-        assert!(!dir.join(".wslconfig.tmp").exists());
-    }
-
-    #[test]
-    fn a_failed_write_removes_the_temp() {
-        let dir = tempdir();
-        let path = dir.join(".wslconfig");
-        // A non-empty directory cannot be replaced by a file rename.
-        fs::create_dir(&path).unwrap();
-        fs::write(path.join("keep"), "x").unwrap();
-        assert!(super::write_atomic(&path, "[interop]\n").is_err());
-        assert!(!dir.join(".wslconfig.tmp").exists());
-        assert!(path.is_dir());
     }
 
     #[test]
@@ -546,27 +351,24 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_encoding_is_an_error() {
-        let dir = tempdir();
-        let path = dir.join(".wslconfig");
-        // UTF-16LE with a BOM, as Windows editors write it.
-        let mut bytes = vec![0xFF, 0xFE];
-        for unit in "[wsl2]\nmemory=24GB\n".encode_utf16() {
-            bytes.extend_from_slice(&unit.to_le_bytes());
-        }
-        fs::write(&path, bytes).unwrap();
-        let error = read_existing(&path).unwrap_err();
-        assert!(format!("{error:#}").contains(".wslconfig"), "{error:#}");
+    fn the_manual_block_matches_the_installer() {
+        assert_eq!(
+            super::WSL_CONFIG_INTEROP,
+            ["[interop]", "enabled=true", "appendWindowsPath=false"]
+        );
     }
 
-    fn tempdir() -> PathBuf {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("anix-cli-interop-{}-{}", std::process::id(), n));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    #[test]
+    fn gsudo_is_found_off_the_windows_path() {
+        // `appendWindowsPath=false` keeps PATH clean, so the lookup falls back
+        // to the installer's per-machine directory on a mounted drive.
+        assert_eq!(
+            super::gsudo_candidate(std::path::Path::new("/mnt/c")),
+            std::path::PathBuf::from("/mnt/c/Program Files/gsudo/Current/gsudo.exe")
+        );
+        assert_eq!(
+            super::gsudo_candidate(std::path::Path::new("/mnt/d")),
+            std::path::PathBuf::from("/mnt/d/Program Files/gsudo/Current/gsudo.exe")
+        );
     }
 }

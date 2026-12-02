@@ -150,7 +150,7 @@
           blockedSegment = lib.any (segment: lib.elem (lib.toLower segment) blocked) segments;
           underHome = homeRoot != null;
           underMnt = lib.hasPrefix "/mnt/" value
-            && builtins.match "/mnt/[A-Za-z](/.*)?" value == null
+            && builtins.match "/mnt/[A-Za-z]/.+" value != null
             && builtins.match "/mnt/(wsl|wslg)(/.*)?" value == null;
         in
         if value == "" then
