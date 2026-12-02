@@ -152,7 +152,7 @@ else
   say "installing Nix"
   installer=$(mktemp "${TMPDIR:-/tmp}/anix-nix-install.XXXXXX")
   conf=$(mktemp "${TMPDIR:-/tmp}/anix-nix-conf.XXXXXX")
-  trap 'rm -f "$installer" "$conf"' EXIT
+  trap 'rm -f "${installer:-}" "${conf:-}"' EXIT
   printf 'extra-substituters = %s\nextra-trusted-public-keys = %s\n' \
     "$cache" "$key" >"$conf"
   curl --proto '=https' --tlsv1.2 -fsSL https://nixos.org/nix/install \
