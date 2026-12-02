@@ -9,7 +9,7 @@ Needs Ubuntu 24.04 or newer on WSL2, Windows 11 with WSL2, NixOS-WSL, or macOS
 On Ubuntu WSL, NixOS-WSL, or macOS:
 
 ```sh
-bash <(curl -fsSL https://raw.githubusercontent.com/win0na/anix/main/install.sh)
+bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")
 ```
 
 The script installs Nix when missing, then runs `anix install` from the public
