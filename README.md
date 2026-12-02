@@ -18,9 +18,9 @@ irm "https://raw.githubusercontent.com/win0na/anix/main/install.ps1" | iex
 ```
 
 The shell script adds Nix when missing, then runs `anix install` from the
-public flake; the CLI clones `~/.config/anix`. The Windows script enables WSL,
-imports the pinned image, provisions your user, and hands off to that install.
-Every path, SSH included, is in [Install](docs/install.md).
+public flake; the CLI clones or fast-forwards `~/.config/anix`. The Windows
+script enables WSL, imports the pinned image, provisions your user, and hands
+off to that install. Every path, SSH included, is in [Install](docs/install.md).
 
 ## First run
 
@@ -39,10 +39,10 @@ anix mac           # prepare the Mac over SSH
 anix ios           # build an iOS app on the Mac
 ```
 
-`anix install --migrate` moves an Ubuntu WSL install to NixOS-WSL.
-`anix mount-src` and `anix projects` share the project root, `anix apw` backs
-up secrets, and `anix herdr` and `anix ttt` wire the editor. Every command
-takes `--yes` and `--dry-run`.
+`anix install` owns the checkout, imports NixOS beside Ubuntu on WSL, and
+`--migrate` exports Ubuntu first. `anix mount-src` and `anix projects` share
+the project root, `anix apw` backs up secrets, and `anix herdr` and `anix ttt`
+wire the editor. Every command takes `--yes` and `--dry-run`.
 
 ## Requirements
 

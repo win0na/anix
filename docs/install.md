@@ -2,7 +2,8 @@
 
 Installs anix on Windows, Ubuntu WSL, NixOS-WSL, or macOS, locally or over SSH.
 Needs Ubuntu 24.04 or newer on WSL2, Windows 11 with WSL2, NixOS-WSL, or macOS
-15 or newer, plus administrator rights on Windows and 5 GB of disk. Nix is not required.
+15 or newer, plus administrator rights on Windows and 5 GB of disk. Nix is not
+required.
 
 ## Local
 
@@ -12,15 +13,18 @@ On Ubuntu WSL, NixOS-WSL, or macOS:
 bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")
 ```
 
-The script installs Nix when missing, then runs `anix install` from the public
-flake, which clones or fast-forwards `~/.config/anix`, writes the config, and
-switches the host. On Ubuntu WSL, installing Nix stops when systemd is off and
-prints the `/etc/wsl.conf` line to add. `--yes` accepts the defaults,
+The script refuses root and installs Nix when missing: the upstream daemon with
+the anix Cachix keys in its config. It then hands every argument to
+`anix install` from `${ANIX_FLAKE:-github:win0na/anix}#anix`. That command
+clones `ANIX_REPO_URL` to `~/.config/anix` when absent, fast-forwards it when
+clean, and ignores a checkout under `/mnt`. `--yes` accepts defaults,
 `--dry-run` prints the plan, and `--no-mac` skips the Mac phase.
 
-On Ubuntu WSL it imports NixOS beside Ubuntu by default and copies the
-checkout, `local/`, and your keys; `~/src` is not copied. `--migrate` exports
-Ubuntu to an encrypted backup first; see [Migration](migration.md).
+On Ubuntu WSL, installing Nix stops when systemd is off and prints the
+`/etc/wsl.conf` block to add, then `wsl --shutdown` from Windows. It imports
+NixOS beside Ubuntu by default and copies the checkout, `local/`, and your
+keys; `~/src` is not copied. `--migrate` exports Ubuntu to an encrypted backup
+first; see [Migration](migration.md).
 
 On Windows:
 
@@ -28,19 +32,20 @@ On Windows:
 irm "https://raw.githubusercontent.com/win0na/anix/main/install.ps1" | iex
 ```
 
-The script enables WSL, imports the checksum-verified image (550 MB) as
-`NixOS`, provisions your Linux user as root, then runs `anix install` as that
-user; the first switch can take 20 minutes. When it needs to restart elevated,
-it saves a file copy of itself and hands that to gsudo, so the piped form
-works. `-Action` runs one step, `-Yes` skips prompts, and `-Migrate` exports
-an existing Ubuntu WSL first; use the file form (`iwr ... -OutFile ...; & ...
--Yes`) when you need to pass those switches. Without `-Yes`, it asks before
-reusing an existing distro and `anix install` asks its own questions.
+The script self-elevates through gsudo, enables WSL, writes `[interop]` with
+`appendWindowsPath=false`, shuts WSL down once, imports the pinned,
+SHA-256-checked image as `NixOS` under `%LOCALAPPDATA%\anix`, provisions your
+login as root, then runs `anix install` as that user. A reused distro skips the
+import and provisioning. Actions are `Install`, `Import`, `Firewall`,
+`KeepAlive`, `Tssh`, and `Interop`; flags are `-Distro`, `-Destination`,
+`-ImageUrl`, `-ImageSha256`, `-User`, `-Yes`, `-Migrate`, `-NoMac`, and
+`-Flake`. `-Yes` is not the default: pass it with the file form,
+`iwr ... -OutFile install.ps1; & .\install.ps1 -Yes`.
 
 `anix install` asks for the two logins, the Mac SSH host, the project root,
 and the time zone, offers to authorize pasted keys (blank finishes), writes
 the keys and secrets, switches, and offers to prepare the Mac. `--yes` skips
-the prompts and tunnel login; a missing Windows SSH key is created and printed.
+the prompts; the Windows `.ssh\id_ed25519.pub` is printed.
 
 ## Over SSH
 

@@ -405,6 +405,7 @@ Build and install an iOS app on the Mac
 | `amac` | `$USER` | macOS short name on amac |
 | `macHost` | `amac` | Tailscale or MagicDNS name of the Mac |
 | `projectsDir` | `src` | Shared project root, relative to the home directory or absolute under it or `/mnt/<letter>` |
+| `timeZone` | `UTC` | IANA zone written to `time.timeZone`; `UTC` or `Area/City` |
 
 Logins accept letters, digits, dot, underscore, and dash. `projectsDir` rejects `/`, empty segments, hidden segments, and protected names such as `Documents` or `Library`.
 
@@ -428,6 +429,7 @@ Logins accept letters, digits, dot, underscore, and dash. `projectsDir` rejects 
 | `~/.config/sops/age/keys.txt` | Personal age key |
 | `~/.ssh/mac-builder` | Builder key used for host-to-host SSH |
 | `~/.local/bin/apw` | Installed apw binary |
+| `~/.config/anix/install.status` | Exit status written when the tmux install finishes |
 | `~/.local/lib/apw` | apw stamp and GC roots |
 
 ## Scripts
