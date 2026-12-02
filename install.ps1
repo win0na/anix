@@ -195,8 +195,8 @@ function Get-DistroDisk([string]$Name) {
   $null
 }
 # A dynamic VHDX grows with its data; a sparse one reports its virtual size.
-# fsutil's valid-data length is the written portion; return null when it cannot
-# be parsed so the caller fails closed instead of guessing.
+# fsutil's valid-data length is the written portion; return null when its output
+# is localized or refused so the caller can fall back to the file length.
 function Get-AllocatedBytes([IO.FileInfo]$File) {
   $length = $File.Length
   $text = ''
@@ -237,6 +237,14 @@ function Invoke-Elevated {
     $gsudo = Get-Gsudo
   }
   if (-not $gsudo) {
+    # `irm | iex` has no $PSCommandPath; -File "" would be a command that runs
+    # nothing. Point at the published file the user can save and run instead.
+    if ([string]::IsNullOrWhiteSpace($PSCommandPath)) {
+      Fail "Windows administrator rights are required, and this run has no script path. Save install.ps1 and run it from an elevated PowerShell:
+  iwr $SelfUrl -OutFile install.ps1
+  & .\install.ps1 -Action $Action
+or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH."
+    }
     Fail "Windows administrator rights are required. Run once at the machine from an elevated PowerShell:
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Action $Action
 or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH."
@@ -280,8 +288,26 @@ or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH.
   if ($null -eq $code) { $code = 1 }
   exit $code
 }
+# A dotfile manager may link .wslconfig from a repo. Resolve the link so the
+# read, the compare, and the rename all touch the target, not the link.
+function Resolve-AnixLink([string]$Path) {
+  $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  if (-not $item -or -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $Path }
+  $target = $null
+  if ($item.PSObject.Properties['Target']) { $target = $item.Target }
+  if (-not $target -and $item.PSObject.Properties['LinkTarget']) { $target = $item.LinkTarget }
+  if (-not $target) {
+    try { $target = [IO.File]::ResolveLinkTarget($item.FullName, $false).FullName } catch { }
+  }
+  if ($target -is [array]) { $target = $target[0] }
+  if (-not $target) { return $Path }
+  if (-not [IO.Path]::IsPathRooted($target)) {
+    $target = Join-Path (Split-Path -Parent $item.FullName) $target
+  }
+  try { return [IO.Path]::GetFullPath($target) } catch { return $Path }
+}
 function Set-Interop {
-  $path = Join-Path $env:USERPROFILE '.wslconfig'
+  $path = Resolve-AnixLink (Join-Path $env:USERPROFILE '.wslconfig')
   $lines = @(); if (Test-Path -LiteralPath $path) { $lines = @(Get-Content -LiteralPath $path) }
   $kept = New-Object System.Collections.Generic.List[string]; $skip = $false
   foreach ($line in $lines) {
@@ -380,6 +406,13 @@ function Invoke-Import {
     Fail "could not import $Distro"
   }
   Say "imported $Distro"
+  # The registry, not the requested location, decides where the distro lives.
+  # A silent relocation would make a later reuse look safe when it is not.
+  if (-not (Test-AnixDistro $Distro $dest)) {
+    $registered = Get-DistroPath $Distro
+    if (-not $registered) { $registered = '(not registered)' }
+    Fail "the imported $Distro is registered at $registered, not $dest"
+  }
 }
 function Set-Firewall {
   if (-not (Get-Command New-NetFirewallHyperVRule -ErrorAction SilentlyContinue)) {
@@ -393,7 +426,8 @@ function Set-Firewall {
       -Protocol TCP -LocalPorts 2049 -RemoteAddresses '100.64.0.0/10' | Out-Null
     Say 'opened TCP 2049 for the WSL VM'
   } catch {
-    Write-Warning "could not set the firewall rule: $($_.Exception.Message)"
+    Write-Warning "New-NetFirewallHyperVRule failed: $($_.Exception.Message)"
+    Fail 'could not add the firewall rule; rerun install.ps1 -Action Firewall'
   }
 }
 function Set-KeepAlive {
@@ -435,18 +469,35 @@ function Install-Tssh {
 function Ensure-SshKey {
   $dir = Join-Path $env:USERPROFILE '.ssh'; $key = Join-Path $dir 'id_ed25519'
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  $sshKeygen = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh-keygen.exe'
+  if (-not (Test-Path -LiteralPath $sshKeygen)) { $sshKeygen = 'ssh-keygen.exe' }
   if (-not (Test-Path -LiteralPath $key)) {
-    $sshKeygen = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh-keygen.exe'
-    if (-not (Test-Path -LiteralPath $sshKeygen)) { $sshKeygen = 'ssh-keygen.exe' }
     # ArgumentList is joined without PowerShell escaping, so the CRT sees -N "".
     $keygen = Start-Process -FilePath $sshKeygen -Wait -NoNewWindow -PassThru -ArgumentList @(
       '-q', '-t', 'ed25519', '-N', '""', '-C', "`"anix@$env:COMPUTERNAME`"", '-f', "`"$key`"")
     if ($keygen.ExitCode -ne 0) { Fail "could not create $key" }
   }
+  # A key copied from another machine can arrive without its .pub. Derive it
+  # from the private key so the copy-paste step never prints a missing file.
+  $pub = "$key.pub"
+  if (-not (Test-Path -LiteralPath $pub) -or (Get-Item -LiteralPath $pub).Length -eq 0) {
+    & $sshKeygen -y -f $key | Set-Content -LiteralPath $pub -Encoding ASCII
+    $derived = ($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath $pub) -and
+      ((Get-Item -LiteralPath $pub).Length -gt 0)
+    if (-not $derived) {
+      Remove-Item -LiteralPath $pub -Force -ErrorAction SilentlyContinue
+      Fail "could not derive $pub; run: ssh-keygen -y -f `"$key`" > `"$pub`""
+    }
+  }
   $owner = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-  & icacls.exe $key /inheritance:r /grant:r "${owner}:(R,W)" | Out-Null
-  Say "SSH key: $key.pub"
-  Get-Content -LiteralPath "$key.pub" | Write-Host
+  # /inheritance:r leaves only the owner's explicit right. A failure here would
+  # leave the private key readable by every local account, so stop on it.
+  & icacls.exe $key /inheritance:r /grant:r "${owner}:(R)" | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "could not protect $key" }
+  & icacls.exe $pub /inheritance:r /grant:r "${owner}:(R)" | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "could not protect $pub" }
+  Say "SSH key: $pub"
+  Get-Content -LiteralPath $pub | Write-Host
 }
 function Test-Wsl {
   if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { return $false }
@@ -494,10 +545,16 @@ function Invoke-Install {
   # rerun with an unchanged file must not kill unrelated distros, so shut down
   # only when the file changed; ask first unless -Yes.
   if ($interopChanged) {
-    if (-not $Yes -and -not [Console]::IsInputRedirected) {
+    # wsl --shutdown stops every running distro, so it needs consent. A
+    # redirected stdin (the CLI's gsudo child, CI) cannot answer; fail with the
+    # manual step instead of killing unrelated distros unattended.
+    if (-not $Yes) {
+      if ([Console]::IsInputRedirected) {
+        Fail 'interop settings changed; run wsl --shutdown from Windows and rerun, or pass -Yes'
+      }
       $answer = Read-Host 'Restart WSL (stops every running distro) to apply the interop settings? [Y/n]'
       if ($answer -and $answer -notmatch '^[Yy]') {
-        Fail 'interop settings changed; rerun with -Yes or run wsl --shutdown yourself'
+        Fail 'interop settings changed; run wsl --shutdown from Windows and rerun, or pass -Yes'
       }
     }
     Say 'shutting down WSL so the interop settings apply'
@@ -548,6 +605,9 @@ function Invoke-Install {
       $imageEnv = "ANIX_IMAGE_URL=$(BashQuote $ImageUrl) ANIX_IMAGE_SHA=$(BashQuote $ImageSha256)"
       $backupEnv = ''
       $tar = $null
+      # Set once the distro is stopped for the export; the reuse and supplied-tar
+      # paths still need a terminate before the inner install.
+      $stopped = $false
       $envTar = if ($env:ANIX_BACKUP_TAR) { $env:ANIX_BACKUP_TAR } else { '' }
       if ($envTar -and (Test-Path -LiteralPath $envTar -PathType Leaf) -and
         ((Get-Item -LiteralPath $envTar).Length -gt 0)) {
@@ -579,34 +639,45 @@ function Invoke-Install {
           if ($ubuntuDisk) {
             $size = Get-AllocatedBytes $ubuntuDisk
             if (-not $size) {
-              Fail "could not read the allocated size of $($ubuntuDisk.FullName); free space cannot be checked. Export manually from Windows:`n  wsl --terminate $ubuntu`n  wsl --export $ubuntu `"$manual`"`nthen set ANIX_BACKUP_TAR=`"$manual`" and rerun; the anix CLI encrypts it."
+              # fsutil output can be localized or refused by policy; a dynamic
+              # VHDX's file length is its allocated size, so fall back to it
+              # instead of failing a valid export.
+              try { $size = (Get-Item -LiteralPath $ubuntuDisk.FullName).Length } catch { $size = 0 }
             }
           } else {
             $size = [int64]4GB
           }
-          $tarRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($tar))
-          $ageRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($env:USERPROFILE))
-          $sameDrive = ($tarRoot -ieq $ageRoot)
-          $needTar = if ($sameDrive) { $size * 2 + 1GB } else { $size + 1GB }
-          $needAge = if ($sameDrive) { 0 } else { $size + 1GB }
-          $freeTar = Get-FreeBytes $tar
-          $freeAge = Get-FreeBytes $env:USERPROFILE
-          if ($freeTar -lt $needTar -or $freeAge -lt $needAge) {
-            $needText = if ($sameDrive) {
-              "need about $([Math]::Ceiling($needTar / 1GB)) GB free on $tarRoot"
-            } else {
-              "need about $([Math]::Ceiling($needTar / 1GB)) GB on $tarRoot and $([Math]::Ceiling($needAge / 1GB)) GB on $ageRoot"
+          if (-not $size) {
+            # The disk file vanished or cannot be read. Warn and export without
+            # the free-space check rather than fail; an export that really runs
+            # out of space still fails at wsl --export.
+            Write-Warning "could not read the allocated size of $($ubuntuDisk.FullName); exporting without the free-space check. If it fails, export manually from Windows: wsl --terminate $ubuntu; wsl --export $ubuntu `"$manual`"; then set ANIX_BACKUP_TAR=`"$manual`" and rerun."
+          } else {
+            $tarRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($tar))
+            $ageRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($env:USERPROFILE))
+            $sameDrive = ($tarRoot -ieq $ageRoot)
+            $needTar = if ($sameDrive) { $size * 2 + 1GB } else { $size + 1GB }
+            $needAge = if ($sameDrive) { 0 } else { $size + 1GB }
+            $freeTar = Get-FreeBytes $tar
+            $freeAge = Get-FreeBytes $env:USERPROFILE
+            if ($freeTar -lt $needTar -or $freeAge -lt $needAge) {
+              $needText = if ($sameDrive) {
+                "need about $([Math]::Ceiling($needTar / 1GB)) GB free on $tarRoot"
+              } else {
+                "need about $([Math]::Ceiling($needTar / 1GB)) GB on $tarRoot and $([Math]::Ceiling($needAge / 1GB)) GB on $ageRoot"
+              }
+              $haveText = if ($sameDrive) {
+                "have $([Math]::Floor($freeTar / 1GB)) GB"
+              } else {
+                "have $([Math]::Floor($freeTar / 1GB)) GB and $([Math]::Floor($freeAge / 1GB)) GB"
+              }
+              Fail "not enough free space to export ${ubuntu}: $needText, $haveText. Free space, or export manually from Windows:`n  wsl --terminate $ubuntu`n  wsl --export $ubuntu `"$manual`"`nthen set ANIX_BACKUP_TAR=`"$manual`" and rerun; the anix CLI encrypts it."
             }
-            $haveText = if ($sameDrive) {
-              "have $([Math]::Floor($freeTar / 1GB)) GB"
-            } else {
-              "have $([Math]::Floor($freeTar / 1GB)) GB and $([Math]::Floor($freeAge / 1GB)) GB"
-            }
-            Fail "not enough free space to export ${ubuntu}: $needText, $haveText. Free space, or export manually from Windows:`n  wsl --terminate $ubuntu`n  wsl --export $ubuntu `"$manual`"`nthen set ANIX_BACKUP_TAR=`"$manual`" and rerun; the anix CLI encrypts it."
           }
           Remove-Item -LiteralPath $tar -Force -ErrorAction SilentlyContinue
           Say "exporting $ubuntu to $tar"
           & wsl.exe --terminate $ubuntu | Out-Null
+          $stopped = $true
           & wsl.exe --export $ubuntu $tar | Out-Host
           if ($LASTEXITCODE -ne 0) {
             Remove-Item -LiteralPath $tar -Force -ErrorAction SilentlyContinue
@@ -615,6 +686,11 @@ function Invoke-Install {
           $backupEnv = " ANIX_BACKUP_TAR=$(BashQuote $tar)"
         }
       }
+      # The inner CLI checks Windows interop at startup; a distro left running by
+      # Find-Ubuntu or the login probe would hand it the old console state and
+      # exit 3. Stop it after the backup decision, before the inner install.sh,
+      # on every path; the export branch already stopped it to export.
+      if (-not $stopped) { & wsl.exe --terminate $ubuntu | Out-Null }
       # Prefer the install.sh staged next to this script (or the repo root), so
       # the inner run uses the same revision as the CLI. base64 keeps the shell
       # bytes intact; the argument must avoid double quotes because PowerShell
@@ -740,7 +816,7 @@ switch ($Action) {
   'Firewall' { Set-Firewall }
   'KeepAlive' { Set-KeepAlive }
   'Tssh' { Install-Tssh }
-  'Interop' { [void](Set-Interop) }
+  'Interop' { if (Set-Interop) { Write-Host 'run wsl --shutdown from Windows to apply [interop]' } }
   'Install' { Invoke-Install }
 }
 exit 0
