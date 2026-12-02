@@ -1,27 +1,27 @@
 # Migration
 
 Moves an existing Ubuntu WSL install to NixOS-WSL with an encrypted backup. Run
-it inside Ubuntu WSL as your user, not root; from Windows,
-`install.ps1 -Migrate` finds the Ubuntu distro and runs this inside it.
+`install.ps1 -Migrate` from Windows; it stops and exports Ubuntu, then migrates.
 
 ## Before you start
 
 - `local/anix.toml` exists and matches the current user
-- About twice the size of `~` free on the Windows drive
 - `anix interop` reports elevated: start the distro from an elevated Windows
   terminal or with `gsudo wsl -d Ubuntu`; see [Install](install.md#over-ssh)
 
 ## Run it
 
-```sh
-anix install --migrate
+```powershell
+.\install.ps1 -Migrate
 ```
 
-Without `--migrate`, an interactive run asks whether to export and otherwise
-imports beside Ubuntu. With it, the command prints a plan first, then:
+A running distro cannot export itself, so Windows does it: `wsl --terminate`,
+then `wsl --export` to `%TEMP%\anix-ubuntu-backup.tar`, passed as
+`ANIX_BACKUP_TAR` to the migration, which encrypts it; the next
+`wsl -d Ubuntu` starts the distro again. The run prints a plan first, then:
 
-1. Exports Ubuntu to `%USERPROFILE%\anix-ubuntu-backup.tar.age`, encrypted with
-   the personal age key
+1. Encrypts the tar to `%USERPROFILE%\anix-ubuntu-backup.tar.age` with the
+   personal age key
 2. Imports the pinned image as `NixOS` unless it already exists
 3. Copies the checkout including `.git`, the keys, and the project directories,
    keeping an existing checkout and its `local/`
@@ -31,19 +31,21 @@ imports beside Ubuntu. With it, the command prints a plan first, then:
 
 Attach with `tmux attach -t anix-install`, or from Windows
 `wsl -d NixOS -u USER --exec /run/current-system/sw/bin/tmux attach -t anix-install`;
-`anix install --migrate` prints that command with your user.
+the migration prints that command with your user.
 
-`--migrate` exports with no prompt. Without it, an interactive run (a tty, not
-`--yes` or `--dry-run`) asks once, defaulting to no; `--yes`, `--dry-run`, or
-no tty imports beside Ubuntu without exporting, copying the checkout, `local/`,
-and your keys. An export needs about twice the distro size in free space.
-Projects stay where they are. The firewall rule, `[interop]` with
-`appendWindowsPath=false`, the keep-alive task, and `tssh` come from `anix install`.
+Inside Ubuntu, `anix install --migrate` cannot export; give it a tar exported
+from Windows (`wsl --terminate Ubuntu`, then
+`wsl --export Ubuntu C:\path\anix-ubuntu-backup.tar`) as `ANIX_BACKUP_TAR`,
+or it refuses and prints these steps.
+`--yes` takes defaults, `--dry-run` prints the plan, and `--no-mac` skips the
+Mac. An export needs about twice the distro size in free space. Projects stay
+where they are. The firewall rule, `[interop]` with `appendWindowsPath=false`,
+the keep-alive task, and `tssh` come from `anix install`.
 
 ## After it finishes
 
 `wsl -d NixOS -u USER`, then `anix doctor`. Ubuntu is kept; unregister it once
-NixOS works (`anix install --migrate` prints the exact distribution name):
+NixOS works (the migration prints the exact distribution name):
 
 ```powershell
 wsl --unregister Ubuntu
@@ -51,10 +53,8 @@ wsl --unregister Ubuntu
 
 ## If it stops
 
-The export is not resumable. Rerun `anix install --migrate`; a completed backup
-is reused, and an interrupted export starts over. The encrypted export stays
-until you delete it.
-
-A rerun skips the import, keeps the checkout and its `local/`, and provisions
-the login if missing; then it prints the attach command for a running session.
-The transferred `.git` lets the next `anix install` fast-forward.
+The export is not resumable. Rerun `install.ps1 -Migrate`; a completed backup
+is reused, an interrupted export starts over, and the encrypted export stays
+until you delete it. A rerun also skips the import, keeps the checkout and its
+`local/`, and provisions the login if missing. The transferred `.git` lets the
+next `anix install` fast-forward.

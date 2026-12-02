@@ -160,7 +160,7 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
     }
 
     if mode == Flow::Migrate {
-        let backup = export_ubuntu(ui, &nix, &secrets, &source)?;
+        let backup = export_ubuntu(ui, &nix, &secrets)?;
         ui.info(&format!("backup: {}", backup.display()));
     } else {
         ui.note("no Ubuntu export; rerun anix install --migrate if you need a backup first");
@@ -380,7 +380,7 @@ fn user_exists(_ui: &Ui, user: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets, source: &str) -> Result<PathBuf> {
+fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets) -> Result<PathBuf> {
     let profile = powershell(ui, "$env:USERPROFILE")?;
     let default = format!("{profile}\\anix-ubuntu-backup.tar.age");
     let windows = ui.ask_text("Ubuntu backup path", &default)?;
@@ -390,7 +390,7 @@ fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets, source: &str) -> Result<
         return Ok(unix);
     }
     if !ui.ask(
-        &format!("Export Ubuntu to {} before migrating?", unix.display()),
+        &format!("Encrypt the Ubuntu backup to {} before migrating?", unix.display()),
         true,
     )? {
         bail!("a backup is required before the first switch");
@@ -402,19 +402,22 @@ fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets, source: &str) -> Result<
         fs::create_dir_all(parent)?;
     }
     let partial = format!("{}.partial", unix.display());
-    // Streaming the export on stdout (`wsl.exe --export ... -`) is not
-    // supported by every WSL build. Export to a file on the Windows temp drive
-    // and encrypt that from WSL; the encrypted backup still lands on the path
-    // the user chose.
-    let temp_win = powershell(ui, "$env:TEMP")?;
-    let temp_win = temp_win.trim_end_matches('\\');
-    let tar_win = format!("{temp_win}\\anix-ubuntu-backup.tar");
+    // A running distro cannot export itself, and every WSL build refuses that
+    // from inside; install.ps1 -Migrate terminates the distro and exports it
+    // from Windows, then points ANIX_BACKUP_TAR at the tar. Here we only
+    // encrypt it, so `anix install --migrate` inside Ubuntu fails with the
+    // manual export steps instead of a bare `wsl --export` refusal.
+    let tar_win = match env::var_os("ANIX_BACKUP_TAR") {
+        Some(value) if !value.is_empty() => value.to_string_lossy().into_owned(),
+        _ => bail!(
+            "ANIX_BACKUP_TAR is not set; a running distro cannot export itself. Run \
+             install.ps1 -Migrate from Windows, or run `wsl --terminate <distro> && \
+             wsl --export <distro> <tar>` and set ANIX_BACKUP_TAR to that tar"
+        ),
+    };
     let tar_unix = PathBuf::from(wslpath_u(ui, &tar_win)?);
-    let _ = fs::remove_file(&tar_unix);
-    let exported = ui.run("wsl.exe", &["--export", source, tar_win.as_str()])?;
-    if !exported.ok() {
-        let _ = fs::remove_file(&tar_unix);
-        bail!("wsl --export failed; no backup was written");
+    if !tar_unix.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        bail!("ANIX_BACKUP_TAR {tar_win} is missing or empty; export Ubuntu from Windows first");
     }
     let tar = tar_unix.display().to_string();
     let script = format!(
@@ -425,7 +428,8 @@ fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets, source: &str) -> Result<
         quote(&tar)
     );
     let ran = ui.run("bash", &["-c", &script]);
-    // The temp tar holds the whole distro; remove it whatever age did.
+    // The temp tar holds the whole distro; remove it whatever age did. The PS1
+    // removes its copy too, so an already-gone file is fine.
     let _ = fs::remove_file(&tar_unix);
     if !ran?.ok() {
         let _ = fs::remove_file(&partial);

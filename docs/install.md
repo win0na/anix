@@ -20,11 +20,11 @@ ignores one under `/mnt`. A pinned `ANIX_FLAKE` (`github:owner/repo/ref#anix`)
 wins, and `ANIX_REPO_REF` overrides it; CI pins a revision that way.
 `--yes` takes defaults, `--dry-run` prints the plan, `--no-mac` skips the Mac.
 
-On Ubuntu WSL, start the distro from an elevated Windows terminal or with
-`gsudo wsl -d Ubuntu`; the install needs that elevated Windows token. It stops
-when systemd is off, prints the `/etc/wsl.conf` block, then `wsl --shutdown`.
-It imports NixOS beside Ubuntu and copies the checkout, `local/`, and keys, not
-`~/src`; `--migrate` exports an encrypted backup first ([Migration](migration.md)).
+On Ubuntu WSL, start from an elevated Windows terminal or with
+`gsudo wsl -d Ubuntu`. It stops when systemd is off, prints the
+`/etc/wsl.conf` block, then `wsl --shutdown`. It imports NixOS beside
+Ubuntu and copies the checkout, `local/`, and keys, not `~/src`; `--migrate`
+encrypts the tar `install.ps1 -Migrate` exported ([Migration](migration.md)).
 
 On a fresh Mac, run `anix install` on anix first or copy the age key and
 `local/` across, then `./install.sh`; `--dry-run [--yes]` needs neither.

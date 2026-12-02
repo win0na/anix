@@ -366,8 +366,20 @@ function Invoke-Install {
         Fail "the Ubuntu distro has no $runAs login; start it once as that user or pass -User"
       }
       Say "migrating from $ubuntu as $runAs"
+      # A running distro cannot export itself through wsl.exe, so stop it and
+      # export from Windows here; the inner CLI only encrypts the tar. The next
+      # `wsl -d $ubuntu` command starts the distro again.
+      $tar = Join-Path $env:TEMP 'anix-ubuntu-backup.tar'
+      Remove-Item -LiteralPath $tar -Force -ErrorAction SilentlyContinue
+      Say "exporting $ubuntu to $tar"
+      & wsl.exe --terminate $ubuntu | Out-Null
+      & wsl.exe --export $ubuntu $tar | Out-Host
+      if ($LASTEXITCODE -ne 0) {
+        Remove-Item -LiteralPath $tar -Force -ErrorAction SilentlyContinue
+        Fail "wsl --export $ubuntu failed with $LASTEXITCODE"
+      }
       # The inner install.sh must import the same image as this script.
-      $imageEnv = "ANIX_IMAGE_URL='$ImageUrl' ANIX_IMAGE_SHA='$ImageSha256'"
+      $imageEnv = "ANIX_IMAGE_URL='$ImageUrl' ANIX_IMAGE_SHA='$ImageSha256' ANIX_BACKUP_TAR='$tar'"
       # Prefer the install.sh staged next to this script (or the repo root), so
       # the inner run uses the same revision as the CLI. base64 keeps the shell
       # bytes intact; the argument must avoid double quotes because PowerShell
@@ -390,7 +402,9 @@ function Invoke-Install {
       # --exec keeps stdin on the console, so an interactive inner install can
       # still prompt.
       & wsl.exe -d $ubuntu -u $runAs --exec bash -lc $inner
-      exit $LASTEXITCODE
+      $code = $LASTEXITCODE
+      Remove-Item -LiteralPath $tar -Force -ErrorAction SilentlyContinue
+      exit $code
     }
     Write-Warning 'no Ubuntu WSL distro to migrate; installing fresh'
   }
