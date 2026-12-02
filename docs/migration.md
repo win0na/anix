@@ -5,20 +5,23 @@ Moves an existing Ubuntu WSL install to NixOS-WSL with an encrypted backup. Run
 
 ## Before you start
 
-- `local/anix.toml` exists and matches the current user
-- `anix interop` reports elevated: start the distro from an elevated Windows
-  terminal or with `gsudo wsl -d Ubuntu`; see [Install](install.md#over-ssh)
+Need `local/anix.toml` matching the user; `anix interop` must report elevated
+(start from an elevated terminal or `gsudo wsl -d Ubuntu`; see [Install](install.md#over-ssh)).
 
 ## Run it
 
 ```powershell
-.\install.ps1 -Migrate
+iwr "https://raw.githubusercontent.com/win0na/anix/main/install.ps1" -OutFile install.ps1; & .\install.ps1 -Migrate
 ```
 
-A running distro cannot export itself. `-Migrate` terminates Ubuntu, exports it to
+The piped `irm | iex` form cannot pass script parameters.
+
+A running distro cannot export itself. `-Migrate` stops Ubuntu, exports it to
 `%TEMP%\anix-ubuntu-backup.tar`, passes `ANIX_BACKUP_TAR` to the inner install,
-and removes that tar only after a successful inner run. The CLI encrypts it with
-age; it never deletes a supplied tar, and reuses a non-empty `.age` instead of re-exporting.
+and removes that tar only after a successful run; on failure it keeps the tar
+and prints `ANIX_BACKUP_TAR=...`, so a rerun skips the export. The CLI encrypts
+it with age and never deletes a supplied tar; `install.ps1` reuses an existing
+`.age` only when it is newer than the Ubuntu disk.
 
 1. Encrypts the tar to `%USERPROFILE%\anix-ubuntu-backup.tar.age` with the personal age key
 2. Imports the pinned image as `NixOS` unless it already exists
@@ -45,16 +48,12 @@ come from `anix install`.
 ## After it finishes
 
 `wsl -d NixOS -u USER`, then `anix doctor`. Ubuntu is kept; its projects are now
-copied, and unregistering deletes them, so wait until NixOS works (the migration prints the name):
-
-```powershell
-wsl --unregister Ubuntu
-```
+copied, and unregistering deletes them, so wait until NixOS works (the migration
+prints the name): `wsl --unregister Ubuntu`.
 
 ## If it stops
 
-The export is not resumable. Rerun `install.ps1 -Migrate`; a completed backup is
-reused, an interrupted export starts over, and the encrypted export stays until
-you delete it. A rerun also skips the import, keeps the checkout and its
-`local/`, and provisions the login if missing. The transferred `.git` lets the
-next `anix install` fast-forward.
+The export is not resumable; a kept tar from a failed inner run is reusable via
+the printed `ANIX_BACKUP_TAR`. A rerun reuses a completed `.age`, skips the
+import, keeps the checkout and its `local/`, and provisions the login if
+missing. The transferred `.git` lets the next `anix install` fast-forward.

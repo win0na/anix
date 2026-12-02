@@ -5,22 +5,22 @@ Flags are in [Reference](reference.md).
 
 ## Install and update
 
-Rerun `anix install` to update: it fast-forwards a clean checkout, ignores untracked
-files, asks unless `--yes`, and switches; `--dry-run` prints the plan. On Ubuntu WSL,
-`--migrate` encrypts that backup, then imports NixOS; its tmux install runs `--yes`
-and never prompts. It prints the attach command; `install.status` holds the numeric
+Rerun `anix install` to update: it fast-forwards a clean checkout, asks unless
+`--yes`, and switches; `--dry-run` prints the plan. On Ubuntu WSL,
+`--migrate` encrypts that backup, then imports NixOS; its tmux install runs `--yes`.
+It prints the attach command; `install.status` holds the numeric
 result, nonzero on failure. On NixOS-WSL it runs `Interop`, `Firewall`, `KeepAlive`,
-and `Tssh` through the staged script; failures warn; rerun it as administrator with
-`-Action KeepAlive -User <LOGIN>`. `[interop]` keeps `appendWindowsPath=false`: the
-Windows PATH is not on the NixOS PATH; `anix interop --fix` writes it.
+and `Tssh` through the staged script; failures warn; rerun as administrator with
+`-Action KeepAlive -User <LOGIN>`. `[interop]` keeps `appendWindowsPath=false`;
+`--fix` restarts under gsudo when not elevated, or prints the manual block and exits 1.
 
 ## Connecting
 
 `tssh` (`trzsz-ssh`) is the preferred interactive client. Home Manager installs
-it on anix and amac; Windows uses `winget install trzsz.tssh`. Profiles: anix
+it; Windows uses `winget install trzsz.tssh`. Profiles: anix
 `winona@anix` 4597 (tsshd/UDP), APC `winni@apc` 3695 (SSH), amac
 `winona@amac` 22 (tsshd/UDP). tsshd starts per SSH login; keep tssh-only
-options such as `UdpMode yes` in `~/.ssh/password`, not `~/.ssh/config`; use `ssh`
+options in `~/.ssh/password`, not `~/.ssh/config`; use `ssh`
 for scripts and builds.
 
 ## Rebuild
@@ -38,12 +38,12 @@ Rebuild both after changing `local/anix.toml` or a shared module. `anix` follows
 
 anix exports `<PROJECT_DIR>` over NFSv4 to the tailnet. A relative root lives
 at `/home/<ANIX_USER>/<PROJECT_DIR>`; an absolute one must sit under the anix
-home or `/mnt/<name>`, not `/mnt/wsl`; hidden segments and names such as
-`Downloads` are rejected.
+home or `/mnt/<drive>/<path>` (not a bare `/mnt/<drive>` or `/mnt/wsl*`);
+hidden segments and names such as `Downloads` are rejected.
 
 The Mac mounts at `/Users/<MAC_USER>/<basename>`. A launchd daemon runs
 `anix mount-src` every five minutes with `WorkingDirectory` and `ANIX_ROOT` in
-the checkout, logging to `/var/log/anix-nfs.log`. Mount now with
+the checkout, logging to `/var/log/anix-nfs.log`. Mount with
 `sudo ANIX_ROOT=<checkout> <path-to-anix> mount-src`; `anix projects` moves home there
 and leaves a symlink. `nix.distributedBuilds` uses amac as the only builder over
 `ssh-ng` with `/etc/nix/mac-builder`. Intel cannot build `aarch64-darwin`;
@@ -59,6 +59,7 @@ builds over `ssh amac`, with derived data in `/tmp`, not NFS.
 | --- | --- |
 | `~/.config/sops/age/keys.txt` | personal age key |
 | `~/.ssh/mac-builder` | host-to-host builder key |
+| `~/.ssh/mac-builder.pub` | derived public half; back it up too |
 | `local/secrets/secrets.yaml` | encrypted values, gitignored like `local/` |
 | `local/.sops.yaml` | public recipients and creation rules |
 

@@ -324,7 +324,7 @@ Check Windows interop and elevation, and print the fix (WSL)
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `--fix` |  | Write the `[interop]` block, or restart the distro under gsudo when the Windows token is not elevated |
+| `--fix` |  | Restart the distro under gsudo when the Windows token is not elevated, or print the manual [interop] steps |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
 
@@ -404,10 +404,10 @@ Build and install an iOS app on the Mac
 | `anix` | `$USER` | Linux login on the anix host |
 | `amac` | `$USER` | macOS short name on amac |
 | `macHost` | `amac` | Tailscale or MagicDNS name of the Mac |
-| `projectsDir` | `src` | Shared project root, relative to the home directory or absolute under it or `/mnt/<letter>` |
+| `projectsDir` | `src` | Shared project root, relative to the home directory or absolute under it or `/mnt/<letter>/<path>` |
 | `timeZone` | `UTC` | IANA zone written to `time.timeZone`; `UTC` or `Area/City` |
 
-Logins accept letters, digits, dot, underscore, and dash. `projectsDir` rejects `/`, empty segments, hidden segments, and protected names such as `Documents` or `Library`.
+Logins accept letters, digits, dot, underscore, and dash. `projectsDir` rejects `/`, empty segments, hidden segments, a bare `/mnt/<letter>` or `/mnt/<letter>/`, `/mnt/wsl*`, and protected names such as `Documents` or `Library`.
 
 ## Exit codes
 
