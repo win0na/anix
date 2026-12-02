@@ -107,6 +107,7 @@ in
 
   nix.settings = {
     experimental-features = [ "nix-command" "flakes" ];
+    auto-optimise-store = true;
     # /tmp is a tmpfs and a from-source NixOS build (herdr/vscode/
     # home-manager) fills it, producing SIGBUS or EIO. /var/lib/anix-build is
     # on the root disk, and its parent /var/lib is 0755, not world-writable:
@@ -117,6 +118,15 @@ in
     build-dir = "/var/lib/anix-build";
     trusted-users = [ userName ];
     builders-use-substitutes = true;
+  };
+
+  # oh-my-opencode-slim runs getFlake on the dirty anix tree, copying the
+  # whole tree into the store on each eval. Without GC that reached 131 GB of
+  # dead paths and filled C:. Collect hourly so it cannot accumulate.
+  nix.gc = {
+    automatic = true;
+    dates = "hourly";
+    options = "--delete-older-than 3d";
   };
 
   nix.distributedBuilds = true;
