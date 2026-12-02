@@ -354,7 +354,8 @@ fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config, no_mac: bool) -> Re
     ensure_host_recipient(ui, secrets)?;
 
     switch_anix(ui, nix)?;
-    crate::windows::ensure_extras(ui, nix.root, &cfg.anix);
+    let distro = env::var("WSL_DISTRO_NAME").unwrap_or_else(|_| "NixOS".into());
+    crate::windows::ensure_extras(ui, nix.root, &cfg.anix, &distro);
     ensure_code_tunnel(ui)?;
 
     if !ui.dry_run && secrets.file().exists() {
@@ -506,14 +507,19 @@ fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
 
     ui.step("after the switch");
     if ui.ask("Mount the NFS export now?", true)? {
-        let mount = nix.root.join("scripts/mount-src");
-        if mount.exists() {
-            let ran = ui.run("sudo", &[mount.display().to_string()])?;
-            if !ran.ok() {
-                ui.warn("NFS mount failed; the LaunchDaemon retries");
+        // Run the CLI's own subcommand: the old `scripts/mount-src` no longer
+        // ships with the checkout.
+        match env::current_exe() {
+            Ok(exe) => {
+                let exe = exe.display().to_string();
+                let ran = ui.run("sudo", &[exe.as_str(), "mount-src"])?;
+                if !ran.ok() {
+                    ui.warn(
+                        "NFS mount failed; run: sudo anix mount-src (the LaunchDaemon retries)",
+                    );
+                }
             }
-        } else {
-            ui.warn("scripts/mount-src is missing; mount the export by hand");
+            Err(_) => ui.warn("cannot locate this anix binary; run: sudo anix mount-src"),
         }
     }
     ui.note("next: `anix doctor` checks the result.");

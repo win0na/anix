@@ -18,6 +18,36 @@ const IMAGE_URL: &str =
     "https://github.com/nix-community/NixOS-WSL/releases/download/2605.7.2/nixos.wsl";
 const IMAGE_SHA: &str = "e7180ad555fdcb8e1e057e2ef056de467603a5e502ff8531053738371be3f6b9";
 
+/// The image to import. `install.ps1` defaults to the same pin; the PS1 lane
+/// exports `ANIX_IMAGE_URL`/`ANIX_IMAGE_SHA` for the inner `-Migrate` command
+/// so the script and this crate cannot drift apart. A blank value falls back
+/// to the constant.
+fn resolve_image(env_url: Option<&str>, env_sha: Option<&str>) -> (String, String) {
+    let url = env_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(IMAGE_URL);
+    let sha = env_sha
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(IMAGE_SHA);
+    (url.to_string(), sha.to_string())
+}
+
+fn resolved_image() -> (String, String) {
+    let url = env::var("ANIX_IMAGE_URL").ok();
+    let sha = env::var("ANIX_IMAGE_SHA").ok();
+    resolve_image(url.as_deref(), sha.as_deref())
+}
+
+pub fn image_url() -> String {
+    resolved_image().0
+}
+
+pub fn image_sha() -> String {
+    resolved_image().1
+}
+
 /// Which path this run takes: keep a copy of Ubuntu, or import beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flow {
@@ -146,7 +176,14 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
         ));
     } else {
         let destination = windows_destination(ui)?;
-        if !crate::windows::import_image(ui, root, DISTRO, &destination, IMAGE_URL, IMAGE_SHA)? {
+        if !crate::windows::import_image(
+            ui,
+            root,
+            DISTRO,
+            &destination,
+            &image_url(),
+            &image_sha(),
+        )? {
             bail!("the Windows import failed; read the install.ps1 output above");
         }
         if !distro_exists(ui) {
@@ -484,13 +521,16 @@ chmod 600 "$HOME/.config/sops/age/keys.txt" "$HOME/.ssh/mac-builder"
 [ ! -e "$HOME/.ssh/authorized_keys" ] || chmod 600 "$HOME/.ssh/authorized_keys"
 test -s "$HOME/.config/sops/age/keys.txt"
 test -s "$HOME/.ssh/mac-builder""#;
-    // The fallback must stay inside the pipe: `tar A || tar B | wsl` would
-    // send the first tar to this terminal and never reach the new distro.
-    let tar = format!(
-        "{{ tar -C {} -cf - .config/sops/age/keys.txt .ssh/mac-builder .ssh/mac-builder.pub .ssh/authorized_keys 2>/dev/null || tar -C {} -cf - .config/sops/age/keys.txt .ssh/mac-builder .ssh/mac-builder.pub; }}",
-        quote(&home),
-        quote(&home)
-    );
+    // Build the member list up front. A `tar A || tar B` fallback would send
+    // the first tar's partial archive down the pipe and end the remote
+    // extraction, so only one tar runs.
+    let has_authorized = Path::new(&home).join(".ssh/authorized_keys").is_file();
+    let members = key_members(has_authorized)
+        .iter()
+        .map(|member| quote(member))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let tar = format!("tar -C {} -cf - {members}", quote(&home));
     let remote = ui.command(
         "wsl.exe",
         &["-d", DISTRO, "-u", user, "--exec", "bash", "-lc", script],
@@ -500,6 +540,20 @@ test -s "$HOME/.ssh/mac-builder""#;
         bail!("could not copy the keys into {DISTRO}");
     }
     Ok(())
+}
+
+/// The files `transfer_keys` sends. `authorized_keys` only travels when the
+/// source has one; the rest are created by the prepare step.
+fn key_members(has_authorized: bool) -> Vec<&'static str> {
+    let mut members = vec![
+        ".config/sops/age/keys.txt",
+        ".ssh/mac-builder",
+        ".ssh/mac-builder.pub",
+    ];
+    if has_authorized {
+        members.push(".ssh/authorized_keys");
+    }
+    members
 }
 
 fn transfer_projects(ui: &Ui, cfg: &Config) -> Result<()> {
@@ -597,16 +651,24 @@ fn status_script(command: &str) -> String {
     )
 }
 
+/// The remote shell that starts the install in tmux. The status file is reset
+/// to a numeric failure sentinel before tmux starts, so a session that dies
+/// before the inner script writes leaves a failure code instead of no file;
+/// the already-running branch returns above the reset and keeps its status.
+fn install_session_script(command: &str) -> String {
+    format!(
+        "set -euo pipefail\nif tmux has-session -t anix-install 2>/dev/null; then\necho 'anix-install already exists; attach with: tmux attach -t anix-install'\nexit 0\nfi\nrm -f \"$HOME/.config/anix/install.status\"\necho 1 > \"$HOME/.config/anix/install.status\"\ntmux new-session -d -s anix-install -c \"$HOME/.config/anix\" '{}'\necho 'started tmux session anix-install'",
+        command.replace('\'', "'\\''")
+    )
+}
+
 fn start_install(ui: &Ui, cfg: &Config, assume_yes: bool, no_mac: bool) -> Result<()> {
     ui.step("starting anix install inside NixOS");
     let flake = env::var("ANIX_FLAKE")
         .ok()
         .filter(|value| !value.trim().is_empty());
     let command = status_script(&install_command(assume_yes, no_mac, flake.as_deref()));
-    let script = format!(
-        "set -euo pipefail\nif tmux has-session -t anix-install 2>/dev/null; then\necho 'anix-install already exists; attach with: tmux attach -t anix-install'\nexit 0\nfi\nrm -f \"$HOME/.config/anix/install.status\"\ntmux new-session -d -s anix-install -c \"$HOME/.config/anix\" '{}'\necho 'started tmux session anix-install'",
-        command.replace('\'', "'\\''")
-    );
+    let script = install_session_script(&command);
     let ran = run_in(ui, &cfg.anix, &script)?;
     if !ran.ok() {
         bail!("could not start the install inside {DISTRO}");
@@ -622,6 +684,19 @@ mod tests {
     fn the_image_is_pinned() {
         assert!(IMAGE_URL.ends_with("2605.7.2/nixos.wsl"));
         assert_eq!(IMAGE_SHA.len(), 64);
+    }
+
+    #[test]
+    fn the_image_env_overrides_the_pin() {
+        let (url, sha) = resolve_image(Some("https://example.invalid/a.wsl"), Some("abc"));
+        assert_eq!(url, "https://example.invalid/a.wsl");
+        assert_eq!(sha, "abc");
+        // A blank value falls back to the constant, not an empty argument.
+        let (url, sha) = resolve_image(Some("  "), Some(""));
+        assert_eq!(url, IMAGE_URL);
+        assert_eq!(sha, IMAGE_SHA);
+        let (url, sha) = resolve_image(None, None);
+        assert_eq!((url.as_str(), sha.as_str()), (IMAGE_URL, IMAGE_SHA));
     }
 
     #[test]
@@ -684,6 +759,47 @@ mod tests {
             wrapped.contains("echo \"$rc\" > \"$HOME/.config/anix/install.status\""),
             "{wrapped}"
         );
+    }
+
+    #[test]
+    fn a_dead_session_leaves_a_failure_sentinel() {
+        let script = install_session_script("true");
+        let sentinel = script
+            .find("echo 1 > \"$HOME/.config/anix/install.status\"")
+            .expect("sentinel write");
+        let tmux = script.find("tmux new-session").expect("tmux start");
+        assert!(sentinel < tmux, "sentinel must be written before tmux: {script}");
+        // The already-running branch returns before any reset, so a live
+        // session's status is not overwritten.
+        let exists = script.find("already exists").expect("exists branch");
+        let reset = script.find("rm -f \"$HOME/.config/anix/install.status\"").expect("reset");
+        let exit = script.find("exit 0").expect("early exit");
+        assert!(exists < exit && exit < reset, "{script}");
+    }
+
+    #[test]
+    fn the_key_tarball_lists_only_existing_members() {
+        let with = key_members(true);
+        assert_eq!(
+            with,
+            vec![
+                ".config/sops/age/keys.txt",
+                ".ssh/mac-builder",
+                ".ssh/mac-builder.pub",
+                ".ssh/authorized_keys",
+            ]
+        );
+
+        let without = key_members(false);
+        assert_eq!(
+            without,
+            vec![
+                ".config/sops/age/keys.txt",
+                ".ssh/mac-builder",
+                ".ssh/mac-builder.pub",
+            ]
+        );
+        assert!(!without.contains(&".ssh/authorized_keys"));
     }
 
     #[test]

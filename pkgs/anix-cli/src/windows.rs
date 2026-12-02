@@ -91,12 +91,16 @@ pub fn import_image(
 
 /// Windows-side extras the NixOS host wants: interop, firewall, keepalive, and
 /// the Tssh shortcut. Each failure is a warning; the install goes on.
-pub fn ensure_extras(ui: &Ui, root: &Path, user: &str) {
+///
+/// `distro` is the real WSL distro name. `install.ps1` defaults `-Distro` to
+/// `NixOS`, so a renamed or differently named distro would otherwise get a
+/// KeepAlive task pointing at a distro that does not exist.
+pub fn ensure_extras(ui: &Ui, root: &Path, user: &str, distro: &str) {
     if ui.dry_run || !crate::probe::is_wsl() {
         return;
     }
     for action_name in ["Interop", "Firewall", "KeepAlive", "Tssh"] {
-        let pairs = extras_pairs(action_name, user);
+        let pairs = extras_pairs(action_name, user, distro);
         let rerun = rerun_command(action_name, &pairs);
         let ran = match action(ui, root, action_name, &pairs) {
             Ok(ran) => ran,
@@ -126,14 +130,15 @@ fn rerun_command(action: &str, pairs: &[(&str, &str)]) -> String {
     command
 }
 
-/// The `-Key value` pairs for one action. KeepAlive needs the Linux login so
-/// the scheduled task targets a user that exists in the distro.
-fn extras_pairs<'a>(action: &str, user: &'a str) -> Vec<(&'a str, &'a str)> {
+/// The `-Key value` pairs for one action. Every action gets the real distro;
+/// KeepAlive also needs the Linux login so the scheduled task targets a user
+/// that exists in the distro.
+fn extras_pairs<'a>(action: &str, user: &'a str, distro: &'a str) -> Vec<(&'a str, &'a str)> {
+    let mut pairs = vec![("Distro", distro)];
     if action == "KeepAlive" {
-        vec![("User", user)]
-    } else {
-        Vec::new()
+        pairs.push(("User", user));
     }
+    pairs
 }
 
 /// The `powershell.exe` arguments for one action. Pure, for tests.
@@ -216,8 +221,8 @@ mod tests {
 
     #[test]
     fn keepalive_passes_the_linux_user_and_other_actions_do_not() {
-        let pairs = extras_pairs("KeepAlive", "winona");
-        assert_eq!(pairs, vec![("User", "winona")]);
+        let pairs = extras_pairs("KeepAlive", "winona", "NixOS");
+        assert_eq!(pairs, vec![("Distro", "NixOS"), ("User", "winona")]);
         let args = action_args("C:\\anix\\install.ps1", "KeepAlive", &pairs, &[]);
         assert!(args
             .windows(2)
@@ -226,12 +231,33 @@ mod tests {
             let args = action_args(
                 "C:\\anix\\install.ps1",
                 name,
-                &extras_pairs(name, "winona"),
+                &extras_pairs(name, "winona", "NixOS"),
                 &[],
             );
             assert!(
                 !args.iter().any(|arg| arg == "-User"),
                 "{name} must not pass -User"
+            );
+        }
+    }
+
+    #[test]
+    fn every_extra_passes_the_real_distro() {
+        for name in ["KeepAlive", "Firewall", "Interop"] {
+            let pairs = extras_pairs(name, "winona", "Renamed-WSL");
+            assert!(
+                pairs.contains(&("Distro", "Renamed-WSL")),
+                "{name}: {pairs:?}"
+            );
+            let args = action_args("C:\\anix\\install.ps1", name, &pairs, &[]);
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "-Distro" && pair[1] == "Renamed-WSL"),
+                "{name}: {args:?}"
+            );
+            assert!(
+                rerun_command(name, &pairs).contains("-Distro Renamed-WSL"),
+                "{name}"
             );
         }
     }
@@ -254,14 +280,14 @@ mod tests {
 
     #[test]
     fn the_keepalive_rerun_keeps_the_linux_user() {
-        let pairs = extras_pairs("KeepAlive", "Winona");
+        let pairs = extras_pairs("KeepAlive", "Winona", "NixOS");
         assert_eq!(
             rerun_command("KeepAlive", &pairs),
-            "install.ps1 -Action KeepAlive -User Winona"
+            "install.ps1 -Action KeepAlive -Distro NixOS -User Winona"
         );
         assert_eq!(
-            rerun_command("Firewall", &extras_pairs("Firewall", "Winona")),
-            "install.ps1 -Action Firewall"
+            rerun_command("Firewall", &extras_pairs("Firewall", "Winona", "NixOS")),
+            "install.ps1 -Action Firewall -Distro NixOS"
         );
     }
 }
