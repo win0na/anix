@@ -2,6 +2,9 @@
 result
 result-*
 
+# Written by `anix migrate` so CI can wait for the install; not source.
+/install.status
+
 # Local machine configuration, read by the CLI and by flake.nix through a
 # `path:` ref. Never committed.
 local/

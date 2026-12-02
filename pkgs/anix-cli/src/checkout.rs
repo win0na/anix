@@ -24,6 +24,8 @@ pub enum Plan {
     Reclone,
     /// A git checkout: fast-forward it.
     Pull,
+    /// A git checkout: move it to the pinned ref.
+    Checkout,
     /// A git checkout with local changes: leave it alone.
     SkipDirty,
     /// A checkout without `.git`, or a host without git: leave it alone.
@@ -34,10 +36,13 @@ pub enum Plan {
     WouldReclone,
     /// A dry run that would pull.
     WouldPull,
+    /// A dry run that would check out the pinned ref.
+    WouldCheckout,
 }
 
 /// The managed-path decision, kept pure so the table is testable. `broken`
-/// means an interrupted clone whose `.git` has no usable HEAD.
+/// means an interrupted clone whose `.git` has no usable HEAD. A pinned `ref`
+/// replaces the fast-forward: the checkout is detached at it instead.
 fn plan(
     exists: bool,
     is_checkout: bool,
@@ -45,6 +50,7 @@ fn plan(
     broken: bool,
     dirty: bool,
     git_available: bool,
+    git_ref: Option<&str>,
     dry_run: bool,
 ) -> Plan {
     if exists && !is_checkout && broken {
@@ -65,6 +71,13 @@ fn plan(
     if dirty {
         return Plan::SkipDirty;
     }
+    if git_ref.is_some() {
+        return if dry_run {
+            Plan::WouldCheckout
+        } else {
+            Plan::Checkout
+        };
+    }
     if dry_run {
         Plan::WouldPull
     } else {
@@ -77,8 +90,13 @@ fn plan(
 /// Returns `None` only when a dry run would clone: there is no checkout to
 /// describe. `ANIX_ROOT` must name an anix checkout; a foreign flake above the
 /// cwd is ignored. The managed checkout is `$HOME/.config/anix`.
+///
+/// A pinned `ANIX_FLAKE` (`github:owner/repo/ref#anix`) or `ANIX_REPO_REF`
+/// decides what is cloned and checked out, so a test run installs the revision
+/// it tested rather than whatever `main` holds.
 pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
     let cwd = env::current_dir()?;
+    let (url, git_ref) = repo_target();
 
     if let Some(root) = env::var_os("ANIX_ROOT") {
         let path = PathBuf::from(root);
@@ -144,6 +162,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
         broken,
         dirty,
         git_available,
+        git_ref.as_deref(),
         ui.dry_run,
     ) {
         Plan::WouldReclone => {
@@ -153,19 +172,15 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
         Plan::Reclone => {
             ui.warn("partial clone found; removing and re-cloning");
             fs::remove_dir_all(&target)?;
-            clone(ui, &repo_url(), &target)?;
+            clone(ui, &url, git_ref.as_deref(), &target)?;
             Ok(Some(target))
         }
         Plan::WouldClone => {
-            ui.note(&format!(
-                "would clone {} to {}",
-                repo_url(),
-                target.display()
-            ));
+            ui.note(&clone_note(&url, &target, git_ref.as_deref()));
             Ok(None)
         }
         Plan::Clone => {
-            clone(ui, &repo_url(), &target)?;
+            clone(ui, &url, git_ref.as_deref(), &target)?;
             Ok(Some(target))
         }
         Plan::WouldPull => {
@@ -182,8 +197,30 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
             }
             Ok(Some(target))
         }
+        Plan::WouldCheckout => {
+            if let Some(git_ref) = git_ref.as_deref() {
+                ui.info(&format!("would check out {git_ref}"));
+            }
+            Ok(Some(target))
+        }
+        Plan::Checkout => {
+            if let Some(git_ref) = git_ref.as_deref() {
+                match gitops::switch_ref(&target, git_ref) {
+                    Ok(()) => ui.info(&format!("checked out {git_ref}")),
+                    Err(error) => ui.warn(&format!(
+                        "could not switch to {git_ref}; using the current copy: {error:#}"
+                    )),
+                }
+            }
+            Ok(Some(target))
+        }
         Plan::SkipDirty => {
-            ui.warn("checkout has local changes; not pulling");
+            match git_ref.as_deref() {
+                Some(git_ref) => {
+                    ui.warn(&format!("checkout has local changes; not switching to {git_ref}"))
+                }
+                None => ui.warn("checkout has local changes; not pulling"),
+            }
             Ok(Some(target))
         }
         Plan::SkipNoGit => {
@@ -200,10 +237,10 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
     }
 }
 
-/// A checkout has a flake and the CLI crate, matching `scripts/install`. A
-/// copied tree has no `.git`, so `.git` is not the test.
+/// A checkout has a flake and the CLI crate. A copied tree has no `.git`, so
+/// `.git` is not the test; the one definition lives in `config`.
 fn looks_like_checkout(path: &Path) -> bool {
-    path.join("flake.nix").is_file() && path.join("pkgs/anix-cli").is_dir()
+    crate::config::is_checkout(path)
 }
 
 /// WSL mounts Windows drives below `/mnt`; a Nix build there goes over 9p and
@@ -248,12 +285,58 @@ fn nonempty(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn repo_url() -> String {
-    env::var("ANIX_REPO_URL").unwrap_or_else(|_| DEFAULT_URL.to_string())
+/// Parse a `github:owner/repo[/ref][#fragment]` flake ref into the clone URL
+/// and, when it names one, the revision to check out. The fragment selects the
+/// flake output (`#anix`), not a revision. Pure, for tests.
+pub fn flake_source(flake: &str) -> Option<(String, Option<String>)> {
+    let source = flake.strip_prefix("github:")?;
+    let source = source.split('#').next()?;
+    // A query pins by another route (`?rev=`); it is not a path segment and
+    // would otherwise end up inside the repository name.
+    if source.contains('?') {
+        return None;
+    }
+    let mut segments = source.split('/').filter(|segment| !segment.is_empty());
+    let owner = segments.next()?;
+    let repo = segments.next()?;
+    let git_ref = segments.next().map(str::to_string);
+    Some((format!("https://github.com/{owner}/{repo}.git"), git_ref))
 }
 
-/// Clone into `target`, borrowing git from nixpkgs when it is not on PATH.
-fn clone(ui: &Ui, url: &str, target: &Path) -> Result<()> {
+/// The URL to clone and the ref to check out: `ANIX_REPO_URL` wins, then the
+/// github URL in `ANIX_FLAKE`, then the default. `ANIX_REPO_REF` wins over the
+/// flake's own ref.
+fn repo_target() -> (String, Option<String>) {
+    let flake = env::var("ANIX_FLAKE")
+        .ok()
+        .filter(|flake| !flake.trim().is_empty())
+        .and_then(|flake| flake_source(&flake));
+    let url = env::var("ANIX_REPO_URL")
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .or_else(|| flake.as_ref().map(|(url, _)| url.clone()))
+        .unwrap_or_else(|| DEFAULT_URL.to_string());
+    let git_ref = env::var("ANIX_REPO_REF")
+        .ok()
+        .filter(|git_ref| !git_ref.trim().is_empty())
+        .or_else(|| flake.and_then(|(_, git_ref)| git_ref));
+    (url, git_ref)
+}
+
+/// The dry-run line for a clone, naming the revision it would detach at.
+fn clone_note(url: &str, target: &Path, git_ref: Option<&str>) -> String {
+    match git_ref {
+        Some(git_ref) => format!(
+            "would clone {url} to {} and check out {git_ref}",
+            target.display()
+        ),
+        None => format!("would clone {url} to {}", target.display()),
+    }
+}
+
+/// Clone into `target`, borrowing git from nixpkgs when it is not on PATH, and
+/// detach at `git_ref` when one is pinned.
+fn clone(ui: &Ui, url: &str, git_ref: Option<&str>, target: &Path) -> Result<()> {
     ui.step("cloning the repository");
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
@@ -280,7 +363,64 @@ fn clone(ui: &Ui, url: &str, target: &Path) -> Result<()> {
     if !ran.ok() {
         bail!("git clone failed; check your network, then rerun");
     }
+    if let Some(git_ref) = git_ref {
+        checkout_at(ui, target, git_ref)?;
+    }
     Ok(())
+}
+
+/// Run git, borrowing it from nixpkgs when it is not on PATH.
+fn git(ui: &Ui, args: &[&str]) -> Result<proc::Output> {
+    if nix::on_path("git") {
+        return ui.capture("git", args);
+    }
+    let mut all = vec![
+        "--extra-experimental-features",
+        "nix-command flakes",
+        "shell",
+        "nixpkgs#git",
+        "-c",
+        "git",
+    ];
+    all.extend_from_slice(args);
+    ui.capture("nix", &all)
+}
+
+/// Detach a fresh clone at `git_ref`. The clone usually holds every branch, so
+/// a commit on one resolves without a fetch; a pull-request merge commit may
+/// not, so fetch it and retry once. A failure stops the install: an empty clone
+/// is not a usable checkout.
+fn checkout_at(ui: &Ui, target: &Path, git_ref: &str) -> Result<()> {
+    let dest = target.display().to_string();
+    let first = git(ui, &["-C", dest.as_str(), "checkout", "--detach", git_ref])?;
+    if !first.success() {
+        let fetch = git(ui, &["-C", dest.as_str(), "fetch", "origin", git_ref])?;
+        if !fetch.success() {
+            bail!(
+                "could not check out {git_ref}: {}; git fetch failed: {}",
+                git_message(&first),
+                git_message(&fetch)
+            );
+        }
+        let retry = git(ui, &["-C", dest.as_str(), "checkout", "--detach", git_ref])?;
+        if !retry.success() {
+            bail!("could not check out {git_ref}: {}", git_message(&retry));
+        }
+    }
+    ui.info(&format!("checked out {git_ref}"));
+    Ok(())
+}
+
+/// What git said, so the error does not hide it.
+fn git_message(output: &proc::Output) -> String {
+    let stderr = output.stderr.trim();
+    if !stderr.is_empty() {
+        return stderr.to_string();
+    }
+    match output.status.code() {
+        Some(code) => format!("git exited with status {code}"),
+        None => "git was killed by a signal".to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -289,21 +429,25 @@ mod tests {
 
     #[test]
     fn the_managed_plan_covers_every_state() {
+        // No pinned ref: the release behavior.
+        let managed = |exists, is_checkout, is_git, broken, dirty, git_available, dry_run| {
+            plan(exists, is_checkout, is_git, broken, dirty, git_available, None, dry_run)
+        };
         // Nothing there (or an empty existing directory): clone.
         assert_eq!(
-            plan(false, false, false, false, false, true, false),
+            managed(false, false, false, false, false, true, false),
             Plan::Clone
         );
         assert_eq!(
-            plan(false, false, false, false, false, true, true),
+            managed(false, false, false, false, false, true, true),
             Plan::WouldClone
         );
         assert_eq!(
-            plan(true, false, false, false, false, true, false),
+            managed(true, false, false, false, false, true, false),
             Plan::Clone
         );
         assert_eq!(
-            plan(true, false, false, false, false, true, true),
+            managed(true, false, false, false, false, true, true),
             Plan::WouldClone
         );
 
@@ -311,44 +455,107 @@ mod tests {
         // cloned again. A valid repo whose worktree was cleaned still has a
         // HEAD, so `ensure` bails instead; it is never passed as `broken`.
         assert_eq!(
-            plan(true, false, true, true, false, true, false),
+            managed(true, false, true, true, false, true, false),
             Plan::Reclone
         );
         assert_eq!(
-            plan(true, false, true, true, false, true, true),
+            managed(true, false, true, true, false, true, true),
             Plan::WouldReclone
         );
 
         // A checkout without `.git` is used without updating.
         assert_eq!(
-            plan(true, true, false, false, false, true, false),
+            managed(true, true, false, false, false, true, false),
             Plan::SkipNoGit
         );
 
         // A git checkout on a host without git is not inspected or updated.
         assert_eq!(
-            plan(true, true, true, false, false, false, false),
+            managed(true, true, true, false, false, false, false),
             Plan::SkipNoGit
         );
 
         // A dirty checkout is never pulled.
         assert_eq!(
-            plan(true, true, true, false, true, true, false),
+            managed(true, true, true, false, true, true, false),
             Plan::SkipDirty
         );
         assert_eq!(
-            plan(true, true, true, false, true, true, true),
+            managed(true, true, true, false, true, true, true),
             Plan::SkipDirty
         );
 
         // A clean git checkout pulls, or says it would in a dry run.
         assert_eq!(
-            plan(true, true, true, false, false, true, false),
+            managed(true, true, true, false, false, true, false),
             Plan::Pull
         );
         assert_eq!(
-            plan(true, true, true, false, false, true, true),
+            managed(true, true, true, false, false, true, true),
             Plan::WouldPull
+        );
+    }
+
+    #[test]
+    fn a_pinned_ref_is_checked_out_instead_of_pulled() {
+        // A clean checkout detaches at the ref, or says it would.
+        assert_eq!(
+            plan(true, true, true, false, false, true, Some("3d1e749"), false),
+            Plan::Checkout
+        );
+        assert_eq!(
+            plan(true, true, true, false, false, true, Some("3d1e749"), true),
+            Plan::WouldCheckout
+        );
+        // Local changes still win: the tree is never switched from under them.
+        assert_eq!(
+            plan(true, true, true, false, true, true, Some("3d1e749"), false),
+            Plan::SkipDirty
+        );
+        // A missing checkout still clones; the ref applies after the clone.
+        assert_eq!(
+            plan(false, false, false, false, false, true, Some("3d1e749"), true),
+            Plan::WouldClone
+        );
+    }
+
+    #[test]
+    fn the_github_flake_names_the_clone_and_the_ref() {
+        assert_eq!(
+            flake_source("github:win0na/anix"),
+            Some(("https://github.com/win0na/anix.git".to_string(), None))
+        );
+        // The fragment names the flake output, not the revision.
+        assert_eq!(
+            flake_source("github:win0na/anix/832d3ef#anix"),
+            Some((
+                "https://github.com/win0na/anix.git".to_string(),
+                Some("832d3ef".to_string())
+            ))
+        );
+        assert_eq!(
+            flake_source("github:win0na/anix/main"),
+            Some((
+                "https://github.com/win0na/anix.git".to_string(),
+                Some("main".to_string())
+            ))
+        );
+        // A path flake is not a git source, and a lone owner names no repo.
+        assert_eq!(flake_source("path:/x#anix"), None);
+        assert_eq!(flake_source("github:owner"), None);
+        assert_eq!(flake_source("github:owner/repo?rev=abc#anix"), None);
+    }
+
+    #[test]
+    fn a_clone_note_names_the_revision_to_check_out() {
+        let target = Path::new("/home/x/.config/anix");
+        assert_eq!(
+            clone_note("https://github.com/win0na/anix.git", target, Some("3d1e749")),
+            "would clone https://github.com/win0na/anix.git to /home/x/.config/anix and check out 3d1e749"
+        );
+        assert_eq!(
+            clone_note("https://github.com/win0na/anix.git", target, None),
+            "would clone https://github.com/win0na/anix.git to /home/x/.config/anix"
         );
     }
 

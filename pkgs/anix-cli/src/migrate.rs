@@ -60,7 +60,13 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
             return Ok(code);
         }
     }
-    ensure_windows_tools(ui)?;
+    if ui.dry_run {
+        // The plan must print even where interop is broken; the tools are only
+        // needed by the real run.
+        ui.note("would check the Windows tools");
+    } else {
+        ensure_windows_tools(ui)?;
+    }
     nix::require(ui)?;
 
     let loaded = config::load_from(root);

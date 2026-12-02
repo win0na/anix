@@ -305,7 +305,26 @@ pub(crate) fn write_config(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&path, contents)?;
+    // Write beside the target, flush, then rename over it. A crash mid-write
+    // must not leave a truncated anix.toml that blocks every later command.
+    let temp = path.with_extension("toml.tmp");
+    let write = || -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temp)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, &path)?;
+        Ok(())
+    };
+    if let Err(error) = write() {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
     ui.ok(&format!("wrote {}", path.display()));
     Ok(())
 }
@@ -441,6 +460,13 @@ fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
         "project root: {}; mounted from anix over NFS",
         cfg.projects_dir
     ));
+
+    // A dry run must not need the checkout's keys or the tools, which is the
+    // state a fresh Mac is in when the plan is inspected.
+    if ui.dry_run {
+        ui.info("would check the command line tools, prepare keys and secrets, and switch amac");
+        return Ok(0);
+    }
 
     ensure_clt(ui)?;
 
