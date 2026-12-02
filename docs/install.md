@@ -9,22 +9,22 @@ rights on Windows, and 5 GB of disk; Nix is not required.
 On Ubuntu WSL, NixOS-WSL, or macOS:
 
 ```sh
-bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")
+bash -o pipefail -c 'f=$(mktemp); trap "rm -f $f" EXIT; curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh" -o "$f" && bash "$f"'
 ```
 
 The script refuses root and installs Nix when missing, with the anix Cachix keys
 in its config. On WSL1 without Nix it stops with `wsl --set-version <distro> 2`.
-It then hands every argument to `anix install` from
-`${ANIX_FLAKE:-github:win0na/anix}#anix`. That command clones `ANIX_REPO_URL` to
-`~/.config/anix` when absent, fast-forwards it when clean, and ignores a
-checkout under `/mnt`. A pinned `ANIX_FLAKE` (`github:owner/repo/ref#anix`)
-checks out its ref; `ANIX_REPO_REF` overrides it. CI pins a revision that way.
+It then runs `anix install` from `${ANIX_FLAKE:-github:win0na/anix}#anix`, which
+clones `ANIX_REPO_URL` to `~/.config/anix`, fast-forwards a clean checkout, and
+ignores one under `/mnt`. A pinned `ANIX_FLAKE` (`github:owner/repo/ref#anix`)
+wins, and `ANIX_REPO_REF` overrides it; CI pins a revision that way.
 `--yes` takes defaults, `--dry-run` prints the plan, `--no-mac` skips the Mac.
 
-On Ubuntu WSL, installing Nix stops when systemd is off, prints the
-`/etc/wsl.conf` block, then `wsl --shutdown`. It imports NixOS beside Ubuntu and
-copies the checkout, `local/`, and keys, not `~/src`. `--migrate` exports an
-encrypted backup first; see [Migration](migration.md).
+On Ubuntu WSL, start the distro from an elevated Windows terminal or with
+`gsudo wsl -d Ubuntu`; the install needs that elevated Windows token. It stops
+when systemd is off, prints the `/etc/wsl.conf` block, then `wsl --shutdown`.
+It imports NixOS beside Ubuntu and copies the checkout, `local/`, and keys, not
+`~/src`; `--migrate` exports an encrypted backup first ([Migration](migration.md)).
 
 On a fresh Mac, run `anix install` on anix first or copy the age key and
 `local/` across, then `./install.sh`; `--dry-run [--yes]` needs neither.
@@ -48,8 +48,8 @@ administrator; `-Yes` needs the saved file form.
 
 `anix install` asks for both logins, the Mac host, the project root, the time
 zone, and pasted keys, writes the keys and secrets, then switches and offers to
-prepare the Mac. `--yes` skips the prompts and prints the Windows `.pub`;
-without a tty, prompts print and exit 1, so use `--yes` or `ssh -t`.
+prepare the Mac; `--yes` skips its prompts, and the PowerShell script prints the
+Windows `.pub`. Without a tty, prompts print and exit 1; use `--yes` or `ssh -t`.
 
 ## Over SSH
 

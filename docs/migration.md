@@ -8,7 +8,8 @@ it inside Ubuntu WSL as your user, not root; from Windows,
 
 - `local/anix.toml` exists and matches the current user
 - About twice the size of `~` free on the Windows drive
-- `anix interop` reports elevated; see [Install](install.md#over-ssh)
+- `anix interop` reports elevated: start the distro from an elevated Windows
+  terminal or with `gsudo wsl -d Ubuntu`; see [Install](install.md#over-ssh)
 
 ## Run it
 
@@ -16,8 +17,8 @@ it inside Ubuntu WSL as your user, not root; from Windows,
 anix install --migrate
 ```
 
-Without `--migrate`, declining the prompt imports NixOS beside Ubuntu and leaves
-it alone. With it, the command prints a plan first, then:
+Without `--migrate`, an interactive run asks whether to export and otherwise
+imports beside Ubuntu. With it, the command prints a plan first, then:
 
 1. Exports Ubuntu to `%USERPROFILE%\anix-ubuntu-backup.tar.age`, encrypted with
    the personal age key
@@ -32,13 +33,12 @@ Attach with `tmux attach -t anix-install`, or from Windows
 `wsl -d NixOS -u USER --exec /run/current-system/sw/bin/tmux attach -t anix-install`;
 `anix install --migrate` prints that command with your user.
 
-`--migrate` exports without asking; a terminal run without it can choose an
-export at the prompt. An export needs about twice the distro size in free
-space. Without one, `anix install` imports NixOS beside Ubuntu and copies the
-checkout, `local/`, and your keys. Projects stay where they are; copy what you
-need, then remove Ubuntu. The firewall rule, `[interop]` with
-`appendWindowsPath=false`, the keep-alive task, and `tssh` come from
-`anix install`.
+`--migrate` exports with no prompt. Without it, an interactive run (a tty, not
+`--yes` or `--dry-run`) asks once, defaulting to no; `--yes`, `--dry-run`, or
+no tty imports beside Ubuntu without exporting, copying the checkout, `local/`,
+and your keys. An export needs about twice the distro size in free space.
+Projects stay where they are. The firewall rule, `[interop]` with
+`appendWindowsPath=false`, the keep-alive task, and `tssh` come from `anix install`.
 
 ## After it finishes
 
