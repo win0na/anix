@@ -111,7 +111,7 @@ date > "$dir/post.ok"
 
 pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     let cwd = env::current_dir()?;
-    let root = config::find_root(&cwd).context("run this from the anix checkout")?;
+    let root = config::checkout_root(&cwd).context("anix checkout not found")?;
     let loaded = config::load_from(&root);
     if let Some(error) = &loaded.error {
         bail!("local/anix.toml: {error}");
@@ -906,7 +906,7 @@ printf 'displays %s online\n' "${online:-0}"
 /// `anix mac screen-sharing`: inspect or toggle the service on the Mac.
 pub fn screen_sharing(ui: &Ui, options: &ScreenSharingOptions) -> Result<u8> {
     let cwd = env::current_dir()?;
-    let root = config::find_root(&cwd).context("run this from the anix checkout")?;
+    let root = config::checkout_root(&cwd).context("anix checkout not found")?;
     let loaded = config::load_from(&root);
     if let Some(error) = &loaded.error {
         bail!("local/anix.toml: {error}");
