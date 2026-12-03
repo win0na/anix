@@ -1,60 +1,58 @@
 # Migration
 
-Moves an existing Ubuntu WSL install to NixOS-WSL with an encrypted backup. Run
-`install.ps1 -Migrate` from Windows; the piped `irm | iex` form cannot pass parameters.
+These steps move an existing Ubuntu WSL install to NixOS-WSL. The migration copies the files into NixOS, and the old distro stays until you unregister it. Run it from Windows. The state machine and the inner install are in [How it works](how-it-works.md).
 
 ## Before you start
 
-Need `local/anix.toml` matching the user; `anix interop` must report elevated
-(start from an elevated terminal or `gsudo wsl -d Ubuntu`; see [Install](install.md#over-ssh)).
-`-Migrate` tries every Ubuntu distro in `wsl -l` order and migrates the first
-whose login exists among `-User`, its sanitized form, and the distro default
-(never root); with none it fails naming each distro and the logins tried.
+- `local/anix.toml` exists in the Ubuntu home and names the same user.
+- Ubuntu reports elevated interop. Start it with `gsudo wsl -d Ubuntu` if it does not.
+- Allow room for the tar and its encrypted copy, about twice the Ubuntu size.
+- `-Migrate` tries each Ubuntu distro in `wsl -l` order. It uses the first one with a login among `-User`, its sanitized form, and the distro default. It never uses root.
 
-## Run it
+## Export
 
-```powershell
-iwr "https://raw.githubusercontent.com/win0na/anix/main/install.ps1" -OutFile install.ps1; & .\install.ps1 -Migrate
-```
+A running distro cannot export itself, so the export runs from Windows. `anix install --migrate` inside Ubuntu cannot export either.
 
-A running distro cannot export itself. `-Migrate` stops Ubuntu, exports it to
-`%TEMP%\anix-ubuntu-backup.tar`, passes `ANIX_BACKUP_TAR` to the inner install,
-and removes that tar only after the inner exits 0; on failure it keeps the tar
-and prints `ANIX_BACKUP_TAR=...`, so a rerun skips the export. The CLI encrypts
-it with age and never deletes a caller-supplied tar; the script removes only its
-own kept `%TEMP%\anix-ubuntu-backup.tar` on success. A supplied tar defaults yes;
-an existing `.age` is reused when newer than the Ubuntu disk.
+1. Save the script, because `irm | iex` cannot pass parameters.
+   ```powershell
+   iwr "https://raw.githubusercontent.com/win0na/anix/main/install.ps1" -OutFile install.ps1
+   & .\install.ps1 -Migrate
+   ```
+2. Approve the elevation prompt. The run stops Ubuntu and exports it to `%TEMP%\anix-ubuntu-backup.tar`.
+3. Let the run continue. It encrypts the tar with age to `%USERPROFILE%\anix-ubuntu-backup.tar.age` and starts the import.
+4. If the inner install fails, the run keeps the tar and prints `ANIX_BACKUP_TAR=...` for the rerun.
 
-1. Encrypts the tar to `%USERPROFILE%\anix-ubuntu-backup.tar.age` with the personal age key
-2. Imports the pinned image as `NixOS` unless it already exists
-3. Copies the checkout including `.git`, the keys, and the project directories,
-   keeping an existing checkout and its `local/`; originals stay until unregister
-4. Runs a first switch as root when the user is missing, then `anix install` in
-   tmux `anix-install` with `--yes`, so it never re-prompts; the inner exit code
-   lands in `~/.config/anix/install.status`, nonzero when the install failed
+To export by hand:
 
-Attach with `tmux attach -t anix-install`, or from Windows
-`wsl -d NixOS -u USER --exec /run/current-system/sw/bin/tmux attach -t anix-install`; the migration prints it.
+1. Run `wsl --terminate Ubuntu`.
+2. Run `wsl --export Ubuntu C:\path\anix-ubuntu-backup.tar`.
+3. Set `ANIX_BACKUP_TAR` to that path.
+4. Rerun `anix install --migrate` in Ubuntu.
+5. When `WSL_DISTRO_NAME` is empty, set it: `WSL_DISTRO_NAME=Ubuntu anix install --migrate`.
 
-Inside Ubuntu, `anix install --migrate` cannot export. Export a tar from
-Windows (`wsl --terminate Ubuntu`, then
-`wsl --export Ubuntu C:\path\anix-ubuntu-backup.tar`), set `ANIX_BACKUP_TAR` to
-it, and rerun `anix install --migrate` or answer the prompt. The prompt appears
-only when that variable is set; without it the run refuses and prints these
-steps. `--yes` takes defaults and `--no-mac` skips the Mac. The export needs
-room for the tar and the encrypted copy, about twice the distro size. The firewall
-rule, `[interop]` with `appendWindowsPath=false`, the keep-alive task, and `tssh`
-come from `anix install`.
+Without `ANIX_BACKUP_TAR` the run refuses and prints these steps.
 
-## After it finishes
+## Copy
 
-`wsl -d NixOS -u USER`, then `anix doctor`. Ubuntu is kept; its projects are now
-copied, and unregistering deletes them, so wait until NixOS works (the migration
-prints the name): `wsl --unregister Ubuntu`.
+The migration copies these into NixOS:
 
-## If it stops
+- the checkout, including `.git`
+- `local/` and `~/.config/sops/age/keys.txt`
+- `~/.ssh/mac-builder` and its `.pub`
+- the project directories
 
-The export is not resumable; a kept tar from a failed inner run is reusable via
-the printed `ANIX_BACKUP_TAR`. A rerun reuses a completed `.age`, skips the
-import, keeps the checkout, its `local/`, and a non-empty NixOS `authorized_keys`,
-and provisions a missing login; the transferred `.git` lets `anix install` fast-forward.
+Check `local/` and the age key in NixOS after the import. The originals stay in Ubuntu until you unregister it. An `authorized_keys` that already exists in NixOS is kept. The migration keeps an existing checkout with `.git/HEAD` or `local/`.
+
+## Import
+
+1. Wait for the first switch. It runs as root when the login is missing.
+2. Wait for `anix install --yes` in tmux session `anix-install`. It runs from `~/.config/anix`.
+3. Attach with `tmux attach -t anix-install`. From Windows, run `wsl -d NixOS -u USER --exec /run/current-system/sw/bin/tmux attach -t anix-install`.
+4. Read `~/.config/anix/install.status`. `0` means the install passed, another number means it failed, and `started` means it is still running.
+5. Run `anix doctor`. The migration is done when it exits 0.
+
+## Cleanup
+
+1. Keep Ubuntu until NixOS works. Unregistering deletes its projects, and the copies are the only ones left. The migration prints the exact command: `wsl --unregister Ubuntu`.
+2. Rerun the migration with the kept tar if the install failed. A `.age` file newer than the Ubuntu disk is reused.
+3. Delete `%TEMP%\anix-ubuntu-backup.tar` yourself after a successful rerun. The script removes only its own copy, and never a tar you supplied. Keep the `.age` file until `anix doctor` passes.

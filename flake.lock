@@ -1,5 +1,39 @@
 {
   "nodes": {
+    "agent-skills-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796239114,
+        "narHash": "sha256-722KnqZL0DXMh2CdwTXydGyNVNhdP6ISPJQfBOfan5g=",
+        "owner": "mblode",
+        "repo": "agent-skills",
+        "rev": "5baae5b03687d64174fee6506d392726a5a6d8f4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "mblode",
+        "ref": "main",
+        "repo": "agent-skills",
+        "type": "github"
+      }
+    },
+    "avoid-ai-writing-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796240623,
+        "narHash": "sha256-FPvKQgyOG9EEJs/gRfKw5JS6q/aEvIWq7fb5Dx4xiwM=",
+        "owner": "conorbronsdon",
+        "repo": "avoid-ai-writing",
+        "rev": "2b12691be47ba2270920bd210d08a44fdfe63929",
+        "type": "github"
+      },
+      "original": {
+        "owner": "conorbronsdon",
+        "ref": "main",
+        "repo": "avoid-ai-writing",
+        "type": "github"
+      }
+    },
     "brew-src": {
       "flake": false,
       "locked": {
@@ -204,6 +238,8 @@
     },
     "root": {
       "inputs": {
+        "agent-skills-src": "agent-skills-src",
+        "avoid-ai-writing-src": "avoid-ai-writing-src",
         "herdr-bar-src": "herdr-bar-src",
         "herdr-src": "herdr-src",
         "home-manager": "home-manager",

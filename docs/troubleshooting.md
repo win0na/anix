@@ -1,100 +1,100 @@
 # Troubleshooting
 
-Failures with a known fix.
+Each entry names the error, its cause, and the fix. Exit codes are in
+[Reference](reference.md). For the mechanism behind a fix, read
+[How it works](how-it-works.md).
 
-## Nix is missing
+## `nix is not on PATH`
 
-`anix: nix is not on PATH`. Run `install.sh`, or add `~/.nix-profile/bin` to `PATH`.
+Nix is missing from this shell. Run `install.sh`, or add `~/.nix-profile/bin` to
+`PATH`.
 
-## Windows interop
+## `error: enabled, not elevated (USER)`
 
-`anix: Windows interop is not elevated`. `anix interop --fix` restarts under gsudo
-when not elevated. Or run `wsl --shutdown` then `wsl -d NixOS` elevated, or
-`gsudo wsl -d NixOS` over SSH; the installer adds gsudo with winget.
+`anix interop` exits 3. Interop is on, but this Windows session is not elevated.
+Run `anix interop --fix`. At a local console it asks before it restarts the
+distro. Over SSH, run `gsudo cache on` at the Windows machine, then rerun.
+`gsudo wsl -d <DISTRO>` also works.
 
-`off; powershell.exe did not run`, or `powershell.exe is not reachable`. Set
-`enabled=true` and `appendWindowsPath=false` under `[interop]` in `%USERPROFILE%\.wslconfig`, then run `wsl --shutdown` and start the distro.
-`appendWindowsPath=false` is deliberate. `-Action Interop` and the CLI extras print
-`run wsl --shutdown from Windows to apply [interop]` when the block changed; the
-install asks before shutting down (`-Yes` consents, redirected input fails). When
-PowerShell cannot run, `anix interop --fix` prints this block and exits 1; it cannot repair a mount.
+## `error: interop is enabled, but powershell.exe is not reachable`
+
+Windows interop is on, but the distro cannot run PowerShell. Add this block to
+`%USERPROFILE%\.wslconfig`:
+
+```ini
+[interop]
+enabled=true
+appendWindowsPath=false
+```
+
+Run `wsl --shutdown`, then start the distro again. `appendWindowsPath=false` is
+deliberate. `anix interop --fix` prints this block and exits 1. The error
+`off; powershell.exe did not run` takes the same fix.
 
 ## Install is still running
 
-`anix install` runs the first switch in tmux `anix-install`, writing status
-to `~/.config/anix/install.status`. `cat` it: `0` means success, another number
-failure, `started` running.
-Attach with `tmux attach -t anix-install`, or from Windows `wsl -d NixOS -u USER --exec /run/current-system/sw/bin/tmux attach -t anix-install`.
+`anix install` runs its first switch in tmux `anix-install` and writes
+`~/.config/anix/install.status`. The file holds `0` on success, another number
+on failure, and `started` while the switch runs. Attach with
+`tmux attach -t anix-install`, or from Windows
+`wsl -d NixOS -u USER --exec /run/current-system/sw/bin/tmux attach -t anix-install`.
 
-## Windows SSH key
+## `error: the user NAME already exists; run anix install as that user`
 
-`install.ps1` writes `%USERPROFILE%\.ssh\id_ed25519` and derives `.pub` from it
-with `ssh-keygen -y`, rewriting a mismatched `.pub` with a warning; an encrypted
-key with no `.pub` fails and prints the exact `ssh-keygen -y -f` command. Delete both and rerun; `anix install` merges the key.
+Provisioning found a login it cannot replace. Log in as that user and run
+`anix install`.
 
-## The install failed
+## `anix: a NixOS distro exists but is not the anix disk`
 
-- **No terminal for the config prompts.** Values are printed; rerun with `--yes`, or connect with `ssh -t`.
-- **Nix on Ubuntu WSL.** `install.sh` exits 1 when systemd is off and prints the
-  `/etc/wsl.conf` block; add it, `wsl --shutdown`, rerun.
-- **The Windows import or an extra.** `install.ps1` checks the image SHA-256;
-  a warning names the action to rerun as administrator.
-- **First NixOS switch.** Usually DNS or a missing `local/anix.toml`; rerun `anix install`.
-
-## NixOS user is missing
-
-`install.ps1` provisions the login with `anix install --provision-user NAME` as
-root; `-Action Install` checks and provisions a reused distro, `-Action Import`
-does not repair, and a failed `id` probe fails with its output, not an absent
-login. Provisioning refuses a checkout with secrets; an existing login fails with
-`the user NAME already exists; run anix install as that user`.
-
-## NixOS is not the anix disk
-
-An existing `NixOS` elsewhere is never reused: "not the anix disk; unregister it
-or choose another name". An unbootable one says `run wsl -d NixOS`; use `-Distro`.
+The existing `NixOS` distro sits outside the anix destination. Run
+`wsl --unregister NixOS`, or pass `-Distro` with another name.
 
 ## C: is too small for the distro
 
-The image imports under `%LOCALAPPDATA%\anix\<Distro>`. Create `D:\anix`, then
-link it with `New-Item -ItemType Junction -Path "$env:LOCALAPPDATA\anix" -Target D:\anix`; keep `-Destination` under `%LOCALAPPDATA%\anix`.
+The image imports under `%LOCALAPPDATA%\anix\<Distro>`. Link that path to
+`D:\anix` with
+`New-Item -ItemType Junction -Path "$env:LOCALAPPDATA\anix" -Target D:\anix`.
 
-## Secrets do not decrypt
+## `cannot decrypt local/secrets/secrets.yaml`
 
-`cannot decrypt ... with the personal age key`. Check `local/.sops.yaml`, then
-run `sops --config local/.sops.yaml updatekeys -y local/secrets/secrets.yaml`.
+The personal age key does not match the recipients in `local/.sops.yaml`. Run
+`sops --config local/.sops.yaml updatekeys -y local/secrets/secrets.yaml`.
 
-## Missing keys
+## `secrets exist but ~/.config/sops/age/keys.txt is missing`
 
-`missing ~/.ssh/mac-builder`, or a zero-byte key. Run `anix install`; it creates
-the key, writes `local/mac-builder.pub`, and derives a missing `.pub`.
-`Permission denied` attaching to anix means the device key is missing from `~/.ssh/authorized_keys`.
+The personal age key is gone. Restore it from your password manager, or run
+`anix install`. That run offers to create a missing builder key, and the error
+`No Mac builder key at ~/.ssh/mac-builder` takes the same fix. Back up the age
+key, `~/.ssh/mac-builder` with its `.pub`, and `local/`.
 
-Back up `~/.config/sops/age/keys.txt`, `~/.ssh/mac-builder`, its `.pub`, and `local/`; on a fresh Mac, copy them from anix. `./install.sh --dry-run` works without them.
+## `projectsDir` must not be …
 
-## Invalid project directory
+The value points at `/`, a home directory, a hidden segment, an empty segment, a
+bare `/mnt/<drive>`, `/mnt/wsl*`, or a protected name. Set `projectsDir` to
+`src`, a home path, or `/mnt/<drive>/<path>`, then rebuild.
 
-`invalid project directory`. `projectsDir` rejects `/`, `..`, hidden segments,
-names like `Documents`, a bare `/mnt/<drive>` or `/mnt/<drive>/`, and
-`/mnt/wsl*`; use `src`, a home path, or `/mnt/<drive>/<path>`.
+## `error: sudo rejected mac-login-password`
 
-## sudo rejected mac-login-password
+The stored value is not the Mac login password. Replace it with
+`sops --config local/.sops.yaml set --value-stdin local/secrets/secrets.yaml '["mac-login-password"]'`,
+feeding the password on stdin.
 
-The value is not the Mac login password. Replace it with
-`sops --config local/.sops.yaml set --value-stdin local/secrets/secrets.yaml
-'["mac-login-password"]'`, feeding the password on stdin with `SOPS_AGE_KEY_FILE` set.
+## `anix mac` stopped
 
-## anix mac stopped
+The command exits 3 when you have to act first.
 
-- **Screen Sharing, Command Line Tools, or FileVault.** Enable Sharing or run
-  `xcode-select --install`; `sudo fdesetup disable` in a Screen Sharing session.
-- **Auto-login is not verified.** `sysadminctl -secureTokenStatus <MAC_USER>`;
-  FileVault must be off and the account needs a secure token.
-- **The first Mac switch fails.** Read `/Users/<MAC_USER>/anix-first-switch/first-switch.log`;
-  approve App Management, and over SSH allow full disk access for remote users.
-- **SSH is refused.** `reached the Mac, but SSH authentication was refused`: turn
-  on Remote Login and check the Mac host resolves on the tailnet.
+- Screen Sharing: turn on Sharing in System Settings.
+- Command Line Tools: run `xcode-select --install`.
+- FileVault: connect through Screen Sharing and run `sudo fdesetup disable`.
+- Auto-login: run `sysadminctl -secureTokenStatus <MAC_USER>`. FileVault must be
+  off and the account needs a secure token.
+- First switch: read
+  `/Users/<MAC_USER>/anix-first-switch/first-switch.log` and approve App
+  Management.
+- SSH: `reached the Mac, but SSH authentication was refused` means Remote Login
+  is off or `mac-login-password` is wrong.
 
 ## The NFS mount is missing
 
-On anix, `sudo systemctl start nfs-server`. On the Mac, `sudo anix mount-src` and check `/var/log/anix-nfs.log`.
+On anix, run `sudo systemctl start nfs-server`. On the Mac, run
+`sudo "$(command -v anix)" mount-src` from the checkout and read `/var/log/anix-nfs.log`.

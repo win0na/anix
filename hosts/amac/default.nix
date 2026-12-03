@@ -223,7 +223,7 @@ in
     backupFileExtension = "hm-backup";
     sharedModules = [ ../../modules/home ];
     extraSpecialArgs = {
-      inherit userName macHost projectsDir builderKey;
+      inherit inputs userName macHost projectsDir builderKey;
       projectsPath = mountPoint;
       macUserName = null;
     };

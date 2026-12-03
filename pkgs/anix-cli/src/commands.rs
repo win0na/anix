@@ -28,7 +28,13 @@ pub fn hooks(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn rebuild(ui: &Ui, root: &Path, host: Option<&str>, cfg: &Config) -> Result<u8> {
+pub fn rebuild(
+    ui: &Ui,
+    root: &Path,
+    host: Option<&str>,
+    update: bool,
+    cfg: &Config,
+) -> Result<u8> {
     let host = host.unwrap_or(if env::consts::OS == "macos" {
         "amac"
     } else {
@@ -55,6 +61,12 @@ pub fn rebuild(ui: &Ui, root: &Path, host: Option<&str>, cfg: &Config) -> Result
             }
             if !nix::on_path("nixos-rebuild") {
                 bail!("nixos-rebuild is not on PATH (is this NixOS?)");
+            }
+            // Move every input to its latest revision before anything
+            // switches. A failure aborts here, so a stale or broken lock
+            // never reaches a switch.
+            if update {
+                update_lock(ui, root)?;
             }
             let flake = format!("{}#anix", nix.flake());
             // `/tmp` is a tmpfs and a from-source build fills it, which
@@ -90,6 +102,12 @@ pub fn rebuild(ui: &Ui, root: &Path, host: Option<&str>, cfg: &Config) -> Result
         }
         "amac" => {
             if env::consts::OS == "macos" {
+                if !nix::on_path("darwin-rebuild") {
+                    bail!("darwin-rebuild is not on PATH (is nix-darwin installed?)");
+                }
+                if update {
+                    update_lock(ui, root)?;
+                }
                 return rebuild_mac_local(ui, &nix);
             }
             let arch = remote(
@@ -111,6 +129,9 @@ pub fn rebuild(ui: &Ui, root: &Path, host: Option<&str>, cfg: &Config) -> Result
                 }
                 other => bail!("unsupported Mac architecture: {other}"),
             };
+            if update {
+                update_lock(ui, root)?;
+            }
             ui.step(&format!("syncing the checkout to {}", cfg.mac_host));
             let tar = format!(
                 "tar -C {} --exclude=.git --exclude='./pkgs/*/target' --exclude='./result*' -cf - .",
@@ -135,6 +156,22 @@ pub fn rebuild(ui: &Ui, root: &Path, host: Option<&str>, cfg: &Config) -> Result
         }
         other => bail!("unknown host: {other}"),
     }
+}
+
+/// Move the flake inputs to their latest revisions. The lock is written in the
+/// checkout, so the switch (and, for amac, the synced copy) uses it.
+fn update_lock(ui: &Ui, root: &Path) -> Result<()> {
+    let checkout = root.display().to_string();
+    let args = ["flake", "update", "--flake", checkout.as_str()];
+    if ui.dry_run {
+        ui.info(&format!("would run {}", ui.command("nix", &args)));
+        return Ok(());
+    }
+    let ran = ui.run("nix", &args)?;
+    if !ran.ok() {
+        bail!("nix flake update failed; no switch ran");
+    }
+    Ok(())
 }
 
 fn rebuild_mac_local(ui: &Ui, nix: &nix::Nix) -> Result<u8> {

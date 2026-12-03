@@ -17,17 +17,17 @@ On Windows, in PowerShell:
 irm "https://raw.githubusercontent.com/win0na/anix/main/install.ps1" | iex
 ```
 
-The shell script adds Nix when missing, then runs `anix install` from the
-public flake; the CLI clones or fast-forwards `~/.config/anix`. The Windows
-script enables WSL, imports the pinned image, provisions your user, and hands
-off to that install. Every path, SSH included, is in [Install](docs/install.md).
+[Install](docs/install.md) has the steps for every platform, SSH included.
+The scripts' internal steps are in [How it works](docs/how-it-works.md).
 
 ## First run
 
-`anix install` asks for both logins, the Mac SSH host, the project root, and
-the time zone. It writes `local/anix.toml`, `local/.sops.yaml`,
-`local/secrets/secrets.yaml`, and `local/mac-builder.pub`, all gitignored.
-Back up `~/.config/sops/age/keys.txt`; without it secrets do not decrypt.
+`anix install` asks for the Linux user, the macOS short name, the Mac SSH
+host, the project root, and the time zone. It writes `local/anix.toml`,
+`local/.sops.yaml`, `local/secrets/secrets.yaml`, and `local/mac-builder.pub`,
+all gitignored.
+
+Back up `~/.config/sops/age/keys.txt`. Without it secrets do not decrypt.
 
 ## Command line
 
@@ -39,21 +39,21 @@ anix mac           # prepare the Mac over SSH
 anix ios           # build an iOS app on the Mac
 ```
 
-`anix install` owns the checkout, imports NixOS beside Ubuntu on WSL, and
-`--migrate` encrypts the backup `install.ps1 -Migrate` exports from Windows; a
-manual export goes in `ANIX_BACKUP_TAR`. `anix mount-src` and `anix projects`
+Run `anix install` again to update a host. `anix mount-src` and `anix projects`
 share the project root, `anix apw` backs up secrets, and `anix herdr` and
 `anix ttt` wire the editor. Every command takes `--yes` and `--dry-run`.
+[Reference](docs/reference.md) lists them all.
 
 ## Requirements
 
-Windows 11 with WSL2, Ubuntu 24.04 or newer on WSL2, NixOS-WSL, or macOS 15 or
-newer; an Apple silicon or Intel Mac, with Intel support ending at nixpkgs
-26.05; about 5 GB of disk. The script adds Nix.
+Anix runs on Windows 11 with WSL2, Ubuntu 24.04 or newer on WSL2, NixOS-WSL,
+or macOS 15 or newer. An Apple silicon or Intel Mac works, and Intel support
+ends at nixpkgs 26.05. Allow about 5 GB of disk, plus twice the Ubuntu size to
+migrate.
 
 ## Docs
 
-[Install](docs/install.md) · [Migration](docs/migration.md) · [Reference](docs/reference.md) · [Operate](docs/operate.md) · [Troubleshooting](docs/troubleshooting.md) · [Editor](docs/editor.md)
+[Install](docs/install.md) · [Migration](docs/migration.md) · [How it works](docs/how-it-works.md) · [Reference](docs/reference.md) · [Operate](docs/operate.md) · [Troubleshooting](docs/troubleshooting.md) · [Editor](docs/editor.md)
 
 ## License
 

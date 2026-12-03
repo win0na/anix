@@ -1,93 +1,128 @@
 # Docs profile
 
-Selected bundle: A (Indie SwiftUI), 2026-11-06.
+Selected bundle: anix docs, 2026-12-02.
 
-Provenance: house profile based on Apple Food Truck (sample docs), Mastodon iOS
-Documentation/Setup, isowords (architecture), and IceCubesApp (build and
-architecture notes). House profile, not a personal sample.
+Provenance: house profile derived from the anix README and the 2026-12-02 docs
+plan. Not a sample of the author's personal writing.
 
 Models:
-- Apple Food Truck: overview first, configure, step-by-step walkthrough.
-- Mastodon iOS: requirements, bootstrap, start, what's next.
-- isowords: architecture explainers, Getting Started.
-- IceCubesApp: build and architecture notes.
+- README: what it is, install, first run, command line, requirements, docs.
+- How-to: `install`, `migration`, `operate`, `editor`. Action, result, stop.
+- Explanation: `how-it-works`. About the mechanism, no procedure.
+- Reference: `reference.md`. Neutral, generated, no instructions.
 
 ## Reader
-A developer or user who has decided to build, run, or change the app and needs
-to finish a task. They know Apple platforms; they do not know this codebase.
-Write for the task, not the file tree.
+An anix user or operator on Windows, WSL, NixOS, or macOS. They know their
+platform and a shell. They do not know anix internals. They have a task and want
+to finish it without reading the source.
 
 ## Classify first (Diataxis)
-- Tutorial: a lesson with a reliable result; "we" voice; one path.
-- How-to: a task for a competent reader; assumes the reader knows why.
-- Reference: neutral, mirrors the product; no instructions.
-- Explanation: "About X"; the answer first, then the reasoning.
-One type per file. Split a mixed page. A tutorial does not explain alternatives;
-a how-to does not teach the design; a reference never instructs.
+- How-to: a task for a competent reader. It assumes the reader knows why.
+- Explanation: the answer first, then the mechanism.
+- Reference: neutral, mirrors the product, no instructions.
+
+One type per file. Split a mixed page. `reference.md` is the only reference.
+`how-it-works.md` is the only explanation of internal behavior.
+
+Outside `how-it-works.md` and `reference.md`, a page never describes what a
+command, script, or installer does internally. A how-to says what you run and
+what you see. Link the mechanism from the how-to.
 
 ## Structure
-- Start with what the page covers and what the reader can do after.
-- Conditions before steps: versions, accounts, tools, device.
-- Numbered steps, one action each, each with a visible result.
-- Put the common path first; put alternatives after it, clearly labeled.
-- Link to the related explanation instead of repeating it.
-- End with the next step the reader is most likely to need.
-- Use lowercase, hyphenated filenames under `docs/`.
+- Start with the outcome the page produces.
+- Conditions before steps: platform, rights, disk, keys.
+- A process with more than one action is a numbered or bulleted list.
+- Each item is one action, the result the reader sees, and the condition that
+  stops the reader. An item that needs two actions is two items.
+- Put the common path first. Put variants under their own headings.
+- A heading carries the message the reader sees. In troubleshooting it is the
+  literal error.
+- State a limit before the command that hits it.
+- Define a term at first use.
+- Link to `how-it-works.md` for behavior and `reference.md` for flags, paths,
+  and exit codes.
+- End with the next page the reader needs.
 
 ## Voice
-Use the `soul.md` voice. Second person, imperative for steps, present tense.
-"you" for the reader, "we" for the project. No "simply", "just", "easy".
+Use `soul.md`. Second person, present tense, active voice. Full sentences with
+articles and verbs. One idea per sentence. Do not chain actions with semicolons.
+No "simply", "just", or "easy".
+
+## Measured
+
+| Page | Lines | Words |
+| --- | --- | --- |
+| `README.md` | 60 | 300 |
+| `install.md` | 60 | 490 |
+| `migration.md` | 60 | 500 |
+| `operate.md` | 90 | 500 |
+| `editor.md` | 75 | 450 |
+| `troubleshooting.md` | 100 | 600 |
+| `how-it-works.md` | 200 | 1200 |
+| `reference.md` | generated | - |
+
+`scripts/check.sh` enforces the ceilings. Change the numbers in
+`docs/writing.md`, this file, `readme.md`, and `scripts/check.sh` together.
+
+- Opening: one sentence, 10-25 words.
+- Paragraph: one to four sentences.
+- Step: one action, one visible result, one stop condition.
+- Sentence: aim for 25 words or fewer.
 
 ## Code and commands
-- Every example runs in a clean shell; include the working directory when it
-  matters.
-- Show expected output in a comment or a short block.
-- Use real paths, real target names, and real values; placeholders only in
-  `UPPER_SNAKE_CASE`, explained once.
-- Use test credentials, never a live-looking key.
-- For build docs: exact Xcode, Swift, Rust, SDK, and device versions; the command
-  line; the expected archive or app path.
-- For device docs: signing, entitlements, the trust step, and the failure
-  message the reader will see if it goes wrong.
+- One command per block. Put the platform in a heading or a comment.
+- Use real paths, host names, and values. Placeholders are `UPPER_SNAKE_CASE`
+  and explained once.
+- Show the result in a comment or one sentence when the reader needs it to
+  continue.
+- Do not show a command before the page establishes its conditions.
 
-## Apple-platform conventions
-- Sentence case headings; bold UI labels; code font for identifiers, commands,
-  and filenames.
-- Write paths as `Settings > General > VPN & Device Management`.
-- "tap" for touch, "click" for pointer, "press" for hardware keys.
-- iOS, iPadOS, Xcode, Simulator, Device; "sign in", "set up" (verb).
+## anix conventions
+- `anix` is the NixOS-WSL host. `amac` is the Mac. `anix` in code font is the
+  CLI.
+- `install.sh` runs on Linux, WSL, and macOS. `install.ps1` runs on Windows.
+- Use sentence case for headings, bold for UI labels, and code font for
+  identifiers and paths.
+- Use "set up" as the verb and "setup" as the noun.
 
 ## Hygiene
 - Delete docs for removed features.
-- Label experimental features after the intro; label planned pages `[PLANNED]`
-  and remove the label in the PR that ships them.
+- Docs change in the same commit as the code or flag.
 - No status reports, dated plans, or hand-typed freshness dates.
-- Every page is linked from another page; use relative links.
-- Docs change in the same PR as the code.
+- Every page is linked from another page, with relative links.
+
+## Cut
+- A symptom that `troubleshooting.md` already carries.
+- A prompt-by-prompt description of a form.
+- Branches and fallbacks the reader does not act on.
 
 ## Review
-- Run every command in a clean shell, not the author's.
-- Check parameter names and defaults against the implementation.
-- Resolve every link.
-- Report findings by file and severity: check, issue, fix.
-- No praise; clean files pass.
+- Read the page as its reader, in order.
+- Every step has one action, a visible result, and a stop condition.
+- Flag any sentence that narrates internals outside `how-it-works.md` and
+  `reference.md`.
+- Check flags and defaults against `reference.md`.
+- Resolve every link. Report by file and severity: check, issue, fix.
+- No praise. Clean files pass.
 
 ## Anti-patterns
-- An "Introduction" that repeats the title.
-- An empty "Prerequisites" heading.
-- "Coming soon" without a tracked issue.
-- Screenshots without alt text.
+- A paragraph that narrates what a script does.
+- A step with two actions, or a branch tree in prose.
+- A how-to that explains the design, or an explanation that lists steps.
 - A summary that repeats the intro.
 - Marketing language in a reference page.
-- A tutorial that lists every alternative before the first step.
+- "Simply", "just", "easy".
 
 ## Not me
 - A docs page written for the maintainer.
-- Prose that narrates the headings.
-- A page that mixes tutorial, how-to, reference, and explanation.
+- Prose that explains every script path by path.
+- A run-on sentence with three semicolons.
+- A page that mixes how-to, explanation, and reference.
 
 ## Edits
-(empty; add the user's corrections here.)
+- 2026-12-02: "Steps say what I do and see, not what the script does." Move the
+  mechanism to `how-it-works.md`.
+- 2026-12-02: "Use a bulleted list for a process, not a long sentence."
 
 ## Excerpts
 (no personal excerpts yet.)

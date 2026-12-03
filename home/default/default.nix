@@ -6,6 +6,7 @@
     ./ghostwriter
     ./herdr
     ./opencode
+    ./skills.nix
     ./ttt
   ];
 

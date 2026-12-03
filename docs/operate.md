@@ -1,99 +1,86 @@
 # Operate
 
-Commands for a working pair: anix commands on anix, Mac commands on the Mac.
-Flags are in [Reference](reference.md).
-
-## Install and update
-
-Rerun `anix install` to update: it fast-forwards a clean checkout, asks unless
-`--yes`, and switches; `--dry-run` prints the plan. On Ubuntu WSL, `--migrate`
-encrypts that backup and imports NixOS; its tmux install runs `--yes`.
-`install.status` holds the result, nonzero on failure. A rerun is idempotent,
-keeping `local/anix.toml` and a non-empty NixOS `authorized_keys`.
-On NixOS-WSL it runs `Interop`, `Firewall`, `KeepAlive`, and `Tssh` through the
-staged script; failures warn; rerun as administrator with `-Action KeepAlive
--User <LOGIN>`. `[interop]` keeps `appendWindowsPath=false`; when the block changed,
-`Interop` and the CLI extras print `run wsl --shutdown from Windows to apply
-[interop]`, and the install asks before shutting down (`-Yes` consents; redirected
-input fails). `--fix` restarts under gsudo,
-or prints the manual block and exits 1.
-
-## Connecting
-
-`tssh` (`trzsz-ssh`) is the preferred client. Home Manager installs
-it; Windows uses `winget install trzsz.tssh`. Profiles: anix
-`winona@anix` 4597 (tsshd/UDP), APC `winni@apc` 3695 (SSH), amac
-`winona@amac` 22 (tsshd/UDP). tsshd starts per SSH login; keep tssh-only options
-in `~/.ssh/password`, not `~/.ssh/config`; use `ssh` for scripts and builds.
+Run these commands from the checkout at `~/.config/anix`. Flags and exit codes
+are in [Reference](reference.md). The behavior behind each command is in
+[How it works](how-it-works.md).
 
 ## Rebuild
 
-```sh
-anix rebuild          # current host
-anix rebuild amac     # from anix, over ssh
-nix flake update      # then rebuild both
-```
+- `anix rebuild` switches the current host.
+- `anix rebuild amac` switches the Mac over SSH from anix.
+- `anix rebuild --update` updates every flake input to its latest revision,
+  nixpkgs included, then rebuilds.
+- `--update` leaves `flake.lock` modified. Commit it with the change that needs
+  the new input.
+- `--dry-run` prints each step and changes nothing.
 
-Rebuild both after changing `local/anix.toml` or a shared module. `anix` follows
-`nixos-unstable`, `amac` nixpkgs 26.05; `flake.lock` pins both.
+Rebuild both hosts after you change `local/anix.toml` or a shared module.
 
-## Projects and builds
+## Projects and mounts
 
-anix exports `<PROJECT_DIR>` over NFSv4. A relative root lives at
-`/home/<ANIX_USER>/<PROJECT_DIR>`; an absolute one under the anix home or `/mnt/<drive>/<path>`;
-hidden segments and names such as `Downloads` are rejected.
+- `anix projects` lists home directories that contain `.git`.
+- `anix projects NAME...` moves each directory under the project root and
+  leaves a symlink in the home directory.
+- The host exports the project root over NFSv4 on port 2049.
+- On the Mac, run `sudo "$(command -v anix)" mount-src` from the checkout. The root mounts at
+  `/Users/<MAC_USER>/<basename>`.
+- The launchd daemon remounts it and logs to `/var/log/anix-nfs.log`.
+- `ANIX_NFS_HOST` and `ANIX_MOUNT_POINT` override the host and mount point.
 
-The Mac mounts at `/Users/<MAC_USER>/<basename>`. A launchd daemon runs
-`anix mount-src` every five minutes, logging to `/var/log/anix-nfs.log`. Mount with
-`sudo ANIX_ROOT=<checkout> <path-to-anix> mount-src`; `anix projects` moves home there
-and leaves a symlink. `nix.distributedBuilds` uses amac as the only builder over
-`ssh-ng` with `/etc/nix/mac-builder`. Intel cannot build `aarch64-darwin`;
-Apple silicon builds `x86_64-darwin` only under Rosetta.
+A relative `projectsDir` lives at `/home/<ANIX_USER>/<name>`. An absolute one
+must sit under the anix home or `/mnt/<drive>/<path>`.
 
-`anix ios <PROJECT> <SCHEME> [DEVICE_UDID] [--build-only] [--configuration NAME]`
-builds an iOS app. `<PROJECT>` is a Mac path or a shared-root name; from anix it
-builds over `ssh amac`, with derived data in `/tmp`, not NFS.
+## Builds
 
-## Secrets
+- Builds for the Mac run on the Mac over `ssh-ng` with `/etc/nix/mac-builder`.
+- The build directory is `/var/lib/anix-build` and `TMPDIR` is
+  `/var/lib/anix-tmp`. `anix rebuild` creates both when they are missing.
+- An Intel Mac cannot build `aarch64-darwin`. Apple silicon builds
+  `x86_64-darwin` only under Rosetta.
 
-| File | Purpose |
-| --- | --- |
-| `~/.config/sops/age/keys.txt` | personal age key |
-| `~/.ssh/mac-builder` | host-to-host builder key |
-| `~/.ssh/mac-builder.pub` | derived with `ssh-keygen -y`; back it up too |
-| `local/secrets/secrets.yaml` | encrypted values, gitignored like `local/` |
-| `local/.sops.yaml` | public recipients and creation rules |
+## iOS
 
-`secrets.yaml` holds `mac-builder-key`, `cachix-token`, and
-`mac-login-password`; the last is the Mac `sudo` and auto-login password; use
-`sops local/secrets/secrets.yaml`.
-
-Declare a new value under `sops.secrets` in the host's `sops.nix`, then rebuild;
-`sops --config local/.sops.yaml updatekeys -y local/secrets/secrets.yaml`
-replaces recipients. Keep an optional recovery key's private half offline and
-select it with `SOPS_AGE_KEY_FILE`.
-
-## Mac access
-
-Screen Sharing is on port 5900; `anix mac screen-sharing`
-reports state, `--enable` asks for the admin password, and `--disable` turns it off.
-Point Rootshell's client at `<MAC_HOST>` as `<MAC_USER>`.
-
-Activation disables sleep and hibernation, wakes on network, and restarts after
-power failure; a macOS update resets these, and the next switch restores them.
+- `anix ios <PROJECT> <SCHEME> <DEVICE_UDID>` builds the app and installs it on
+  that device.
+- `--build-only` stops after the build and needs no UDID.
+- `--configuration NAME` picks the Xcode configuration. The default is
+  `Release`.
+- From anix, `<PROJECT>` names a directory under the shared root, and the build
+  runs on the Mac over SSH.
 
 ## Services
 
-The `code-tunnel` service starts when `~/.vscode/cli/token.json` exists. Log in:
-`VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github`.
-Named `anix`, it installs `extensions-remote.txt`.
+- Log in once with
+  `VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github`. The
+  `code-tunnel` service starts when `~/.vscode/cli/token.json` exists.
+- `systemctl status code-tunnel` shows the state.
+- `anix mac screen-sharing` reports Screen Sharing on port 5900. `--enable`
+  turns it on and `--disable` turns it off.
 
-Apple Passwords is Linux only: `anix apw install`, then `anix apw login`;
-`anix apw sync` pushes the personal key. The binary needs `glibc`,
-`libdbus-1`, `libgcc_s`, and `libsystemd`; `APW_BIN` selects another binary.
+## apw
 
-## Smoke
+apw runs on Linux only.
 
-`anix doctor` checks platform, interop, host, checkout, config, user, nix, git,
-keys, and secrets. `doctor <host>` names another machine; use
-`systemctl status` and `anix mount-src`.
+- `anix apw install` builds the pinned binary at `~/.local/bin/apw`.
+- `anix apw login` signs in to Apple Passwords.
+- `anix apw backup` compares the stored `anix-sops-age-key` with the local age
+  key.
+- `anix apw secret set anix-sops-age-key --value-stdin` stores a new copy of the
+  key.
+- `APW_BIN` selects another binary.
+
+## Secrets
+
+- Add the value to `local/secrets/secrets.yaml` with `sops --config local/.sops.yaml local/secrets/secrets.yaml`.
+- Declare it under `sops.secrets` in the host's `sops.nix`, then rebuild.
+
+## Doctor
+
+- `anix doctor` checks this machine.
+- `anix doctor amac` names the host you expect. A machine that looks like
+  another host is a warning.
+- `--json` prints the report as JSON.
+- Exit 0 means every check passed. Exit 1 means a check failed. Exit 3 means you
+  have to act first.
+
+Next, use [Troubleshooting](troubleshooting.md) when a command stops.

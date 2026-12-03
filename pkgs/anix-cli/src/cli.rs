@@ -125,6 +125,10 @@ pub struct HelpArgs {
 pub struct RebuildArgs {
     /// Host to rebuild: anix or amac. Defaults to this machine.
     pub host: Option<String>,
+
+    /// Update every flake input to its latest revision before rebuilding.
+    #[arg(long)]
+    pub update: bool,
 }
 
 #[derive(Debug, Args)]

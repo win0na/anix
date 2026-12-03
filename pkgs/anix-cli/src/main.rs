@@ -87,7 +87,13 @@ fn run() -> Result<u8> {
         Command::Ttt(args) => editor::run_ttt(&ui, args),
         Command::Rebuild(args) => {
             let (root, config) = context()?;
-            commands::rebuild(&ui, &root, args.host.as_deref(), &config)
+            commands::rebuild(
+                &ui,
+                &root,
+                args.host.as_deref(),
+                args.update,
+                &config,
+            )
         }
         Command::MountSrc => {
             let (_root, config) = context()?;

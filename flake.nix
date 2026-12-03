@@ -58,6 +58,18 @@
       flake = false;
     };
 
+    # Writing skills installed by home/default/skills.nix. Each follows `main`;
+    # flake.lock pins the commit, and `anix rebuild --update` moves it.
+    agent-skills-src = {
+      url = "github:mblode/agent-skills/main";
+      flake = false;
+    };
+
+    avoid-ai-writing-src = {
+      url = "github:conorbronsdon/avoid-ai-writing/main";
+      flake = false;
+    };
+
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";

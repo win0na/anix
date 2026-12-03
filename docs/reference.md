@@ -335,6 +335,7 @@ Rebuild a host
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `[host]` |  | Host to rebuild: anix or amac. Defaults to this machine |
+| `--update` |  | Update every flake input to its latest revision before rebuilding |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
 
@@ -392,7 +393,6 @@ Build and install an iOS app on the Mac
 | `--configuration <CONFIGURATION>` | `Release` |  |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
-
 <!-- cli:end -->
 
 ## Configuration

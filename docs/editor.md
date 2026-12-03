@@ -1,30 +1,30 @@
 # Editor
 
-Herdr owns the terminal workspace, ttt edits, OpenCode runs the agent, and
-Rootshell is the iOS and iPadOS client.
+Herdr runs the terminal workspace, ttt opens files, and Rootshell is the iOS and
+iPadOS client. The Rootshell and Herdr wiring is in [How it works](how-it-works.md).
 
-## Layout
+## Herdr keys
 
-`prefix+i` builds the IDE layout: Explorer sidebar, agent pane, ttt at 35%.
-
-| Key | Action |
+| Key | Result |
 | --- | --- |
-| `prefix+i` | IDE layout: sidebar, agent, ttt |
+| `prefix+i` | IDE layout: sidebar, agent pane, ttt at 35% |
 | `prefix+k` | command bar as a full-tab overlay |
-| `prefix+s` | sidebar: docked wide, overlay narrow |
-| `prefix+e` | open ttt in a new pane |
+| `prefix+s` | sidebar docked on a wide tab, overlay on a narrow one |
+| `prefix+e` | ttt in a new pane |
 
-The sidebar is the patched `herdr-sidebar` build, linked during activation. If
-the link fails, run `herdr plugin link`.
+If a plugin link failed at activation, run `herdr plugin link` and try the key
+again.
 
 ## Rootshell control mode
 
-Rootshell and `tssh` use tsshd, which bootstraps from the normal SSH login, so
-anix keeps sshd on 4597. The firewall accepts TCP 4597, TCP 2049, and the tsshd
-UDP range from the tailnet and the WSL localhost relay.
+Create these profiles in Rootshell by hand:
 
-Control mode sends Herdr raw terminal bytes, so TUI keybindings never fire.
-Each shortcut runs `anix herdr action` instead:
+- `anix`: `<ANIX_USER>@anix`, port 4597
+- `apc`: `winni@apc`, port 3695
+- `amac`: `<MAC_USER>@amac`, port 22
+
+In control mode, Herdr keybindings do not fire. Set the profile's command to
+`anix herdr action <ACTION>`.
 
 | Action | Result |
 | --- | --- |
@@ -33,48 +33,35 @@ Each shortcut runs `anix herdr action` instead:
 | `sidebar` | show or focus the Explorer |
 | `ttt` | open ttt in a new pane |
 
-Point one Rootshell profile at one action. The script finds Herdr on `PATH`,
-through `HERDR_BIN_PATH`, or at `~/.local/opt/herdr-rootshell/bin/herdr`.
+If `anix herdr action` reports `herdr is not on PATH`, set `HERDR_BIN_PATH` to
+the Herdr binary.
+
+## tssh
+
+- Add a tssh profile named `anix` for `<ANIX_USER>@anix` on port 4597.
+- Run `tssh` and pick `anix`. You land in a shell on the host.
+- Keep tssh-only options in `~/.ssh/password`, not `~/.ssh/config`. OpenSSH
+  does not read that file.
+- Use `ssh` for scripts and builds.
 
 ## ttt
 
-ttt opens in a pane with a mode 700 temporary directory under
-`XDG_RUNTIME_DIR`, with `markdown-preview`, `handoff`, and the Catppuccin
-Mocha theme.
+- `anix ttt handoff vscode <PATH> [LINE] [COL]` opens that file in VS Code on
+  the Mac at the line and column.
+- `<PATH>` must be under the shared project root, or the command exits 2.
+- The file must exist and the code tunnel must be running, or the command exits
+  1.
 
-`handoff` runs `anix ttt handoff vscode <path> [line] [col]`: it resolves the
-path under the project root, checks the code tunnel, and opens VS Code on the
-Mac at that line. It needs `ANIX_MAC_USER` and `ANIX_MAC_HOME`.
+## VS Code handoff
 
-## OpenCode
-
-`home/default/opencode/` supplies `opencode.json`, `cli.json`, the
-oh-my-opencode-slim config, quota settings, one command, a theme, and plugins.
-Activation installs writable copies and backs up a changed destination under
-`~/.local/state/anix/opencode-backups`.
-
-The config expects Headroom on `127.0.0.1:8787`; anix runs it as a user
-service, and OpenCode reaches it as an MCP server, a provider, and a plugin.
-`fff-mcp` and serena are MCP servers as well. Four plugins run locally:
-`herdr-agent-state`, `rootshell-push`, `rtk`, and `dcp-fix`.
-
-## Links
-
-`BROWSER` points at the vendored `xdg-open`, which sends HTTP(S) links to the
-device under Herdr or Mosh and falls back to the desktop browser.
-
-`rootshell-open` emits an iTerm2 OSC 1337 `OpenURL` sequence; `--clipboard`
-emits OSC 52. Inside tmux the plain variant needs `allow-passthrough`.
-
-## VS Code
-
-Desktop VS Code on the Mac reads `settings.json` and `keybindings.json` from
-`home/default/editors/`. The tunnel installs `extensions-remote.txt` and
-merges `machine-settings.json` into the server's machine settings.
+1. Install VS Code on the Mac at
+   `/Applications/Visual Studio Code.app`.
+2. Sign in to the tunnel once with
+   `VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github`.
+3. Run `anix ttt handoff vscode src/app/Main.swift 12`. VS Code opens that file at
+   line 12 in the shared root.
 
 ## What stays manual
 
-- Create the Rootshell profiles: anix 4597, APC 3695, amac 22
-- Sign in to the VS Code tunnel once with GitHub
-- Sign in to Xcode with an Apple ID and select a team
-- Approve App Management for Terminal on the first Mac switch
+- Sign in to Xcode with an Apple ID and select a team.
+- Approve App Management for Terminal on the first Mac switch.
