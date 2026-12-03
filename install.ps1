@@ -54,7 +54,10 @@ if (-not $selfGiven) {
   if ($pinned.Success) {
     $pathRef = if ($pinned.Groups[3].Success) { $pinned.Groups[3].Value.Trim('/') } else { '' }
     if ($pathRef -notmatch '^pull/\d+/(?:head|merge)$') {
-      $ref = if ($pathRef) { $pathRef } elseif ($pin) { $pin } else { 'main' }
+      # The CLI lets ?rev=/?ref= win over a path ref, so
+      # github:owner/repo/main?rev=<sha> installs <sha>; the raw URL must serve
+      # the same commit, not main.
+      $ref = if ($pin) { $pin } elseif ($pathRef) { $pathRef } else { 'main' }
       $SelfUrl = "https://raw.githubusercontent.com/$($pinned.Groups[1].Value)/$($pinned.Groups[2].Value)/$ref/install.ps1"
       $pinnedOk = $true
     }
@@ -224,11 +227,21 @@ function Get-AllocatedBytes([IO.FileInfo]$File) {
     $text = ''
   }
   $ErrorActionPreference = $saved
-  $match = [regex]::Match($text, '\((\d+)(?: bytes)?\)')
-  if ($match.Success) {
-    $valid = [int64]$match.Groups[1].Value
-    if ($valid -gt 0 -and $valid -le $length) { return $valid }
+  # English fsutil prints "0x... (13,107,200 bytes)": the hex value needs no
+  # locale, and the parenthesized decimal can carry thousands separators.
+  $valid = $null
+  $hex = [regex]::Match($text, '0x([0-9A-Fa-f]+)')
+  if ($hex.Success) {
+    try { $valid = [Convert]::ToInt64($hex.Groups[1].Value, 16) } catch { $valid = $null }
   }
+  if (-not $valid) {
+    $match = [regex]::Match($text, '\(([0-9][0-9,.\s]*)(?: bytes)?\)')
+    if ($match.Success) {
+      $digits = $match.Groups[1].Value -replace '[,.\s]', ''
+      try { $valid = [int64]$digits } catch { $valid = $null }
+    }
+  }
+  if ($valid -gt 0 -and $valid -le $length) { return $valid }
   $null
 }
 function Get-FreeBytes([string]$Path) {
@@ -527,11 +540,12 @@ function Ensure-SshKey {
     Fail "could not derive $pub; run: ssh-keygen -y -f `"$key`" > `"$pub`""
   }
   $owner = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-  # /inheritance:r leaves only the owner's explicit right. A failure here would
-  # leave the private key readable by every local account, so stop on it.
-  & icacls.exe $key /inheritance:r /grant:r "${owner}:(R)" | Out-Null
+  # /inheritance:r leaves only the owner's explicit right. (F), not (R): a rerun
+  # replaces a mismatched .pub, which needs write access for the owner, while
+  # every other account is still denied.
+  & icacls.exe $key /inheritance:r /grant:r "${owner}:(F)" | Out-Null
   if ($LASTEXITCODE -ne 0) { Fail "could not protect $key" }
-  & icacls.exe $pub /inheritance:r /grant:r "${owner}:(R)" | Out-Null
+  & icacls.exe $pub /inheritance:r /grant:r "${owner}:(F)" | Out-Null
   if ($LASTEXITCODE -ne 0) { Fail "could not protect $pub" }
   Say "SSH key: $pub"
   Get-Content -LiteralPath $pub | Write-Host
@@ -553,6 +567,18 @@ function Find-Ubuntu {
     if ($LASTEXITCODE -eq 0 -and ($release -join "`n") -match 'ID=ubuntu') { $found.Add($candidate) }
   }
   $found
+}
+# Whether a distro's login exists: Present, Absent, or Unknown. root's PATH from
+# wsl --exec has no id, hence the absolute path. Only id's own "no such user"
+# means the login is absent; a distro that cannot start is unknown, never absent.
+function Get-AnixLoginState([string]$Name, [string]$Login) {
+  $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  $out = (& wsl.exe -d $Name -u root -- /run/current-system/sw/bin/id -u $Login 2>&1 | Out-String)
+  $code = $LASTEXITCODE
+  $ErrorActionPreference = $saved
+  if ($code -eq 0) { return 'Present' }
+  if ($out -match 'no such user|unknown user') { return 'Absent' }
+  'Unknown'
 }
 function Invoke-Install {
   # The migration always imports NixOS at %LOCALAPPDATA%\anix\NixOS; a custom
@@ -658,9 +684,18 @@ function Invoke-Install {
       $envTar = if ($env:ANIX_BACKUP_TAR) { $env:ANIX_BACKUP_TAR } else { '' }
       if ($envTar -and (Test-Path -LiteralPath $envTar -PathType Leaf) -and
         ((Get-Item -LiteralPath $envTar).Length -gt 0)) {
-        # wslpath cannot convert a relative Windows path, so forward an
-        # absolute one; resolve only after Test-Path accepted it.
-        $envTar = [IO.Path]::GetFullPath($envTar)
+        # wslpath cannot convert a relative Windows path, so forward an absolute
+        # one. Test-Path resolves against the PowerShell location while
+        # [IO.Path]::GetFullPath uses the process cwd, which a caller may have
+        # changed; resolve through PowerShell and forward exactly what was
+        # re-checked.
+        $resolved = $null
+        try { $resolved = (Resolve-Path -LiteralPath $envTar).ProviderPath } catch { $resolved = $null }
+        if (-not $resolved -or -not (Test-Path -LiteralPath $resolved -PathType Leaf) -or
+          ((Get-Item -LiteralPath $resolved).Length -le 0)) {
+          Fail "ANIX_BACKUP_TAR=$envTar could not be resolved to a non-empty file; set it to an absolute path or clear it"
+        }
+        $envTar = $resolved
         # A tar exported by hand already holds the distro; do not export again
         # and never delete a tar this script did not create. The one exception
         # is this script's own kept export (the path the failure message
@@ -690,16 +725,25 @@ function Invoke-Install {
           # and fail before terminating the distro.
           $tar = Join-Path $env:TEMP 'anix-ubuntu-backup.tar'
           $manual = Join-Path $env:USERPROFILE 'anix-ubuntu-backup.tar'
+          # fsutil's allocated size is the only trustworthy measure; the file
+          # length is only the allocated size for a dynamic VHDX and the virtual
+          # size (~1 TB) for a sparse one, so never fail the export on it.
+          $sizeKnown = $false
           if ($ubuntuDisk) {
             $size = Get-AllocatedBytes $ubuntuDisk
-            if (-not $size) {
+            if ($size) {
+              $sizeKnown = $true
+            } else {
               # fsutil output can be localized or refused by policy; a dynamic
               # VHDX's file length is its allocated size, so fall back to it
               # instead of failing a valid export.
               try { $size = (Get-Item -LiteralPath $ubuntuDisk.FullName).Length } catch { $size = 0 }
             }
           } else {
+            # No disk file to measure: 4 GB is a deliberate conservative
+            # estimate, not a sparse virtual length, so keep the real Fail.
             $size = [int64]4GB
+            $sizeKnown = $true
           }
           if (-not $size) {
             # The disk file vanished or cannot be read. Warn and export without
@@ -725,7 +769,14 @@ function Invoke-Install {
               } else {
                 "have $([Math]::Floor($freeTar / 1GB)) GB and $([Math]::Floor($freeAge / 1GB)) GB"
               }
-              Fail "not enough free space to export ${ubuntu}: $needText, $haveText. Free space, or export manually from Windows:`n  wsl --terminate $ubuntu`n  wsl --export $ubuntu `"$manual`"`nthen set ANIX_BACKUP_TAR=`"$manual`" and rerun; the anix CLI encrypts it."
+              if (-not $sizeKnown) {
+                # $size came from the file length, not fsutil. A sparse VHDX's
+                # length is its virtual size, which would abort an export that
+                # fits, so skip the check and let wsl --export decide.
+                Write-Warning "not enough free space for an export of about $([Math]::Floor($size / 1GB)) GB ($needText, $haveText). A sparse VHDX reports its virtual size rather than its allocated data, so the check is skipped; the export may still fail. If it does, export manually from Windows:`n  wsl --terminate $ubuntu`n  wsl --export $ubuntu `"$manual`"`nthen set ANIX_BACKUP_TAR=`"$manual`" and rerun."
+              } else {
+                Fail "not enough free space to export ${ubuntu}: $needText, $haveText. Free space, or export manually from Windows:`n  wsl --terminate $ubuntu`n  wsl --export $ubuntu `"$manual`"`nthen set ANIX_BACKUP_TAR=`"$manual`" and rerun; the anix CLI encrypts it."
+              }
             }
           }
           Remove-Item -LiteralPath $tar -Force -ErrorAction SilentlyContinue
@@ -761,7 +812,13 @@ function Invoke-Install {
           "$imageEnv$backupEnv ANIX_FLAKE=$(BashQuote $Flake) bash `$f $flags"
       } else {
         # `irm | iex` has no script path; fetch the same revision as this
-        # script instead of hard-coding main.
+        # script instead of hard-coding main. For a path:, https:, or pull
+        # request flake that revision is still main, so there is no install.sh
+        # matching the flake; ask for the file instead of running main's.
+        if (-not $selfGiven -and -not $pinnedOk) {
+          Fail "cannot fetch install.sh for $Flake; the migration must run the same revision as install.ps1. Save install.sh beside install.ps1 and rerun:
+  iwr $($defaultSelf -replace 'install\.ps1$', 'install.sh') -OutFile install.sh"
+        }
         $url = $SelfUrl -replace 'install\.ps1$', 'install.sh'
         $inner = "f=`$(mktemp); trap 'rm -f `$f' EXIT; curl -fsSL $(BashQuote $url) -o `$f && " +
           "$imageEnv$backupEnv ANIX_FLAKE=$(BashQuote $Flake) bash `$f $flags"
@@ -809,28 +866,26 @@ function Invoke-Install {
       }
     }
     # A failed first provision, or Import followed by Install, leaves the
-    # distro without the login; probe instead of assuming reuse is done. root's
-    # PATH from wsl --exec has no id, hence the absolute path. Only id's own
-    # "no such user" means the login is absent; a distro that cannot start must
-    # not be read as needing provisioning.
-    $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    $idProbeOut = (& wsl.exe -d $Distro -u root -- /run/current-system/sw/bin/id -u $anixUser 2>&1 | Out-String)
-    $idProbe = $LASTEXITCODE
-    $ErrorActionPreference = $saved
-    $hasUser = $false
-    if ($idProbe -eq 0) {
-      $hasUser = $true
-    } elseif ($idProbeOut -notmatch 'no such user|unknown user') {
-      Fail "could not start $Distro; run wsl -d $Distro and fix it first"
-    }
-    if ($hasUser) {
+    # distro without the login; probe instead of assuming reuse is done.
+    $loginState = Get-AnixLoginState $Distro $anixUser
+    if ($loginState -eq 'Present') {
       $needsProvision = $false
       Say "skipping root provisioning; $Distro already has $anixUser"
-    } else {
+    } elseif ($loginState -eq 'Absent') {
       Say "$Distro is missing the $anixUser login; provisioning it"
+    } else {
+      Fail "could not start $Distro; run wsl -d $Distro and fix it first"
     }
   } else {
     Invoke-Import
+    # A custom image may ship the login already; leaving $needsProvision true
+    # would fail --provision-user with "the user already exists". Only Present
+    # clears it: absent or unknown still provisions, so a probe that cannot
+    # start the fresh distro is surfaced by the provision itself.
+    if ((Get-AnixLoginState $Distro $anixUser) -eq 'Present') {
+      $needsProvision = $false
+      Say "skipping root provisioning; $Distro already has $anixUser"
+    }
   }
   $runAs = $User
   if ($needsProvision) {
