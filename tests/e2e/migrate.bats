@@ -4,7 +4,7 @@
 #
 # Not covered here: `install.ps1 -Migrate`, which exports Ubuntu from Windows
 # with `wsl --export`, runs the inner install, then keeps its temporary tar
-# when that install fails and deletes it on success (install.ps1:721-725).
+# when that install fails and deletes it on success (install.ps1:775-781).
 # PowerShell and a real WSL registry cannot run on the Linux runner, so the
 # windows-migrate job asserts the tar is gone after a successful migration;
 # these cases cover what the CLI itself can reach.

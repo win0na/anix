@@ -117,9 +117,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           # The inner install's `anix install` runs install.ps1 -Action Interop,
-          # which rewrites [interop]. The CLI prints the `wsl --shutdown` note
-          # only when PowerShell is unreachable, so the file is what this job
-          # can assert; the PS1 guidance has its own test.
+          # which rewrites [interop]. The CLI's `wsl --shutdown` note is
+          # best-effort (printed on InteropOutcome::Changed, silent on exit 3),
+          # so the rewritten file is the durable assertion here; the PS1
+          # guidance has its own test.
           $path = Join-Path $env:USERPROFILE '.wslconfig'
           if (-not (Test-Path -LiteralPath $path)) { throw "$path is missing after the install" }
           $wslconfig = Get-Content -LiteralPath $path -Raw

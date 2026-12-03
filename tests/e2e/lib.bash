@@ -96,6 +96,12 @@ TOML
   export ANIX_E2E_MAC_HOME=$fx/mac
   export ANIX_E2E_MAC_SYSTEM=$fx/mac-system
   export WSL_DISTRO_NAME=Ubuntu
+  # The migrate stub run copies the exported tar to /tmp/anix before it
+  # switches. Point it at the fixture so a test run never deletes the
+  # developer's real /tmp/anix. The distro script creates the leaf with
+  # `install -d`; only the parent is made here.
+  export ANIX_E2E_STAGE="$fx/stage/anix"
+  [[ -d $fx/stage ]] || mkdir -p "$fx/stage"
 }
 
 e2e_repo() { printf '%s\n' "$fx/repo"; }
