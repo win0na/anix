@@ -204,7 +204,7 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
             }
         }
         DistroState::Foreign => bail!(
-            "a {DISTRO} distro exists but is not the anix disk; unregister it or choose another name"
+            "a {DISTRO} distro exists but is not the anix disk; run `wsl --unregister {DISTRO}`, then rerun"
         ),
         DistroState::Unknown => bail!(
             "could not verify the existing {DISTRO} distro; enable Windows interop and rerun, or check `wsl --list` and the Lxss BasePath"
@@ -597,10 +597,27 @@ fn windows_destination(ui: &Ui) -> Result<String> {
     Ok(format!("{local}\\anix\\{DISTRO}"))
 }
 
+/// The directory the first switch unpacks into. The E2E lane runs the distro
+/// script on the host, where a fixed `/tmp/anix` would delete a real path, so
+/// `ANIX_E2E_STAGE` is honored only alongside `ANIX_E2E_SOURCE`. A production
+/// run has neither and always stages in `/tmp`.
+fn first_switch_stage(source: Option<&str>, stage: Option<&str>) -> String {
+    match (source, stage) {
+        (Some(_), Some(stage)) if !stage.trim().is_empty() => stage.to_string(),
+        _ => "/tmp/anix".to_string(),
+    }
+}
+
+fn stage_for_this_run() -> String {
+    let source = env::var("ANIX_E2E_SOURCE").ok();
+    let stage = env::var("ANIX_E2E_STAGE").ok();
+    first_switch_stage(source.as_deref(), stage.as_deref())
+}
+
 fn first_switch(ui: &Ui, root: &Path) -> Result<()> {
     ui.step("first switch");
-    let stage = "/tmp/anix";
-    let script = first_switch_script(stage);
+    let stage = stage_for_this_run();
+    let script = first_switch_script(&stage);
     let tar = first_switch_tar(root);
     let remote = ui.command(
         "wsl.exe",
@@ -1051,6 +1068,29 @@ mod tests {
         assert!(trap < tar, "the trap must be armed before the tree lands");
         let build = script.find("nixos-rebuild boot").unwrap();
         assert!(trap < build, "{script}");
+    }
+
+    #[test]
+    fn the_e2e_stage_is_ignored_outside_the_e2e_lane() {
+        // Production has no ANIX_E2E_SOURCE, so the override cannot redirect
+        // the script's `rm -rf` at a real path.
+        assert_eq!(
+            first_switch_stage(None, Some("/tmp/e2e/stage")),
+            "/tmp/anix"
+        );
+        assert_eq!(first_switch_stage(Some("/src"), None), "/tmp/anix");
+        assert_eq!(
+            first_switch_stage(Some("/src"), Some("/tmp/e2e/stage")),
+            "/tmp/e2e/stage"
+        );
+        // An empty value is not a path.
+        assert_eq!(first_switch_stage(Some("/src"), Some("  ")), "/tmp/anix");
+
+        // The chosen stage is the one the script removes and builds from.
+        let stage = first_switch_stage(Some("/src"), Some("/tmp/e2e/stage"));
+        let script = first_switch_script(&stage);
+        assert!(script.contains("rm -rf /tmp/e2e/stage"), "{script}");
+        assert!(!script.contains("/tmp/anix"), "{script}");
     }
 
     #[test]
