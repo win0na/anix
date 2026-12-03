@@ -6,7 +6,7 @@ use anyhow::{bail, Result};
 
 use crate::gitops;
 use crate::nix;
-use crate::proc::{self, Mode};
+use crate::proc;
 use crate::ui::Ui;
 
 /// Where `anix install` clones when there is no local checkout.
@@ -196,15 +196,24 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
     let is_git = target.join(".git").exists();
     let partial = exists && !is_checkout && only_git(&target);
     let git_available = nix::on_path("git");
-    // Only an interrupted clone with an unusable HEAD may be deleted. A valid
-    // repo whose worktree was cleaned still holds commits, branches, stashes.
-    // Without git, HEAD cannot be read, but Plan::Reclone borrows git from
-    // nixpkgs, so a partial tree is still reclonable rather than a bail.
-    let broken = partial_is_broken(
-        partial,
-        git_available,
-        git_available && clone_has_head(&target),
-    );
+    // Only an interrupted clone with no usable HEAD may be deleted. A valid
+    // repo whose worktree was cleaned still holds commits, branches and
+    // stashes, so an unreadable history is an error rather than a reason to
+    // remove it. A dry run with no git at all only prints `WouldReclone`, so
+    // it may plan the removal it would perform.
+    let broken = if !partial {
+        false
+    } else if ui.dry_run && !git_available {
+        true
+    } else {
+        match head_state(ui, &target) {
+            Some(has_head) => partial_is_broken(partial, has_head),
+            None => bail!(
+                "{} has a .git but its history cannot be read; move it aside, then rerun",
+                target.display()
+            ),
+        }
+    };
 
     if (exists && !is_checkout && nonempty(&target) && !partial) || (partial && !broken) {
         bail!(
@@ -449,28 +458,22 @@ fn only_git(path: &Path) -> bool {
 
 /// Whether a partial clone (only `.git`) may be removed and cloned again. A
 /// partial tree with a HEAD is a valid repo whose worktree was cleaned, so it
-/// is never removed. Without git, HEAD cannot be read; `Plan::Reclone` borrows
-/// git from nixpkgs, so the partial tree is still reclonable.
-fn partial_is_broken(partial: bool, git_available: bool, has_head: bool) -> bool {
-    partial && (!git_available || !has_head)
+/// is never removed; one with no HEAD is an interrupted clone.
+fn partial_is_broken(partial: bool, has_head: bool) -> bool {
+    partial && !has_head
 }
 
-/// A usable repo has a HEAD commit; an interrupted clone (only an empty
-/// `.git`) does not, so removing it loses nothing.
-fn clone_has_head(path: &Path) -> bool {
-    proc::run(
-        "git",
-        &[
-            "-C",
-            &path.display().to_string(),
-            "rev-parse",
-            "--verify",
-            "HEAD",
-        ],
-        Mode::Capture,
-    )
-    .map(|output| output.success())
-    .unwrap_or(false)
+/// Whether a partial tree has a usable HEAD. `None` means the history could
+/// not be read at all, which is never a reason to delete it. `git` borrows
+/// `nixpkgs#git` when git is not on PATH, matching the repair it guards.
+fn head_state(ui: &Ui, path: &Path) -> Option<bool> {
+    let dir = path.display().to_string();
+    let probe = git(ui, &["-C", dir.as_str(), "rev-parse", "--git-dir"]).ok()?;
+    if !probe.success() {
+        return None;
+    }
+    let head = git(ui, &["-C", dir.as_str(), "rev-parse", "--verify", "HEAD"]).ok()?;
+    Some(head.success())
 }
 
 fn nonempty(path: &Path) -> bool {
@@ -743,6 +746,7 @@ fn git_message(output: &proc::Output) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proc::Mode;
 
     #[test]
     fn the_managed_plan_covers_every_state() {
@@ -814,22 +818,26 @@ mod tests {
     }
 
     #[test]
-    fn a_git_less_partial_clone_is_reclonable() {
-        // No git means HEAD cannot be read, but the partial tree is still an
-        // interrupted clone: the repair borrows git from nixpkgs.
-        assert!(partial_is_broken(true, false, false));
-        assert!(partial_is_broken(true, true, false));
-        // A partial tree with a usable HEAD is a valid repo; never remove it.
-        assert!(!partial_is_broken(true, true, true));
-        assert!(!partial_is_broken(false, false, false));
+    fn a_partial_clone_is_only_recloned_without_a_head() {
+        // An interrupted clone (only `.git`, no HEAD) is removed and cloned
+        // again; a cleaned worktree that still holds commits is never removed.
+        assert!(partial_is_broken(true, false));
+        assert!(!partial_is_broken(true, true));
+        assert!(!partial_is_broken(false, false));
 
-        let broken = partial_is_broken(true, false, false);
+        let broken = partial_is_broken(true, false);
         assert_eq!(
-            plan(true, false, true, broken, false, false, None, false),
+            plan(true, false, true, broken, false, true, None, false),
             Plan::Reclone
         );
         assert_eq!(
-            plan(true, false, true, broken, false, false, None, true),
+            plan(true, false, true, broken, false, true, None, true),
+            Plan::WouldReclone
+        );
+        // Without git, a dry run only prints `WouldReclone`: no deletion is
+        // planned into action, so the unknown HEAD is left as broken.
+        assert_eq!(
+            plan(true, false, true, true, false, false, None, true),
             Plan::WouldReclone
         );
     }
@@ -1091,6 +1099,54 @@ mod tests {
         assert!(only_git(&dir));
         fs::write(dir.join("flake.nix"), "").unwrap();
         assert!(!only_git(&dir));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_path_whose_history_cannot_be_read_is_not_a_verdict() {
+        // The probe distinguishes "no HEAD" from "cannot tell"; only the
+        // former may be deleted.
+        if !nix::on_path("git") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("anix-norepo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ui = Ui::new(false, false);
+        assert_eq!(head_state(&ui, &dir), None);
+        // A missing path is equally unreadable.
+        assert_eq!(head_state(&ui, &dir.join("missing")), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn head_state_separates_an_empty_repo_from_a_commit() {
+        if proc::run("git", &["--version"], Mode::Capture).is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("anix-head-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(run_git(None, &["init", &dir.display().to_string()]));
+        let ui = Ui::new(false, false);
+        // A fresh repository has no HEAD commit: the interrupted-clone case.
+        assert_eq!(head_state(&ui, &dir), Some(false));
+        fs::write(dir.join("file"), "").unwrap();
+        assert!(run_git(Some(&dir), &["add", "."]));
+        assert!(run_git(
+            Some(&dir),
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-m",
+                "one",
+            ]
+        ));
+        // A cleaned worktree that still holds its commit is kept, not removed.
+        assert_eq!(head_state(&ui, &dir), Some(true));
         fs::remove_dir_all(&dir).unwrap();
     }
 
