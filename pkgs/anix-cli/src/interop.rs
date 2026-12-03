@@ -243,6 +243,21 @@ fn evaluate(ui: &Ui, fix: bool) -> Result<u8> {
     }
 }
 
+/// A single-quoted PowerShell literal. An apostrophe ends the literal unless
+/// it is doubled, so a distro name such as `Ubuntu 24.04` stays one argument.
+fn ps_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// The PowerShell that stops every WSL session and starts the distro again.
+/// The distro name is quoted: `wsl.exe -d Ubuntu 24.04` would name `Ubuntu`.
+fn restart_script(distro: &str) -> String {
+    format!(
+        "Start-Sleep 2; wsl.exe --shutdown; wsl.exe -d {}",
+        ps_single_quote(distro)
+    )
+}
+
 /// Cache one Windows elevation and restart the distro under gsudo.
 ///
 /// A local console can answer the UAC prompt; SSH cannot, so there the command
@@ -288,10 +303,7 @@ fn fix_elevation(ui: &Ui) -> Result<()> {
     )? {
         return Ok(());
     }
-    let script = format!(
-        "Start-Sleep 2; wsl.exe --shutdown; wsl.exe -d {}",
-        distro()
-    );
+    let script = restart_script(&distro());
     let ran = ui.run(
         &gsudo,
         &[
@@ -348,6 +360,21 @@ mod tests {
             _ if super::nixos() => assert_eq!(name, "NixOS"),
             _ => assert_eq!(name, "Ubuntu"),
         }
+    }
+
+    #[test]
+    fn the_restart_quotes_the_distro_name() {
+        // A distro with a space is one `-d` argument, not two.
+        assert_eq!(
+            super::restart_script("Ubuntu 24.04"),
+            "Start-Sleep 2; wsl.exe --shutdown; wsl.exe -d 'Ubuntu 24.04'"
+        );
+        // PowerShell ends a single-quoted literal on an apostrophe; doubling
+        // it keeps names such as `O'Brien` intact.
+        assert_eq!(
+            super::restart_script("O'Brien"),
+            "Start-Sleep 2; wsl.exe --shutdown; wsl.exe -d 'O''Brien'"
+        );
     }
 
     #[test]
