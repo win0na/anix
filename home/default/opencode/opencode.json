@@ -62,7 +62,8 @@
         "proxyUrl": "http://127.0.0.1:8787"
       }
     },
-    "./dcp-fix"
+    "./dcp-fix",
+    "opencode-mobile-notifications"
   ],
   "compaction": {
     "prune": true
