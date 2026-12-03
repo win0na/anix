@@ -613,6 +613,11 @@ impl<'a> Secrets<'a> {
             self.ui().info("recovery recipient: present");
             return Ok(());
         }
+        if self.ui().dry_run {
+            self.ui()
+                .info("would generate an offline recovery key and add the recipient");
+            return Ok(());
+        }
         if self.ui().assume_yes {
             self.ui().warn(
                 "recovery key generation skipped under --yes; the personal age key is the only copy",
@@ -620,11 +625,6 @@ impl<'a> Secrets<'a> {
             self.ui().warn(
                 "back it up: grep AGE-SECRET-KEY ~/.config/sops/age/keys.txt | anix apw secret set anix-sops-age-key --value-stdin",
             );
-            return Ok(());
-        }
-        if self.ui().dry_run {
-            self.ui()
-                .info("would generate an offline recovery key and add the recipient");
             return Ok(());
         }
         if !self
