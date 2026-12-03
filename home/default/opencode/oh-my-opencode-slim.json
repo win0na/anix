@@ -19,7 +19,9 @@
           "model": "opencode/deepseek-v4.1-flash-free",
           "variant": "high",
           "skills": [
-            "simplify"
+            "simplify",
+            "ghostwriter",
+            "avoid-ai-writing"
           ],
           "mcps": [
             "fff"
@@ -54,7 +56,10 @@
         "fixer": {
           "model": "opencode/deepseek-v4.1-flash-free",
           "variant": "high",
-          "skills": [],
+          "skills": [
+            "ghostwriter",
+            "avoid-ai-writing"
+          ],
           "mcps": [
             "fff"
           ]
@@ -78,7 +83,9 @@
           "model": "opencode-go/deepseek-v4.1-flash",
           "variant": "max",
           "skills": [
-            "simplify"
+            "simplify",
+            "ghostwriter",
+            "avoid-ai-writing"
           ],
           "mcps": [
             "fff"
@@ -113,7 +120,10 @@
         "fixer": {
           "model": "opencode-go/deepseek-v4.1-flash",
           "variant": "high",
-          "skills": [],
+          "skills": [
+            "ghostwriter",
+            "avoid-ai-writing"
+          ],
           "mcps": [
             "fff"
           ]
@@ -145,7 +155,9 @@
           "model": "orcarouter/deepseek/deepseek-v4.1-flash-free",
           "variant": "max",
           "skills": [
-            "simplify"
+            "simplify",
+            "ghostwriter",
+            "avoid-ai-writing"
           ],
           "mcps": [
             "fff"
@@ -180,7 +192,10 @@
         "fixer": {
           "model": "orcarouter/deepseek/deepseek-v4.1-flash-free",
           "variant": "high",
-          "skills": [],
+          "skills": [
+            "ghostwriter",
+            "avoid-ai-writing"
+          ],
           "mcps": [
             "fff"
           ]
@@ -212,7 +227,9 @@
           "model": "opencode/deepseek-v4.1-flash-free",
           "variant": "max",
           "skills": [
-            "simplify"
+            "simplify",
+            "ghostwriter",
+            "avoid-ai-writing"
           ],
           "mcps": [
             "fff"
@@ -247,7 +264,10 @@
         "fixer": {
           "model": "opencode/deepseek-v4.1-flash-free",
           "variant": "high",
-          "skills": [],
+          "skills": [
+            "ghostwriter",
+            "avoid-ai-writing"
+          ],
           "mcps": [
             "fff"
           ]
@@ -279,7 +299,9 @@
           "model": "anthropic/claude-opus-5-5",
           "variant": "xhigh",
           "skills": [
-            "simplify"
+            "simplify",
+            "ghostwriter",
+            "avoid-ai-writing"
           ],
           "mcps": [
             "fff"
@@ -314,7 +336,10 @@
         "fixer": {
           "model": "anthropic/claude-sonnet-5-5",
           "variant": "high",
-          "skills": [],
+          "skills": [
+            "ghostwriter",
+            "avoid-ai-writing"
+          ],
           "mcps": [
             "fff"
           ]
@@ -345,7 +370,9 @@
         "model": "opencode-go/deepseek-v4.1-flash",
         "variant": "high",
         "skills": [
-          "simplify"
+          "simplify",
+          "ghostwriter",
+          "avoid-ai-writing"
         ],
         "mcps": [
           "fff"
@@ -380,7 +407,10 @@
       "fixer": {
         "model": "opencode-go/deepseek-v4.1-flash",
         "variant": "high",
-        "skills": [],
+        "skills": [
+          "ghostwriter",
+          "avoid-ai-writing"
+        ],
         "mcps": [
           "fff"
         ]
