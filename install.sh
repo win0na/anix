@@ -65,7 +65,7 @@ if [[ $os == Linux && ! -e /etc/NIXOS ]] && is_wsl && ! is_wsl2; then
   if [[ $dry_run -eq 1 ]]; then
     say "would require WSL2 with systemd"
   else
-    die "WSL2 is required; run: wsl --set-version ${WSL_DISTRO_NAME:-<distro>} 2"
+    die "WSL2 is required; run: wsl --set-version '${WSL_DISTRO_NAME:-<distro>}' 2"
   fi
 fi
 
@@ -133,7 +133,13 @@ extra-trusted-public-keys = $key"
 else
   if [[ $dry_run -eq 1 ]]; then
     say "would install Nix, then run anix install --dry-run"
-    say "would clone ${ANIX_REPO_URL:-https://github.com/win0na/anix.git} to $HOME/.config/anix"
+    if [[ -n ${ANIX_FLAKE:-} ]]; then
+      say "would use the flake $ANIX_FLAKE"
+    elif [[ -n ${ANIX_ROOT:-} ]]; then
+      say "would use the checkout at $ANIX_ROOT"
+    else
+      say "would clone ${ANIX_REPO_URL:-https://github.com/win0na/anix.git} to $HOME/.config/anix"
+    fi
     say "anix install would detect the time zone and the host"
     exit 0
   fi
