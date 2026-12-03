@@ -54,10 +54,10 @@
   "plugins": [
     "oh-my-opencode-slim@latest",
     "@tarquinen/opencode-dcp@latest",
-    "@ex-machina/opencode-anthropic-auth@2.0.0-next.6",
-    "@slkiser/opencode-quota",
+    "@ex-machina/opencode-anthropic-auth@2.0.0-next.8",
+    "@slkiser/opencode-quota@latest",
     {
-      "package": "headroom-opencode",
+      "package": "headroom-opencode@latest",
       "options": {
         "proxyUrl": "http://127.0.0.1:8787"
       }
