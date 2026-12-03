@@ -48,11 +48,27 @@
     fi
   '';
 
+  # The official binary self-updates in place; activation supplies the pinned
+  # seed only when that copy is missing, so upgrades survive a rebuild.
+  home.activation.opencodeSeed = lib.mkIf pkgs.stdenv.hostPlatform.isLinux (
+    lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+      if [ -z "''${DRY_RUN:-}" ]; then
+        seed=${pkgs.opencode-official}/bin/opencode
+        target="$HOME/.opencode/bin/opencode"
+        if [ ! -e "$target" ]; then
+          mkdir -p "$(dirname "$target")"
+          install -m 755 "$seed" "$target"
+          echo "anix: seeded $target from OpenCode ${pkgs.opencode-official.version}"
+        fi
+      fi
+    ''
+  );
+
   home.sessionVariables = {
     OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS = "true";
     OPENCODE_ENABLE_EXA = "1";
   };
 
   # uvx supplies serena and headroom; fff-mcp comes from the host overlay.
-  home.packages = [ pkgs.uv ] ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.opencode;
+  home.packages = [ pkgs.uv ] ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.opencode-launcher;
 }

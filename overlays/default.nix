@@ -10,6 +10,8 @@ final: prev:
   nuvio = final.callPackage ../pkgs/nuvio { };
 }
 // prev.lib.optionalAttrs prev.stdenv.hostPlatform.isLinux {
+  opencode-official = final.callPackage ../pkgs/opencode-official { };
+  opencode-launcher = final.callPackage ../pkgs/opencode-launcher { };
   tsshd = final.callPackage ../pkgs/tsshd { };
   vscode-cli = final.callPackage ../pkgs/vscode-cli { };
 }
