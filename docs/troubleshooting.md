@@ -11,10 +11,10 @@ Nix is missing from this shell. Run `install.sh`, or add `~/.nix-profile/bin` to
 
 ## `error: enabled, not elevated (USER)`
 
-`anix interop` exits 3. Interop is on, but this Windows session is not elevated.
-Run `anix interop --fix`. At a local console it asks before it restarts the
-distro. Over SSH, run `gsudo cache on` at the Windows machine, then rerun.
-`gsudo wsl -d <DISTRO>` also works.
+`anix interop` exits 3 when interop is on but this Windows session is not
+elevated. Run `anix interop --fix`. At a local console it asks before it restarts
+the distro. Over SSH, run `gsudo cache on` at the Windows machine, then rerun, or
+run `gsudo wsl -d <DISTRO>`.
 
 ## `error: interop is enabled, but powershell.exe is not reachable`
 

@@ -39,7 +39,8 @@ the Herdr binary.
 ## tssh
 
 - Add a tssh profile named `anix` for `<ANIX_USER>@anix` on port 4597.
-- Run `tssh` and pick `anix`. You land in a shell on the host.
+- Run `tssh`.
+- Pick `anix`. You land in a shell on the host.
 - Keep tssh-only options in `~/.ssh/password`, not `~/.ssh/config`. OpenSSH
   does not read that file.
 - Use `ssh` for scripts and builds.
@@ -63,5 +64,6 @@ the Herdr binary.
 
 ## What stays manual
 
-- Sign in to Xcode with an Apple ID and select a team.
+- Sign in to Xcode with an Apple ID.
+- Select a team in Xcode.
 - Approve App Management for Terminal on the first Mac switch.

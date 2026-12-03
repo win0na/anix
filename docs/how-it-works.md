@@ -24,7 +24,9 @@ Install then offers `anix mac` unless `--no-mac`, a dry run, or no stored Mac pa
 
 `install.ps1` runs one action: `Install`, `Import`, `Firewall`, `KeepAlive`, `Tssh`, or `Interop`. It elevates through gsudo and refuses a UAC account that differs from the caller. The one-liner cannot pin a non-GitHub `-Flake`.
 
-The install enables WSL, writes `[interop]` with `appendWindowsPath=false`, downloads the pinned NixOS-WSL image and imports it under `%LOCALAPPDATA%\anix`. It provisions the login only when `-Action Install` finds it missing. `-Action Import` never provisions. An existing distro is reused only at the anix destination. The install ends by running `anix install` as the distro user.
+The install enables WSL, writes `[interop]` with `appendWindowsPath=false`, downloads the pinned NixOS-WSL image and imports it under `%LOCALAPPDATA%\anix`. It provisions the login only when `-Action Install` finds it missing. `-Action Import` never provisions.
+
+An existing distro is reused only at the anix destination. The install ends by running `anix install` as the distro user.
 
 ### Migration
 
@@ -44,7 +46,9 @@ The script keeps its tar until the inner install exits 0, so a rerun can reuse i
 
 `anix mac` connects over SSH with the builder key or your SSH config. It needs `nfs-server` on anix. It copies the keys and secrets, appends the builder public key to the Mac's `authorized_keys`, and checks key-only SSH three times.
 
-It then enables Screen Sharing and requires port 5900, applies `pmset` settings, and verifies auto-login and FileVault. A macOS update resets the `pmset` settings, and the next switch restores them. The Mac password goes to sops. The first switch runs from `~/anix-first-switch/first-switch.command` and writes `post.ok` or `post.fail`. The CLI waits up to 90 minutes and records the Mac host key.
+It then enables Screen Sharing and requires port 5900, applies `pmset` settings, and verifies auto-login and FileVault. A macOS update resets the `pmset` settings, and the next switch restores them.
+
+The Mac password goes to sops. The first switch runs from `~/anix-first-switch/first-switch.command` and writes `post.ok` or `post.fail`. The CLI waits up to 90 minutes and records the Mac host key.
 
 ## Secrets and keys
 
@@ -86,10 +90,10 @@ The `code-tunnel` service starts only when `~/.vscode/cli/token.json` exists. It
 
 ## Plugin and skill pins
 
-The OpenCode plugin list is pinned in `home/default/opencode/opencode.json`.
+The OpenCode plugin list is in `home/default/opencode/opencode.json`.
 
-- `oh-my-opencode-slim` stays at `2.2.25` until OpenCode reaches `2.3.0`. Version 3.0.8 loads on OpenCode 2.2.5, but its preset RPC returns 400 and no agents register.
-- `@ex-machina/opencode-anthropic-auth` stays on `2.0.0-next.8`. npm `latest` is `1.8.6`, which has no default export and does not load.
+- `oh-my-opencode-slim`, the quota plugin, and the headroom plugin follow `@latest`. OpenCode checks daily and keeps the running release when a new one fails.
+- Anthropic sign-in uses OpenCode's native provider, which offers `claude-max` and `key` methods, so no auth plugin is installed.
 - Skills follow `main`. `flake.lock` pins them, and `anix rebuild --update` refreshes them with `nix flake update` before the switch.
 
 ## See also
