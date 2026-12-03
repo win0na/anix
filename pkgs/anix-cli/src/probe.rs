@@ -114,6 +114,40 @@ fn wsl_markers(version: Option<&str>, vsock: bool, interop: bool) -> bool {
     version.is_some_and(|text| text.to_ascii_lowercase().contains("microsoft")) || (vsock && interop)
 }
 
+/// WSL2 is decided the way `install.sh` does: vsock is WSL2-only, a stock WSL1
+/// kernel is `*-Microsoft`, and a custom WSL2 kernel still has the distro name
+/// and interop handler.
+pub fn is_wsl2() -> bool {
+    // The fast e2e job is plain Linux with stubbed Windows tools; install.sh
+    // skips its WSL2 gate there too.
+    if std::env::var_os("ANIX_E2E_SOURCE").is_some() {
+        return true;
+    }
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").ok();
+    wsl2_markers(
+        release.as_deref(),
+        Path::new("/dev/vsock").exists(),
+        std::env::var_os("WSL_DISTRO_NAME").is_some(),
+        Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists(),
+    )
+}
+
+/// The rule `install.sh` uses for WSL2. Pure, for tests.
+fn wsl2_markers(release: Option<&str>, vsock: bool, distro: bool, interop: bool) -> bool {
+    if vsock {
+        return true;
+    }
+    if release.is_some_and(|text| text.to_ascii_lowercase().contains("-microsoft")) {
+        return false;
+    }
+    distro && interop
+}
+
+/// systemd is running when it manages the system.
+pub fn systemd() -> bool {
+    Path::new("/run/systemd/system").is_dir()
+}
+
 fn release(os: &str) -> Option<String> {
     if os == "macos" {
         let version = probe("sw_vers", &["-productVersion"])?;
@@ -168,5 +202,22 @@ mod tests {
         assert!(!wsl_markers(Some("Linux version 6.6"), false, true));
         assert!(!wsl_markers(Some("Linux version 6.6"), false, false));
         assert!(!wsl_markers(None, false, false));
+    }
+
+    #[test]
+    fn wsl2_needs_vsock_or_a_custom_kernel() {
+        // WSL2 always exposes vsock; it wins over any kernel string.
+        assert!(wsl2_markers(Some("Linux 4.4.0-1-Microsoft"), true, false, false));
+        assert!(wsl2_markers(Some("Linux version 6.6"), true, false, false));
+        // A stock WSL1 kernel is *-Microsoft even with the distro name and
+        // interop handler set, so it cannot outvote the kernel marker.
+        assert!(!wsl2_markers(Some("Linux 4.4.0-1-Microsoft"), false, true, true));
+        // A custom WSL2 kernel has the distro name and interop handler.
+        assert!(wsl2_markers(Some("Linux version 6.6"), false, true, true));
+        assert!(wsl2_markers(None, false, true, true));
+        // One marker without the other is not WSL2.
+        assert!(!wsl2_markers(Some("Linux version 6.6"), false, true, false));
+        assert!(!wsl2_markers(Some("Linux version 6.6"), false, false, true));
+        assert!(!wsl2_markers(Some("Linux version 6.6"), false, false, false));
     }
 }

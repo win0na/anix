@@ -45,6 +45,31 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
         return Ok(1);
     }
 
+    if os == "linux" && !is_nixos() && crate::probe::is_wsl() {
+        if !crate::probe::is_wsl2() {
+            if ui.dry_run {
+                ui.note("would require WSL2 with systemd");
+            } else {
+                let distro = env::var("WSL_DISTRO_NAME")
+                    .unwrap_or_else(|_| "<distro>".to_string());
+                ui.fail(&format!(
+                    "WSL2 is required; run: wsl --set-version '{distro}' 2"
+                ));
+                return Ok(1);
+            }
+        } else if !crate::probe::systemd() && env::var_os("ANIX_E2E_SOURCE").is_none() {
+            if ui.dry_run {
+                ui.note("would require WSL2 with systemd");
+            } else {
+                ui.fail("systemd is not running in this WSL2 distro");
+                ui.note(
+                    "add [boot] systemd=true to /etc/wsl.conf, run wsl --shutdown from Windows, then rerun",
+                );
+                return Ok(1);
+            }
+        }
+    }
+
     if os == "linux"
         && !is_nixos()
         && !ui.dry_run
@@ -179,6 +204,7 @@ fn configure(ui: &Ui, root: &Path, cfg: &mut Config) -> Result<()> {
         // `--yes` writes without a prompt, so the login migrate/provision
         // accept is checked here rather than after the import.
         crate::migrate::validate_login(&cfg.anix)?;
+        cfg.validate()?;
         ui.info(&describe(cfg));
         return Ok(());
     }
