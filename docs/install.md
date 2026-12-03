@@ -30,7 +30,7 @@ A WSL1 distro stops the installer, so run `wsl --set-version <distro> 2` from Wi
 
 ## macOS
 
-When this Mac joins an existing anix host, copy `~/.config/sops/age/keys.txt`, `local/`, and `~/.ssh/mac-builder` with its `.pub` from anix before you start. A fresh Mac can run the installer directly.
+Copy `~/.config/sops/age/keys.txt`, `local/`, and `~/.ssh/mac-builder` with its `.pub` from anix first: without the personal key or `local/`, `anix install` stops.
 
 1. Run the installer.
    ```sh
@@ -56,4 +56,4 @@ To keep an existing Ubuntu install, save the script and add `-Migrate`, as [Migr
 
 1. On WSL from the Windows installer, use the key `install.ps1` wrote at `%USERPROFILE%\.ssh\id_ed25519`. Its `.pub` is in the host's `~/.ssh/authorized_keys` after `anix install`.
 2. Connect on port 4597. From Windows, run `ssh -p 4597 USER@localhost`. From another machine on the Tailscale network, run `ssh -p 4597 USER@anix`. The host accepts keys only.
-3. To install over SSH, save the script with `iwr "https://raw.githubusercontent.com/win0na/anix/main/install.ps1" -OutFile install.ps1`, run `gsudo cache on`, then `.\install.ps1 -Yes`. An SSH session cannot answer a UAC prompt.
+3. To install over SSH, save the script with `iwr "https://raw.githubusercontent.com/win0na/anix/main/install.ps1" -OutFile install.ps1`, run `gsudo cache on`, then `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Yes`. An SSH session cannot answer a UAC prompt.

@@ -38,9 +38,9 @@ An existing distro is reused only at the anix destination. The install ends by r
 4. Run a first switch when the login is missing.
 5. Start `anix install --yes` under tmux.
 
-Projects are copied during migration, and a fresh import does not copy them. The import branches on the existing distro: `Absent` imports, `Owned` keeps its state, and `Foreign` or `Unknown` refuses.
+Projects are copied during migration; a fresh import does not copy them. The import branches on the existing distro: `Absent` imports, `Owned` keeps its state, and `Foreign` or `Unknown` refuses.
 
-The script keeps its tar until the inner install exits 0, so a rerun can reuse it. The CLI never deletes a tar you supplied. The Windows script reuses an existing `.age` only when it is newer than the Ubuntu disk, and the CLI reuses one after a decrypt test.
+The script keeps the tar on a non-zero launcher exit and deletes it on 0, which only starts the tmux switch. The CLI never deletes a supplied tar. The Windows script reuses a `.age` only when it is newer than the Ubuntu disk; the CLI reuses one after a decrypt test.
 
 ### Mac preparation
 

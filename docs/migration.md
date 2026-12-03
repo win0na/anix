@@ -16,11 +16,11 @@ A running distro cannot export itself, so the export runs from Windows. `anix in
 1. Save the script, because `irm | iex` cannot pass parameters.
    ```powershell
    iwr "https://raw.githubusercontent.com/win0na/anix/main/install.ps1" -OutFile install.ps1
-   & .\install.ps1 -Migrate
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Migrate
    ```
 2. Approve the elevation prompt. The run stops Ubuntu and exports it to `%TEMP%\anix-ubuntu-backup.tar`.
-3. Let the run continue. It encrypts the tar with age to `%USERPROFILE%\anix-ubuntu-backup.tar.age` and starts the import.
-4. If the inner install fails, the run keeps the tar and prints `ANIX_BACKUP_TAR=...` for the rerun.
+3. It encrypts the tar with age to `%USERPROFILE%\anix-ubuntu-backup.tar.age` and starts the import.
+4. The Ubuntu launcher decides: non-zero keeps the tar; 0 removes it after only starting the tmux switch. The `.age` copy is the recovery path.
 
 To export by hand:
 
@@ -48,11 +48,11 @@ Check `local/` and the age key in NixOS after the import. The originals stay in 
 1. Wait for the first switch. It runs as root when the login is missing.
 2. Wait for `anix install --yes` in tmux session `anix-install`. It runs from `~/.config/anix`.
 3. Attach with `tmux attach -t anix-install`. From Windows, run `wsl -d NixOS -u USER --exec /run/current-system/sw/bin/tmux attach -t anix-install`.
-4. Read `~/.config/anix/install.status`. `0` means the install passed, another number means it failed, and `started` means it is still running.
+4. Read `~/.config/anix/install.status`. `0` means it passed, another number failed, and `started` means it is still running.
 5. Run `anix doctor`. The migration is done when it exits 0.
 
 ## Cleanup
 
 1. Keep Ubuntu until NixOS works. Unregistering deletes its projects, and the copies are the only ones left. The migration prints the exact command: `wsl --unregister Ubuntu`.
-2. Rerun the migration with the kept tar if the install failed. A `.age` file newer than the Ubuntu disk is reused.
-3. Delete `%TEMP%\anix-ubuntu-backup.tar` yourself after a successful rerun. The script removes only its own copy, and never a tar you supplied. Keep the `.age` file until `anix doctor` passes.
+2. Rerun the migration if the install failed; a `.age` newer than the Ubuntu disk is reused.
+3. Delete `%TEMP%\anix-ubuntu-backup.tar` yourself if you supplied one from another path; a successful run removes only its own export and a supplied tar at that same path. Keep the `.age` file until `anix doctor` passes.

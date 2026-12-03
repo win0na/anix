@@ -46,8 +46,8 @@ Provisioning found a login it cannot replace. Log in as that user and run
 
 ## `anix: a NixOS distro exists but is not the anix disk`
 
-The existing `NixOS` distro sits outside the anix destination. Run
-`wsl --unregister NixOS`, or pass `-Distro` with another name.
+The existing `NixOS` distro sits outside the anix destination. Run `wsl --unregister NixOS`, then rerun.
+`-Distro` names another distro only on the Windows fresh install; `-Migrate` refuses any but `NixOS`.
 
 ## C: is too small for the distro
 
@@ -73,11 +73,11 @@ The value points at `/`, a home directory, a hidden segment, an empty segment, a
 bare `/mnt/<drive>`, `/mnt/wsl*`, or a protected name. Set `projectsDir` to
 `src`, a home path, or `/mnt/<drive>/<path>`, then rebuild.
 
-## `error: sudo rejected mac-login-password`
+## `the privileged commands failed`
 
-The stored value is not the Mac login password. Replace it with
-`sops --config local/.sops.yaml set --value-stdin local/secrets/secrets.yaml '["mac-login-password"]'`,
-feeding the password on stdin.
+`anix mac screen-sharing` runs `sudo` on the Mac and prints this when sudo rejects
+the password; `anix install` prints `error: sudo rejected mac-login-password`. Retype it at the prompt, or replace it with
+`sops --config local/.sops.yaml set --value-stdin local/secrets/secrets.yaml '["mac-login-password"]'`, feeding the password on stdin.
 
 ## `anix mac` stopped
 
