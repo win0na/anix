@@ -1,6 +1,8 @@
 use std::fs::{self, File};
+use std::io;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
@@ -37,6 +39,32 @@ pub fn run(program: &str, args: &[&str], mode: Mode) -> Result<Output> {
     run_with(program, args, mode, &[])
 }
 
+/// Linux returns `ETXTBSY` when a script is executed while another thread or
+/// process still has it open for writing. The fake adapters in the tests are
+/// written and executed concurrently, so retry that transient error a few
+/// times; every other error returns immediately.
+fn retry_executable_busy<T>(mut run: impl FnMut() -> Result<T>) -> Result<T> {
+    const ATTEMPTS: u32 = 6;
+    let mut delay = Duration::from_millis(10);
+    for attempt in 1..=ATTEMPTS {
+        match run() {
+            Err(error) if is_executable_busy(&error) && attempt < ATTEMPTS => {
+                std::thread::sleep(delay);
+                delay = delay.saturating_mul(2);
+            }
+            result => return result,
+        }
+    }
+    unreachable!("the loop returns on the last attempt")
+}
+
+fn is_executable_busy(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(|error| error.kind() == io::ErrorKind::ExecutableFileBusy)
+}
+
 pub fn run_with(program: &str, args: &[&str], mode: Mode, env: &[(&str, &str)]) -> Result<Output> {
     let mut command = Command::new(program);
     command.args(args);
@@ -46,9 +74,11 @@ pub fn run_with(program: &str, args: &[&str], mode: Mode, env: &[(&str, &str)]) 
 
     match mode {
         Mode::Inherit => {
-            let status = command
-                .status()
-                .with_context(|| format!("could not run {program}"))?;
+            let status = retry_executable_busy(|| {
+                command
+                    .status()
+                    .with_context(|| format!("could not run {program}"))
+            })?;
             Ok(Output {
                 status,
                 stdout: String::new(),
@@ -56,9 +86,11 @@ pub fn run_with(program: &str, args: &[&str], mode: Mode, env: &[(&str, &str)]) 
             })
         }
         Mode::Capture => {
-            let output = command
-                .output()
-                .with_context(|| format!("could not run {program}"))?;
+            let output = retry_executable_busy(|| {
+                command
+                    .output()
+                    .with_context(|| format!("could not run {program}"))
+            })?;
             Ok(Output {
                 status: output.status,
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -70,17 +102,22 @@ pub fn run_with(program: &str, args: &[&str], mode: Mode, env: &[(&str, &str)]) 
                 fs::create_dir_all(parent)
                     .with_context(|| format!("could not create {}", parent.display()))?;
             }
-            let file = File::create(&path)
-                .with_context(|| format!("could not write {}", path.display()))?;
-            let errors = file
-                .try_clone()
-                .with_context(|| format!("could not write {}", path.display()))?;
-            let status = command
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(file))
-                .stderr(Stdio::from(errors))
-                .status()
-                .with_context(|| format!("could not run {program}"))?;
+            // Recreate the log handles on each attempt: `Stdio::from` consumes
+            // them, so a retry needs its own file. The failed exec wrote
+            // nothing, so truncating again is safe.
+            let status = retry_executable_busy(|| {
+                let file = File::create(&path)
+                    .with_context(|| format!("could not write {}", path.display()))?;
+                let errors = file
+                    .try_clone()
+                    .with_context(|| format!("could not write {}", path.display()))?;
+                command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(file))
+                    .stderr(Stdio::from(errors))
+                    .status()
+                    .with_context(|| format!("could not run {program}"))
+            })?;
             Ok(Output {
                 status,
                 stdout: String::new(),
@@ -440,5 +477,33 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("timed out"), "{error:#}");
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn executable_busy_is_retried_but_other_errors_are_not() {
+        let mut attempts = 0;
+        let value = retry_executable_busy(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(io::Error::from_raw_os_error(libc::ETXTBSY).into())
+            } else {
+                Ok(42)
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(attempts, 3);
+
+        let mut attempts = 0;
+        let error = retry_executable_busy(|| -> Result<()> {
+            attempts += 1;
+            Err(io::Error::from(io::ErrorKind::NotFound).into())
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::NotFound)
+        );
+        assert_eq!(attempts, 1);
     }
 }
