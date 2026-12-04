@@ -320,24 +320,14 @@ fn mac_feature_checks(checks: &mut Vec<Check>, loaded: &Loaded) {
     let ui = Ui::new(false, true);
     if flags.tailscale {
         match tailscale::status_json(&ui) {
-            Ok(status)
-                if status
-                    .get("BackendState")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("Running")
-                    && tailscale::host_identity_mac_ok(&status) =>
-            {
-                checks.push(Check::ok("tailscale-node", "host node is running as amac"));
-            }
             Ok(status) => {
-                let state = status
-                    .get("BackendState")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown");
-                checks.push(
-                    Check::action("tailscale-node", format!("host node is {state}"))
-                        .fix("run anix tailscale enable"),
+                tailscale_node_check(
+                    checks,
+                    &status,
+                    "amac",
+                    tailscale::host_identity_mac_ok(&status),
                 );
+                magicdns_check(checks, &status);
             }
             Err(error) => {
                 checks.push(
@@ -393,13 +383,45 @@ fn tailscale_checks(checks: &mut Vec<Check>) {
         }
     };
 
+    tailscale_node_check(checks, &status, "anix", tailscale::host_identity_ok(&status));
+    magicdns_check(checks, &status);
+
+    let expiry = status
+        .get("Self")
+        .and_then(|own| own.get("KeyExpiry"))
+        .and_then(serde_json::Value::as_str);
+    checks.push(key_expiry_check(expiry));
+
+    if has_peer(&status, "apc") {
+        checks.push(Check::ok("tailscale-apc", "Windows node apc is announced"));
+    } else {
+        checks.push(
+            Check::warn("tailscale-apc", "Windows node apc is not announced")
+                .fix("install and log in to Tailscale on apc"),
+        );
+    }
+}
+
+/// The same node-identity check on both platforms. A failed lookup can be a
+/// DNS-name collision (`HostName = amac`, `DNSName = amac-1...`), which
+/// `anix tailscale enable` cannot fix; name the label and send the user to the
+/// admin console.
+fn tailscale_node_check(
+    checks: &mut Vec<Check>,
+    status: &serde_json::Value,
+    expected: &str,
+    identity_ok: bool,
+) {
     let state = status
         .get("BackendState")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("unknown");
     if state == "Running" {
-        if tailscale::host_identity_ok(&status) {
-            checks.push(Check::ok("tailscale-node", "host node is running as anix"));
+        if identity_ok {
+            checks.push(Check::ok(
+                "tailscale-node",
+                format!("host node is running as {expected}"),
+            ));
         } else {
             let own = status.get("Self");
             let hostname = own
@@ -416,9 +438,13 @@ fn tailscale_checks(checks: &mut Vec<Check>) {
             checks.push(
                 Check::action(
                     "tailscale-node",
-                    format!("host node is {label} (HostName {hostname}), expected anix"),
+                    format!(
+                        "host node is {label} (HostName {hostname}), expected {expected}"
+                    ),
                 )
-                .fix("rename the node in the tailnet admin console, then rerun anix tailscale enable"),
+                .fix(
+                    "rename the node in the tailnet admin console, then rerun anix tailscale enable",
+                ),
             );
         }
     } else {
@@ -427,35 +453,27 @@ fn tailscale_checks(checks: &mut Vec<Check>) {
                 .fix("run anix tailscale enable"),
         );
     }
+}
 
-    if state == "Running" {
-        let suffix = status
-            .get("MagicDNSSuffix")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        if suffix.is_empty() {
-            checks.push(
-                Check::action("tailscale-magicdns", "MagicDNS is not reported")
-                    .fix("enable MagicDNS in the tailnet admin console"),
-            );
-        } else {
-            checks.push(Check::ok("tailscale-magicdns", suffix.trim_end_matches('.')));
-        }
+fn magicdns_check(checks: &mut Vec<Check>, status: &serde_json::Value) {
+    if status
+        .get("BackendState")
+        .and_then(serde_json::Value::as_str)
+        != Some("Running")
+    {
+        return;
     }
-
-    let expiry = status
-        .get("Self")
-        .and_then(|own| own.get("KeyExpiry"))
-        .and_then(serde_json::Value::as_str);
-    checks.push(key_expiry_check(expiry));
-
-    if has_peer(&status, "apc") {
-        checks.push(Check::ok("tailscale-apc", "Windows node apc is announced"));
-    } else {
+    let suffix = status
+        .get("MagicDNSSuffix")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if suffix.is_empty() {
         checks.push(
-            Check::warn("tailscale-apc", "Windows node apc is not announced")
-                .fix("install and log in to Tailscale on apc"),
+            Check::action("tailscale-magicdns", "MagicDNS is not reported")
+                .fix("enable MagicDNS in the tailnet admin console"),
         );
+    } else {
+        checks.push(Check::ok("tailscale-magicdns", suffix.trim_end_matches('.')));
     }
 }
 
@@ -1034,5 +1052,28 @@ mod tests {
         assert!(has_peer(&by_dns, "apc"));
         let absent = serde_json::json!({"Peer": {}});
         assert!(!has_peer(&absent, "apc"));
+    }
+
+    #[test]
+    fn a_collided_mac_node_reports_the_expected_name() {
+        let status = serde_json::json!({
+            "BackendState": "Running",
+            "MagicDNSSuffix": "",
+            "Self": {"HostName": "amac", "DNSName": "amac-1.tailnet.ts.net."}
+        });
+        let mut checks = Vec::new();
+        tailscale_node_check(&mut checks, &status, "amac", false);
+        magicdns_check(&mut checks, &status);
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].status, Status::Action);
+        assert!(checks[0].summary.contains("amac-1"));
+        assert!(checks[0].summary.contains("expected amac"));
+        assert!(checks[0]
+            .fix
+            .as_deref()
+            .unwrap_or_default()
+            .contains("rename the node"));
+        assert_eq!(checks[1].id, "tailscale-magicdns");
+        assert_eq!(checks[1].status, Status::Action);
     }
 }

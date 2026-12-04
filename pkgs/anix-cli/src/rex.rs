@@ -1538,20 +1538,69 @@ fn disable(ui: &Ui) -> Result<u8> {
         return Ok(0);
     }
     flags.write(&root)?;
-    let enrol = root.join(ENROL_REL);
-    if enrol.exists() {
-        fs::remove_file(&enrol)
-            .with_context(|| format!("could not delete {}", enrol.display()))?;
-        ui.info(&format!("deleted {}", enrol.display()));
+    if remove_enrol(&root)? {
+        ui.info(&format!("deleted {}", root.join(ENROL_REL).display()));
     }
     ui.info(&format!("wrote {}", host::path(&root).display()));
     ui.note("Rex is disabled in local/host.toml; the running server stops after the next switch");
     Ok(0)
 }
 
+/// Remove the enrolment record, following a dotfile symlink to its target so
+/// disabling keeps the link for the next enable. Returns whether a file was
+/// removed.
+fn remove_enrol(root: &Path) -> Result<bool> {
+    let enrol = root.join(ENROL_REL);
+    let target = host::write_target(&enrol)?;
+    match fs::remove_file(&target) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("could not delete {}", enrol.display())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tempdir() -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "anix-rex-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn disabling_follows_a_symlinked_enrolment_record() {
+        let dir = tempdir();
+        let target = dir.join("dotfiles/rex-enrol.json");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "{\"version\":1}\n").unwrap();
+        let link = dir.join(ENROL_REL);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(remove_enrol(&dir).unwrap());
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!target.exists());
+        // The record is gone; disabling again is a no-op, not an error.
+        assert!(!remove_enrol(&dir).unwrap());
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_the_nested_tsnet_shape() {

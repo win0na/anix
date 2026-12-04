@@ -266,10 +266,25 @@ pub(crate) fn parse_bundle_version(text: &str) -> Option<u32> {
         .filter(|part| !part.is_empty())
         .filter_map(|part| part.parse::<u32>().ok())
         .collect();
-    parts
-        .into_iter()
-        .filter(|part| *part < 1_000_000)
+    let Some(date_index) = parts.iter().position(|part| *part >= 1_000_000) else {
+        return parts.into_iter().max();
+    };
+    // A component after the date is the Sparkle build (`20261204.2275`).
+    if let Some(build) = parts[date_index + 1..]
+        .iter()
+        .filter(|part| **part < 1_000_000)
         .max()
+    {
+        return Some(*build);
+    }
+    // Before the date, only a small version prefix is not a build
+    // (`1.0.0-20261204` has none); a build-sized component still is
+    // (`2275.20261204`).
+    parts[..date_index]
+        .iter()
+        .filter(|part| **part >= 1_000)
+        .max()
+        .copied()
 }
 
 fn app_version() -> Result<u32> {
@@ -290,8 +305,13 @@ fn app_version() -> Result<u32> {
     )
     .or_else(|| proc::probe("defaults", &["read", &plist_text, "CFBundleVersion"]))
     .context("could not read Rex.app CFBundleVersion")?;
-    parse_bundle_version(&text)
-        .with_context(|| format!("Rex.app CFBundleVersion is not an integer: {text:?}"))
+    match parse_bundle_version(&text) {
+        Some(version) => Ok(version),
+        None if !text.chars().any(|c| c.is_ascii_digit()) => {
+            bail!("Rex.app CFBundleVersion is not a number: {text:?}")
+        }
+        None => bail!("Rex.app CFBundleVersion has no build number below 1000000: {text:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3110,6 +3130,8 @@ mod tests {
         assert_eq!(parse_bundle_version("1.0.0-2275"), Some(2275));
         assert_eq!(parse_bundle_version("1.0.0.2275"), Some(2275));
         assert_eq!(parse_bundle_version("20261204.2275"), Some(2275));
+        assert_eq!(parse_bundle_version("2275.20261204"), Some(2275));
+        assert_eq!(parse_bundle_version("1.0.0-20261204"), None);
         assert_eq!(parse_bundle_version("20261204"), None);
         assert_eq!(parse_bundle_version(""), None);
     }

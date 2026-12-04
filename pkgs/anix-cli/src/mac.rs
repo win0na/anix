@@ -388,10 +388,13 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     // copy or the swap fails, the old checkout still has its flags and
     // enrolment record; a successful swap must never depend on a second SSH
     // transfer.
+    let host_seeded = seeded_host.is_some();
+    let host_text = old_host.or(seeded_host);
     restore_mac_local(
         ui,
         &remote,
-        old_host.or(seeded_host).as_deref(),
+        host_text.as_deref(),
+        host_seeded,
         old_enrol.as_deref(),
         "$HOME/.config/anix.new",
     )?;
@@ -1250,6 +1253,7 @@ fn restore_mac_local(
     ui: &Ui,
     remote: &Remote,
     host: Option<&str>,
+    host_seeded: bool,
     enrol: Option<&str>,
     checkout: &str,
 ) -> Result<()> {
@@ -1324,7 +1328,11 @@ fn restore_mac_local(
         }
     }
     if host.is_some() {
-        ui.ok("Mac host flags preserved");
+        if host_seeded {
+            ui.ok("Mac host flags seeded");
+        } else {
+            ui.ok("Mac host flags preserved");
+        }
     }
     if enrol.is_some() {
         ui.ok("Mac Rex enrolment state preserved");

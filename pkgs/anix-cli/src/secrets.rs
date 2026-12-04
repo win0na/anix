@@ -917,23 +917,29 @@ impl<'a> Secrets<'a> {
     pub fn ensure_recovery_key(&self) -> Result<()> {
         let path = self.config();
         let text = fs::read_to_string(&path).unwrap_or_default();
+        if recovery_anchor_present(&text) {
+            self.ui().info("recovery recipient: present");
+            return Ok(());
+        }
+        // Reading the encrypted recipients needs age-keygen and ssh-to-age,
+        // and a missing tool must not make a dry run look like an interactive
+        // install. Only the anchor check above is free.
+        if self.ui().dry_run {
+            self.ui()
+                .info("would generate an offline recovery key and add the recipient");
+            return Ok(());
+        }
         let recipients = encrypted_age_recipients(&self.file());
         let personal = personal_key()
             .ok()
             .and_then(|key| self.age_pub(&key).ok());
         let host = self.host_recipient_quiet();
-        if recovery_recipient_present(
-            &text,
-            &recipients,
-            personal.as_deref(),
-            host.as_deref(),
-        ) {
-            self.ui().info("recovery recipient: present");
-            return Ok(());
-        }
-        if self.ui().dry_run {
+        if unnamed_recovery_recipient_present(&recipients, personal.as_deref(), host.as_deref()) {
+            self.ui().info(
+                "recovery recipient: present (an unnamed recipient preserved in the encrypted file)",
+            );
             self.ui()
-                .info("would generate an offline recovery key and add the recipient");
+                .warn("confirm the private half of that recovery key is still available offline");
             return Ok(());
         }
         if self.ui().assume_yes {
@@ -1198,21 +1204,24 @@ fn temp_beside(path: &Path) -> Result<PathBuf> {
     Ok(dir.join(format!(".{}.tmp", name.to_string_lossy())))
 }
 
-/// A recreated `.sops.yaml` keeps the encrypted file's recipients but not
-/// their anchor names. Treat any recipient that is neither the personal key
-/// nor this host's key as preserved recovery material, so `install` does not
+/// A named recovery anchor in `.sops.yaml`.
+fn recovery_anchor_present(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.starts_with("  recovery: &recovery "))
+}
+
+/// A recipient in the encrypted file that is neither the personal key nor this
+/// host's key: preserved recovery material whose anchor name was lost when
+/// `.sops.yaml` was recreated. Treat it as recovery so `install` does not
 /// generate a second recovery key over an old one.
-fn recovery_recipient_present(
-    text: &str,
+fn unnamed_recovery_recipient_present(
     recipients: &[String],
     personal: Option<&str>,
     host: Option<&str>,
 ) -> bool {
-    text.lines()
-        .any(|line| line.starts_with("  recovery: &recovery "))
-        || recipients.iter().any(|recipient| {
-            Some(recipient.as_str()) != personal && Some(recipient.as_str()) != host
-        })
+    recipients.iter().any(|recipient| {
+        Some(recipient.as_str()) != personal && Some(recipient.as_str()) != host
+    })
 }
 
 /// The `sops.age` recipient lines of an encrypted file. Reading them before a
@@ -1396,27 +1405,29 @@ mod tests {
     }
 
     #[test]
+    fn a_named_anchor_counts_as_recovery() {
+        assert!(recovery_anchor_present(
+            "keys:\n  recovery: &recovery age1oldrecovery\n"
+        ));
+        assert!(!recovery_anchor_present(
+            "keys:\n  personal: &personal age1personal\n"
+        ));
+    }
+
+    #[test]
     fn an_unnamed_preserved_recipient_counts_as_recovery() {
         let recipients = vec![
             "age1personal".to_string(),
             "age1host".to_string(),
             "age1oldrecovery".to_string(),
         ];
-        assert!(recovery_recipient_present(
-            "keys:\n  personal: &personal age1personal\n",
+        assert!(unnamed_recovery_recipient_present(
             &recipients,
             Some("age1personal"),
             Some("age1host"),
         ));
-        assert!(!recovery_recipient_present(
-            "keys:\n  personal: &personal age1personal\n",
+        assert!(!unnamed_recovery_recipient_present(
             &recipients[..2],
-            Some("age1personal"),
-            Some("age1host"),
-        ));
-        assert!(recovery_recipient_present(
-            "keys:\n  recovery: &recovery age1oldrecovery\n",
-            &[],
             Some("age1personal"),
             Some("age1host"),
         ));

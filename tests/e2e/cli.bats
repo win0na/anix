@@ -32,6 +32,18 @@ setup() {
   assert_contains "$output" "tailscale = false, rex = false"
 }
 
+@test "install --dry-run plans a recovery key when the host recipient cannot be read" {
+  rm -f local/.sops.yaml
+  export ANIX_HOST_KEY_PUB=$BATS_TEST_TMPDIR/missing-host.pub
+  run "$ANIX_CLI" install --dry-run --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "would generate an offline recovery key"
+  [[ $output != *"recovery recipient: present"* ]] || {
+    echo "$output"
+    return 1
+  }
+}
+
 @test "--no-tailscale clears both flags on a fresh dry run" {
   rm -rf local
   run "$ANIX_CLI" install --dry-run --yes --no-tailscale

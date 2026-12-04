@@ -324,9 +324,11 @@ check_fragment() {
   fi
 }
 
-# Run the generated Rex.app lock block, not just its text. The first mkdir
+# Run the generated Rex.app install block, not just its text. The first mkdir
 # succeeds on a free lock; a second unconditional mkdir would exit before the
-# stage path and leave every activation without an app.
+# stage path and leave every activation without an app. Run through the real
+# ditto/chown/chmod/restore/mv path and require the installed Info.plist, so an
+# early `exit 0` after the lock cannot pass either.
 check_rex_lock() {
   local config=$1 fragment=$2 dir=$3
   local apps="$dir/rex-apps-$config" probe="$dir/rex-lock-$config.sh"
@@ -334,15 +336,26 @@ check_rex_lock() {
   rm -rf "$apps"
   mkdir -p "$apps"
   {
-    printf '#!/usr/bin/env bash\nset -eu\nwanted=1\ninstalled=0\napps=%q\n' "$apps"
-    awk '/if \[ "\$installed" -lt "\$wanted" \]; then/{on=1}
-         on && /trap .*rm -rf "\$stage"/{exit}
-         on{print}' "$fragment" |
+    printf '#!/usr/bin/env bash\nset -eu\napps=%q\n' "$apps"
+    # Stubs for the macOS tools the block calls. `defaults` reports no
+    # installed version, `pgrep` says Rex is not running, and `ditto` stages a
+    # bundle with the Info.plist the activation later expects.
+    printf '%s\n' 'defaults() { return 1; }'
+    printf '%s\n' 'pgrep() { return 1; }'
+    printf '%s\n' 'chown() { :; }'
+    printf '%s\n' 'ditto() { mkdir -p "$2/Contents"; echo stub >"$2/Contents/Info.plist"; }'
+    sed -n '/^wanted=/,$p' "$fragment" |
       sed 's#/Applications#$apps#g;
-           s#if /usr/bin/pgrep -x Rex >/dev/null 2>&1; then#if false; then#;
+           s#/usr/bin/defaults#defaults#g; s#/usr/bin/pgrep#pgrep#g;
+           s#/usr/bin/ditto#ditto#g; s#/usr/bin/touch#touch#g;
+           s#/usr/sbin/chown#chown#g;
            s#/bin/mkdir#mkdir#g; s#/bin/rmdir#rmdir#g;
-           s#/usr/bin/find#find#g; s#/usr/bin/grep#grep#g'
-    printf 'echo reached >"%s"\nexit 0\n)\nfi\nfi\n' "$apps/reached"
+           s#/usr/bin/find#find#g; s#/usr/bin/grep#grep#g;
+           s#/usr/bin/tr#tr#g; s#/usr/bin/sort#sort#g; s#/usr/bin/tail#tail#g;
+           s#/bin/chmod#chmod#g; s#/bin/mv#mv#g; s#/bin/rm#rm#g'
+    printf '%s\n' '[[ -f "$apps/Rex.app/Contents/Info.plist" ]] || { echo "Rex.app was not installed" >&2; exit 1; }'
+    printf '%s\n' '[[ ! -e "$apps/.Rex.app.lock" ]] || { echo "the Rex.app staging lock was left behind" >&2; exit 1; }'
+    printf 'echo reached >"%s"\n' "$apps/reached"
   } >"$probe"
   bash -n "$probe" || fail "$config Rex lock probe is not valid shell"
   rm -f "$apps/reached"
@@ -350,8 +363,10 @@ check_rex_lock() {
     fail "$config Rex lock probe failed: $(tail -n 3 "$log")"
   [[ -f "$apps/reached" ]] ||
     fail "$config Rex app activation exits before acquiring the staging lock"
-  [[ -d "$apps/.Rex.app.lock" ]] ||
-    fail "$config Rex app activation did not hold the staging lock"
+  [[ -f "$apps/Rex.app/Contents/Info.plist" ]] ||
+    fail "$config Rex app activation did not install Rex.app"
+  [[ ! -e "$apps/.Rex.app.lock" ]] ||
+    fail "$config Rex app activation left the staging lock behind"
   rm -rf "$apps"
 }
 

@@ -662,7 +662,7 @@ A fresh install writes both as `true`. An existing checkout with no `host.toml` 
 | --- | --- |
 | `local/anix.toml` | Machine config |
 | `local/host.toml` | Host Tailscale and Rex feature flags |
-| `local/.sops.yaml` | sops recipients: personal, this host's recipient (and the Mac's once `anix mac` has run), and an optional recovery key |
+| `local/.sops.yaml` | sops recipients: personal, this host's recipient (and the Mac's once `anix mac` has run), and a recovery key when the encrypted secrets file lists no other recipient |
 | `local/secrets/secrets.yaml` | Encrypted secrets: `mac-builder-key`, `cachix-token`, `mac-login-password`, `tailscale-authkey` |
 | `local/mac-builder.pub` | Builder public key installed on the Mac |
 | `~/.config/sops/age/keys.txt` | Personal age key |

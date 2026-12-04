@@ -247,6 +247,7 @@ EOF
   rm -rf "$ANIX_E2E_MAC_HOME/.config/anix"
   run mac --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "Mac host flags seeded"
   [ -f "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
   grep -q '^tailscale = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
   grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
@@ -257,6 +258,7 @@ EOF
   mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix"
   run mac --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "Mac host flags seeded"
   [ -f "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
   grep -q '^tailscale = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
   grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
