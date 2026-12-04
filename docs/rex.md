@@ -118,7 +118,8 @@ Server → Tailscale** or **Tailscale** in the menu bar. The CLI reports
   URL, and the Windows node `apc`. `--json` prints the same data.
 - `anix tailscale key` sets or rotates the sops `tailscale-authkey` and
   switches the host when either feature is on, so a fresh no-key install is
-  wired immediately. Run it on Linux, not a Mac.
+  wired immediately. On WSL it may exit 3 for the same `.wslconfig` shutdown
+  checkpoint as `anix tailscale enable`. Run it on Linux, not a Mac.
 - `anix tailscale disable` writes `tailscale = false` only. It does not
   uninstall Tailscale or stop Rex.
 
@@ -136,6 +137,11 @@ your SSH session runs over the tailnet can lock you out; disconnect first or
 keep a local session. On WSL, `anix tailscale enable` may update `.wslconfig`
 for NAT networking and DNS tunneling, then exit 3 so you can run `wsl
 --shutdown` from Windows. Rerun the command after the shutdown.
+
+On Linux the host node's first `tailscale up` briefly exposes the auth key in
+that process's argv. The 0400 sops file keeps it off disk for other users; Rex
+uses a systemd credential instead. Run `anix tailscale enable` from a normal
+shell; it elevates the Windows action itself.
 
 Rex and host Tailscale are independent. `anix rex disable` leaves the host node
 alone. `anix tailscale disable` leaves the Rex tsnet node alone. Rex still

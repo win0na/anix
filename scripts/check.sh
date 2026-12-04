@@ -100,6 +100,17 @@ for config in amac amac-intel; do
     --apply 'users: builtins.length (builtins.attrNames users) > 0 && builtins.all (u: !users.${u}.programs.rex.enable) (builtins.attrNames users)' \
     ".#darwinConfigurations.$config.config.home-manager.users") == true ]] ||
     fail "$config flags-off enables programs.rex"
+  launchd=$(nix "${nix_flags[@]}" eval --raw \
+    ".#darwinConfigurations.$config.config.system.activationScripts.launchd.text")
+  [[ $launchd != *'Applications/Rex.app'* ]] ||
+    fail "$config flags-off activates the Rex app"
+  post=$(nix "${nix_flags[@]}" eval --raw \
+    ".#darwinConfigurations.$config.config.system.activationScripts.postActivation.text")
+  [[ $post == *'anix-rex-login.plist'* && $post == *'anix-rex-retry.plist'* ]] ||
+    fail "$config flags-off does not remove stale Rex plists"
+  printf '#!/usr/bin/env bash\n%s\n' "$post" >"$tmp_dir/post-off-$config.sh"
+  bash -n "$tmp_dir/post-off-$config.sh" ||
+    fail "$config flags-off postActivation has a syntax error"
 done
 
 # The git flake cannot see local/, so the checks above never parse the sops
@@ -134,10 +145,12 @@ tar -C "$repo_root" \
 mkdir -p "$flags_tree/local"
 printf 'tailscale = true\nrex = true\n' >"$flags_tree/local/host.toml"
 # The flags-on tree deliberately has no real secrets, but the sops module is
-# gated on this file. An empty placeholder is enough for evaluation; nothing
-# decrypts it.
+# gated on this file. The placeholder must not be zero bytes: the runtime
+# treats a zero-byte file as an interrupted write and removes it, so an empty
+# fixture would test a shape production never keeps.
 mkdir -p "$flags_tree/local/secrets"
-: >"$flags_tree/local/secrets/secrets.yaml"
+printf '# flags-on evaluation placeholder; never decrypted\n' \
+  >"$flags_tree/local/secrets/secrets.yaml"
 for config in nixosConfigurations.anix darwinConfigurations.amac darwinConfigurations.amac-intel; do
   echo "==> nix eval path: (flags on) $config"
   nix "${nix_flags[@]}" eval --raw \
@@ -176,7 +189,7 @@ nix "${nix_flags[@]}" eval --json \
   fail "could not evaluate the flags-on resolved DNS"
 grep -q '10.255.255.254' "$tmp_dir/dns.json" ||
   fail "flags-on anix does not use the WSL DNS-tunnelling gateway"
-grep -Fq 'const HOSTNAME: &str = "amac-rex";' "$repo_root/pkgs/anix-cli/src/rex_mac.rs" ||
+grep -Eq '^const HOSTNAME: &str = "amac-rex";$' "$repo_root/pkgs/anix-cli/src/rex_mac.rs" ||
   fail "rex_mac HOSTNAME is not amac-rex"
 [[ $(nix "${nix_flags[@]}" eval --json \
   "path:$flags_tree#nixosConfigurations.anix.config.services.rex.allowAnonymous") == false ]] ||
@@ -197,6 +210,9 @@ nix "${nix_flags[@]}" eval --json \
   fail "could not evaluate the flags-on sops secrets"
 grep -q '"tailscale-authkey"' "$tmp_dir/sops.json" ||
   fail "flags-on anix does not declare sops.secrets.tailscale-authkey"
+[[ $(nix "${nix_flags[@]}" eval --raw \
+  "path:$flags_tree#nixosConfigurations.anix.config.sops.secrets.tailscale-authkey.mode") == "0400" ]] ||
+  fail "flags-on anix does not set tailscale-authkey mode 0400"
 for key in services.rex.tailscale.authKeyFile services.tailscale.authKeyFile; do
   nix "${nix_flags[@]}" eval --json \
     "path:$flags_tree#nixosConfigurations.anix.config.$key" >"$tmp_dir/authkey.json" ||
@@ -222,6 +238,23 @@ for config in amac amac-intel; do
   grep -q '"tailscale-app"' "$tmp_dir/casks-$config.json" ||
     fail "$config flags-on does not install the tailscale-app cask"
 done
+
+# Each feature must follow its own flag, not just the both-on/both-off pair.
+printf 'tailscale = true\nrex = false\n' >"$flags_tree/local/host.toml"
+[[ $(nix "${nix_flags[@]}" eval --json \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.tailscale.enable") == true ]] ||
+  fail "tailscale=true, rex=false does not enable host Tailscale"
+[[ $(nix "${nix_flags[@]}" eval --json \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.enable") == false ]] ||
+  fail "tailscale=true, rex=false enables Rex"
+printf 'tailscale = false\nrex = true\n' >"$flags_tree/local/host.toml"
+[[ $(nix "${nix_flags[@]}" eval --json \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.tailscale.enable") == false ]] ||
+  fail "tailscale=false, rex=true enables host Tailscale"
+[[ $(nix "${nix_flags[@]}" eval --json \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.enable") == true ]] ||
+  fail "tailscale=false, rex=true does not enable Rex"
+printf 'tailscale = true\nrex = true\n' >"$flags_tree/local/host.toml"
 
 echo "==> host.toml key list"
 allowed=$(sed -n '/allowed = \[/,/\];/p' "$repo_root/flake.nix")
@@ -390,8 +423,8 @@ fi
 echo "==> install.ps1 elevation flags"
 grep -Fq "if (\$NoTailscale) { \$forward += '-NoTailscale' }" "$repo_root/install.ps1" ||
   fail "install.ps1 drops -NoTailscale when it elevates"
-grep -Fq "if (\$AuthKeyFile) { \$forward += @('-AuthKeyFile', \$AuthKeyFile) }" "$repo_root/install.ps1" ||
-  fail "install.ps1 drops -AuthKeyFile when it elevates"
+grep -Fq "if (\$AuthKeyFile -and -not \$NoTailscale) { \$forward += @('-AuthKeyFile', \$AuthKeyFile) }" "$repo_root/install.ps1" ||
+  fail "install.ps1 drops or forwards -AuthKeyFile under -NoTailscale when it elevates"
 grep -Fq "if (\$Yes) { \$forward += '-Yes' }" "$repo_root/install.ps1" ||
   fail "install.ps1 drops -Yes when it elevates"
 grep -Fq "if (\$Migrate) { \$forward += '-Migrate' }" "$repo_root/install.ps1" ||
@@ -408,6 +441,8 @@ grep -Fq "if (\$NoTailscale) { \$flags += ' --no-tailscale' }" "$repo_root/insta
   fail "install.ps1 drops -NoTailscale from the migrate command"
 grep -Fq '$keyEnv = " ANIX_TAILSCALE_KEY_FILE=' "$repo_root/install.ps1" ||
   fail "install.ps1 drops -AuthKeyFile from the migrate command"
+[[ $(grep -Fc 'if ($AuthKeyFile -and -not $NoTailscale) {' "$repo_root/install.ps1") -ge 2 ]] ||
+  fail "install.ps1 forwards or stages -AuthKeyFile under -NoTailscale"
 
 echo "==> cargo test pkgs/brew-shim"
 # A host cargo without a C compiler (a NixOS profile install, for example)
@@ -443,13 +478,13 @@ while read -r doc max_lines max_words; do
   (( actual_words <= max_words )) || fail "$doc is $actual_words words (limit $max_words)"
 done <<'EOF'
 README.md 65 330
-docs/install.md 65 620
+docs/install.md 65 630
 docs/migration.md 60 500
 docs/operate.md 95 550
 docs/editor.md 75 450
 docs/troubleshooting.md 110 660
 docs/how-it-works.md 200 1400
-docs/rex.md 175 1340
+docs/rex.md 182 1400
 EOF
 
 

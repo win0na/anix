@@ -214,21 +214,34 @@ pub fn run_capture_stdin_timeout(
     };
 
     // A normally exited child can still leave a helper holding the pipes.
-    // Bound the receive, stop the group, and detach anything still blocked.
+    // Bound the receive and stop the group at most once; once the child is
+    // reaped an empty pgid may be reused, so check that the group still has
+    // a member before signaling it.
+    let group_alive = || unsafe { libc::kill(-(pid as i32), 0) == 0 };
     let grace = Duration::from_secs(1);
+    let deadline = Instant::now() + grace;
+    let remaining = || {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(100))
+    };
     let mut stdout = out_rx.recv_timeout(grace);
-    if stdout.is_err() {
+    let mut group_killed = false;
+    if stdout.is_err() && group_alive() {
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
-        stdout = out_rx.recv_timeout(Duration::from_millis(100));
+        group_killed = true;
+        stdout = out_rx.recv_timeout(remaining());
     }
-    let mut stderr = err_rx.recv_timeout(Duration::from_millis(100));
-    if stderr.is_err() {
+    // stderr gets the rest of the same grace period, not a fixed 100 ms; the
+    // enrolment classifier needs its error text.
+    let mut stderr = err_rx.recv_timeout(remaining());
+    if stderr.is_err() && !group_killed && group_alive() {
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
-        stderr = err_rx.recv_timeout(Duration::from_millis(100));
+        stderr = err_rx.recv_timeout(remaining());
     }
     // Do not join the stdin writer: an orphan holding the read end must not
     // hold the caller past the deadline.

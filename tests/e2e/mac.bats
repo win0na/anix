@@ -202,6 +202,16 @@ EOF
   grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
 }
 
+@test "an empty Mac config directory still seeds both host flags" {
+  rm -rf "$ANIX_E2E_MAC_HOME/.config/anix"
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix"
+  run mac --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -f "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
+  grep -q '^tailscale = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+}
+
 @test "a fresh Mac brings up host Tailscale and Rex after the first switch" {
   rm -rf "$ANIX_E2E_MAC_HOME/.config/anix"
   mkdir -p "$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin"
@@ -226,6 +236,17 @@ EOF
   assert_contains "$output" "could not stop the Rex LaunchAgents"
   [[ ! -e "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]] ||
     [[ $(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml") == $'tailscale = false\nrex = false' ]]
+}
+
+@test "a failed local flag parse reloads the Rex agents" {
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local" \
+    "$ANIX_E2E_MAC_HOME/Library/LaunchAgents"
+  printf 'not a flag = true\n' >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  touch "$ANIX_E2E_MAC_HOME/Library/LaunchAgents/anix-rex-login.plist" \
+    "$ANIX_E2E_MAC_HOME/Library/LaunchAgents/anix-rex-retry.plist"
+  run mac --yes
+  [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  grep -q 'bootstrap gui/' "$ANIX_E2E_MAC_SYSTEM/anix-e2e/launchctl.log"
 }
 
 @test "fdesetup leaving FileVault on stops before the long wait" {

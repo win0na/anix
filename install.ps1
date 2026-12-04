@@ -73,6 +73,9 @@ $ProgressPreference = 'SilentlyContinue'
 $env:WSL_UTF8 = '1'
 function Say([string]$Message) { Write-Host "==> $Message" }
 function Fail([string]$Message) { Write-Host "error: $Message" -ForegroundColor Red; exit 1 }
+if ($NoTailscale -and $Action -eq 'Tailscale') {
+  Fail '-NoTailscale cannot be combined with -Action Tailscale'
+}
 # A service or constrained token can report a null User. Without a SID the
 # temp-key ACL would be malformed, so stop with a clear message instead.
 function Get-CurrentUserSid {
@@ -115,6 +118,25 @@ function New-RestrictedKeyFile([byte[]]$Bytes) {
   }
   $stream.Close()
   $path
+}
+# Accept the same key-file shapes as the Linux reader: UTF-8 with or without a
+# BOM, UTF-16LE/BE with a BOM, and BOM-less UTF-16. Return normalized UTF-8 so
+# `tailscale up --auth-key=file:` never sees a UTF-16 BOM.
+function Read-TailscaleKeyBytes([string]$Path) {
+  $bytes = [IO.File]::ReadAllBytes($Path)
+  if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+    $text = [Text.Encoding]::UTF8.GetString($bytes, 3, $bytes.Length - 3)
+  } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+    $text = [Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2)
+  } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+    $text = [Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $bytes.Length - 2)
+  } else {
+    $zeroes = 0
+    for ($i = 0; $i -lt $bytes.Length; $i++) { if ($bytes[$i] -eq 0) { $zeroes++ } }
+    $utf16 = ($bytes.Length % 2 -eq 0) -and ($zeroes -gt [Math]::Max(1, [int]($bytes.Length / 4)))
+    $text = if ($utf16) { [Text.Encoding]::Unicode.GetString($bytes) } else { [Text.Encoding]::UTF8.GetString($bytes) }
+  }
+  [Text.Encoding]::UTF8.GetBytes(($text.Trim() + "`n"))
 }
 # `irm install.ps1 | iex` has no script path, so elevation would re-download
 # $SelfUrl. That URL was rewritten only for a github ref; for path:, https:, or
@@ -359,13 +381,13 @@ or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH.
     Where-Object { $_.LastWriteTime -lt (Get-Date).AddHours(-1) } |
     ForEach-Object { Remove-KeyFile $_.FullName }
   $stagedKey = $null
-  if ($AuthKeyFile) {
+  if ($AuthKeyFile -and -not $NoTailscale) {
     if (-not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
       Fail "-AuthKeyFile $AuthKeyFile does not exist"
     }
     $AuthKeyFile = (Resolve-Path -LiteralPath $AuthKeyFile).ProviderPath
     try {
-      $stagedKey = New-RestrictedKeyFile ([IO.File]::ReadAllBytes($AuthKeyFile))
+      $stagedKey = New-RestrictedKeyFile (Read-TailscaleKeyBytes $AuthKeyFile)
       $AuthKeyFile = $stagedKey
     } catch {
       Fail "could not stage the Tailscale key for elevation: $($_.Exception.Message)"
@@ -375,7 +397,7 @@ or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH.
     '-Action', $Action, '-Distro', $Distro, '-Destination', $Destination,
     '-ImageUrl', $ImageUrl, '-ImageSha256', $ImageSha256, '-User', $User, '-Flake', $Flake,
     '-SelfUrl', $SelfUrl, '-ExpectedSid', $sid)
-  if ($AuthKeyFile) { $forward += @('-AuthKeyFile', $AuthKeyFile) }
+  if ($AuthKeyFile -and -not $NoTailscale) { $forward += @('-AuthKeyFile', $AuthKeyFile) }
   if ($scriptSha) { $forward += @('-StagedSha256', $scriptSha) }
   if ($Yes) { $forward += '-Yes' }
   if ($Migrate) { $forward += '-Migrate' }
@@ -621,6 +643,9 @@ function Test-TailscaleApc($Status) {
   return ([string]$Status.Self.HostName -ieq 'apc')
 }
 function Set-Tailscale {
+  if ($AuthKeyFile -and -not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
+    Fail "-AuthKeyFile $AuthKeyFile does not exist or is not a file"
+  }
   $exe = Install-TailscaleExe
   if (-not $exe) {
     Write-Warning 'Tailscale is not installed; install it from https://tailscale.com/download/windows, sign in, then rerun anix tailscale enable'
@@ -645,10 +670,10 @@ function Set-Tailscale {
   $temp = $null
   try {
     if ($AuthKeyFile -and (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
-      # Read the key into memory and write it through a handle opened before
-      # the ACL is tightened. Copy-Item into a read-only destination fails
-      # because the destination grants no write access.
-      $bytes = [IO.File]::ReadAllBytes($AuthKeyFile)
+      # Read and normalize the key into memory, then write it through a handle
+      # opened before the ACL is tightened. Copy-Item into a read-only
+      # destination fails because the destination grants no write access.
+      $bytes = Read-TailscaleKeyBytes $AuthKeyFile
       $temp = New-RestrictedKeyFile $bytes
     }
     if (-not $status -or -not $status.Self -or $status.BackendState -ne 'Running') {
@@ -656,6 +681,7 @@ function Set-Tailscale {
         Write-Warning 'Tailscale is installed but not signed in; sign in through the Tailscale menu on apc, then rerun anix tailscale enable'
         return $false
       }
+      Say 'using the staged Tailscale key'
       & $exe up "--auth-key=file:$temp" --hostname=apc --accept-dns=true --accept-routes=false | Out-Host
     } else {
       & $exe set --hostname=apc --accept-dns=true --accept-routes=false | Out-Host
@@ -1118,7 +1144,7 @@ function Invoke-Install {
   }
   Say "running anix install as $runAs"
   $installEnv = @("ANIX_FLAKE=$Flake")
-  if ($AuthKeyFile) {
+  if ($AuthKeyFile -and -not $NoTailscale) {
     if (-not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
       Fail "-AuthKeyFile $AuthKeyFile does not exist"
     }

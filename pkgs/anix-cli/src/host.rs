@@ -43,16 +43,25 @@ impl HostFlags {
     pub fn parse(text: &str) -> Result<Self> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let value: toml::Value = toml::from_str(text).context("invalid host.toml")?;
-        if let Some(table) = value.as_table() {
-            for key in table.keys() {
-                if key != "tailscale" && key != "rex" {
-                    bail!(
-                        "local/host.toml has unknown keys: {key}; allowed: tailscale, rex"
-                    );
-                }
+        let table = value.as_table().context("host.toml must be a table")?;
+        for (key, value) in table {
+            if key != "tailscale" && key != "rex" {
+                bail!("local/host.toml has unknown keys: {key}; allowed: tailscale, rex");
+            }
+            if !value.is_bool() {
+                bail!("local/host.toml key {key} must be true or false");
             }
         }
-        toml::from_str(text).context("invalid host.toml")
+        Ok(Self {
+            tailscale: table
+                .get("tailscale")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false),
+            rex: table
+                .get("rex")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false),
+        })
     }
 
     /// Write both keys through a sibling temp file and one rename. A crash

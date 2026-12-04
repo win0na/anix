@@ -1258,8 +1258,9 @@ fn host_tailscale_checks(ui: &Ui, actions: &mut bool) {
     if has_peer(&status, "apc") {
         ui.ok("Windows node: apc");
     } else {
+        // A missing Windows node is a warning, matching Linux doctor: the
+        // Linux and Mac hosts do not depend on apc.
         ui.warn("Windows node: apc not announced");
-        *actions = true;
     }
 }
 
@@ -2529,7 +2530,7 @@ fn disable(ui: &Ui) -> Result<u8> {
         drop(lock);
     }
     let mut unloaded = true;
-    match gui_uid() {
+    match gui_session() {
         Some(uid) => {
             for label in [LOGIN_LABEL, RETRY_LABEL] {
                 let loaded = run_ok("launchctl", &["print", &format!("gui/{uid}/{label}")]);

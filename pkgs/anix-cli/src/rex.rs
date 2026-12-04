@@ -62,7 +62,7 @@ pub enum Command {
     Repair(RepairArgs),
     /// Enable Rex in local/host.toml and switch.
     Enable,
-    /// Disable Rex, remove the enrolment record, and unload the macOS agents.
+    /// Disable Rex, remove the enrolment record, and remove the macOS agent plists.
     Disable,
 }
 
@@ -133,6 +133,11 @@ pub(crate) const APP_HELPER: &str =
     "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
 
 pub fn run(ui: &Ui, args: &Args) -> Result<u8> {
+    if crate::install::current_uid() == 0 {
+        ui.fail("run as your user, not root");
+        ui.note("sudo writes local/host.toml and the LaunchAgents as root");
+        return Ok(1);
+    }
     if let Command::Repair(repair) = &args.command {
         if repair.login || repair.retry {
             if env::consts::OS != "macos" {
@@ -377,11 +382,29 @@ pub(crate) fn needs_action(ts: &Tsnet) -> bool {
     ) || ts.allow_members == Some(true)
 }
 
+fn status_error_json(code: u8, error: &str) -> Result<()> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "configured": false,
+            "healthy": false,
+            "exit_code": code,
+            "status": Value::Null,
+            "error": error,
+        }))?
+    );
+    Ok(())
+}
+
 fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     let flags = match checkout().as_deref().map(HostFlags::load).transpose() {
         Ok(flags) => flags,
         Err(error) => {
-            ui.fail(&format!("{error:#}"));
+            if options.json {
+                status_error_json(3, &format!("{error:#}"))?;
+            } else {
+                ui.fail(&format!("{error:#}"));
+            }
             return Ok(3);
         }
     };
@@ -422,21 +445,44 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     let rex = match Rex::new(ui) {
         Ok(rex) => rex,
         Err(error) => {
-            ui.fail(&format!("{error:#}"));
+            if options.json {
+                status_error_json(3, &format!("{error:#}"))?;
+            } else {
+                ui.fail(&format!("{error:#}"));
+            }
             return Ok(3);
         }
     };
-    let output = rex.capture(&["server", "status", "--json"])?;
+    let output = match rex.capture(&["server", "status", "--json"]) {
+        Ok(output) => output,
+        Err(error) => {
+            if options.json {
+                status_error_json(1, &format!("{error:#}"))?;
+            } else {
+                ui.fail(&format!("{error:#}"));
+            }
+            return Ok(1);
+        }
+    };
     let raw = match parse_json(&output) {
         Ok(raw) => raw,
         Err(error) => {
-            return status_unreachable(ui, &format!("{error:#}"));
+            return status_unreachable(ui, options, &format!("{error:#}"));
         }
     };
     let ts = tsnet(&raw);
-    let code = if healthy(&ts) {
+    let identity_ok = ts
+        .dns_name
+        .as_deref()
+        .and_then(|name| name.split('.').next())
+        .and_then(|label| rex_name_rank(label, "anix-rex"))
+        .is_some();
+    let code = if healthy(&ts) && identity_ok {
         0
-    } else if needs_action(&ts) || ts.state.as_deref() == Some("disabled") {
+    } else if needs_action(&ts)
+        || ts.state.as_deref() == Some("disabled")
+        || (healthy(&ts) && !identity_ok)
+    {
         3
     } else {
         1
@@ -447,7 +493,7 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
             "{}",
             serde_json::to_string_pretty(&json!({
                 "configured": true,
-                "healthy": healthy(&ts),
+                "healthy": healthy(&ts) && identity_ok,
                 "exit_code": code,
                 "status": redact_status_json(raw),
             }))?
@@ -496,6 +542,9 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         if ts.state.as_deref() == Some("disabled") {
             ui.note("the server is running without tsnet; run `anix rebuild` to apply Rex");
         }
+        if healthy(&ts) && !identity_ok {
+            ui.note("the tsnet node is not anix-rex or anix-rex-<n>; rerun the host switch");
+        }
         if code == 1 {
             ui.note("start it with `anix rex start`, or run the host switch");
         }
@@ -503,14 +552,22 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     Ok(code)
 }
 
-fn status_unreachable(ui: &Ui, message: &str) -> Result<u8> {
+fn status_unreachable(ui: &Ui, options: &StatusArgs, message: &str) -> Result<u8> {
     if message.to_ascii_lowercase().contains("permission denied") {
-        ui.fail("cannot read /run/rex/server.sock: permission denied");
-        ui.note("add your user to the rex group, then log out and back in");
+        if options.json {
+            status_error_json(3, "cannot read /run/rex/server.sock: permission denied")?;
+        } else {
+            ui.fail("cannot read /run/rex/server.sock: permission denied");
+            ui.note("add your user to the rex group, then log out and back in");
+        }
         return Ok(3);
     }
-    ui.fail(&format!("Rex is not reachable: {message}"));
-    ui.note("start it with `anix rex start`, or run the host switch");
+    if options.json {
+        status_error_json(1, &format!("Rex is not reachable: {message}"))?;
+    } else {
+        ui.fail(&format!("Rex is not reachable: {message}"));
+        ui.note("start it with `anix rex start`, or run the host switch");
+    }
     Ok(1)
 }
 
@@ -1392,10 +1449,22 @@ fn temporary_repair(ui: &Ui, rex: &Rex, skill_failed: bool) -> Result<u8> {
     Ok(if skill_failed { 1 } else { 0 })
 }
 
+fn needs_tailscale_key(already_healthy: bool, secrets_file: bool, key_present: bool) -> bool {
+    !already_healthy || (secrets_file && !key_present)
+}
+
 fn enable(ui: &Ui) -> Result<u8> {
     let root = require_checkout()?;
     let nix = Nix::new(ui, &root, "anix");
     let secrets = Secrets::new(&nix);
+    let mut flags = HostFlags::load(&root)?;
+    if flags.tailscale && crate::probe::is_wsl() {
+        if let Some(code) = tailscale::wsl_gate(ui, "`anix rex enable`")? {
+            if !(ui.dry_run && code == 0) {
+                return Ok(code);
+            }
+        }
+    }
     // A running, correctly enrolled node does not need the key again. This
     // keeps `rex enable --yes` usable after a checkout is copied without
     // local/secrets while the service is still healthy.
@@ -1403,11 +1472,17 @@ fn enable(ui: &Ui) -> Result<u8> {
         .ok()
         .map(|raw| healthy(&tsnet(&raw)))
         .unwrap_or(false);
-    if !already_healthy {
+    // sops-nix declares `tailscale-authkey` whenever Rex is enabled. An
+    // already-healthy node can skip the key, but only when the existing
+    // secrets file does not already promise a key it lacks.
+    if needs_tailscale_key(
+        already_healthy,
+        secrets.file().exists(),
+        secrets.tailscale_key_present(),
+    ) {
         secrets.ensure_tailscale_key()?;
     }
 
-    let mut flags = HostFlags::load(&root)?;
     flags.rex = true;
     if ui.dry_run {
         ui.info(&format!(
@@ -1694,6 +1769,15 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("ANIX_REX_BIN"));
+    }
+
+    #[test]
+    fn a_healthy_node_still_needs_a_key_the_existing_file_promises() {
+        assert!(!needs_tailscale_key(true, false, false));
+        assert!(!needs_tailscale_key(true, true, true));
+        assert!(needs_tailscale_key(true, true, false));
+        assert!(needs_tailscale_key(false, false, false));
+        assert!(needs_tailscale_key(false, true, true));
     }
 
     #[test]

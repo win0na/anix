@@ -37,12 +37,15 @@ pub fn sops_config(root: &Path) -> PathBuf {
 }
 
 pub fn host_key_pub() -> PathBuf {
-    // The e2e fixture has no /etc/ssh host key. Production keeps the fixed
-    // path; the override only changes which public key is used to derive the
-    // host sops recipient, never a private key.
-    env::var_os("ANIX_HOST_KEY_PUB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/etc/ssh/ssh_host_ed25519_key.pub"))
+    // The e2e fixture has no /etc/ssh host key. The override is test-only:
+    // production always uses the fixed path, so an ordinary environment
+    // cannot silently add a foreign sops recipient.
+    if env::var_os("ANIX_E2E_SOURCE").is_some() {
+        if let Some(path) = env::var_os("ANIX_HOST_KEY_PUB") {
+            return PathBuf::from(path);
+        }
+    }
+    PathBuf::from("/etc/ssh/ssh_host_ed25519_key.pub")
 }
 
 /// sops-nix declares these keys on both hosts.
@@ -315,7 +318,17 @@ impl<'a> Secrets<'a> {
 
     pub fn ensure_sops_personal(&self, public: &str) -> Result<()> {
         let path = self.config();
-        if !path.exists() {
+        // A zero-byte file is an interrupted copy or editor truncation, not a
+        // usable sops config. Treat it like a missing file so a later `sops`
+        // command cannot fail on a config with no recipient lines.
+        let missing = match fs::read_to_string(&path) {
+            Ok(text) => text.trim().is_empty(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not read {}", path.display()));
+            }
+        };
+        if missing {
             let example = self.nix.root.join(".sops.yaml.example");
             if !example.exists() {
                 self.ui().warn(
@@ -512,10 +525,11 @@ impl<'a> Secrets<'a> {
                 exit_reason(&output)
             );
         }
-        let enc = unique_sibling(&file, "enc")?;
+        let target = crate::host::write_target(&file)?;
+        let enc = unique_sibling(&target, "enc")?;
         write_text(&enc, &output.stdout)?;
-        fs::rename(&enc, &file)?;
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&enc, &target)?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
         self.ui()
             .info(&format!("wrote {}; it is gitignored", file.display()));
         self.ui().info(
@@ -532,7 +546,9 @@ impl<'a> Secrets<'a> {
         // pathExists, so leaving it would take the no-sops path here and then
         // fail at activation. Remove it before deciding.
         if !exists && file.exists() {
-            let _ = fs::remove_file(&file);
+            if let Ok(target) = crate::host::write_target(&file) {
+                let _ = fs::remove_file(&target);
+            }
         }
         // The Linux side needs the key whenever host Tailscale or Rex is on.
         // The Mac side is read-only and falls back to GUI login, so it never
@@ -577,7 +593,7 @@ impl<'a> Secrets<'a> {
                     Some(key) => Some(key),
                     None => {
                         let key = self.ask_secret_or_empty(
-                            "Tailscale auth key (required; blank stops the install):",
+                            "Reusable Tailscale auth key (required; blank stops the install):",
                         )?;
                         if key.trim().is_empty() {
                             bail!(
@@ -664,7 +680,7 @@ impl<'a> Secrets<'a> {
                     Some(key) => Some(key),
                     None => {
                         let raw = self.ask_secret_or_empty(
-                            "Tailscale auth key (required; blank stops the install):",
+                            "Reusable Tailscale auth key (required; blank stops the install):",
                         )?;
                         if raw.trim().is_empty() {
                             None
@@ -717,7 +733,7 @@ impl<'a> Secrets<'a> {
         let key = match env_key {
             Some(key) => key,
             None => {
-                let raw = self.ui().ask_secret("Tailscale auth key: ")?;
+                let raw = self.ui().ask_secret("Reusable Tailscale auth key: ")?;
                 valid_tailscale_key(&raw)?.to_string()
             }
         };
@@ -745,7 +761,7 @@ impl<'a> Secrets<'a> {
         let key = match env_key {
             Some(key) => key,
             None => {
-                let raw = self.ui().ask_secret("Tailscale auth key: ")?;
+                let raw = self.ui().ask_secret("Reusable Tailscale auth key: ")?;
                 valid_tailscale_key(&raw)?.to_string()
             }
         };
@@ -762,7 +778,12 @@ impl<'a> Secrets<'a> {
     /// from the personal key keeps `tailscale key` from storing a value and
     /// then failing at the switch with a bare ENOENT.
     fn ensure_sops_for_existing(&self) -> Result<()> {
-        if self.config().exists() {
+        let config = self.config();
+        let present = config
+            .metadata()
+            .map(|metadata| metadata.len() > 0)
+            .unwrap_or(false);
+        if present {
             return Ok(());
         }
         let public = self.age_pub(&personal_key()?)?;
@@ -1238,6 +1259,33 @@ mod tests {
         let truncated = dir.join("utf16-truncated.key");
         fs::write(&truncated, [0xff, 0xfe, b't']).unwrap();
         assert!(read_key_file(&truncated).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_sops_config_is_recreated_from_the_example() {
+        let dir = std::env::temp_dir().join(format!(
+            "anix-cli-sops-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("local")).unwrap();
+        fs::write(
+            dir.join(".sops.yaml.example"),
+            "keys:\n  personal: &personal age1example\ncreation_rules:\n  - age:\n      - *personal\n",
+        )
+        .unwrap();
+        fs::write(dir.join("local/.sops.yaml"), "").unwrap();
+        let ui = crate::ui::Ui::new(false, true);
+        let nix = crate::nix::Nix::new(&ui, &dir, "anix");
+        let secrets = Secrets::new(&nix);
+        secrets.ensure_sops_personal("age1example").unwrap();
+        assert!(fs::read_to_string(secrets.config())
+            .unwrap()
+            .contains("personal: &personal age1example"));
         let _ = fs::remove_dir_all(&dir);
     }
 

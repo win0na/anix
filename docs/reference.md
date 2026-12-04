@@ -336,7 +336,7 @@ Report or change host Tailscale
 | `anix tailscale status` | Report the host node, MagicDNS, builtin Rex path, and Windows node |
 | `anix tailscale enable` | Enable host Tailscale and apply the switch |
 | `anix tailscale disable` | Disable host Tailscale in local/host.toml only |
-| `anix tailscale key` | Set or rotate the sops tailscale-authkey (macOS is read-only) |
+| `anix tailscale key` | Set or rotate the sops tailscale-authkey (macOS is read-only; WSL may need a restart) |
 
 ### `anix tailscale status`
 
@@ -368,7 +368,7 @@ Disable host Tailscale in local/host.toml only
 
 ### `anix tailscale key`
 
-Set or rotate the sops tailscale-authkey (macOS is read-only)
+Set or rotate the sops tailscale-authkey (macOS is read-only; WSL may need a restart)
 
 | Argument | Default | What it does |
 | --- | --- | --- |
@@ -397,7 +397,7 @@ Operate the Rex server
 | `anix rex doctor` | Check Rex, tsnet, groups, and host Tailscale |
 | `anix rex repair` | Verify builtin tsnet and report the next step |
 | `anix rex enable` | Enable Rex in local/host.toml and switch |
-| `anix rex disable` | Disable Rex, remove the enrolment record, and unload the macOS agents |
+| `anix rex disable` | Disable Rex, remove the enrolment record, and remove the macOS agent plists |
 
 ### `anix rex status`
 
@@ -542,7 +542,7 @@ Enable Rex in local/host.toml and switch
 
 ### `anix rex disable`
 
-Disable Rex, remove the enrolment record, and unload the macOS agents
+Disable Rex, remove the enrolment record, and remove the macOS agent plists
 
 | Argument | Default | What it does |
 | --- | --- | --- |
@@ -662,7 +662,7 @@ A fresh install writes both as `true`. An existing checkout with no `host.toml` 
 | --- | --- |
 | `local/anix.toml` | Machine config |
 | `local/host.toml` | Host Tailscale and Rex feature flags |
-| `local/.sops.yaml` | sops recipients: personal, the two hosts, and an optional recovery key |
+| `local/.sops.yaml` | sops recipients: personal, this host's recipient (and the Mac's once `anix mac` has run), and an optional recovery key |
 | `local/secrets/secrets.yaml` | Encrypted secrets: `mac-builder-key`, `cachix-token`, `mac-login-password`, `tailscale-authkey` |
 | `local/mac-builder.pub` | Builder public key installed on the Mac |
 | `~/.config/sops/age/keys.txt` | Personal age key |

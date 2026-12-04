@@ -11,7 +11,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
 
   src = fetchurl {
     url = "https://dl.superlogical.com/public/rex-app/stable/Rex-${finalAttrs.version}.dmg";
-    sha256 = "6c3919eec1b5cca825a98fcbbcc49369d9663ae091cf3ec81db4a14d40a46dbd";
+    hash = "sha256-bDkZ7sG1zKglqY/LvMSTadlmOuCRzz7IHbShTUCkbb0=";
   };
 
   nativeBuildInputs = [ undmg ];

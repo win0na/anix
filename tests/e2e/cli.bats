@@ -66,6 +66,27 @@ setup() {
   assert_contains "$output" '"error": "no anix checkout"'
 }
 
+@test "rex status --json reports a missing binary as JSON" {
+  printf 'tailscale = true\nrex = true\n' >local/host.toml
+  ANIX_REX_BIN=/no/such/rex run "$ANIX_CLI" rex status --json
+  [ "$status" -eq 3 ] || { echo "$output"; return 1; }
+  assert_contains "$output" '"configured": false'
+  assert_contains "$output" '"exit_code": 3'
+  assert_contains "$output" '"error"'
+}
+
+@test "tailscale status --json reports an unparsable binary as JSON" {
+  printf 'tailscale = true\nrex = false\n' >local/host.toml
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\necho not-json\n' >"$BATS_TEST_TMPDIR/bin/tailscale"
+  chmod +x "$BATS_TEST_TMPDIR/bin/tailscale"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" run "$ANIX_CLI" tailscale status --json
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  assert_contains "$output" '"configured": false'
+  assert_contains "$output" '"exit_code": 1'
+  assert_contains "$output" '"error"'
+}
+
 @test "tailscale status reports the disabled host flags" {
   run "$ANIX_CLI" tailscale status
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
@@ -89,6 +110,18 @@ seed_wslconfig() {
   grep -q '^rex = true$' local/host.toml
   assert_file "$ANIX_E2E_SYSTEM/switch.ok"
   [[ ! -e local/secrets/secrets.yaml ]]
+}
+
+@test "a zero-byte secrets file is treated as missing" {
+  rm -rf local
+  seed_wslconfig
+  mkdir -p local/secrets
+  : >local/secrets/secrets.yaml
+  run "$ANIX_CLI" install --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [[ ! -e local/secrets/secrets.yaml ]]
+  grep -q '^tailscale = true$' local/host.toml
+  grep -q '^rex = true$' local/host.toml
 }
 
 @test "a fresh install --yes stores a staged Tailscale key" {

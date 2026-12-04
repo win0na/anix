@@ -20,6 +20,25 @@ pub struct Options {
     pub disable_filevault: bool,
 }
 
+/// Re-load the old Rex agents if `anix mac` stops after booting them out but
+/// before the first switch finishes. Without this, a copy/SSH/swap failure
+/// leaves both LaunchAgents unloaded until someone notices.
+struct RexAgentsGuard<'a, 'b> {
+    remote: &'a Remote<'b>,
+    armed: bool,
+}
+
+impl Drop for RexAgentsGuard<'_, '_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let _ = self.remote.key_run(&[
+            "for label in anix-rex-login anix-rex-retry; do plist=\"$HOME/Library/LaunchAgents/$label.plist\"; if [ -f \"$plist\" ]; then launchctl bootstrap \"gui/$(id -u)\" \"$plist\" >/dev/null 2>&1 || true; fi; done",
+        ]);
+    }
+}
+
 const NIX_MAC: &str = "/nix/var/nix/profiles/default/bin/nix";
 
 const AUTHORIZE_KEY: &str = r#"set -e; mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; chmod 600 "$HOME/.ssh/authorized_keys"; key=$(cat); if ! grep -qxF "$key" "$HOME/.ssh/authorized_keys"; then [ -z "$(tail -c 1 "$HOME/.ssh/authorized_keys")" ] || printf "\n" >> "$HOME/.ssh/authorized_keys"; printf "%s\n" "$key" >> "$HOME/.ssh/authorized_keys"; fi"#;
@@ -298,8 +317,11 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     // the copy so anix's flags never overwrite the Mac's. A fresh Mac gets both
     // features on; an upgrade with no flags stays off rather than silently
     // re-enabling them.
+    // An empty ~/.config/anix left by an interrupted run is not an installed
+    // checkout. A `local/` directory is the durable marker an existing
+    // checkout has, even when it has no host.toml yet.
     let checkout_existed = remote
-        .key_capture(&["test", "-e", "$HOME/.config/anix"])
+        .key_capture(&["test", "-e", "$HOME/.config/anix/local"])
         .map(|output| output.success())
         .unwrap_or(false);
 
@@ -312,6 +334,10 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     if !stopped.ok() {
         bail!("could not stop the Rex LaunchAgents before replacing the checkout");
     }
+    let mut rex_agents = RexAgentsGuard {
+        remote: &remote,
+        armed: true,
+    };
 
     ui.step("Copying the repository to ~/.config/anix");
     remote.copy_excluding(
@@ -364,7 +390,7 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     )?;
 
     let swap = remote.key_run(&[
-        "set -euo pipefail; if [ -e \"$HOME/.config/anix\" ]; then mv \"$HOME/.config/anix\" \"$HOME/.config/anix.bak.$(date +%Y%m%d%H%M%S)\"; fi; mv \"$HOME/.config/anix.new\" \"$HOME/.config/anix\"",
+        "set -euo pipefail; if [ -e \"$HOME/.config/anix\" ]; then mv \"$HOME/.config/anix\" \"$HOME/.config/anix.bak.$(date +%Y%m%d%H%M%S).$$\"; fi; mv \"$HOME/.config/anix.new\" \"$HOME/.config/anix\"",
     ])?;
     if !swap.ok() {
         bail!("could not move the new checkout into place on the Mac");
@@ -385,6 +411,10 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     if !recipient.starts_with("age1") {
         bail!("could not convert the Mac host key");
     }
+    // A restored checkout can be missing .sops.yaml or leave a zero-byte one;
+    // recreate it before adding the Mac recipient, not after the swap.
+    let public = secrets.ensure_personal_key(false)?;
+    secrets.ensure_sops_personal(&public)?;
     secrets.add_recipient("amac", &recipient)?;
     remote.copy(
         &root,
@@ -624,6 +654,9 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
 
     if wait == 0 {
         ui.ok("Mac first switch finished");
+        // The switch has loaded the new agents; a later failure must not
+        // re-bootstrap stale plists behind its back.
+        rex_agents.armed = false;
         remote.key_run(&[
             "uname -m; mount | grep \" on /Users/\" || true; herdr plugin list 2>/dev/null || true",
         ])?;
@@ -1182,6 +1215,14 @@ fn remote_anix(user: &str, command: &str) -> String {
     )
 }
 
+fn remote_link(remote: &Remote, name: &str) -> Option<String> {
+    let output = remote
+        .key_capture(&["readlink", &format!("$HOME/.config/anix/local/{name}")])
+        .ok()?;
+    let target = output.stdout.trim();
+    (output.success() && !target.is_empty()).then(|| target.to_string())
+}
+
 fn restore_mac_local(
     ui: &Ui,
     remote: &Remote,
@@ -1191,41 +1232,67 @@ fn restore_mac_local(
 ) -> Result<()> {
     let mut members = Vec::new();
     let mut files = Vec::new();
+    let mut links = Vec::new();
     if let Some(text) = host {
-        members.push("host.toml");
-        files.push(("host.toml", text));
+        if let Some(target) = remote_link(remote, "host.toml") {
+            links.push(("host.toml", target));
+        } else {
+            members.push("host.toml");
+            files.push(("host.toml", text));
+        }
     }
     if let Some(text) = enrol {
-        members.push("rex-enrol.json");
-        files.push(("rex-enrol.json", text));
+        if let Some(target) = remote_link(remote, "rex-enrol.json") {
+            links.push(("rex-enrol.json", target));
+        } else {
+            members.push("rex-enrol.json");
+            files.push(("rex-enrol.json", text));
+        }
     }
-    if members.is_empty() {
+    if members.is_empty() && links.is_empty() {
         return Ok(());
     }
 
-    let dir = secure_temp_dir()?;
-    let write = (|| -> Result<()> {
-        for (name, text) in &files {
-            let mut handle = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(dir.join(name))?;
-            handle.write_all(text.as_bytes())?;
-            handle.sync_all()?;
+    if !members.is_empty() {
+        let dir = secure_temp_dir()?;
+        let write = (|| -> Result<()> {
+            for (name, text) in &files {
+                let mut handle = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(dir.join(name))?;
+                handle.write_all(text.as_bytes())?;
+                handle.sync_all()?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = write {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(error);
         }
-        Ok(())
-    })();
-    if let Err(error) = write {
+        let command = format!(
+            "set -e; mkdir -p \"{checkout}/local\"; tar -xf - -C \"{checkout}/local\"; [ ! -f \"{checkout}/local/host.toml\" ] || chmod 0600 \"{checkout}/local/host.toml\"; [ ! -f \"{checkout}/local/rex-enrol.json\" ] || chmod 0600 \"{checkout}/local/rex-enrol.json\""
+        );
+        let copied = remote.copy(&dir, &members, &command);
         let _ = fs::remove_dir_all(&dir);
-        return Err(error);
+        copied.with_context(|| "could not restore the Mac's local flags")?;
     }
-    let command = format!(
-        "set -e; mkdir -p \"{checkout}/local\"; tar -xf - -C \"{checkout}/local\"; [ ! -f \"{checkout}/local/host.toml\" ] || chmod 0600 \"{checkout}/local/host.toml\"; [ ! -f \"{checkout}/local/rex-enrol.json\" ] || chmod 0600 \"{checkout}/local/rex-enrol.json\""
-    );
-    let copied = remote.copy(&dir, &members, &command);
-    let _ = fs::remove_dir_all(&dir);
-    copied.with_context(|| "could not restore the Mac's local flags")?;
+    if !links.is_empty() {
+        let mut command = format!("set -e; mkdir -p \"{checkout}/local\"");
+        for (name, target) in &links {
+            let path = format!("{checkout}/local/{name}");
+            command.push_str(&format!(
+                "; rm -f {}; ln -s {} {}",
+                crate::ssh::shell_word(&path),
+                crate::ssh::shell_word(target),
+                crate::ssh::shell_word(&path)
+            ));
+        }
+        remote
+            .key_run(&[command.as_str()])
+            .with_context(|| "could not restore the Mac's local symlinks")?;
+    }
     if host.is_some() {
         ui.ok("Mac host flags preserved");
     }

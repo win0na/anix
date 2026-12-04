@@ -268,7 +268,7 @@ fn write_host_flags(ui: &Ui, root: &Path, flags: HostFlags) -> Result<()> {
     Ok(())
 }
 
-fn current_uid() -> u32 {
+pub(crate) fn current_uid() -> u32 {
     // `id -u` keeps the crate free of libc.
     proc::probe("id", &["-u"])
         .and_then(|value| value.parse().ok())
@@ -900,15 +900,35 @@ fn host_public_error(public: &Path) -> String {
 /// and confirm the encrypted file lists it before switching.
 pub(crate) fn ensure_mac_recipient(ui: &Ui, nix: &Nix) -> Result<()> {
     let secrets = Secrets::new(nix);
-    if !secrets.file().exists() {
+    let file = secrets.file();
+    if !file.exists() {
         return Ok(());
     }
-    let public = secrets.ensure_personal_key(true)?;
-    secrets.ensure_sops_personal(&public)?;
-    if let Some(recipient) = secrets.host_recipient()? {
+    // A fresh Mac may not have generated its host key yet; without it the
+    // recipient is unknown and the switch would fail later at sops activation
+    // with no useful cause.
+    ensure_mac_host_key(ui)?;
+    let Some(recipient) = secrets.host_recipient()? else {
+        bail!("{}", host_public_error(&crate::secrets::host_key_pub()));
+    };
+    // `anix mac` copies the encrypted file and the Mac host key, but not the
+    // personal age key. If this Mac is already a recipient, there is nothing
+    // to update and a switch must not demand the personal key. This is the
+    // normal `anix install` -> `anix mac` -> `anix rebuild` path.
+    let text = fs::read_to_string(&file)?;
+    if text.contains(&recipient) {
         ui.info(&format!("amac recipient: {recipient}"));
-        secrets.add_recipient("amac", &recipient)?;
+        return Ok(());
     }
+    let public = secrets.ensure_personal_key(true).with_context(|| {
+        format!(
+            "the Mac host key {recipient} is not a recipient of {}; restore the personal age key on this Mac to update the sops recipients, or rerun `anix mac` from anix",
+            file.display()
+        )
+    })?;
+    secrets.ensure_sops_personal(&public)?;
+    ui.info(&format!("amac recipient: {recipient}"));
+    secrets.add_recipient("amac", &recipient)?;
     Ok(())
 }
 
@@ -931,6 +951,13 @@ pub(crate) fn ensure_host_recipient(ui: &Ui, secrets: &Secrets) -> Result<()> {
     let mut state = host_recipient_state(text.as_deref(), recipient.as_deref());
     if state == HostRecipient::Absent {
         let found = recipient.as_deref().unwrap_or_default();
+        // A restored secrets file can be missing .sops.yaml or have a
+        // zero-byte one. Recreate it from the personal key before add_recipient
+        // tries to read it.
+        if secrets.config().metadata().map(|m| m.len()).unwrap_or(0) == 0 {
+            let public = secrets.ensure_personal_key(false)?;
+            secrets.ensure_sops_personal(&public)?;
+        }
         if ui.dry_run {
             // Keep the would-do line; sops is not run.
             secrets.add_recipient("anix", found)?;
@@ -1459,21 +1486,32 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
     }
 }
 
+fn mac_cli_candidates(prefix: &str, user: &str, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = vec![PathBuf::from(format!(
+        "{prefix}/etc/profiles/per-user/{user}/bin/anix"
+    ))];
+    if let Some(home) = home {
+        candidates.push(home.join(".nix-profile/bin/anix"));
+    }
+    candidates
+}
+
 fn mac_cli_after_switch() -> Option<PathBuf> {
     let prefix = if env::var_os("ANIX_E2E_SOURCE").is_some() {
         env::var("ANIX_E2E_PROFILE_ROOT").unwrap_or_default()
     } else {
         String::new()
     };
-    let profile = PathBuf::from(format!(
-        "{prefix}/etc/profiles/per-user/{}/bin/anix",
-        config::current_user()
-    ));
-    if profile.is_file() {
-        Some(profile)
-    } else {
-        env::current_exe().ok()
+    let home = env::var_os("HOME").map(PathBuf::from);
+    if let Some(found) = mac_cli_candidates(&prefix, &config::current_user(), home.as_deref())
+        .into_iter()
+        .find(|path| path.is_file())
+    {
+        return Some(found);
     }
+    proc::probe("sh", &["-c", "command -v anix"])
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
 }
 
 pub(crate) fn switch_mac(ui: &Ui, nix: &Nix) -> Result<()> {
@@ -2049,6 +2087,18 @@ mod tests {
         fs::write(host::path(&root), "tailscale = true\nrex = true\n").unwrap();
         assert!(!fresh_checkout(&root), "host.toml marks an existing checkout");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mac_cli_candidates_try_the_per_user_profile_before_nix_profile() {
+        let candidates = mac_cli_candidates("", "winona", Some(Path::new("/Users/winona")));
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("/etc/profiles/per-user/winona/bin/anix"),
+                PathBuf::from("/Users/winona/.nix-profile/bin/anix"),
+            ]
+        );
     }
 
     #[test]

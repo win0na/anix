@@ -1,7 +1,7 @@
 use std::env;
 use std::ffi::CString;
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{IsTerminal, Read as _, Write as _};
 use std::os::raw::{c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -37,7 +37,7 @@ pub enum Command {
     Enable,
     /// Disable host Tailscale in local/host.toml only.
     Disable,
-    /// Set or rotate the sops tailscale-authkey (macOS is read-only).
+    /// Set or rotate the sops tailscale-authkey (macOS is read-only; WSL may need a restart).
     Key,
 }
 
@@ -49,6 +49,11 @@ pub struct StatusArgs {
 }
 
 pub fn run(ui: &Ui, args: &Args) -> Result<u8> {
+    if crate::install::current_uid() == 0 {
+        ui.fail("run as your user, not root");
+        ui.note("sudo writes local/host.toml and the sops key as root");
+        return Ok(1);
+    }
     match env::consts::OS {
         "linux" => {}
         "macos" => return run_mac(ui, args),
@@ -190,6 +195,7 @@ fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "configured": false,
+                    "healthy": false,
                     "exit_code": 3,
                     "error": "no anix checkout",
                 }))?
@@ -203,7 +209,11 @@ fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     let flags = match HostFlags::load(&root) {
         Ok(flags) => flags,
         Err(error) => {
-            ui.fail(&format!("{error:#}"));
+            if options.json {
+                status_json_error(3, &format!("{error:#}"))?;
+            } else {
+                ui.fail(&format!("{error:#}"));
+            }
             return Ok(3);
         }
     };
@@ -211,6 +221,8 @@ fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         if options.json {
             let payload = json!({
                 "configured": false,
+                "healthy": false,
+                "exit_code": 0,
                 "backend_state": Value::Null,
                 "host": Value::Null,
                 "magic_dns_suffix": Value::Null,
@@ -228,19 +240,27 @@ fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     }
 
     if let Err(error) = mac_bin().and_then(|bin| check_mac_features(ui, &bin)) {
-        ui.fail(&format!("{error:#}"));
-        if mac_installed() {
-            ui.note("Tailscale.app is installed but its CLI is not ready; open Tailscale once, then rerun `anix tailscale status`");
+        if options.json {
+            status_json_error(3, &format!("{error:#}"))?;
         } else {
-            ui.note("install Tailscale with `anix tailscale enable` and the host switch");
+            ui.fail(&format!("{error:#}"));
+            if mac_installed() {
+                ui.note("Tailscale.app is installed but its CLI is not ready; open Tailscale once, then rerun `anix tailscale status`");
+            } else {
+                ui.note("install Tailscale with `anix tailscale enable` and the host switch");
+            }
         }
         return Ok(3);
     }
     let status = match mac_status_json(ui) {
         Ok(status) => status,
         Err(error) => {
-            ui.fail(&format!("{error:#}"));
-            ui.note("open Tailscale, finish login, then rerun `anix tailscale status`");
+            if options.json {
+                status_json_error(3, &format!("{error:#}"))?;
+            } else {
+                ui.fail(&format!("{error:#}"));
+                ui.note("open Tailscale, finish login, then rerun `anix tailscale status`");
+            }
             return Ok(3);
         }
     };
@@ -528,6 +548,21 @@ fn require_checkout() -> Result<PathBuf> {
     checkout().context("no anix checkout; run anix install first")
 }
 
+fn status_json_error(code: u8, error: &str) -> Result<()> {
+    let payload = json!({
+        "configured": false,
+        "backend_state": Value::Null,
+        "host": Value::Null,
+        "magic_dns_suffix": Value::Null,
+        "rex": Value::Null,
+        "windows": Value::Null,
+        "exit_code": code,
+        "error": error,
+    });
+    println!("{}", serde_json::to_string_pretty(&payload)?);
+    Ok(())
+}
+
 fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     let Some(root) = checkout() else {
         if options.json {
@@ -535,6 +570,7 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "configured": false,
+                    "healthy": false,
                     "exit_code": 3,
                     "error": "no anix checkout",
                 }))?
@@ -548,7 +584,11 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     let flags = match HostFlags::load(&root) {
         Ok(flags) => flags,
         Err(error) => {
-            ui.fail(&format!("{error:#}"));
+            if options.json {
+                status_json_error(3, &format!("{error:#}"))?;
+            } else {
+                ui.fail(&format!("{error:#}"));
+            }
             return Ok(3);
         }
     };
@@ -557,6 +597,8 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         if options.json {
             let payload = json!({
                 "configured": false,
+                "healthy": false,
+                "exit_code": 0,
                 "backend_state": Value::Null,
                 "host": Value::Null,
                 "magic_dns_suffix": Value::Null,
@@ -576,23 +618,48 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     let bin = match bin() {
         Ok(bin) => bin,
         Err(error) => {
-            ui.fail(&format!("{error:#}"));
+            if options.json {
+                status_json_error(3, &format!("{error:#}"))?;
+            } else {
+                ui.fail(&format!("{error:#}"));
+            }
             return Ok(3);
         }
     };
-    let output = ui.capture(&bin, &["status", "--json"])?;
+    let output = match ui.capture(&bin, &["status", "--json"]) {
+        Ok(output) => output,
+        Err(error) => {
+            if options.json {
+                status_json_error(1, &format!("{error:#}"))?;
+            } else {
+                ui.fail(&format!("{error:#}"));
+            }
+            return Ok(1);
+        }
+    };
     let text = output.stdout.trim();
     if text.is_empty() {
-        ui.fail(&format!(
-            "tailscale status failed: {}",
-            output.stderr.trim()
-        ));
+        if options.json {
+            status_json_error(
+                1,
+                &format!("tailscale status failed: {}", output.stderr.trim()),
+            )?;
+        } else {
+            ui.fail(&format!(
+                "tailscale status failed: {}",
+                output.stderr.trim()
+            ));
+        }
         return Ok(1);
     }
     let status: Value = match serde_json::from_str(text) {
         Ok(status) => status,
         Err(error) => {
-            ui.fail(&format!("could not parse tailscale status: {error}"));
+            if options.json {
+                status_json_error(1, &format!("could not parse tailscale status: {error}"))?;
+            } else {
+                ui.fail(&format!("could not parse tailscale status: {error}"));
+            }
             return Ok(1);
         }
     };
@@ -1285,9 +1352,16 @@ pub(crate) fn wsl_gate(ui: &Ui, rerun: &str) -> Result<Option<u8>> {
         ui.note("dry run: .wslconfig not written");
         return Ok(Some(0));
     }
-    if !ui.assume_yes && !ui.ask("Write this change to .wslconfig now?", true)? {
-        ui.note("no change written; edit .wslconfig, then run `wsl --shutdown` from Windows");
-        return Ok(Some(3));
+    if !ui.assume_yes {
+        if !std::io::stdin().is_terminal() {
+            ui.note("not a terminal; .wslconfig was not changed");
+            ui.note("rerun with --yes, or edit .wslconfig, then run `wsl --shutdown` from Windows");
+            return Ok(Some(3));
+        }
+        if !ui.ask("Write this change to .wslconfig now?", true)? {
+            ui.note("no change written; edit .wslconfig, then run `wsl --shutdown` from Windows");
+            return Ok(Some(3));
+        }
     }
     if path.exists() {
         let backup = backup_path(&path);

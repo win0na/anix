@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 use crate::config::Config;
 use crate::nix;
 use crate::proc::{self, Mode};
+use crate::secrets::Secrets;
 use crate::ssh::Remote;
 use crate::ui::{quote, Ui};
 
@@ -54,13 +55,6 @@ pub fn rebuild(
     }
     let nix = nix::Nix::new(ui, root, if host == "amac" { "amac" } else { "anix" });
 
-    // `anix rebuild` is a switch too. Keep the host sops recipient current
-    // before sops-nix activation, exactly as install/tailscale key/rex enable.
-    if host == "anix" && !ui.dry_run {
-        let secrets = crate::secrets::Secrets::new(&nix);
-        crate::install::ensure_host_recipient(ui, &secrets)?;
-    }
-
     match host {
         "anix" => {
             if env::consts::OS != "linux" {
@@ -74,6 +68,13 @@ pub fn rebuild(
             // never reaches a switch.
             if update {
                 update_lock(ui, root)?;
+            }
+            // `anix rebuild` is a switch too. Keep the host sops recipient
+            // current before sops-nix activation, after every check that can
+            // still abort and immediately before the switch.
+            if !ui.dry_run {
+                let secrets = crate::secrets::Secrets::new(&nix);
+                crate::install::ensure_host_recipient(ui, &secrets)?;
             }
             let flake = format!("{}#anix", nix.flake());
             // `/tmp` is a tmpfs and a from-source build fills it, which
@@ -139,9 +140,15 @@ pub fn rebuild(
             if update {
                 update_lock(ui, root)?;
             }
+            // `anix rebuild amac` is a switch too; keep the Mac's host-local
+            // flags and enrolment record, and make sure its host key is a
+            // recipient before the synced checkout activates sops.
+            if !ui.dry_run {
+                add_remote_mac_recipient(ui, root, cfg)?;
+            }
             ui.step(&format!("syncing the checkout to {}", cfg.mac_host));
             let tar = format!(
-                "tar -C {} --exclude=.git --exclude='./pkgs/*/target' --exclude='./result*' -cf - .",
+                "tar -C {} --exclude=.git --exclude='./pkgs/*/target' --exclude='./result*' --exclude=./local/host.toml --exclude=./local/rex-enrol.json --exclude=./local/rex-enrol.lock -cf - .",
                 quote(&root.display().to_string())
             );
             let ssh = ui.command(
@@ -205,6 +212,42 @@ fn remote(ui: &Ui, args: &[&str]) -> Result<String> {
         bail!("ssh failed: {}", output.stderr.trim());
     }
     Ok(output.stdout)
+}
+
+/// A remote `anix rebuild amac` is a switch too. Add the Mac host key as a
+/// sops recipient locally before the synced checkout is switched, matching
+/// `anix mac` and a local `anix rebuild`.
+fn add_remote_mac_recipient(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
+    let nix = nix::Nix::new(ui, root, "anix");
+    let secrets = Secrets::new(&nix);
+    if !secrets.file().exists() {
+        return Ok(());
+    }
+    let public = remote(
+        ui,
+        &[
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            cfg.mac_host.as_str(),
+            "cat /etc/ssh/ssh_host_ed25519_key.pub",
+        ],
+    )?;
+    let public = public.trim();
+    if !public.starts_with("ssh-") {
+        bail!(
+            "could not read the Mac host key; run `anix mac` first so the host key exists"
+        );
+    }
+    let recipient = secrets.ssh_to_age(public)?;
+    // A restored checkout can be missing .sops.yaml; recreate it before
+    // add_recipient reads it.
+    let personal = secrets.ensure_personal_key(false)?;
+    secrets.ensure_sops_personal(&personal)?;
+    ui.info(&format!("amac recipient: {recipient}"));
+    secrets.add_recipient("amac", &recipient)?;
+    Ok(())
 }
 
 pub fn mount_src(ui: &Ui, cfg: &Config) -> Result<u8> {

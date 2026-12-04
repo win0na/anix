@@ -72,7 +72,7 @@ jobs:
           # The outer CLI passes this to the install it starts in NixOS, so the
           # inner `nix run` also builds the tested revision, not main.
           export ANIX_FLAKE='github:win0na/anix/__SHA__#anix'
-          exec bash /tmp/install.sh --yes --no-mac
+          exec bash /tmp/install.sh --yes --no-mac --no-tailscale
           '@
           $inner = $inner.Replace('__SHA__', $env:GITHUB_SHA)
           # A Windows here-string keeps CRLF; bash rejects the CR before set -e.
@@ -400,12 +400,15 @@ jobs:
           $staged = Join-Path $env:TEMP 'anix-tailscale-*.key'
           Set-Content -LiteralPath $key -Value 'tskey-invalid-smoke-key' -NoNewline
           try {
-            powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Tailscale -AuthKeyFile $key
+            $out = (powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Tailscale -AuthKeyFile $key 2>&1 | Out-String)
             $code = $LASTEXITCODE
           } finally {
             Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue
           }
           if ($code -ne 3) { throw "the Tailscale action should report a rejected key as exit 3, got $code" }
+          if ($out -notmatch 'using the staged Tailscale key') {
+            throw "the Tailscale action failed before it exercised the key: $out"
+          }
           if (Get-ChildItem -Path $staged -ErrorAction SilentlyContinue) {
             throw "the Tailscale action left a staged key file behind"
           }

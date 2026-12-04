@@ -44,8 +44,15 @@ let
         echo "Rex is running; deferring the app update" >&2
       else
         (
-          stage="/Applications/.Rex.app.new.$$"
-          old="/Applications/.Rex.app.old.$$"
+          stage="/Applications/.Rex.app.new"
+          old="/Applications/.Rex.app.old"
+          # A previous activation killed mid-swap can leave the old bundle
+          # behind. Restore it only when the app is missing, otherwise clear
+          # both fixed staging paths before starting.
+          if [ ! -e /Applications/Rex.app ] && [ -e "$old" ]; then
+            /bin/mv "$old" /Applications/Rex.app
+          fi
+          /bin/rm -rf "$stage" "$old"
           trap '/bin/rm -rf "$stage"' EXIT
           if /usr/bin/ditto "${pkgs.rex-app}/Applications/Rex.app" "$stage"; then
             /usr/bin/touch "$stage"
