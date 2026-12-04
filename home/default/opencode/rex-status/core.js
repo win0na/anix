@@ -401,13 +401,18 @@ export function createStatusReporter(options) {
     for (const timer of timers) cancel(timer);
     timers.clear();
     // A plugin reload must not leave this module's done/error frame behind.
-    for (const id of emitted.keys()) {
+    // Native may own the same id as working/blocked now; do not erase that.
+    for (const id of [...emitted.keys()]) {
+      if (isWorking(id) || isBlocked(id)) continue;
+      emitted.delete(id);
       try {
         emit({ state: "clear", id: recordID(id) });
       } catch {}
     }
     emitted.clear();
-    if (rootState !== undefined && rootState !== "idle") {
+    const rootBusy =
+      rootRecord !== undefined && (isWorking(rootRecord) || isBlocked(rootRecord));
+    if (rootState !== undefined && rootState !== "idle" && !rootBusy) {
       try {
         emit({ state: "idle", app: "opencode" });
       } catch {}

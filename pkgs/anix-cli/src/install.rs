@@ -99,7 +99,11 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     // create it before their files land, so an interrupted first run must not
     // turn the retry into an existing checkout with both features off.
     let fresh = fresh_checkout(&root);
-    let existing_flags = if host::path(&root).exists() {
+    let existing_flags = if host::path(&root)
+        .metadata()
+        .map(|metadata| metadata.len() > 0)
+        .unwrap_or(false)
+    {
         Some(HostFlags::load(&root)?)
     } else {
         None
@@ -192,9 +196,18 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
 }
 
 fn fresh_checkout(root: &Path) -> bool {
-    !root.join(config::CONFIG_RELATIVE).exists()
-        && !host::path(root).exists()
-        && !root.join(crate::secrets::SECRETS_REL).exists()
+    // A zero-byte file is an interrupted write, not evidence of an installed
+    // checkout. The secrets file is written atomically, but a crash or a
+    // truncated restore must not turn the next fresh install into "existing"
+    // with both flags off.
+    fn nonempty(path: &Path) -> bool {
+        path.metadata().map(|metadata| metadata.len() > 0).unwrap_or(false)
+    }
+    !nonempty(&root.join(config::CONFIG_RELATIVE))
+        && !nonempty(&host::path(root))
+        && !nonempty(&root.join(crate::secrets::SECRETS_REL))
+        && !root.join(crate::secrets::SOPS_REL).exists()
+        && !root.join(crate::secrets::BUILDER_PUB_REL).exists()
 }
 
 /// The host flags an install leaves behind. `fresh` means the durable local
@@ -660,11 +673,6 @@ fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
     secrets.ensure_secrets(true)?;
     secrets.ensure_sops_personal(&public)?;
 
-    if let Some(recipient) = secrets.host_recipient()? {
-        ui.info(&format!("amac recipient: {recipient}"));
-        secrets.add_recipient("amac", &recipient)?;
-    }
-
     switch_mac(ui, nix)?;
 
     let mac_flags = crate::host::HostFlags::load(nix.root)?;
@@ -681,11 +689,10 @@ fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
     if mac_flags.rex {
         ui.step("repairing Rex after the first switch");
         // anix-cli is a Home Manager package on macOS, not a system package.
-        // The running binary is the same CLI, so use its path instead of the
-        // Linux system profile. This is advisory: never abort the rest of the
-        // install after a successful switch if the path disappeared.
-        match env::current_exe() {
-            Ok(exe) => match ui.run(&exe.display().to_string(), &["rex", "repair", "--login"]) {
+        // Prefer the newly switched profile over this process: an upgrade from
+        // a CLI that predates `rex` cannot repair with the old binary.
+        match mac_cli_after_switch() {
+            Some(exe) => match ui.run(&exe.display().to_string(), &["rex", "repair", "--login"]) {
                 Ok(ran) if ran.ok() => {}
                 Ok(_) => ui.warn("Rex repair did not finish; the login LaunchAgent will retry"),
                 Err(error) => {
@@ -693,8 +700,8 @@ fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
                     ui.warn("the login LaunchAgent will retry");
                 }
             },
-            Err(error) => {
-                ui.warn(&format!("could not find the running anix binary: {error:#}"));
+            None => {
+                ui.warn("could not find the switched anix binary");
                 ui.warn("the login LaunchAgent will retry Rex repair");
             }
         }
@@ -891,7 +898,21 @@ fn host_public_error(public: &Path) -> String {
 
 /// sops activation runs after a long build, so add the host key as a recipient
 /// and confirm the encrypted file lists it before switching.
-fn ensure_host_recipient(ui: &Ui, secrets: &Secrets) -> Result<()> {
+pub(crate) fn ensure_mac_recipient(ui: &Ui, nix: &Nix) -> Result<()> {
+    let secrets = Secrets::new(nix);
+    if !secrets.file().exists() {
+        return Ok(());
+    }
+    let public = secrets.ensure_personal_key(true)?;
+    secrets.ensure_sops_personal(&public)?;
+    if let Some(recipient) = secrets.host_recipient()? {
+        ui.info(&format!("amac recipient: {recipient}"));
+        secrets.add_recipient("amac", &recipient)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_host_recipient(ui: &Ui, secrets: &Secrets) -> Result<()> {
     let file = secrets.file();
     let mut text = if file.exists() {
         Some(fs::read_to_string(&file)?)
@@ -1438,11 +1459,29 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
     }
 }
 
+fn mac_cli_after_switch() -> Option<PathBuf> {
+    let prefix = if env::var_os("ANIX_E2E_SOURCE").is_some() {
+        env::var("ANIX_E2E_PROFILE_ROOT").unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let profile = PathBuf::from(format!(
+        "{prefix}/etc/profiles/per-user/{}/bin/anix",
+        config::current_user()
+    ));
+    if profile.is_file() {
+        Some(profile)
+    } else {
+        env::current_exe().ok()
+    }
+}
+
 pub(crate) fn switch_mac(ui: &Ui, nix: &Nix) -> Result<()> {
     if ui.dry_run {
         ui.info("would run the first or normal darwin-rebuild switch");
         return Ok(());
     }
+    ensure_mac_recipient(ui, nix)?;
     let attr = match std::env::consts::ARCH {
         "aarch64" | "arm64" => "amac",
         "x86_64" => {
@@ -1995,6 +2034,12 @@ mod tests {
         ));
         fs::create_dir_all(root.join("local/secrets")).unwrap();
         assert!(fresh_checkout(&root), "an empty local/ is still fresh");
+        fs::write(root.join(crate::secrets::SOPS_REL), "x").unwrap();
+        assert!(!fresh_checkout(&root), "a sops config marks an existing checkout");
+        fs::remove_file(root.join(crate::secrets::SOPS_REL)).unwrap();
+        fs::write(root.join(crate::secrets::BUILDER_PUB_REL), "x").unwrap();
+        assert!(!fresh_checkout(&root), "a builder public key marks an existing checkout");
+        fs::remove_file(root.join(crate::secrets::BUILDER_PUB_REL)).unwrap();
         fs::write(root.join(config::CONFIG_RELATIVE), "anix = \"x\"\n").unwrap();
         assert!(!fresh_checkout(&root), "a config marks an existing checkout");
         fs::remove_file(root.join(config::CONFIG_RELATIVE)).unwrap();

@@ -54,6 +54,13 @@ pub fn rebuild(
     }
     let nix = nix::Nix::new(ui, root, if host == "amac" { "amac" } else { "anix" });
 
+    // `anix rebuild` is a switch too. Keep the host sops recipient current
+    // before sops-nix activation, exactly as install/tailscale key/rex enable.
+    if host == "anix" && !ui.dry_run {
+        let secrets = crate::secrets::Secrets::new(&nix);
+        crate::install::ensure_host_recipient(ui, &secrets)?;
+    }
+
     match host {
         "anix" => {
             if env::consts::OS != "linux" {
@@ -178,6 +185,7 @@ fn rebuild_mac_local(ui: &Ui, nix: &nix::Nix) -> Result<u8> {
     if !nix::on_path("darwin-rebuild") {
         bail!("darwin-rebuild is not on PATH (is nix-darwin installed?)");
     }
+    crate::install::ensure_mac_recipient(ui, nix)?;
     let attr = match std::env::consts::ARCH {
         "aarch64" => "amac",
         "x86_64" => {

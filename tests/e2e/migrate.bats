@@ -4,7 +4,7 @@
 #
 # Not covered here: `install.ps1 -Migrate`, which exports Ubuntu from Windows
 # with `wsl --export`, runs the inner install, then keeps its temporary tar
-# when that install fails and deletes it on success (install.ps1:775-781).
+# when that install fails and deletes it on success.
 # PowerShell and a real WSL registry cannot run on the Linux runner, so the
 # windows-migrate job asserts the tar is gone after a successful migration;
 # these cases cover what the CLI itself can reach.
@@ -37,6 +37,23 @@ setup() {
   # owns the temp export it made.
   [ -e "$fx/ubuntu.tar" ]
   [ "$(e2e_source_mutations)" = "$source_state" ]
+}
+
+@test "migrate --yes without secrets continues with both nodes in needs_login" {
+  if [[ -e /etc/NIXOS ]]; then
+    skip "the CLI migration runs on Ubuntu WSL, not NixOS"
+  fi
+  # A fresh no-key install has no local/ at all; the outer install writes the
+  # config and both flags, and prepare deliberately leaves sops absent.
+  rm -rf local
+  "$ANIX_E2E_STUBS/wsl.exe" --export Ubuntu - >"$fx/ubuntu.tar"
+  run env ANIX_BACKUP_TAR="$fx/ubuntu.tar" ./install.sh --migrate --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "needs_login"
+  host_flags="$(e2e_distro_home NixOS)/.config/anix/local/host.toml"
+  grep -q '^tailscale = true$' "$host_flags"
+  grep -q '^rex = true$' "$host_flags"
+  [[ ! -e "$(e2e_distro_home NixOS)/.config/anix/local/secrets/secrets.yaml" ]]
 }
 
 @test "a NixOS distro outside the anix disk is refused, not imported over" {

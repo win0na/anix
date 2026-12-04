@@ -137,6 +137,7 @@ pub fn run_capture_stdin_timeout(
 ) -> Result<Output> {
     use std::io::{Read as _, Write as _};
     use std::os::unix::process::CommandExt as _;
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     let mut command = Command::new(program);
@@ -172,17 +173,22 @@ pub fn run_capture_stdin_timeout(
         .stderr
         .take()
         .ok_or_else(|| anyhow::anyhow!("could not capture {program} stderr"))?;
-    let out_thread = std::thread::spawn(move || {
+    // Send the buffers over channels instead of joining the readers. A helper
+    // that escaped the group can keep a pipe open forever; a bounded receive
+    // lets the caller return while the orphan thread is detached.
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    std::thread::spawn(move || {
         let mut stdout = stdout;
         let mut bytes = Vec::new();
         let _ = stdout.read_to_end(&mut bytes);
-        bytes
+        let _ = out_tx.send(bytes);
     });
-    let err_thread = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut stderr = stderr;
         let mut bytes = Vec::new();
         let _ = stderr.read_to_end(&mut bytes);
-        bytes
+        let _ = err_tx.send(bytes);
     });
 
     let deadline = Instant::now() + timeout;
@@ -208,23 +214,27 @@ pub fn run_capture_stdin_timeout(
     };
 
     // A normally exited child can still leave a helper holding the pipes.
-    // Give the readers a short grace period, then stop the group and join.
-    let readers_deadline = Instant::now() + Duration::from_secs(1);
-    while (!out_thread.is_finished() || !err_thread.is_finished())
-        && Instant::now() < readers_deadline
-    {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if !out_thread.is_finished() || !err_thread.is_finished() {
+    // Bound the receive, stop the group, and detach anything still blocked.
+    let grace = Duration::from_secs(1);
+    let mut stdout = out_rx.recv_timeout(grace);
+    if stdout.is_err() {
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
+        stdout = out_rx.recv_timeout(Duration::from_millis(100));
     }
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
-    if let Some(thread) = stdin_thread {
-        let _ = thread.join();
+    let mut stderr = err_rx.recv_timeout(Duration::from_millis(100));
+    if stderr.is_err() {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+        stderr = err_rx.recv_timeout(Duration::from_millis(100));
     }
+    // Do not join the stdin writer: an orphan holding the read end must not
+    // hold the caller past the deadline.
+    drop(stdin_thread);
+    let stdout = stdout.unwrap_or_default();
+    let stderr = stderr.unwrap_or_default();
     if timed_out {
         bail!("{program} timed out after {} seconds", timeout.as_secs());
     }
@@ -402,5 +412,20 @@ mod tests {
         assert!(probe("sh", &["-c", "echo hi"]).is_some());
         assert!(probe("sh", &["-c", "exit 1"]).is_none());
         assert!(probe("anix-no-such-program", &[]).is_none());
+    }
+
+    #[test]
+    fn a_timed_out_child_returns_without_waiting_for_it() {
+        let started = std::time::Instant::now();
+        let error = run_capture_stdin_timeout(
+            "sh",
+            &["-c", "sleep 5"],
+            &[],
+            b"",
+            std::time::Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
     }
 }

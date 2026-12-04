@@ -9,6 +9,12 @@ if [[ -n ${ANIX_E2E_DISTRO:-} && -n ${ANIX_E2E_WSL_ROOT:-} && -n ${E2E_USER:-} ]
   touch "$dir/users/$E2E_USER"
 fi
 sys=${ANIX_E2E_SYSTEM:?}
+if [[ ${ANIX_E2E_REQUIRE_HOST_RECIPIENT:-0} == 1 ]]; then
+  grep -q 'anix: &anix' local/.sops.yaml || {
+    echo 'host recipient missing before the switch' >&2
+    exit 1
+  }
+fi
 mkdir -p "$sys/etc/nix"
 if [[ -s $HOME/.ssh/mac-builder ]]; then
   cp "$HOME/.ssh/mac-builder" "$sys/etc/nix/mac-builder"

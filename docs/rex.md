@@ -112,8 +112,8 @@ Server → Tailscale** or **Tailscale** in the menu bar. The CLI reports
 - `anix rex hosts` prints the Rex CLI host list. `anix rex hosts check` tests
   the listed hosts.
 - `anix rex disable` writes `rex = false`, removes the enrollment record, and
-  on macOS unloads both LaunchAgents. The app and its running listener stay
-  until you quit Rex; a switch removes the plists.
+  on macOS unloads and removes both LaunchAgents. The app and its running
+  listener stay until you quit Rex.
 - `anix tailscale status` reports the host node, MagicDNS, the built-in Rex
   URL, and the Windows node `apc`. `--json` prints the same data.
 - `anix tailscale key` sets or rotates the sops `tailscale-authkey` and
@@ -152,8 +152,9 @@ quit Rex and run `anix rebuild`.
 
 `anix doctor` exits 0 when healthy, 1 on a failure, and 3 when a person must
 act. `anix rex status` returns 1 when the server or HTTPS is down and 3 when
-enrolment needs you: login, machine approval, or tailnet members on. A host
-with host Tailscale off warns but does not fail. A `needs_login` or
+enrolment needs you (login, machine approval, or tailnet members on), tsnet is
+disabled, or there is no checkout. A host with host Tailscale off warns but
+does not fail. A `needs_login` or
 `needs_machine_approval` state is an action, not a server failure.
 
 If `anix rex doctor` reports the socket missing on Linux, check the service and

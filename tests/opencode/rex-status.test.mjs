@@ -251,6 +251,30 @@ test("deleting a session after it leaves the view clears its root record", () =>
   ]);
 });
 
+test("dispose clears done records but leaves a native working record", () => {
+  const sessions = [
+    { id: "ses_done", title: "Done" },
+    { id: "ses_busy", title: "Busy" },
+  ];
+  const statuses = new Map([
+    ["ses_done", "idle"],
+    ["ses_busy", "idle"],
+  ]);
+  const { clock, events, reporter } = harness({ sessions, statuses });
+
+  reporter.handle({ type: "session.execution.succeeded", data: { sessionID: "ses_done" } });
+  reporter.handle({ type: "session.execution.succeeded", data: { sessionID: "ses_busy" } });
+  clock.advance(250);
+  const before = events.length;
+
+  statuses.set("ses_busy", "running");
+  reporter.dispose();
+
+  const after = events.slice(before);
+  assert.ok(after.some((event) => event.state === "clear" && event.id === "ses_done"));
+  assert.ok(!after.some((event) => event.state === "clear" && event.id === "ses_busy"));
+});
+
 test("deleting a visible root clears after the view drops it", () => {
   const sessions = [{ id: "ses_abc", title: "Fix tests" }];
   let visible = ["ses_abc"];

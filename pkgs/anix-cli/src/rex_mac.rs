@@ -358,14 +358,28 @@ pub(crate) fn healthy_now(ui: &Ui) -> Result<bool> {
     }
     checked_app_version()?;
     let raw = local_status(ui)?;
-    Ok(rex::healthy_mac(&rex::tsnet(&raw)))
+    let ts = rex::tsnet(&raw);
+    Ok(rex::healthy_mac(&ts) && identity_ok(ts.dns_name.as_deref(), HOSTNAME))
 }
 
 fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
     let flags = match flags(ui)? {
         Some(flags) => flags,
         None => {
-            ui.note("no anix checkout; run anix install first");
+            if options.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "configured": false,
+                        "healthy": false,
+                        "exit_code": 3,
+                        "status": Value::Null,
+                        "error": "no anix checkout",
+                    }))?
+                );
+            } else {
+                ui.note("no anix checkout; run anix install first");
+            }
             return Ok(3);
         }
     };
@@ -1148,14 +1162,18 @@ fn doctor(ui: &Ui) -> Result<u8> {
     })
 }
 
+fn agent_plist(label: &str) -> Option<PathBuf> {
+    env::var_os("HOME").map(PathBuf::from).map(|home| {
+        home.join("Library/LaunchAgents")
+            .join(format!("{label}.plist"))
+    })
+}
+
 fn launchagent_status(label: &str) -> (bool, bool) {
     let loaded = gui_uid().is_some_and(|uid| {
         run_ok("launchctl", &["print", &format!("gui/{uid}/{label}")])
     });
-    let installed = env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| home.join("Library/LaunchAgents").join(format!("{label}.plist")))
-        .is_some_and(|path| path.is_file());
+    let installed = agent_plist(label).is_some_and(|path| path.is_file());
     (loaded, installed)
 }
 
@@ -2527,12 +2545,32 @@ fn disable(ui: &Ui) -> Result<u8> {
             ui.warn("could not inspect the GUI session; the Rex LaunchAgents may still be loaded");
         }
     }
+    // launchd reads ~/Library/LaunchAgents again at the next GUI login. A
+    // bootout alone would let both agents come back and run on every login.
+    for label in [LOGIN_LABEL, RETRY_LABEL] {
+        let Some(path) = agent_plist(label) else {
+            continue;
+        };
+        if !path.exists() {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) => {
+                unloaded = false;
+                ui.warn(&format!(
+                    "could not remove the {label} LaunchAgent plist: {error}"
+                ));
+                ui.note(&format!("delete {} by hand", path.display()));
+            }
+        }
+    }
     ui.info(&format!("wrote {}", host::path(&root).display()));
     if unloaded {
-        ui.ok("Rex is disabled; both LaunchAgents are unloaded and the enrolment record is gone");
+        ui.ok("Rex is disabled; both LaunchAgents are unloaded and removed, and the enrolment record is gone");
     } else {
-        ui.warn("Rex is disabled, but a LaunchAgent did not unload");
-        ui.note("log out and back in, or run `launchctl bootout gui/$(id -u)/<label>`");
+        ui.warn("Rex is disabled, but a LaunchAgent did not unload or could not be removed");
+        ui.note("log out and back in, then delete the plist by hand if it returns");
     }
     ui.note("the Mac app stays installed and keeps running until you quit it");
     Ok(if unloaded { 0 } else { 3 })

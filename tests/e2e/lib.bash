@@ -30,6 +30,9 @@ e2e_setup() {
   chmod 600 "$fx/home/.ssh/mac-builder"
   ssh-keygen -q -t ed25519 -N '' -C anix-device -f "$fx/home/.ssh/device"
   chmod 600 "$fx/home/.ssh/device"
+  # The fixture has no /etc/ssh host key; derive the host sops recipient from
+  # a real ed25519 public key in the fixture instead of depending on the host.
+  export ANIX_HOST_KEY_PUB=$fx/home/.ssh/device.pub
   cp "$fx/home/.ssh/device.pub" "$fx/home/.ssh/authorized_keys"
   chmod 600 "$fx/home/.ssh/authorized_keys"
   age-keygen -o "$fx/recovery.txt" 2>/dev/null

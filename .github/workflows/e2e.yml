@@ -384,6 +384,33 @@ jobs:
           Get-PSDrive -Name C,D -ErrorAction SilentlyContinue | Format-Table Name,Used,Free
           wsl -d NixOS -u root --exec bash -lc 'df -h / /nix/store /tmp; free -h; dmesg | tail -60; du -sh /nix/store 2>/dev/null'
 
+  windows-tailscale:
+    # The install jobs pass -NoTailscale to stay off the tailnet, so this
+    # scheduled lane exercises the PowerShell action and its key handling.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Reject an invalid key without leaving the staged file
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $key = Join-Path $env:TEMP 'anix-tailscale-smoke.key'
+          $staged = Join-Path $env:TEMP 'anix-tailscale-*.key'
+          Set-Content -LiteralPath $key -Value 'tskey-invalid-smoke-key' -NoNewline
+          try {
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Tailscale -AuthKeyFile $key
+            $code = $LASTEXITCODE
+          } finally {
+            Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue
+          }
+          if ($code -ne 3) { throw "the Tailscale action should report a rejected key as exit 3, got $code" }
+          if (Get-ChildItem -Path $staged -ErrorAction SilentlyContinue) {
+            throw "the Tailscale action left a staged key file behind"
+          }
+          Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue
+
   windows-ssh:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: windows-2025

@@ -386,7 +386,20 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         }
     };
     let Some(flags) = flags else {
-        ui.note("no anix checkout; run anix install first");
+        if options.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "configured": false,
+                    "healthy": false,
+                    "exit_code": 3,
+                    "status": Value::Null,
+                    "error": "no anix checkout",
+                }))?
+            );
+        } else {
+            ui.note("no anix checkout; run anix install first");
+        }
         return Ok(3);
     };
     if !flags.rex {
@@ -1281,7 +1294,11 @@ fn repair(ui: &Ui, options: &RepairArgs) -> Result<u8> {
             return Ok(3);
         }
     };
-    if flags.is_some_and(|flags| !flags.rex) {
+    let Some(flags) = flags else {
+        ui.note("no anix checkout; run anix install first");
+        return Ok(3);
+    };
+    if !flags.rex {
         ui.info("Rex: disabled in local/host.toml; nothing to repair");
         return Ok(0);
     }
@@ -1379,7 +1396,16 @@ fn enable(ui: &Ui) -> Result<u8> {
     let root = require_checkout()?;
     let nix = Nix::new(ui, &root, "anix");
     let secrets = Secrets::new(&nix);
-    secrets.ensure_tailscale_key()?;
+    // A running, correctly enrolled node does not need the key again. This
+    // keeps `rex enable --yes` usable after a checkout is copied without
+    // local/secrets while the service is still healthy.
+    let already_healthy = server_status_json(ui)
+        .ok()
+        .map(|raw| healthy(&tsnet(&raw)))
+        .unwrap_or(false);
+    if !already_healthy {
+        secrets.ensure_tailscale_key()?;
+    }
 
     let mut flags = HostFlags::load(&root)?;
     flags.rex = true;

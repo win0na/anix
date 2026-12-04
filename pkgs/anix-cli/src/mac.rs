@@ -303,6 +303,16 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         .map(|output| output.success())
         .unwrap_or(false);
 
+    // Stop the old agents before copying or swapping. A running agent can
+    // write an attempt after a snapshot, and it holds the old lock inode while
+    // the checkout moves aside. The switch loads them again.
+    let stopped = remote.key_run(&[
+        "for label in anix-rex-login anix-rex-retry; do launchctl bootout \"gui/$(id -u)/$label\" >/dev/null 2>&1 || true; done; i=0; while [ \"$i\" -lt 40 ]; do loaded=0; for label in anix-rex-login anix-rex-retry; do if launchctl print \"gui/$(id -u)/$label\" >/dev/null 2>&1; then loaded=1; fi; done; [ \"$loaded\" -eq 0 ] && exit 0; sleep 0.25; i=$((i+1)); done; echo 'could not stop the Rex LaunchAgents' >&2; exit 1",
+    ])?;
+    if !stopped.ok() {
+        bail!("could not stop the Rex LaunchAgents before replacing the checkout");
+    }
+
     ui.step("Copying the repository to ~/.config/anix");
     remote.copy_excluding(
         &root,
@@ -314,15 +324,6 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         ],
         "set -euo pipefail; rm -rf \"$HOME/.config/anix.new\"; mkdir -p \"$HOME/.config/anix.new\"; tar -xf - -C \"$HOME/.config/anix.new\"",
     )?;
-    // Stop the old agents before reading their state or swapping. A running
-    // agent can write an attempt after a snapshot, and it holds the old lock
-    // inode while the checkout moves aside. The switch loads them again.
-    let stopped = remote.key_run(&[
-        "for label in anix-rex-login anix-rex-retry; do launchctl bootout \"gui/$(id -u)/$label\" >/dev/null 2>&1 || true; done; i=0; while [ \"$i\" -lt 40 ]; do loaded=0; for label in anix-rex-login anix-rex-retry; do if launchctl print \"gui/$(id -u)/$label\" >/dev/null 2>&1; then loaded=1; fi; done; [ \"$loaded\" -eq 0 ] && exit 0; sleep 0.25; i=$((i+1)); done; echo 'could not stop the Rex LaunchAgents' >&2; exit 1",
-    ])?;
-    if !stopped.ok() {
-        bail!("could not stop the Rex LaunchAgents before replacing the checkout");
-    }
     let old_host = read_mac_local(ui, &remote, "host.toml")?;
     let old_enrol = read_mac_local(ui, &remote, "rex-enrol.json")?;
     if let Some(text) = old_host.as_deref() {

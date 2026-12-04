@@ -165,6 +165,19 @@ done
 [[ $(nix "${nix_flags[@]}" eval --raw \
   "path:$flags_tree#nixosConfigurations.anix.config.services.rex.group") == "rex" ]] ||
   fail "flags-on anix does not use the rex group"
+[[ $(nix "${nix_flags[@]}" eval --raw \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.environment.REX_CONFIG") == "/etc/rex/init.lua" ]] ||
+  fail "flags-on anix does not point Rex at /etc/rex/init.lua"
+[[ $(nix "${nix_flags[@]}" eval --json \
+  "path:$flags_tree#nixosConfigurations.anix.config.wsl.wslConf.network.generateResolvConf") == false ]] ||
+  fail "flags-on anix does not hand resolv.conf to tailscaled"
+nix "${nix_flags[@]}" eval --json \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.resolved.settings.Resolve.DNS" >"$tmp_dir/dns.json" ||
+  fail "could not evaluate the flags-on resolved DNS"
+grep -q '10.255.255.254' "$tmp_dir/dns.json" ||
+  fail "flags-on anix does not use the WSL DNS-tunnelling gateway"
+grep -Fq 'const HOSTNAME: &str = "amac-rex";' "$repo_root/pkgs/anix-cli/src/rex_mac.rs" ||
+  fail "rex_mac HOSTNAME is not amac-rex"
 [[ $(nix "${nix_flags[@]}" eval --json \
   "path:$flags_tree#nixosConfigurations.anix.config.services.rex.allowAnonymous") == false ]] ||
   fail "flags-on anix allows anonymous Rex clients"
@@ -203,6 +216,11 @@ for config in amac amac-intel; do
     grep -q "\"$label\"" "$tmp_dir/agents-$config.json" ||
       fail "$config flags-on does not install the Rex $label agent"
   done
+  nix "${nix_flags[@]}" eval --json \
+    "path:$flags_tree#darwinConfigurations.$config.config.homebrew.casks" >"$tmp_dir/casks-$config.json" ||
+    fail "could not evaluate $config Homebrew casks"
+  grep -q '"tailscale-app"' "$tmp_dir/casks-$config.json" ||
+    fail "$config flags-on does not install the tailscale-app cask"
 done
 
 echo "==> host.toml key list"
@@ -255,6 +273,12 @@ for config in amac amac-intel; do
     fail "$config Rex app install fragment does not install Rex.app"
   grep -q 'CFBundleVersion' "$rex_fragment" ||
     fail "$config Rex app install fragment does not compare CFBundleVersion"
+  grep -Fq "tr -cs '0-9'" "$rex_fragment" ||
+    fail "$config Rex app install fragment does not split the version into numbers"
+  grep -Fq 'sort -n' "$rex_fragment" ||
+    fail "$config Rex app install fragment does not sort the version numerically"
+  grep -Fq 'tail -n 1' "$rex_fragment" ||
+    fail "$config Rex app install fragment does not take the largest version component"
 done
 
 # The no-key flags-on path is the needs_login fallback: sops is absent, so
@@ -293,15 +317,19 @@ while IFS= read -r -d '' file; do
   bash -n "$file" || fail "syntax error in ${file#"$repo_root"/}"
 done < <(find "$repo_root/tests/e2e" -type f \( -name '*.sh' -o -name '*.bash' -o -path '*/stubs/*' \) -print0)
 
-echo "==> bats parse tests/e2e"
+echo "==> bats syntax tests/e2e"
+shopt -s nullglob
+bats_files=("$repo_root"/tests/e2e/*.bats)
+shopt -u nullglob
+(( ${#bats_files[@]} > 0 )) || fail "no tests/e2e/*.bats files found"
 if command -v bats >/dev/null 2>&1; then
-  for file in "$repo_root"/tests/e2e/*.bats; do
+  for file in "${bats_files[@]}"; do
     bats --count "$file" >/dev/null || fail "bats parse error in ${file#"$repo_root"/}"
   done
 else
   nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#bats -c \
     bash -c 'for file in "$@"; do bats --count "$file" >/dev/null || exit 1; done' _ \
-    "$repo_root"/tests/e2e/*.bats ||
+    "${bats_files[@]}" ||
     fail "bats parse error in tests/e2e"
 fi
 
@@ -372,6 +400,14 @@ grep -Fq "if (\$NoMac) { \$forward += '-NoMac' }" "$repo_root/install.ps1" ||
   fail "install.ps1 drops -NoMac when it elevates"
 grep -Fq 'ANIX_TAILSCALE_KEY_FILE=' "$repo_root/install.ps1" ||
   fail "install.ps1 does not pass -AuthKeyFile into the WSL install"
+grep -Fq '$stagedKey = New-RestrictedKeyFile' "$repo_root/install.ps1" ||
+  fail "install.ps1 does not stage the key before elevation"
+grep -Fq 'if ($stagedKey) { Remove-KeyFile $stagedKey }' "$repo_root/install.ps1" ||
+  fail "install.ps1 does not remove the staged key after elevation"
+grep -Fq "if (\$NoTailscale) { \$flags += ' --no-tailscale' }" "$repo_root/install.ps1" ||
+  fail "install.ps1 drops -NoTailscale from the migrate command"
+grep -Fq '$keyEnv = " ANIX_TAILSCALE_KEY_FILE=' "$repo_root/install.ps1" ||
+  fail "install.ps1 drops -AuthKeyFile from the migrate command"
 
 echo "==> cargo test pkgs/brew-shim"
 # A host cargo without a C compiler (a NixOS profile install, for example)
@@ -413,7 +449,7 @@ docs/operate.md 95 550
 docs/editor.md 75 450
 docs/troubleshooting.md 110 660
 docs/how-it-works.md 200 1400
-docs/rex.md 175 1320
+docs/rex.md 175 1340
 EOF
 
 

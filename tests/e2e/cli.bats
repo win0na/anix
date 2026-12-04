@@ -45,6 +45,27 @@ setup() {
   assert_contains "$output" "Rex: disabled in local/host.toml"
 }
 
+@test "rex status reports a healthy builtin node" {
+  printf 'tailscale = true\nrex = true\n' >local/host.toml
+  export ANIX_REX_BIN=$ANIX_E2E_STUBS/rex
+  run "$ANIX_CLI" rex status
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "Rex: healthy"
+  assert_contains "$output" "anix-rex.tailnet.ts.net"
+}
+
+@test "rex status --json without a checkout still prints JSON" {
+  run bash -c 'cd "$1" && "$2" rex status --json' _ "$BATS_TEST_TMPDIR" "$ANIX_CLI"
+  [ "$status" -eq 3 ] || { echo "$output"; return 1; }
+  assert_contains "$output" '"error": "no anix checkout"'
+}
+
+@test "tailscale status --json without a checkout still prints JSON" {
+  run bash -c 'cd "$1" && "$2" tailscale status --json' _ "$BATS_TEST_TMPDIR" "$ANIX_CLI"
+  [ "$status" -eq 3 ] || { echo "$output"; return 1; }
+  assert_contains "$output" '"error": "no anix checkout"'
+}
+
 @test "tailscale status reports the disabled host flags" {
   run "$ANIX_CLI" tailscale status
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
@@ -95,13 +116,26 @@ seed_wslconfig() {
 }
 
 @test "tailscale key creates the secrets file and adds the host recipient" {
+  seed_wslconfig
   rm -f local/secrets/secrets.yaml
   printf 'tailscale = true\nrex = true\n' >local/host.toml
+  export ANIX_E2E_REQUIRE_HOST_RECIPIENT=1
   run bash -c 'printf "%s\n" tskey-test-1234567890 | "$1" tailscale key' _ "$ANIX_CLI"
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   [ -s local/secrets/secrets.yaml ]
   grep -q 'anix: &anix' local/.sops.yaml
   grep -q '\*anix' local/.sops.yaml
+  assert_file "$ANIX_E2E_SYSTEM/switch.ok"
+}
+
+@test "tailscale key stops at the WSL networking checkpoint" {
+  rm -f "$ANIX_E2E_WIN_ROOT/Users/e2e/.wslconfig"
+  printf 'tailscale = true\nrex = true\n' >local/host.toml
+  run bash -c 'printf "%s\n" tskey-test-1234567890 | "$1" tailscale key' _ "$ANIX_CLI"
+  [ "$status" -eq 3 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "wsl --shutdown"
+  [ -s local/secrets/secrets.yaml ]
+  [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]]
 }
 
 @test "rex disable writes the flag off without a switch" {
@@ -109,6 +143,7 @@ seed_wslconfig() {
   run "$ANIX_CLI" rex disable
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   grep -q '^rex = false$' local/host.toml
+  [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]]
 }
 
 @test "tailscale enable sends the key to the Windows action" {
@@ -121,6 +156,26 @@ seed_wslconfig() {
   grep -q 'Tailscale auth-key-file=' "$log"
   grep -q 'prefix=tskey-' "$log"
   ! grep -q 'missing=1' "$log"
+}
+
+@test "tailscale enable accepts a node that is running despite a failed up" {
+  seed_wslconfig
+  printf 'tailscale = true\nrex = false\n' >local/host.toml
+  export ANIX_E2E_TAILSCALE=needs-login
+  export ANIX_E2E_TAILSCALE_UP_FAIL=1 ANIX_E2E_TAILSCALE_UP_STATE=running
+  export ANIX_E2E_TAILSCALE_STATE=$fx/tailscale.state
+  run "$ANIX_CLI" tailscale enable --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "host Tailscale is up as anix"
+}
+
+@test "tailscale enable reports a failed up when the node stays logged out" {
+  seed_wslconfig
+  printf 'tailscale = true\nrex = false\n' >local/host.toml
+  export ANIX_E2E_TAILSCALE=needs-login ANIX_E2E_TAILSCALE_UP_FAIL=1
+  run "$ANIX_CLI" tailscale enable --yes
+  [ "$status" -eq 3 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "tailscale up failed"
 }
 
 @test "tailscale enable checks a missing stored key before the switch" {

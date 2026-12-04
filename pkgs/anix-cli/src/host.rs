@@ -41,8 +41,18 @@ impl HostFlags {
     /// preserves one and Windows editors add it; every caller uses this so a
     /// Mac copy and a Linux reload agree.
     pub fn parse(text: &str) -> Result<Self> {
-        toml::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
-            .context("invalid host.toml")
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let value: toml::Value = toml::from_str(text).context("invalid host.toml")?;
+        if let Some(table) = value.as_table() {
+            for key in table.keys() {
+                if key != "tailscale" && key != "rex" {
+                    bail!(
+                        "local/host.toml has unknown keys: {key}; allowed: tailscale, rex"
+                    );
+                }
+            }
+        }
+        toml::from_str(text).context("invalid host.toml")
     }
 
     /// Write both keys through a sibling temp file and one rename. A crash
@@ -113,7 +123,7 @@ impl HostFlags {
 /// Follow symlinks so the read, temp file, and rename all touch the final
 /// target. A chain is valid as long as it terminates; replacing the first link
 /// with a regular file would silently break a dotfile setup.
-fn write_target(file: &Path) -> Result<PathBuf> {
+pub(crate) fn write_target(file: &Path) -> Result<PathBuf> {
     let mut current = file.to_path_buf();
     for _ in 0..8 {
         let metadata = match fs::symlink_metadata(&current) {
@@ -322,7 +332,11 @@ mod tests {
                 rex: false
             }
         );
-        assert!(HostFlags::parse("unknown = true\n").is_err());
+        let error = HostFlags::parse("unknown = true\n").unwrap_err();
+        assert!(
+            error.to_string().contains("allowed: tailscale, rex"),
+            "{error:#}"
+        );
     }
 
     #[test]

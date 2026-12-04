@@ -78,14 +78,23 @@ function Fail([string]$Message) { Write-Host "error: $Message" -ForegroundColor 
 function Get-CurrentUserSid {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
   if (-not $identity.User) {
-    Fail 'could not determine the current Windows user SID; run from an interactive PowerShell'
+    # Throw rather than Fail/exit: New-RestrictedKeyFile must run its cleanup
+    # when this happens, and `exit` inside its try would skip the catch.
+    throw 'could not determine the current Windows user SID; run from an interactive PowerShell'
   }
   $identity.User.Value
 }
+function Remove-KeyFile([string]$Path) {
+  if (-not $Path) { return }
+  Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  if (Test-Path -LiteralPath $Path) {
+    Write-Warning "could not remove the temporary Tailscale key file $Path; delete it by hand"
+  }
+}
 # Create a key file, restrict it before any bytes are written through the open
 # handle, then fill it. FileShare.ReadWrite lets icacls open the empty file;
-# the open handle keeps write access after the DACL is reduced to read-only for
-# the owner and SYSTEM.
+# the open handle keeps write access after the DACL is reduced. The owner gets
+# read and delete, so cleanup does not depend on the parent directory ACL.
 function New-RestrictedKeyFile([byte[]]$Bytes) {
   $path = Join-Path $env:TEMP ('anix-tailscale-' + [guid]::NewGuid().ToString('N') + '.key')
   $stream = [IO.File]::Open(
@@ -95,13 +104,13 @@ function New-RestrictedKeyFile([byte[]]$Bytes) {
     [IO.FileShare]::ReadWrite)
   try {
     $sid = Get-CurrentUserSid
-    & icacls.exe $path /inheritance:r /grant:r "*$($sid):(R)" /grant:r '*S-1-5-18:(R)' | Out-Null
+    & icacls.exe $path /inheritance:r /grant:r "*$($sid):(R,D)" /grant:r '*S-1-5-18:(R)' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'could not restrict the temporary Tailscale key ACL' }
     $stream.Write($Bytes, 0, $Bytes.Length)
     $stream.Flush()
   } catch {
     $stream.Close()
-    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    Remove-KeyFile $path
     throw
   }
   $stream.Close()
@@ -298,7 +307,7 @@ function Get-Gsudo {
 }
 function Invoke-Elevated {
   $gsudo = Get-Gsudo
-  $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  $sid = Get-CurrentUserSid
   if (-not $gsudo -and (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
     Say 'installing gsudo'
     & winget.exe install --id gerardog.gsudo -e --silent --accept-package-agreements --accept-source-agreements | Out-Host
@@ -344,6 +353,11 @@ or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH.
   # The elevated process may not be able to read the WSL 9p share. Stage the
   # key on the Windows filesystem first; the elevated copy only sees a normal
   # %TEMP% path. The source path never changes and the key is never argv.
+  # A hard-killed earlier run can leave a restricted key in %TEMP% before its
+  # finally ran. Sweep only old files; a concurrent run's key is recent.
+  Get-ChildItem -Path (Join-Path $env:TEMP 'anix-tailscale-*.key') -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -lt (Get-Date).AddHours(-1) } |
+    ForEach-Object { Remove-KeyFile $_.FullName }
   $stagedKey = $null
   if ($AuthKeyFile) {
     if (-not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
@@ -373,7 +387,7 @@ or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH.
     & $gsudo -- powershell.exe @forward
     $code = $LASTEXITCODE
   } finally {
-    if ($stagedKey) { Remove-Item -LiteralPath $stagedKey -Force -ErrorAction SilentlyContinue }
+    if ($stagedKey) { Remove-KeyFile $stagedKey }
   }
   if ($tempScript) { Remove-Item -LiteralPath $tempScript -Force -ErrorAction SilentlyContinue }
   if ($null -eq $code) { $code = 1 }
@@ -659,7 +673,7 @@ function Set-Tailscale {
     Write-Warning "Tailscale setup failed: $($_.Exception.Message)"
     return $false
   } finally {
-    if ($temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+    if ($temp) { Remove-KeyFile $temp }
   }
 }
 function Ensure-SshKey {
@@ -836,6 +850,7 @@ function Invoke-Install {
       $flags = '--migrate'
       if ($Yes) { $flags += ' --yes' }
       if ($NoMac) { $flags += ' --no-mac' }
+      if ($NoTailscale) { $flags += ' --no-tailscale' }
       Say "migrating from $ubuntu as $runAs"
 
       # The inner install.sh must import the same image as this script. Every
@@ -962,6 +977,21 @@ function Invoke-Install {
       # exit 3. Stop it after the backup decision, before the inner install.sh,
       # on every path; the export branch already stopped it to export.
       if (-not $stopped) { & wsl.exe --terminate $ubuntu | Out-Null }
+      # The migration runs install.sh inside Ubuntu, so the key path must be a
+      # path that distro can read. The outer elevation already staged a
+      # restricted Windows copy; convert that copy, never the original.
+      $keyEnv = ''
+      if ($AuthKeyFile -and -not $NoTailscale) {
+        if (-not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
+          Fail "-AuthKeyFile $AuthKeyFile does not exist"
+        }
+        $resolvedKey = (Resolve-Path -LiteralPath $AuthKeyFile).ProviderPath
+        $wslKey = (& wsl.exe -d $ubuntu -- wslpath -u $resolvedKey 2>$null | Select-Object -First 1)
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslKey)) {
+          Fail "could not convert -AuthKeyFile $AuthKeyFile to the $ubuntu WSL path"
+        }
+        $keyEnv = " ANIX_TAILSCALE_KEY_FILE=$(BashQuote ([string]$wslKey).Trim())"
+      }
       # Prefer the install.sh staged next to this script (or the repo root), so
       # the inner run uses the same revision as the CLI. base64 keeps the shell
       # bytes intact; the argument must avoid double quotes because PowerShell
@@ -975,7 +1005,7 @@ function Invoke-Install {
         # A fixed /tmp path clobbers a concurrent run's file and is left behind
         # on failure; use the sibling mktemp + trap pattern.
         $inner = "f=`$(mktemp); trap 'rm -f `$f' EXIT; printf %s $(BashQuote $b64) | base64 -d > `$f && " +
-          "$imageEnv$backupEnv ANIX_FLAKE=$(BashQuote $Flake) bash `$f $flags"
+          "$imageEnv$backupEnv$keyEnv ANIX_FLAKE=$(BashQuote $Flake) bash `$f $flags"
       } else {
         # `irm | iex` has no script path; fetch the same revision as this
         # script instead of hard-coding main. For a path:, https:, or pull
@@ -987,7 +1017,7 @@ function Invoke-Install {
         }
         $url = $SelfUrl -replace 'install\.ps1$', 'install.sh'
         $inner = "f=`$(mktemp); trap 'rm -f `$f' EXIT; curl -fsSL $(BashQuote $url) -o `$f && " +
-          "$imageEnv$backupEnv ANIX_FLAKE=$(BashQuote $Flake) bash `$f $flags"
+          "$imageEnv$backupEnv$keyEnv ANIX_FLAKE=$(BashQuote $Flake) bash `$f $flags"
       }
       # --exec keeps stdin on the console, so an interactive inner install can
       # still prompt.

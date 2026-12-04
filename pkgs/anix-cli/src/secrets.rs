@@ -37,7 +37,12 @@ pub fn sops_config(root: &Path) -> PathBuf {
 }
 
 pub fn host_key_pub() -> PathBuf {
-    PathBuf::from("/etc/ssh/ssh_host_ed25519_key.pub")
+    // The e2e fixture has no /etc/ssh host key. Production keeps the fixed
+    // path; the override only changes which public key is used to derive the
+    // host sops recipient, never a private key.
+    env::var_os("ANIX_HOST_KEY_PUB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/etc/ssh/ssh_host_ed25519_key.pub"))
 }
 
 /// sops-nix declares these keys on both hosts.
@@ -523,6 +528,12 @@ impl<'a> Secrets<'a> {
     pub fn ensure_secrets(&self, mac_side: bool) -> Result<()> {
         let file = self.file();
         let exists = file.metadata().map(|m| m.len() > 0).unwrap_or(false);
+        // A zero-byte file is an interrupted write. The flake enables sops on
+        // pathExists, so leaving it would take the no-sops path here and then
+        // fail at activation. Remove it before deciding.
+        if !exists && file.exists() {
+            let _ = fs::remove_file(&file);
+        }
         // The Linux side needs the key whenever host Tailscale or Rex is on.
         // The Mac side is read-only and falls back to GUI login, so it never
         // requires it.
@@ -711,6 +722,7 @@ impl<'a> Secrets<'a> {
             }
         };
         if self.file_has_content() {
+            self.ensure_sops_for_existing()?;
             self.set_value(TAILSCALE_AUTHKEY, &key)?;
         } else {
             self.write_new_secrets("", "", Some(&key))?;
@@ -738,11 +750,23 @@ impl<'a> Secrets<'a> {
             }
         };
         if self.file_has_content() {
+            self.ensure_sops_for_existing()?;
             self.set_value(TAILSCALE_AUTHKEY, &key)?;
         } else {
             self.write_new_secrets("", "", Some(&key))?;
         }
         Ok(())
+    }
+
+    /// A restored secrets file may have lost local/.sops.yaml. Recreating it
+    /// from the personal key keeps `tailscale key` from storing a value and
+    /// then failing at the switch with a bare ENOENT.
+    fn ensure_sops_for_existing(&self) -> Result<()> {
+        if self.config().exists() {
+            return Ok(());
+        }
+        let public = self.age_pub(&personal_key()?)?;
+        self.ensure_sops_personal(&public)
     }
 
     /// Read the key for `tailscale up`. Never prints it.
@@ -916,7 +940,12 @@ impl<'a> Secrets<'a> {
             return Ok(());
         }
         let path = self.config();
-        let text = fs::read_to_string(&path)?;
+        let text = fs::read_to_string(&path).with_context(|| {
+            format!(
+                "cannot read {}; run `anix install` to recreate the sops config",
+                path.display()
+            )
+        })?;
         let mut lines: Vec<String> = text.lines().map(|line| line.to_string()).collect();
 
         let commented = format!("  # {name}: &{name}");
@@ -1037,22 +1066,38 @@ fn read_key_file(path: &Path) -> Result<String> {
             .with_context(|| format!("{} is not UTF-8", path.display()));
     }
     if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
-        let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        return String::from_utf16(&units)
-            .with_context(|| format!("{} is not UTF-16LE", path.display()));
+        return decode_utf16(path, rest, true);
     }
     if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
-        let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-            .collect();
-        return String::from_utf16(&units)
-            .with_context(|| format!("{} is not UTF-16BE", path.display()));
+        return decode_utf16(path, rest, false);
+    }
+    // Some Windows writers omit the BOM. A key has no non-ASCII bytes, so
+    // the interleaved NULs identify UTF-16 without guessing from the content.
+    if bytes.starts_with(b"t\0s\0k\0e\0y\0-") {
+        return decode_utf16(path, &bytes, true);
+    }
+    if bytes.starts_with(b"\0t\0s\0k\0e\0y\0-") {
+        return decode_utf16(path, &bytes, false);
     }
     String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
+}
+
+fn decode_utf16(path: &Path, bytes: &[u8], little_endian: bool) -> Result<String> {
+    if bytes.len() % 2 != 0 {
+        bail!("{} has a truncated UTF-16 value", path.display());
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| {
+            if little_endian {
+                u16::from_le_bytes([pair[0], pair[1]])
+            } else {
+                u16::from_be_bytes([pair[0], pair[1]])
+            }
+        })
+        .collect();
+    String::from_utf16(&units)
+        .with_context(|| format!("{} is not valid UTF-16", path.display()))
 }
 
 fn tailscale_key_present(decrypted: &str) -> bool {
@@ -1098,20 +1143,30 @@ fn temp_beside(path: &Path) -> Result<PathBuf> {
 }
 
 fn write_text(path: &Path, contents: &str) -> Result<()> {
+    // A dotfile manager may link .sops.yaml or the secrets file. Write through
+    // the final target instead of replacing the link with a regular file.
+    let path = crate::host::write_target(path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = unique_sibling(path, "writing")?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .with_context(|| format!("cannot create {}", tmp.display()))?;
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, path)?;
+    let tmp = unique_sibling(&path, "writing")?;
+    let write = || -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("cannot create {}", tmp.display()))?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    };
+    if let Err(error) = write() {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -1171,6 +1226,18 @@ mod tests {
         }
         fs::write(&utf16, bytes).unwrap();
         assert_eq!(read_key_file(&utf16).unwrap().trim(), key);
+
+        let utf16_no_bom = dir.join("utf16-no-bom.key");
+        let bytes: Vec<u8> = format!("{key}\n")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        fs::write(&utf16_no_bom, bytes).unwrap();
+        assert_eq!(read_key_file(&utf16_no_bom).unwrap().trim(), key);
+
+        let truncated = dir.join("utf16-truncated.key");
+        fs::write(&truncated, [0xff, 0xfe, b't']).unwrap();
+        assert!(read_key_file(&truncated).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

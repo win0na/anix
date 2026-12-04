@@ -98,6 +98,12 @@ test("resumeReport encodes the OpenCode session and MAC", () => {
 
   const argv = ["opencode", "--session", "ses_abc"];
   const body = `pid=74877:time=1795543200:argv=${argv.map(base64).join(",")}:cwd=${base64("/home/user/project")}`;
+  // Literal vector: changing the body or MAC without updating the protocol
+  // must fail here, not only at the computed form below.
+  assert.equal(
+    report,
+    "\x1b]7577;pid=74877:time=1795543200:argv=b3BlbmNvZGU=,LS1zZXNzaW9u,c2VzX2FiYw==:cwd=L2hvbWUvdXNlci9wcm9qZWN0:mac=04c27aba6455ed2b5054d6511ed4a4685a14e5a7db1af9cc6de103372f375bf8\x1b\\",
+  );
   const expected = `\x1b]7577;${body}:mac=${createHash("sha256").update(`${body}:${TEST_TOKEN}`).digest("hex")}\x1b\\`;
 
   assert.equal(report, expected);

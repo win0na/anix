@@ -52,7 +52,7 @@ The Mac password goes to sops. The first switch runs from `~/anix-first-switch/f
 
 ## Secrets and keys
 
-The personal age key is `~/.config/sops/age/keys.txt`, and the host-to-host builder key is `~/.ssh/mac-builder`. `ssh-to-age` turns the host's public key into a sops recipient. `anix install` ensures the personal key, the builder key, `secrets.yaml`, a recovery key, and the host recipient. It refuses the switch when `secrets.yaml` lacks the host recipient.
+The personal age key is `~/.config/sops/age/keys.txt`, and the host-to-host builder key is `~/.ssh/mac-builder`. `ssh-to-age` turns the host's public key into a sops recipient. An interactive `anix install` ensures the personal key, the builder key, `secrets.yaml`, a recovery key, and the host recipient; `--yes` skips the recovery key. A switch adds a missing host recipient before sops activation and refuses only if that update fails.
 
 Three key names must exist: `mac-builder-key`, `cachix-token`, and `mac-login-password`; the optional values may be empty. The host consumes the first two, and amac consumes the last. On Linux, when `tailscale` or `rex` is on, `tailscale-authkey` is required too, except that a fresh `--yes` install without a key continues with no secrets file and leaves both nodes in `needs_login`; one reusable key serves the host node, the Rex node, and Windows. On macOS the key is optional because the apps can log in through their GUIs. The builder key lands at `/etc/nix/mac-builder` with mode 0400, and a missing file warns and asks for another `anix rebuild`.
 

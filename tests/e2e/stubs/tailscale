@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Minimal tailscale CLI: a running host node named anix.
 set -u
+state=${ANIX_E2E_TAILSCALE_STATE:-}
+mode=${ANIX_E2E_TAILSCALE:-running}
+if [[ -n $state && -f $state ]]; then mode=running; fi
 case "${1:-}" in
   status)
     if [[ " $* " != *" --json "* ]]; then
       printf '100.64.0.1  anix  linux  -\n'
       exit 0
     fi
-    case "${ANIX_E2E_TAILSCALE:-running}" in
+    case "$mode" in
       needs-login)
         cat <<'JSON'
 {"BackendState":"NeedsLogin","MagicDNSSuffix":"","Self":{"HostName":"anix","DNSName":""},"Peer":{}}
@@ -26,6 +29,9 @@ JSON
     esac
     ;;
   up|set)
+    if [[ -n $state && ${ANIX_E2E_TAILSCALE_UP_STATE:-} == running ]]; then
+      : >"$state"
+    fi
     if [[ ${ANIX_E2E_TAILSCALE_UP_FAIL:-0} == 1 ]]; then exit 1; fi
     exit 0 ;;
   *) exit 0 ;;

@@ -185,8 +185,19 @@ fn mac_status_json(ui: &Ui) -> Result<Value> {
 
 fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     let Some(root) = checkout() else {
-        ui.fail("no anix checkout; cannot read local/host.toml");
-        ui.note("run anix install first");
+        if options.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "configured": false,
+                    "exit_code": 3,
+                    "error": "no anix checkout",
+                }))?
+            );
+        } else {
+            ui.fail("no anix checkout; cannot read local/host.toml");
+            ui.note("run anix install first");
+        }
         return Ok(3);
     };
     let flags = match HostFlags::load(&root) {
@@ -519,8 +530,19 @@ fn require_checkout() -> Result<PathBuf> {
 
 fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     let Some(root) = checkout() else {
-        ui.fail("no anix checkout; cannot read local/host.toml");
-        ui.note("run anix install first");
+        if options.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "configured": false,
+                    "exit_code": 3,
+                    "error": "no anix checkout",
+                }))?
+            );
+        } else {
+            ui.fail("no anix checkout; cannot read local/host.toml");
+            ui.note("run anix install first");
+        }
         return Ok(3);
     };
     let flags = match HostFlags::load(&root) {
@@ -930,6 +952,14 @@ fn key(ui: &Ui) -> Result<u8> {
     }
     secrets.set_tailscale_key()?;
     let flags = HostFlags::load(&root)?;
+    // The switch starts tailscaled. On WSL that needs NAT and DNS tunneling
+    // before the first enrollment, exactly like `tailscale enable`; otherwise
+    // the node can fail to reach the control plane until a manual shutdown.
+    if probe::is_wsl() && flags.tailscale {
+        if let Some(code) = wsl_gate(ui, "`anix tailscale key`")? {
+            return Ok(code);
+        }
+    }
     if flags.tailscale || flags.rex {
         // A key stored after a no-key `--yes` install is not wired into the
         // running system until a switch. Apply it now so the documented

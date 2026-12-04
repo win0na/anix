@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Minimal Rex CLI: a healthy builtin tsnet node and a Unix listener.
+set -u
+case "${*:-}" in
+  *"server status"*)
+    cat <<'JSON'
+{
+  "listeners": [
+    {"transport": "unix", "endpoint": "unix:/run/rex/server.sock"}
+  ],
+  "tailscale": {
+    "state": "running",
+    "https": {
+      "state": "available",
+      "url": "https://anix-rex.tailnet.ts.net"
+    },
+    "dns_name": "anix-rex.tailnet.ts.net.",
+    "allow_tailnet_members": false
+  }
+}
+JSON
+    ;;
+  *) exit 0 ;;
+esac

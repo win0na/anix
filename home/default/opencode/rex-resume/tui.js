@@ -45,7 +45,17 @@ export default Plugin.define({
 
     let disposed = false;
     let lastRoot;
+    let deletedRoot;
     let lastReported = 0;
+
+    function sessionExists(id) {
+      try {
+        return Boolean(context.data.session.get(id));
+      } catch {
+        // A throwing lookup must not suppress a live session's report.
+        return true;
+      }
+    }
 
     function write(report) {
       try {
@@ -67,6 +77,11 @@ export default Plugin.define({
         if (typeof id !== "string" || !id || id === "dummy") return;
         const root = rootOf(context, id);
         if (!root || root === lastRoot) return;
+        // The router can still report a deleted session on the next poll. Do
+        // not undo the clear by writing a resume record for a session that no
+        // longer exists; a real reused id resolves, so it publishes again.
+        if (root === deletedRoot && !sessionExists(root)) return;
+        if (root !== deletedRoot) deletedRoot = undefined;
         // Strictly newer than the previous report, as clear() already is.
         const now = Math.max(Date.now(), (lastReported + 1) * 1000);
         write(resumeReport({
@@ -97,7 +112,10 @@ export default Plugin.define({
     const unsubscribe = context.data.listen(({ details }) => {
       if (disposed) return;
       const data = details?.data;
-      if (details?.type === "session.deleted" && data?.sessionID === lastRoot) clear();
+      if (details?.type === "session.deleted" && data?.sessionID === lastRoot) {
+        deletedRoot = lastRoot;
+        clear();
+      }
     });
 
     const handlers = new Map();

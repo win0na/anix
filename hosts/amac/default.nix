@@ -263,6 +263,12 @@ in
           < /run/secrets/mac-login-password || true
       fi
     fi
+    # launchd reloads ~/Library/LaunchAgents at GUI login even when the agents
+    # are no longer declared. Remove stale plists on a Rex-off switch too.
+    ${lib.optionalString (!rexEnabled) ''
+      /bin/rm -f "/Users/${userName}/Library/LaunchAgents/anix-rex-login.plist" \
+        "/Users/${userName}/Library/LaunchAgents/anix-rex-retry.plist"
+    ''}
   '';
 
   # Retry the NFS mount every five minutes until the WSL host is reachable.
