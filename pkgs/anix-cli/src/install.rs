@@ -94,10 +94,11 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     if let Some(error) = &loaded.error {
         bail!("local/anix.toml: {error}");
     }
-    // A checkout with no `local/` is fresh. Using `local/anix.toml` alone
-    // would re-enable a partial checkout that lost its config but kept its
-    // secrets or flags. The directory is the durable install marker.
-    let fresh = !root.join("local").exists();
+    // A checkout is fresh only when none of the durable local files exist.
+    // The directory itself is not a marker: write_host_flags and write_config
+    // create it before their files land, so an interrupted first run must not
+    // turn the retry into an existing checkout with both features off.
+    let fresh = fresh_checkout(&root);
     let existing_flags = if host::path(&root).exists() {
         Some(HostFlags::load(&root)?)
     } else {
@@ -141,8 +142,11 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
             }
         }
     }
-    write_config(ui, &root, &cfg)?;
+    // Write the flags first. If the process dies before the config lands, the
+    // retry sees host.toml and keeps the flags instead of deciding the machine
+    // is an existing checkout with both features off.
     write_host_flags(ui, &root, flags)?;
+    write_config(ui, &root, &cfg)?;
     if !ui.dry_run && gitops::is_checkout(&root) {
         let _ = crate::commands::hooks(&root);
     }
@@ -187,9 +191,15 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     }
 }
 
-/// The host flags an install leaves behind. `fresh` means `local/` did not
-/// exist at entry; `existing` is `None` when the checkout has no `host.toml`
-/// yet. Pure, for tests.
+fn fresh_checkout(root: &Path) -> bool {
+    !root.join(config::CONFIG_RELATIVE).exists()
+        && !host::path(root).exists()
+        && !root.join(crate::secrets::SECRETS_REL).exists()
+}
+
+/// The host flags an install leaves behind. `fresh` means the durable local
+/// files did not exist at entry; `existing` is `None` when the checkout has no
+/// `host.toml` yet. Pure, for tests.
 fn host_flags(
     fresh: bool,
     existing: Option<HostFlags>,
@@ -223,7 +233,7 @@ fn host_flags(
 }
 
 /// Report the host flags on a dry run and write them otherwise. This runs
-/// after `write_config`, never before.
+/// before `write_config` so an interrupted first install cannot lose them.
 fn write_host_flags(ui: &Ui, root: &Path, flags: HostFlags) -> Result<()> {
     let path = host::path(root);
     if ui.dry_run {
@@ -482,7 +492,6 @@ fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config, no_mac: bool) -> Re
     if let Err(error) = ensure_windows_authorized_keys(ui) {
         ui.warn(&format!("could not merge Windows SSH keys: {error:#}"));
     }
-    ensure_host_recipient(ui, secrets)?;
 
     switch_anix(ui, nix)?;
     let distro = env::var("WSL_DISTRO_NAME").unwrap_or_else(|_| "NixOS".into());
@@ -1337,6 +1346,11 @@ fn failed_unit_names(failed: &str) -> Vec<String> {
 }
 
 pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
+    // Every Linux caller that can create a new secrets file must add the host
+    // key before sops-nix activation runs as root. Keep this in the switch so
+    // `tailscale key`, `tailscale enable`, and `rex enable` all get it.
+    let secrets = Secrets::new(nix);
+    ensure_host_recipient(ui, &secrets)?;
     if ui.dry_run {
         ui.info(&format!(
             "would run sudo nixos-rebuild switch --flake {}#anix",
@@ -1967,6 +1981,29 @@ mod tests {
                 rex: false
             }
         );
+    }
+
+    #[test]
+    fn fresh_uses_durable_files_not_the_local_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "anix-cli-fresh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("local/secrets")).unwrap();
+        assert!(fresh_checkout(&root), "an empty local/ is still fresh");
+        fs::write(root.join(config::CONFIG_RELATIVE), "anix = \"x\"\n").unwrap();
+        assert!(!fresh_checkout(&root), "a config marks an existing checkout");
+        fs::remove_file(root.join(config::CONFIG_RELATIVE)).unwrap();
+        fs::write(root.join(crate::secrets::SECRETS_REL), "x").unwrap();
+        assert!(!fresh_checkout(&root), "secrets mark an existing checkout");
+        fs::remove_file(root.join(crate::secrets::SECRETS_REL)).unwrap();
+        fs::write(host::path(&root), "tailscale = true\nrex = true\n").unwrap();
+        assert!(!fresh_checkout(&root), "host.toml marks an existing checkout");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

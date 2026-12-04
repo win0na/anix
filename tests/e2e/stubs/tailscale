@@ -3,6 +3,10 @@
 set -u
 case "${1:-}" in
   status)
+    if [[ " $* " != *" --json "* ]]; then
+      printf '100.64.0.1  anix  linux  -\n'
+      exit 0
+    fi
     case "${ANIX_E2E_TAILSCALE:-running}" in
       needs-login)
         cat <<'JSON'
@@ -21,6 +25,8 @@ JSON
         ;;
     esac
     ;;
-  up|set) exit 0 ;;
+  up|set)
+    if [[ ${ANIX_E2E_TAILSCALE_UP_FAIL:-0} == 1 ]]; then exit 1; fi
+    exit 0 ;;
   *) exit 0 ;;
 esac

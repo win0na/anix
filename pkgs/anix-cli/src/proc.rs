@@ -135,15 +135,19 @@ pub fn run_capture_stdin_timeout(
     input: &[u8],
     timeout: std::time::Duration,
 ) -> Result<Output> {
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::process::CommandExt as _;
+    use std::time::{Duration, Instant};
 
     let mut command = Command::new(program);
     command.args(args);
     for (key, value) in env {
         command.env(key, value);
     }
+    // A process group lets the timeout stop helpers the app may have started.
+    // Killing only the direct child leaves inherited stdout/stderr open and
+    // the reader waits forever.
+    command.process_group(0);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -151,45 +155,83 @@ pub fn run_capture_stdin_timeout(
     let mut child = command
         .spawn()
         .with_context(|| format!("could not run {program}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // A child that exits early closes the pipe; its status and output are
-        // the useful result, so an EPIPE here is not a separate error.
-        let _ = stdin.write_all(input);
-    }
-    let finished = Arc::new(AtomicBool::new(false));
-    let timed_out = Arc::new(AtomicBool::new(false));
     let pid = child.id();
-    let watchdog = {
-        let finished = Arc::clone(&finished);
-        let timed_out = Arc::clone(&timed_out);
+    // Write stdin on its own thread. A child that never reads must not block
+    // the parent before the timeout and reader threads exist.
+    let stdin_thread = child.stdin.take().map(|mut stdin| {
+        let input = input.to_vec();
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + timeout;
-            while std::time::Instant::now() < deadline {
-                if finished.load(Ordering::SeqCst) {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            if !finished.load(Ordering::SeqCst) {
-                timed_out.store(true, Ordering::SeqCst);
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGKILL);
-                }
-            }
+            let _ = stdin.write_all(&input);
         })
+    });
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("could not capture {program} stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("could not capture {program} stderr"))?;
+    let out_thread = std::thread::spawn(move || {
+        let mut stdout = stdout;
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut stderr = stderr;
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        bytes
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("could not wait for {program}"))?
+        {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            // Negative pid is the process group created by process_group(0).
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+            break child
+                .wait()
+                .with_context(|| format!("could not wait for {program}"))?;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     };
-    let output = child
-        .wait_with_output()
-        .with_context(|| format!("could not wait for {program}"))?;
-    finished.store(true, Ordering::SeqCst);
-    let _ = watchdog.join();
-    if timed_out.load(Ordering::SeqCst) {
+
+    // A normally exited child can still leave a helper holding the pipes.
+    // Give the readers a short grace period, then stop the group and join.
+    let readers_deadline = Instant::now() + Duration::from_secs(1);
+    while (!out_thread.is_finished() || !err_thread.is_finished())
+        && Instant::now() < readers_deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !out_thread.is_finished() || !err_thread.is_finished() {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    if let Some(thread) = stdin_thread {
+        let _ = thread.join();
+    }
+    if timed_out {
         bail!("{program} timed out after {} seconds", timeout.as_secs());
     }
     Ok(Output {
-        status: output.status,
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        status,
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
 }
 

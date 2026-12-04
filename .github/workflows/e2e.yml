@@ -334,7 +334,7 @@ jobs:
           $flake = "github:win0na/anix/$env:GITHUB_SHA#anix"
           # Reuse the imported distro: it has no user yet, so the install must
           # provision winona instead of assuming a previous run did.
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Install -Distro NixOS -User winona -Yes -NoMac -Flake $flake
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Install -Distro NixOS -User winona -Yes -NoMac -NoTailscale -Flake $flake
           if ($LASTEXITCODE -ne 0) { throw "the console install failed with $LASTEXITCODE" }
       - name: Assert the Windows extras
         shell: pwsh
@@ -371,7 +371,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or -not $before) { throw "could not hash $config before the rerun" }
           # docs/operate.md makes a rerun the update path, so the same command
           # must succeed on a provisioned distro and leave the config alone.
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Install -Distro NixOS -User winona -Yes -NoMac -Flake $flake
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Install -Distro NixOS -User winona -Yes -NoMac -NoTailscale -Flake $flake
           if ($LASTEXITCODE -ne 0) { throw "the install rerun failed with $LASTEXITCODE" }
           $after = (wsl -d NixOS -u winona -- sha256sum $config | Out-String).Trim()
           if ($LASTEXITCODE -ne 0 -or -not $after) { throw "could not hash $config after the rerun" }
@@ -458,7 +458,7 @@ jobs:
           # revision explicitly instead of relying on ANIX_FLAKE inheritance.
           $flake = "github:win0na/anix/$env:GITHUB_SHA#anix"
           $command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$file`" " +
-            "-Action Install -Distro NixOS -User winona -Yes -NoMac -Flake `"$flake`""
+            "-Action Install -Distro NixOS -User winona -Yes -NoMac -NoTailscale -Flake `"$flake`""
           # No pty, no administrator token: install.ps1 must restart under gsudo.
           ssh -i $env:ANIX_CI_KEY -o StrictHostKeyChecking=no -o BatchMode=yes runneradmin@localhost $command
           if ($LASTEXITCODE -ne 0) { throw "the SSH install failed with $LASTEXITCODE" }
@@ -543,7 +543,7 @@ jobs:
           # it, forwarding the image pin the inner command needs. `Winona` is
           # deliberately not the Ubuntu login `winona`, so the PS1's
           # $User -> ConvertTo-AnixName probe has to find the real account.
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Install -Migrate -User Winona -Yes -NoMac -Flake $flake
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Install -Migrate -User Winona -Yes -NoMac -NoTailscale -Flake $flake
           if ($LASTEXITCODE -ne 0) { throw "the migrate install failed with $LASTEXITCODE" }
       - name: Wait for the install inside NixOS
         shell: pwsh

@@ -94,6 +94,23 @@ seed_wslconfig() {
   assert_file "$ANIX_E2E_SYSTEM/switch.ok"
 }
 
+@test "tailscale key creates the secrets file and adds the host recipient" {
+  rm -f local/secrets/secrets.yaml
+  printf 'tailscale = true\nrex = true\n' >local/host.toml
+  run bash -c 'printf "%s\n" tskey-test-1234567890 | "$1" tailscale key' _ "$ANIX_CLI"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -s local/secrets/secrets.yaml ]
+  grep -q 'anix: &anix' local/.sops.yaml
+  grep -q '\*anix' local/.sops.yaml
+}
+
+@test "rex disable writes the flag off without a switch" {
+  printf 'tailscale = true\nrex = true\n' >local/host.toml
+  run "$ANIX_CLI" rex disable
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  grep -q '^rex = false$' local/host.toml
+}
+
 @test "tailscale enable sends the key to the Windows action" {
   seed_wslconfig
   run "$ANIX_CLI" tailscale enable --yes

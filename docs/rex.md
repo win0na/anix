@@ -12,10 +12,10 @@ Rex.
 
 ## Enable Rex
 
-Both features are off in an existing checkout until you enable them. A fresh
+Both features are off in an existing checkout until you enable them; a fresh
 install turns both on. A Mac provisioned by `anix mac` seeds both on; a bare
-`anix install` with a copied `local/` is an existing checkout and leaves them
-off until you enable them. The flags live in `local/host.toml`:
+`anix install` keeps the flags in a copied `local/`, so a copy without
+`host.toml` leaves them off. The flags live in `local/host.toml`:
 
 ```toml
 tailscale = true
@@ -100,8 +100,8 @@ Server → Tailscale** or **Tailscale** in the menu bar. The CLI reports
   prints a wrapper with the parsed status.
 - `anix rex endpoint` prints the verified HTTPS URL. When the app server is
   down it may print a Rex-node fallback and exit 3.
-- `anix rex doctor` checks the app, tsnet, and host node. On Linux it also
-  checks the service groups; on the Mac it checks both LaunchAgents.
+- `anix rex doctor` checks the app, tsnet, and host node. On Linux it checks
+  the service groups; on the Mac, both LaunchAgents.
 - `anix rex repair` makes one repair attempt. On Linux it also runs the
   OpenCode skill setup; on the Mac it repairs the app and tsnet. `--login` and
   `--retry` are for the Mac LaunchAgents; run them only on the Mac.
@@ -116,14 +116,15 @@ Server → Tailscale** or **Tailscale** in the menu bar. The CLI reports
   until you quit Rex; a switch removes the plists.
 - `anix tailscale status` reports the host node, MagicDNS, the built-in Rex
   URL, and the Windows node `apc`. `--json` prints the same data.
-- `anix tailscale key` sets or rotates the sops `tailscale-authkey`; run it on
-  Linux, not a Mac.
+- `anix tailscale key` sets or rotates the sops `tailscale-authkey` and
+  switches the host when either feature is on, so a fresh no-key install is
+  wired immediately. Run it on Linux, not a Mac.
 - `anix tailscale disable` writes `tailscale = false` only. It does not
   uninstall Tailscale or stop Rex.
 
 ## OpenCode
 
-Anix installs the first-party OpenCode modules with the home configuration.
+The home configuration installs the first-party OpenCode modules.
 `rex-resume` lets OpenCode resume inside Rex, and `rex-status` reports done and
 error, plus clearing its own records. OpenCode's native working and blocked
 states remain the source of truth. No extra setup is needed.
@@ -141,11 +142,11 @@ alone. `anix tailscale disable` leaves the Rex tsnet node alone. Rex still
 works with host Tailscale off, but `anix rex doctor` warns because SSH, NFS,
 and the host fallback need it.
 
-The Mac retry agent makes three attempts a day, then one synthetic retry after
-24 hours. `anix rex enable` starts a fresh budget, and a successful login resets
-it. The login agent keeps `rex=true` preferences enabled. If Rex is running when
-activation finds a newer pinned build, the app update waits; quit Rex and run
-`anix rebuild`.
+The Mac retry agent checks every five minutes. After the third failed attempt
+it waits 24 hours, then resets to three attempts. `anix rex enable` starts a
+fresh budget, and a successful login resets it. The login agent keeps
+`rex=true` preferences enabled. If Rex is running when a newer build is pinned,
+quit Rex and run `anix rebuild`.
 
 ## Troubleshoot
 

@@ -161,7 +161,13 @@ export function createStatusReporter(options) {
     if (reason !== "focus" && rootRecord !== undefined) {
       const current = rootOf(id) ?? id;
       if (current !== rootRecord) return;
-      if (reason === "deleted" && isVisibleRoot(rootRecord)) return;
+      if (reason === "deleted" && isVisibleRoot(rootRecord)) {
+        // The view can still list the root during the delete event. Re-check
+        // on later ticks so closing the last tab does not leave a stale frame.
+        const root = rootRecord;
+        setTimer(() => clearDeletedRoot(root, 4), delay);
+        return;
+      }
     }
     // Native writes a root working record even for a single busy session
     // (program-status.ts root()). Do not overwrite it with our idle; the
@@ -171,6 +177,18 @@ export function createStatusReporter(options) {
     // would erase every terminal record). If another visible family member is
     // still working or blocked, leave the root to the native emitter.
     if (busyOther(id)) return;
+    rootState = "idle";
+    emit({ state: "idle", app: "opencode" });
+  }
+
+  function clearDeletedRoot(root, attempts) {
+    if (disposed || rootRecord !== root || rootState === undefined || rootState === "idle") return;
+    if (isVisibleRoot(root)) {
+      if (attempts > 0) setTimer(() => clearDeletedRoot(root, attempts - 1), delay);
+      return;
+    }
+    if (isWorking(root) || isBlocked(root)) return;
+    if (busyOther(root)) return;
     rootState = "idle";
     emit({ state: "idle", app: "opencode" });
   }
@@ -382,6 +400,19 @@ export function createStatusReporter(options) {
     pending.clear();
     for (const timer of timers) cancel(timer);
     timers.clear();
+    // A plugin reload must not leave this module's done/error frame behind.
+    for (const id of emitted.keys()) {
+      try {
+        emit({ state: "clear", id: recordID(id) });
+      } catch {}
+    }
+    emitted.clear();
+    if (rootState !== undefined && rootState !== "idle") {
+      try {
+        emit({ state: "idle", app: "opencode" });
+      } catch {}
+      rootState = "idle";
+    }
   }
 
   return { handle, focus, dispose };

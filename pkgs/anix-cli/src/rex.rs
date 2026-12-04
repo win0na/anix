@@ -385,7 +385,11 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
             return Ok(3);
         }
     };
-    if flags.is_some_and(|flags| !flags.rex) {
+    let Some(flags) = flags else {
+        ui.note("no anix checkout; run anix install first");
+        return Ok(3);
+    };
+    if !flags.rex {
         if options.json {
             println!(
                 "{}",
@@ -474,7 +478,7 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
             ui.info(&format!("auth URL: {auth}"));
         }
         if needs_action(&ts) {
-            ui.note(&format!("open {SETTINGS_PATH} to finish enrollment"));
+            ui.note("open the auth URL, then rerun `anix rex status`");
         }
         if ts.state.as_deref() == Some("disabled") {
             ui.note("the server is running without tsnet; run `anix rebuild` to apply Rex");
@@ -528,7 +532,7 @@ fn endpoint(ui: &Ui) -> Result<u8> {
         let ts = tsnet(&raw);
         if ts.allow_members == Some(true) {
             ui.fail("Rex tsnet allows tailnet members; the endpoint is exposed");
-            ui.note(&format!("open {SETTINGS_PATH} and turn off Allow tailnet members"));
+            ui.note("set `tailscale.allowTailnetMembers = false` in /etc/rex/init.lua, then run `anix rex config reload`");
             return Ok(3);
         }
         if let (Some(url), Some("available")) =
@@ -545,7 +549,7 @@ fn endpoint(ui: &Ui) -> Result<u8> {
             if let Some(auth) = &ts.auth_url {
                 ui.info(&format!("auth URL: {auth}"));
             }
-            ui.note(&format!("open {SETTINGS_PATH} to finish enrollment"));
+            ui.note("open the auth URL, then rerun `anix rex endpoint`");
             return Ok(3);
         }
         if let Some(dns) = &ts.dns_name {
@@ -559,7 +563,7 @@ fn endpoint(ui: &Ui) -> Result<u8> {
             if let Some(auth) = &ts.auth_url {
                 ui.info(&format!("auth URL: {auth}"));
             }
-            ui.note(&format!("open {SETTINGS_PATH} to finish enrollment"));
+            ui.note("open the auth URL, then rerun `anix rex endpoint`");
             return Ok(3);
         }
     }
@@ -1105,8 +1109,8 @@ fn doctor(ui: &Ui) -> Result<u8> {
         }
     };
     let Some(flags) = flags else {
-        ui.info("no anix checkout; nothing to check");
-        return Ok(0);
+        ui.note("no anix checkout; run anix install first");
+        return Ok(3);
     };
     if !flags.rex {
         ui.info("Rex: disabled in local/host.toml; nothing to check");
@@ -1205,13 +1209,13 @@ fn doctor(ui: &Ui) -> Result<u8> {
             if let Some(auth) = &ts.auth_url {
                 ui.info(&format!("auth URL: {auth}"));
             }
-            ui.note(&format!("open {SETTINGS_PATH} to finish enrollment"));
+            ui.note("open the auth URL, then rerun `anix rex doctor`");
             actions = true;
         } else {
             match ts.state.as_deref() {
                 Some(state) => {
                     ui.warn(&format!("builtin tsnet: {state}; not ready"));
-                    ui.note(&format!("check {SETTINGS_PATH} and the tailnet admin console"));
+                    ui.note("check /etc/rex/init.lua and the tailnet admin console");
                     actions = true;
                 }
                 None => {
@@ -1222,7 +1226,7 @@ fn doctor(ui: &Ui) -> Result<u8> {
         }
         if ts.https_state.as_deref() != Some("available") || ts.dns_name.is_none() {
             ui.warn("MagicDNS/HTTPS: not ready");
-            ui.note(&format!("check {SETTINGS_PATH} and the tailnet admin console"));
+            ui.note("check /etc/rex/init.lua and the tailnet admin console");
             actions = true;
         }
     }
@@ -1347,7 +1351,7 @@ fn repair(ui: &Ui, options: &RepairArgs) -> Result<u8> {
         if let Some(auth) = &ts.auth_url {
             ui.info(&format!("auth URL: {auth}"));
         }
-        ui.note(&format!("open {SETTINGS_PATH} to finish enrollment"));
+        ui.note("open the auth URL, then rerun `anix rex repair`");
         return Ok(3);
     }
 

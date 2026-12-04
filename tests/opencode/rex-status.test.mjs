@@ -251,6 +251,51 @@ test("deleting a session after it leaves the view clears its root record", () =>
   ]);
 });
 
+test("deleting a visible root clears after the view drops it", () => {
+  const sessions = [{ id: "ses_abc", title: "Fix tests" }];
+  let visible = ["ses_abc"];
+  const { clock, events, reporter } = harness({
+    sessions,
+    visibleIDs: () => visible,
+  });
+
+  reporter.handle({ type: "session.execution.succeeded", data: { sessionID: "ses_abc" } });
+  clock.advance(250);
+  const before = events.length;
+
+  // The delete event still sees the root in the view; the next tick does not.
+  reporter.handle({ type: "session.deleted", data: { sessionID: "ses_abc" } });
+  visible = [];
+  clock.advance(250);
+
+  assert.deepEqual(events.slice(before), [
+    { state: "clear", id: "ses_abc" },
+    { state: "idle", app: "opencode" },
+  ]);
+});
+
+test("deleting a child keeps its finished visible root record", () => {
+  const sessions = [
+    { id: "ses_root", title: "Root" },
+    { id: "ses_child", parentID: "ses_root", title: "Child" },
+  ];
+  const { clock, events, reporter } = harness({
+    sessions,
+    visibleIDs: () => ["ses_root"],
+    familyOf: rootFamily(sessions),
+  });
+
+  reporter.handle({ type: "session.execution.succeeded", data: { sessionID: "ses_child" } });
+  clock.advance(250);
+  const before = events.length;
+
+  sessions.splice(1, 1);
+  reporter.handle({ type: "session.deleted", data: { sessionID: "ses_child" } });
+  clock.advance(1_000);
+
+  assert.equal(events.slice(before).filter((event) => event.state === "idle").length, 0);
+});
+
 test("deleting an unrelated session keeps another root's done record", () => {
   const sessions = [
     { id: "ses_done", title: "Finished" },

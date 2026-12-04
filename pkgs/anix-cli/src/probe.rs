@@ -44,6 +44,17 @@ pub fn now_utc() -> String {
     probe("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"]).unwrap_or_default()
 }
 
+/// Days in a civil month, including the Gregorian leap-year rule.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
 /// Parse an RFC 3339 timestamp to Unix seconds. Fractional seconds and a
 /// numeric offset are accepted. Returns `None` for a malformed value instead
 /// of letting a string comparison call it expired.
@@ -73,7 +84,8 @@ pub(crate) fn parse_rfc3339(value: &str) -> Option<i64> {
     let minute = number(bytes, 14, 2)?;
     let second = number(bytes, 17, 2)?;
     if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+        || day < 1
+        || day > days_in_month(year, month)
         || hour > 23
         || minute > 59
         || second > 60
@@ -275,6 +287,9 @@ mod tests {
         );
         assert_eq!(parse_rfc3339("not-a-date"), None);
         assert_eq!(parse_rfc3339("2026-13-04T12:00:00Z"), None);
+        assert_eq!(parse_rfc3339("2026-02-29T12:00:00Z"), None);
+        assert_eq!(parse_rfc3339("2026-04-31T12:00:00Z"), None);
+        assert_eq!(parse_rfc3339("2024-02-29T12:00:00Z"), Some(1_709_208_000));
         assert_eq!(parse_rfc3339("2026-12-04T12:00:00"), None);
     }
 

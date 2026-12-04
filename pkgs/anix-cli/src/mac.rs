@@ -318,7 +318,7 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     // agent can write an attempt after a snapshot, and it holds the old lock
     // inode while the checkout moves aside. The switch loads them again.
     let stopped = remote.key_run(&[
-        "for label in anix-rex-login anix-rex-retry; do launchctl bootout \"gui/$(id -u)/$label\" >/dev/null 2>&1 || true; done; for label in anix-rex-login anix-rex-retry; do if launchctl print \"gui/$(id -u)/$label\" >/dev/null 2>&1; then echo \"could not stop $label\" >&2; exit 1; fi; done",
+        "for label in anix-rex-login anix-rex-retry; do launchctl bootout \"gui/$(id -u)/$label\" >/dev/null 2>&1 || true; done; i=0; while [ \"$i\" -lt 40 ]; do loaded=0; for label in anix-rex-login anix-rex-retry; do if launchctl print \"gui/$(id -u)/$label\" >/dev/null 2>&1; then loaded=1; fi; done; [ \"$loaded\" -eq 0 ] && exit 0; sleep 0.25; i=$((i+1)); done; echo 'could not stop the Rex LaunchAgents' >&2; exit 1",
     ])?;
     if !stopped.ok() {
         bail!("could not stop the Rex LaunchAgents before replacing the checkout");
@@ -1138,8 +1138,7 @@ fn read_mac_local(ui: &Ui, remote: &Remote, name: &str) -> Result<Option<String>
     }
     // Distinguish an absent file from a present empty one; an empty
     // host.toml is a valid "both off" document and must survive the swap.
-    if let Some(rest) = output.stdout.strip_prefix("0\n") {
-        debug_assert!(rest.is_empty());
+    if output.stdout.starts_with("0\n") {
         return Ok(None);
     }
     let text = output.stdout.strip_prefix("1\n").unwrap_or(&output.stdout);

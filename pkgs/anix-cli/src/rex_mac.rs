@@ -43,6 +43,9 @@ const LOGIN_LABEL: &str = "anix-rex-login";
 const RETRY_LABEL: &str = "anix-rex-retry";
 const REX_ENV: [(&str, &str); 1] = [("REX_AUTOSTART", "0")];
 const PREDICATE: &str = "process == \"Rex\" OR process == \"Rex Server\"";
+// The enrolment child has a 90 s timeout and status polling can add 40 s.
+// A record older than this cannot be a live attempt.
+const IN_PROGRESS_STALE: i64 = 180;
 
 pub(crate) fn run(ui: &Ui, args: &crate::rex::Args) -> Result<u8> {
     match &args.command {
@@ -434,7 +437,7 @@ fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
             "{}",
             serde_json::to_string_pretty(&json!({
                 "configured": true,
-                "healthy": rex::healthy_mac(&ts),
+                "healthy": rex::healthy_mac(&ts) && identity,
                 "identity_ok": identity,
                 "exit_code": code,
                 "status": rex::redact_status_json(raw),
@@ -1285,7 +1288,7 @@ pub(crate) fn expiry_state(expiry: Option<&str>, now: &str) -> Expiry {
     if expiry_seconds < now_seconds {
         return Expiry::Expired;
     }
-    if expiry.get(..10) == now.get(..10) {
+    if expiry_seconds.div_euclid(86_400) == now_seconds.div_euclid(86_400) {
         Expiry::Today
     } else {
         Expiry::Ok
@@ -1531,7 +1534,7 @@ impl Enrol {
     }
 
     /// An attempt older than a day is not a live budget: clear it and schedule
-    /// exactly one synthetic retry.
+    /// a fresh three-attempt budget.
     pub fn expire(&mut self, now: i64) {
         if let Some(last) = self.last_attempt {
             if now.saturating_sub(last) > 24 * 60 * 60 {
@@ -2286,7 +2289,7 @@ fn retry(ui: &Ui, root: &Path, lock: &Lock) -> Result<u8> {
     let mut state = lock.read(root)?;
     if state.in_progress {
         let age = now() - state.last_attempt.unwrap_or(0);
-        if age < 120 {
+        if age < IN_PROGRESS_STALE {
             ui.info("an enrollment attempt is already in progress");
             return Ok(0);
         }
@@ -2432,7 +2435,7 @@ fn temporary_repair(ui: &Ui) -> Result<u8> {
     let ran = rex.run_target(&socket, &["server", "tailscale", "on"])?;
     if !ran.ok() {
         ui.fail("temporary tsnet enable failed");
-        return Ok(1);
+        return Ok(3);
     }
     ui.note("verify with `anix rex status`; the persistent switch is the app preference");
     if let Some(raw) = wait_for_status(ui, 5) {

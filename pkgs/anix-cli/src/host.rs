@@ -3,7 +3,7 @@ use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Host-local feature flags, relative to the repository root. The flake reads
@@ -52,7 +52,7 @@ impl HostFlags {
         let file = path(root);
         // A dotfile manager may link host.toml. Write through the link instead
         // of replacing it with a regular file and leaving the target stale.
-        let file = write_target(&file);
+        let file = write_target(&file)?;
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -86,7 +86,7 @@ impl HostFlags {
             let mut handle = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .mode(0o644)
+                .mode(0o600)
                 .open(&temp)?;
             handle.write_all(contents.as_bytes())?;
             handle.sync_all()?;
@@ -110,22 +110,36 @@ impl HostFlags {
     }
 }
 
-/// Follow one symlink so the read, temp file, and rename all touch the target.
-fn write_target(file: &Path) -> PathBuf {
-    let Ok(metadata) = fs::symlink_metadata(file) else {
-        return file.to_path_buf();
-    };
-    if !metadata.file_type().is_symlink() {
-        return file.to_path_buf();
+/// Follow symlinks so the read, temp file, and rename all touch the final
+/// target. A chain is valid as long as it terminates; replacing the first link
+/// with a regular file would silently break a dotfile setup.
+fn write_target(file: &Path) -> Result<PathBuf> {
+    let mut current = file.to_path_buf();
+    for _ in 0..8 {
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(current);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not read {}", current.display()));
+            }
+        };
+        if !metadata.file_type().is_symlink() {
+            return Ok(current);
+        }
+        let link = fs::read_link(&current)
+            .with_context(|| format!("could not read the link {}", current.display()))?;
+        current = if link.is_absolute() {
+            link
+        } else {
+            current
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(link)
+        };
     }
-    let Ok(link) = fs::read_link(file) else {
-        return file.to_path_buf();
-    };
-    if link.is_absolute() {
-        link
-    } else {
-        file.parent().unwrap_or_else(|| Path::new(".")).join(link)
-    }
+    bail!("too many symbolic links resolving {}", file.display());
 }
 
 /// Rewrite the two known keys and leave comments/blank lines in place. A key
@@ -393,6 +407,35 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+        assert_eq!(
+            HostFlags::parse(&fs::read_to_string(&target).unwrap()).unwrap(),
+            HostFlags {
+                tailscale: true,
+                rex: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_chain_of_symlinks_is_written_through_to_the_end() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir();
+        let target = dir.join("private-host.toml");
+        let middle = dir.join("dotfiles-host.toml");
+        fs::write(&target, "tailscale = false\nrex = false\n").unwrap();
+        symlink(&target, &middle).unwrap();
+        symlink(&middle, path(&dir)).unwrap();
+        HostFlags {
+            tailscale: true,
+            rex: true,
+        }
+        .write(&dir)
+        .unwrap();
+        assert!(fs::symlink_metadata(path(&dir))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(fs::symlink_metadata(&middle).unwrap().file_type().is_symlink());
         assert_eq!(
             HostFlags::parse(&fs::read_to_string(&target).unwrap()).unwrap(),
             HostFlags {

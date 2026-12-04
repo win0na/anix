@@ -124,20 +124,41 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
     let secrets = Secrets::new(&nix);
 
     if !ui.dry_run {
+        let mut without_secrets = false;
         if !secrets_material(&secrets) {
             install::prepare(ui, &secrets)?;
             if !secrets_material(&secrets) {
-                bail!("keys or secrets are still missing after the prepare step");
+                if unattended_without_secrets(
+                    ui.assume_yes,
+                    secrets
+                        .file()
+                        .metadata()
+                        .map(|m| m.len() > 0)
+                        .unwrap_or(false),
+                ) {
+                    // The unattended fresh path has no key to enter. The
+                    // NixOS install continues in needs_login, so the migration
+                    // must not stop here either.
+                    without_secrets = true;
+                    ui.warn(
+                        "secrets are missing; the migrated host starts both nodes in needs_login",
+                    );
+                    ui.note("run `anix tailscale key` after the first switch to store the key");
+                } else {
+                    bail!("keys or secrets are still missing after the prepare step");
+                }
             }
         }
-        let file = secrets.file();
-        // check_keys decrypts through `nix shell`, so the precheck does not
-        // depend on sops being on PATH.
-        if let Err(error) = secrets.check_keys() {
-            if let Some(message) = decryption_message(&error, &file) {
-                bail!("{message}");
+        if !without_secrets {
+            let file = secrets.file();
+            // check_keys decrypts through `nix shell`, so the precheck does not
+            // depend on sops being on PATH.
+            if let Err(error) = secrets.check_keys() {
+                if let Some(message) = decryption_message(&error, &file) {
+                    bail!("{message}");
+                }
+                return Err(error);
             }
-            return Err(error);
         }
     }
 
@@ -260,6 +281,13 @@ fn secrets_material(secrets: &Secrets) -> bool {
             .metadata()
             .map(|m| m.len() > 0)
             .unwrap_or(false)
+}
+
+/// An unattended first run may deliberately leave the secrets file absent
+/// (no Tailscale key could be entered). Only that shape may continue; a
+/// missing personal or builder key is still a hard failure.
+fn unattended_without_secrets(assume_yes: bool, file_has_content: bool) -> bool {
+    assume_yes && !file_has_content
 }
 
 /// Retitle a `Secrets::check_keys` decryption failure. That precheck bails with
@@ -999,6 +1027,14 @@ mod tests {
             ),
             destination
         ));
+    }
+
+    #[test]
+    fn only_an_absent_secrets_file_may_continue_unattended() {
+        assert!(unattended_without_secrets(true, false));
+        assert!(!unattended_without_secrets(true, true));
+        assert!(!unattended_without_secrets(false, false));
+        assert!(!unattended_without_secrets(false, true));
     }
 
     fn tempdir() -> PathBuf {

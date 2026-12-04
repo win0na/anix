@@ -7,8 +7,9 @@ param(
   [switch]$Migrate,
   [switch]$NoMac,
   [switch]$NoTailscale,
-  # WSL path of the reusable key. The action copies it to %TEMP%, uses a
-  # file: argument, and deletes the copy in finally; the key is never argv.
+  # Key path for the Tailscale action or the WSL install. The action reads it
+  # and stages a %TEMP% copy; Invoke-Install converts it with wslpath. The key
+  # itself is never argv.
   [string]$AuthKeyFile = '',
   [string]$Distro = 'NixOS',
   [string]$Destination = "$env:LOCALAPPDATA\anix\$Distro",
@@ -72,6 +73,40 @@ $ProgressPreference = 'SilentlyContinue'
 $env:WSL_UTF8 = '1'
 function Say([string]$Message) { Write-Host "==> $Message" }
 function Fail([string]$Message) { Write-Host "error: $Message" -ForegroundColor Red; exit 1 }
+# A service or constrained token can report a null User. Without a SID the
+# temp-key ACL would be malformed, so stop with a clear message instead.
+function Get-CurrentUserSid {
+  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  if (-not $identity.User) {
+    Fail 'could not determine the current Windows user SID; run from an interactive PowerShell'
+  }
+  $identity.User.Value
+}
+# Create a key file, restrict it before any bytes are written through the open
+# handle, then fill it. FileShare.ReadWrite lets icacls open the empty file;
+# the open handle keeps write access after the DACL is reduced to read-only for
+# the owner and SYSTEM.
+function New-RestrictedKeyFile([byte[]]$Bytes) {
+  $path = Join-Path $env:TEMP ('anix-tailscale-' + [guid]::NewGuid().ToString('N') + '.key')
+  $stream = [IO.File]::Open(
+    $path,
+    [IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,
+    [IO.FileShare]::ReadWrite)
+  try {
+    $sid = Get-CurrentUserSid
+    & icacls.exe $path /inheritance:r /grant:r "*$($sid):(R)" /grant:r '*S-1-5-18:(R)' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'could not restrict the temporary Tailscale key ACL' }
+    $stream.Write($Bytes, 0, $Bytes.Length)
+    $stream.Flush()
+  } catch {
+    $stream.Close()
+    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    throw
+  }
+  $stream.Close()
+  $path
+}
 # `irm install.ps1 | iex` has no script path, so elevation would re-download
 # $SelfUrl. That URL was rewritten only for a github ref; for path:, https:, or
 # a pull request ref it is still main, so an elevated run would execute main's
@@ -84,8 +119,7 @@ if (-not $selfGiven -and -not $pinnedOk -and [string]::IsNullOrWhiteSpace($PSCom
 }
 # UAC can run the elevated copy as another administrator. Stop before touching
 # that account's profile, keys, or distro.
-if ($ExpectedSid -and
-  [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne $ExpectedSid) {
+if ($ExpectedSid -and (Get-CurrentUserSid) -ne $ExpectedSid) {
   Fail 'elevation changed the Windows account; sign in as an administrator of the same account'
 }
 if ($StagedSha256) {
@@ -307,6 +341,22 @@ or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH.
   if ($scriptPath -and (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
     $scriptSha = (Get-FileHash -LiteralPath $scriptPath -Algorithm SHA256).Hash
   }
+  # The elevated process may not be able to read the WSL 9p share. Stage the
+  # key on the Windows filesystem first; the elevated copy only sees a normal
+  # %TEMP% path. The source path never changes and the key is never argv.
+  $stagedKey = $null
+  if ($AuthKeyFile) {
+    if (-not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
+      Fail "-AuthKeyFile $AuthKeyFile does not exist"
+    }
+    $AuthKeyFile = (Resolve-Path -LiteralPath $AuthKeyFile).ProviderPath
+    try {
+      $stagedKey = New-RestrictedKeyFile ([IO.File]::ReadAllBytes($AuthKeyFile))
+      $AuthKeyFile = $stagedKey
+    } catch {
+      Fail "could not stage the Tailscale key for elevation: $($_.Exception.Message)"
+    }
+  }
   $forward = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath,
     '-Action', $Action, '-Distro', $Distro, '-Destination', $Destination,
     '-ImageUrl', $ImageUrl, '-ImageSha256', $ImageSha256, '-User', $User, '-Flake', $Flake,
@@ -318,8 +368,13 @@ or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH.
   if ($NoMac) { $forward += '-NoMac' }
   if ($NoTailscale) { $forward += '-NoTailscale' }
   Say 'restarting elevated with gsudo'
-  & $gsudo -- powershell.exe @forward
-  $code = $LASTEXITCODE
+  $code = 1
+  try {
+    & $gsudo -- powershell.exe @forward
+    $code = $LASTEXITCODE
+  } finally {
+    if ($stagedKey) { Remove-Item -LiteralPath $stagedKey -Force -ErrorAction SilentlyContinue }
+  }
   if ($tempScript) { Remove-Item -LiteralPath $tempScript -Force -ErrorAction SilentlyContinue }
   if ($null -eq $code) { $code = 1 }
   exit $code
@@ -576,20 +631,11 @@ function Set-Tailscale {
   $temp = $null
   try {
     if ($AuthKeyFile -and (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
-      $temp = Join-Path $env:TEMP ('anix-tailscale-' + [guid]::NewGuid().ToString('N') + '.key')
-      # Create the target before copying so the ACL is restricted before any
-      # key byte reaches %TEMP%. Copy-Item -Force keeps the existing ACL.
-      $stream = [IO.File]::Create($temp); $stream.Close()
-      # Use the current SID, not a bare profile name: UAC can elevate as a
-      # different admin, and Entra accounts do not resolve as local users.
-      $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-      & icacls.exe $temp /inheritance:r /grant:r "*$($userSid):(R)" /grant:r '*S-1-5-18:(R)' | Out-Null
-      if ($LASTEXITCODE -ne 0) { throw 'could not restrict the temporary Tailscale key ACL' }
-      Copy-Item -LiteralPath $AuthKeyFile -Destination $temp -Force
-      # Copy-Item can replace the target and inherit the directory ACL; apply
-      # the restriction again after the bytes are present.
-      & icacls.exe $temp /inheritance:r /grant:r "*$($userSid):(R)" /grant:r '*S-1-5-18:(R)' | Out-Null
-      if ($LASTEXITCODE -ne 0) { throw 'could not restrict the temporary Tailscale key ACL' }
+      # Read the key into memory and write it through a handle opened before
+      # the ACL is tightened. Copy-Item into a read-only destination fails
+      # because the destination grants no write access.
+      $bytes = [IO.File]::ReadAllBytes($AuthKeyFile)
+      $temp = New-RestrictedKeyFile $bytes
     }
     if (-not $status -or -not $status.Self -or $status.BackendState -ne 'Running') {
       if (-not $temp) {

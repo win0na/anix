@@ -97,7 +97,7 @@ for config in amac amac-intel; do
   [[ $agents != *'"anix-rex-login":'* && $agents != *'"anix-rex-retry":'* ]] ||
     fail "$config flags-off installs a Rex LaunchAgent"
   [[ $(nix "${nix_flags[@]}" eval --json \
-    --apply 'users: builtins.all (u: !users.${u}.programs.rex.enable) (builtins.attrNames users)' \
+    --apply 'users: builtins.length (builtins.attrNames users) > 0 && builtins.all (u: !users.${u}.programs.rex.enable) (builtins.attrNames users)' \
     ".#darwinConfigurations.$config.config.home-manager.users") == true ]] ||
     fail "$config flags-off enables programs.rex"
 done
@@ -193,7 +193,7 @@ for key in services.rex.tailscale.authKeyFile services.tailscale.authKeyFile; do
 done
 for config in amac amac-intel; do
   [[ $(nix "${nix_flags[@]}" eval --json \
-    --apply 'users: builtins.all (u: users.${u}.programs.rex.enable) (builtins.attrNames users)' \
+    --apply 'users: builtins.length (builtins.attrNames users) > 0 && builtins.all (u: users.${u}.programs.rex.enable) (builtins.attrNames users)' \
     "path:$flags_tree#darwinConfigurations.$config.config.home-manager.users") == true ]] ||
     fail "$config flags-on does not enable programs.rex"
   nix "${nix_flags[@]}" eval --json \
@@ -273,6 +273,15 @@ for service in services.rex.enable services.tailscale.enable; do
     "path:$flags_tree#nixosConfigurations.anix.config.$service") == true ]] ||
     fail "anix $service is off without a secrets file"
 done
+for config in amac amac-intel; do
+  nix "${nix_flags[@]}" eval --raw \
+    "path:$flags_tree#darwinConfigurations.$config.config.system.build.toplevel.drvPath" >/dev/null ||
+    fail "$config flags-on eval without secrets failed"
+  [[ $(nix "${nix_flags[@]}" eval --json --apply \
+    'users: builtins.length (builtins.attrNames users) > 0 && builtins.all (u: users.${u}.programs.rex.enable) (builtins.attrNames users)' \
+    "path:$flags_tree#darwinConfigurations.$config.config.home-manager.users") == true ]] ||
+    fail "$config flags-on disables programs.rex without a secrets file"
+done
 
 echo "==> bash -n scripts/*"
 while IFS= read -r -d '' file; do
@@ -283,6 +292,18 @@ echo "==> bash -n tests/e2e"
 while IFS= read -r -d '' file; do
   bash -n "$file" || fail "syntax error in ${file#"$repo_root"/}"
 done < <(find "$repo_root/tests/e2e" -type f \( -name '*.sh' -o -name '*.bash' -o -path '*/stubs/*' \) -print0)
+
+echo "==> bats parse tests/e2e"
+if command -v bats >/dev/null 2>&1; then
+  for file in "$repo_root"/tests/e2e/*.bats; do
+    bats --count "$file" >/dev/null || fail "bats parse error in ${file#"$repo_root"/}"
+  done
+else
+  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#bats -c \
+    bash -c 'for file in "$@"; do bats --count "$file" >/dev/null || exit 1; done' _ \
+    "$repo_root"/tests/e2e/*.bats ||
+    fail "bats parse error in tests/e2e"
+fi
 
 echo "==> shellcheck home/default/rootshell/xdg-open"
 if command -v shellcheck >/dev/null 2>&1; then

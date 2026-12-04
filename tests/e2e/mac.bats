@@ -145,8 +145,9 @@ mac() {
 }
 
 @test "a re-run preserves the Mac host flags and enrolment state" {
-  # Different values in the source checkout: if the copy stopped excluding
-  # these files, the Mac would receive these and the assertions below fail.
+  # Different values in the source checkout prove the Mac's own snapshot is
+  # restored after the copy. The copy's exclusion of these files is covered by
+  # the existing-checkout-without-host.toml test below.
   printf 'tailscale = true\nrex = false\n' >local/host.toml
   printf '{"version":1,"hostname":"source-rex"}\n' >local/rex-enrol.json
   mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local" \
@@ -171,6 +172,25 @@ EOF
   [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = $'tailscale = false\nrex = true' ]
   [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json")" = '{"version":1,"hostname":"amac-rex","attempts":2}' ]
   grep -q '^rex repair --login$' "$ANIX_E2E_MAC_HOME/anix-calls.log"
+}
+
+@test "an existing Mac checkout without host.toml keeps both flags off" {
+  # The exclusion matters here: an existing Mac with no host.toml must not
+  # inherit the source checkout's true/true file.
+  printf 'tailscale = true\nrex = true\n' >local/host.toml
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
+  run mac --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [[ ! -e "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]]
+}
+
+@test "an empty Mac host.toml survives as empty" {
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
+  : >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  run mac --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -f "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
+  [ ! -s "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
 }
 
 @test "a fresh Mac seeds both host flags" {

@@ -219,7 +219,7 @@ fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     if let Err(error) = mac_bin().and_then(|bin| check_mac_features(ui, &bin)) {
         ui.fail(&format!("{error:#}"));
         if mac_installed() {
-            ui.note("Tailscale.app is installed but its CLI is too old or not ready; update it with the host switch, then rerun `anix tailscale status`");
+            ui.note("Tailscale.app is installed but its CLI is not ready; open Tailscale once, then rerun `anix tailscale status`");
         } else {
             ui.note("install Tailscale with `anix tailscale enable` and the host switch");
         }
@@ -929,7 +929,17 @@ fn key(ui: &Ui) -> Result<u8> {
         return Ok(0);
     }
     secrets.set_tailscale_key()?;
-    ui.ok("stored tailscale-authkey; existing enrolled nodes are unaffected");
+    let flags = HostFlags::load(&root)?;
+    if flags.tailscale || flags.rex {
+        // A key stored after a no-key `--yes` install is not wired into the
+        // running system until a switch. Apply it now so the documented
+        // recovery actually enrolls the nodes.
+        ui.info("applying tailscale-authkey with a host switch");
+        install::switch_anix(ui, &nix)?;
+        ui.ok("stored tailscale-authkey and applied the switch");
+    } else {
+        ui.ok("stored tailscale-authkey; host Tailscale and Rex are off");
+    }
     Ok(0)
 }
 

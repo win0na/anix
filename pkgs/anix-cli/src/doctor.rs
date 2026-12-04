@@ -347,7 +347,7 @@ fn mac_feature_checks(checks: &mut Vec<Check>, loaded: &Loaded) {
                 );
             }
         }
-    } else {
+    } else if flags.rex {
         checks.push(
             Check::warn("tailscale-node", "host Tailscale is off")
                 .fix("run anix tailscale enable if SSH or NFS should use the tailnet"),
@@ -491,12 +491,28 @@ fn key_expiry_check_at(expiry: Option<&str>, now: &str) -> Check {
 }
 
 fn expiry_date(expiry: &str) -> Option<String> {
-    let compact: String = expiry
-        .chars()
-        .take(10)
-        .filter(|character| character.is_ascii_digit())
-        .collect();
-    (compact.len() == 8).then_some(compact)
+    let seconds = crate::probe::parse_rfc3339(expiry)?;
+    let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
+    Some(format!("{year:04}{month:02}{day:02}"))
+}
+
+/// Howard Hinnant's civil-from-days conversion, the inverse of the parser's
+/// date arithmetic. Using the parsed instant keeps an offset timestamp on the
+/// UTC day it actually expires.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096)
+            / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month, day)
 }
 
 fn has_peer(status: &serde_json::Value, wanted: &str) -> bool {
@@ -599,7 +615,7 @@ fn rex_checks(checks: &mut Vec<Check>, flags: &HostFlags) {
                         "rex-tsnet",
                         "builtin tsnet needs enrollment in Rex",
                     )
-                    .fix(format!("open {}", rex::SETTINGS_PATH));
+                    .fix("run anix rex repair to finish enrollment");
                     if let Some(state) = &ts.state {
                         check = check.detail(format!("tsnet state: {state}"));
                     }
@@ -621,10 +637,7 @@ fn rex_checks(checks: &mut Vec<Check>, flags: &HostFlags) {
                 if ts.https_state.as_deref() != Some("available") || ts.dns_name.is_none() {
                     checks.push(
                         Check::action("rex-https", "MagicDNS/HTTPS is not ready")
-                            .fix(format!(
-                                "check {} and the tailnet admin console",
-                                rex::SETTINGS_PATH
-                            )),
+                            .fix("check /etc/rex/init.lua and the tailnet admin console"),
                     );
                 }
             }
@@ -962,6 +975,11 @@ mod tests {
             expiry_date("2026-12-04T00:00:00Z").as_deref(),
             Some("20261204")
         );
+        assert_eq!(
+            expiry_date("2026-12-04T23:00:00-05:00").as_deref(),
+            Some("20261205")
+        );
+        assert_eq!(expiry_date("2026-04-31T00:00:00Z"), None);
     }
 
     #[test]

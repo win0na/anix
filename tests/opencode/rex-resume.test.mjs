@@ -42,6 +42,10 @@ test("the resume report is strictly newer than the previous one", async () => {
   const publish = text.slice(text.indexOf("function publish"), text.indexOf("function poll"));
   assert.match(publish, /\(lastReported \+ 1\) \* 1000/);
   assert.doesNotMatch(publish, /lastReported \* 1000/);
+  // A clear must advance the clock too, or a resume in the same second can
+  // reuse the clear's timestamp.
+  const clear = text.slice(text.indexOf("function clear"), text.indexOf("function publish"));
+  assert.match(clear, /lastReported = Math\.floor\(now \/ 1000\)/);
 });
 
 test("the shell-create hook strips the token from the child environment", () => {

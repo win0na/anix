@@ -58,6 +58,7 @@ export default Plugin.define({
       // The clear must be strictly newer than the report's seconds.
       const now = Math.max(Date.now(), (lastReported + 1) * 1000);
       write(clearReport({ pid: process.pid, token, now }));
+      lastReported = Math.floor(now / 1000);
       lastRoot = undefined;
     }
 

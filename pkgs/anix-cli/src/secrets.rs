@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -67,6 +68,10 @@ impl<'a> Secrets<'a> {
 
     pub fn file(&self) -> PathBuf {
         secrets_file(self.nix.root)
+    }
+
+    fn file_has_content(&self) -> bool {
+        self.file().metadata().map(|m| m.len() > 0).unwrap_or(false)
     }
 
     pub fn config(&self) -> PathBuf {
@@ -159,7 +164,7 @@ impl<'a> Secrets<'a> {
             if mac_side {
                 bail!("restore the personal age key to {} first", key.display());
             }
-            if self.file().exists() {
+            if self.file_has_content() {
                 bail!(
                     "secrets exist but {} is missing; restore the key from your password manager",
                     key.display()
@@ -440,7 +445,7 @@ impl<'a> Secrets<'a> {
             return Ok(None);
         };
         let path = PathBuf::from(path);
-        let text = fs::read_to_string(&path)
+        let text = read_key_file(&path)
             .with_context(|| format!("cannot read {TAILSCALE_KEY_FILE_ENV} file {}", path.display()))?;
         Ok(Some(valid_tailscale_key(&text)?.to_string()))
     }
@@ -472,6 +477,10 @@ impl<'a> Secrets<'a> {
 
         let personal = personal_key()?;
         let public = self.age_pub(&personal)?;
+        // A direct `anix tailscale key` can be the first command after a
+        // no-key install; make the sops config exist before the host
+        // recipient is added by the switch.
+        self.ensure_sops_personal(&public)?;
         let parent = file.parent().context("no parent for the secrets file")?;
         fs::create_dir_all(parent)?;
         // The document goes to sops on stdin. No plaintext copy is written into
@@ -498,7 +507,7 @@ impl<'a> Secrets<'a> {
                 exit_reason(&output)
             );
         }
-        let enc = parent.join("secrets.yaml.enc");
+        let enc = unique_sibling(&file, "enc")?;
         write_text(&enc, &output.stdout)?;
         fs::rename(&enc, &file)?;
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
@@ -613,7 +622,13 @@ impl<'a> Secrets<'a> {
             }
             self.set_file("mac-builder-key", &builder)?;
         }
-        if !self.has("cachix-token") {
+        if !self.has("cachix-token")
+            || self
+                .get("cachix-token")
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+        {
             let cachix = self.ask_secret_or_empty("Cachix token (blank to skip):")?;
             self.set_value("cachix-token", &cachix)?;
         }
@@ -695,7 +710,7 @@ impl<'a> Secrets<'a> {
                 valid_tailscale_key(&raw)?.to_string()
             }
         };
-        if self.file().exists() {
+        if self.file_has_content() {
             self.set_value(TAILSCALE_AUTHKEY, &key)?;
         } else {
             self.write_new_secrets("", "", Some(&key))?;
@@ -722,7 +737,7 @@ impl<'a> Secrets<'a> {
                 valid_tailscale_key(&raw)?.to_string()
             }
         };
-        if self.file().exists() {
+        if self.file_has_content() {
             self.set_value(TAILSCALE_AUTHKEY, &key)?;
         } else {
             self.write_new_secrets("", "", Some(&key))?;
@@ -1013,6 +1028,33 @@ fn valid_tailscale_key(value: &str) -> Result<&str> {
     Ok(value)
 }
 
+/// Read a staged key as text, accepting the BOM/UTF-16 shapes a Windows
+/// PowerShell `Out-File` or `Set-Content -Encoding UTF8` can produce.
+fn read_key_file(path: &Path) -> Result<String> {
+    let bytes = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        return String::from_utf8(rest.to_vec())
+            .with_context(|| format!("{} is not UTF-8", path.display()));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16(&units)
+            .with_context(|| format!("{} is not UTF-16LE", path.display()));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16(&units)
+            .with_context(|| format!("{} is not UTF-16BE", path.display()));
+    }
+    String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
+}
+
 fn tailscale_key_present(decrypted: &str) -> bool {
     let prefix = format!("{TAILSCALE_AUTHKEY}:");
     let mut lines = decrypted.lines().peekable();
@@ -1059,11 +1101,34 @@ fn write_text(path: &Path, contents: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("writing");
-    fs::write(&tmp, contents)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    let tmp = unique_sibling(path, "writing")?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("cannot create {}", tmp.display()))?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// A unique sibling name so concurrent writes cannot share a temp file.
+fn unique_sibling(path: &Path, tag: &str) -> Result<PathBuf> {
+    let name = path.file_name().context("path has no file name")?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    Ok(path.with_file_name(format!(
+        ".{}.{}.{}.{}",
+        name.to_string_lossy(),
+        tag,
+        std::process::id(),
+        nanos
+    )))
 }
 
 #[cfg(test)]
@@ -1079,6 +1144,34 @@ mod tests {
             Path::new("/repo/local/secrets/secrets.yaml")
         );
         assert_eq!(sops_config(root), Path::new("/repo/local/.sops.yaml"));
+    }
+
+    #[test]
+    fn a_staged_key_accepts_a_bom_and_utf16() {
+        let dir = std::env::temp_dir().join(format!(
+            "anix-cli-key-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let key = "tskey-test-1234567890";
+        let utf8_bom = dir.join("utf8.key");
+        let mut bytes = vec![0xef, 0xbb, 0xbf];
+        bytes.extend_from_slice(format!("{key}\n").as_bytes());
+        fs::write(&utf8_bom, bytes).unwrap();
+        assert_eq!(read_key_file(&utf8_bom).unwrap().trim(), key);
+
+        let utf16 = dir.join("utf16.key");
+        let mut bytes = vec![0xff, 0xfe];
+        for unit in format!("{key}\r\n").encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&utf16, bytes).unwrap();
+        assert_eq!(read_key_file(&utf16).unwrap().trim(), key);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

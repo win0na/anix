@@ -1,6 +1,6 @@
 # Install
 
-These steps install anix on Ubuntu WSL, NixOS-WSL, macOS, or Windows. It needs Windows 11 with WSL2, Ubuntu 24.04 on WSL2, NixOS-WSL, or macOS 15, admin rights on Windows, and 5 GB of disk, plus twice the Ubuntu size to migrate. Run every command as your user, never as root.
+These steps install anix on Ubuntu WSL, NixOS-WSL, macOS, or Windows. It needs Windows 11 WSL2, Ubuntu 24.04 on WSL2, NixOS-WSL, or macOS 15, Windows admin rights, and 5 GB disk, plus twice the Ubuntu size. Run every command as your user, never as root.
 
 What the installers do internally is in [How it works](how-it-works.md), and the flags and paths are in [Reference](reference.md). Rex and host Tailscale are in [Rex](rex.md). A fork can set `ANIX_REPO_URL`, `ANIX_REPO_REF`, or `ANIX_FLAKE`. `USER` below is the Linux user you chose. `anix install` asks for the Linux user, macOS short name, Mac SSH host, project root, and time zone.
 
@@ -14,7 +14,7 @@ A WSL1 distro stops the installer, so run `wsl --set-version <distro> 2` from Wi
    ```sh
    bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")
    ```
-   The prompts appear.
+   The `anix install` prompts appear.
 2. Answer its prompts.
 3. Wait for the switch. The host is ready when `anix doctor` exits 0; a fresh host can exit 3 until both nodes enroll.
 
@@ -26,7 +26,7 @@ On WSL, a `.wslconfig` change exits 3: run `wsl --shutdown`, restart the distro,
    ```sh
    bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")
    ```
-   The prompts appear.
+   The `anix install` prompts appear.
 2. Answer its prompts.
 3. Wait for the switch. The host is ready when `anix doctor` exits 0; a fresh host can exit 3 until both nodes enroll. Follow the action lines.
 
@@ -34,7 +34,7 @@ On WSL, a `.wslconfig` change exits 3: run `wsl --shutdown`, restart, and rerun.
 
 ## macOS
 
-Copy `~/.config/sops/age/keys.txt`, `local/`, and `~/.ssh/mac-builder` with its `.pub` from anix first: without the personal key or `local/`, `anix install` stops. A Mac with no `~/.config/anix` is fresh, and `anix mac` seeds both flags true. A copied `local/` is existing and keeps both off.
+Copy `~/.config/sops/age/keys.txt`, `local/`, and `~/.ssh/mac-builder` with its `.pub` from anix first: without the personal key or `local/`, `anix install` stops. A Mac with no `~/.config/anix` is fresh, and `anix mac` seeds both flags true. A copied `local/` keeps its flags; a copy without `host.toml` leaves both off.
 
 1. Run the installer.
    ```sh
@@ -54,7 +54,7 @@ Copy `~/.config/sops/age/keys.txt`, `local/`, and `~/.ssh/mac-builder` with its 
 3. Wait for the import and the first switch. The host answers when `wsl -d NixOS -u USER` opens a shell.
 4. Run `anix doctor` in that shell. The host is ready when it exits 0.
 
-With `tailscale` on, the installer also installs Tailscale and names the Windows node `apc`; Windows asks for UAC for this step. Pass `-NoTailscale` to skip host Tailscale and Rex, or `-AuthKeyFile PATH` to supply the key for an unattended run.
+With `tailscale` on, the installer also installs Tailscale and names the Windows node `apc`; Windows asks for UAC for this step. Pass `-NoTailscale` to skip both (it implies `--no-mac`), or `-AuthKeyFile PATH` to supply the key for an unattended run.
 
 To keep an existing Ubuntu install, save the script and add `-Migrate`, as [Migration](migration.md) describes. A custom image needs `-ImageUrl` with its own `-ImageSha256`.
 
