@@ -1,4 +1,4 @@
-{ config, lib, pkgs, inputs, userName, macHost, hostSystem, projectsDir, builderKey, ... }:
+{ config, lib, pkgs, inputs, userName, macHost, hostSystem, projectsDir, builderKey, rexEnabled, tailscaleEnabled, ... }:
 
 let
   secretsFile = ../../local/secrets/secrets.yaml;
@@ -7,6 +7,61 @@ let
   extensionLines = lib.filter
     (line: line != "" && !(lib.hasPrefix "#" line))
     (lib.splitString "\n" (builtins.readFile ../../home/default/editors/extensions.txt));
+  rexPkg = if hostSystem == "aarch64-darwin" then inputs.rex.packages.${hostSystem}.rex else null;
+  rexBin = if rexPkg != null then "${rexPkg}/bin/rex" else "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
+  rexVersion = lib.getVersion pkgs.rex-app;
+  rexBuild = let
+    matched = builtins.match ".*-([0-9]+)$" rexVersion;
+  in if matched == null then rexVersion else builtins.head matched;
+  agentPath = lib.concatStringsSep ":" (
+    [
+      "/run/current-system/sw/bin"
+      "/etc/profiles/per-user/${userName}/bin"
+      "/Users/${userName}/.nix-profile/bin"
+      "/usr/bin"
+      "/bin"
+      "/usr/sbin"
+      "/sbin"
+      "${pkgs.sops}/bin"
+    ]
+    ++ lib.optional (rexPkg != null) "${rexPkg}/bin"
+  );
+  rexAppInstall = lib.optionalString rexEnabled ''
+    wanted=${rexBuild}
+    installed=$(/usr/bin/defaults read "/Applications/Rex.app/Contents/Info.plist" CFBundleVersion 2>/dev/null || true)
+    installed=''${installed##*-}
+    installed=''${installed##*.}
+    case "$installed" in
+      '''|*[!0-9]*) installed=0 ;;
+    esac
+    if [ "$installed" -lt "$wanted" ]; then
+      if /usr/bin/pgrep -x Rex >/dev/null 2>&1; then
+        echo "Rex is running; deferring the app update" >&2
+      else
+        stage="/Applications/.Rex.app.new.$$"
+        old="/Applications/.Rex.app.old.$$"
+        trap '/bin/rm -rf "$stage"' EXIT
+        if /usr/bin/ditto "${pkgs.rex-app}/Applications/Rex.app" "$stage"; then
+          /usr/bin/touch "$stage"
+          /usr/sbin/chown -R ${lib.escapeShellArg userName} "$stage"
+          /bin/chmod -R u+w,go-w "$stage"
+          if [ -e /Applications/Rex.app ]; then
+            /bin/mv /Applications/Rex.app "$old"
+          fi
+          if /bin/mv "$stage" /Applications/Rex.app; then
+            /bin/rm -rf "$old"
+          else
+            if [ -e "$old" ]; then
+              /bin/mv "$old" /Applications/Rex.app
+            fi
+            echo "warning: could not replace Rex.app; the previous app was restored" >&2
+          fi
+        else
+          echo "warning: could not stage Rex.app" >&2
+        fi
+      fi
+    fi
+  '';
 in
 {
   imports = [
@@ -85,6 +140,8 @@ in
       "macs-fan-control"
       "stats"
       "visual-studio-code"
+    ] ++ lib.optionals tailscaleEnabled [
+      "tailscale-app"
     ];
     vscode = extensionLines;
   };
@@ -192,6 +249,7 @@ in
           < /run/secrets/mac-login-password || true
       fi
     fi
+    ${rexAppInstall}
   '';
 
   # Retry the NFS mount every five minutes until the WSL host is reachable.
@@ -217,11 +275,55 @@ in
     };
   };
 
+  # Two agents because launchd cannot tell RunAtLoad from StartInterval: the
+  # login job opens a missing app once, while the retry job only handles a
+  # pending failure. Both are user agents so `open -a Rex` reaches the GUI.
+  launchd.user.agents = lib.mkIf rexEnabled {
+    anix-rex-login = {
+      command = "${pkgs.anix-cli}/bin/anix rex repair --login";
+      serviceConfig = {
+        Label = "anix-rex-login";
+        RunAtLoad = true;
+        ProcessType = "Background";
+        LimitLoadToSessionType = "Aqua";
+        WorkingDirectory = "/Users/${userName}/.config/anix";
+        StandardOutPath = "/Users/${userName}/Library/Logs/anix-rex-login.log";
+        StandardErrorPath = "/Users/${userName}/Library/Logs/anix-rex-login.log";
+        EnvironmentVariables = {
+          PATH = agentPath;
+          ANIX_REX_BIN = rexBin;
+          ANIX_ROOT = "/Users/${userName}/.config/anix";
+        };
+      };
+    };
+
+    anix-rex-retry = {
+      command = "${pkgs.anix-cli}/bin/anix rex repair --retry";
+      serviceConfig = {
+        Label = "anix-rex-retry";
+        StartInterval = 300;
+        ProcessType = "Background";
+        LimitLoadToSessionType = "Aqua";
+        WorkingDirectory = "/Users/${userName}/.config/anix";
+        StandardOutPath = "/Users/${userName}/Library/Logs/anix-rex-retry.log";
+        StandardErrorPath = "/Users/${userName}/Library/Logs/anix-rex-retry.log";
+        EnvironmentVariables = {
+          PATH = agentPath;
+          ANIX_REX_BIN = rexBin;
+          ANIX_ROOT = "/Users/${userName}/.config/anix";
+        };
+      };
+    };
+  };
+
   home-manager = {
     useGlobalPkgs = true;
     useUserPackages = true;
     backupFileExtension = "hm-backup";
-    sharedModules = [ ../../modules/home ];
+    sharedModules = [
+      ../../modules/home
+      inputs.rex.homeManagerModules.default
+    ];
     extraSpecialArgs = {
       inherit inputs userName macHost projectsDir builderKey;
       projectsPath = mountPoint;
@@ -232,6 +334,11 @@ in
         ../../home/default
         ../../home/default/amac.nix
       ];
+      programs.rex = lib.mkIf rexEnabled {
+        enable = true;
+        package = rexPkg;
+        config = ./rex-init.lua;
+      };
     };
   };
 }

@@ -237,6 +237,17 @@ impl<'a> Remote<'a> {
 
     /// Copy repository members into a remote directory over one tar pipe.
     pub fn copy(&self, root: &Path, members: &[&str], remote: &str) -> Result<()> {
+        self.copy_excluding(root, members, &[], remote)
+    }
+
+    /// Like `copy`, but tar leaves out `excludes` (archive-root relative).
+    pub fn copy_excluding(
+        &self,
+        root: &Path,
+        members: &[&str],
+        excludes: &[&str],
+        remote: &str,
+    ) -> Result<()> {
         if self.ui.dry_run {
             self.ui.info(&format!(
                 "would copy {} to {remote} on {}",
@@ -246,12 +257,11 @@ impl<'a> Remote<'a> {
             return Ok(());
         }
         let mut tar = Command::new("tar");
-        tar.arg("-C")
-            .arg(root)
-            .arg("-cf")
-            .arg("-")
-            .args(members)
-            .stdout(Stdio::piped());
+        tar.arg("-C").arg(root).arg("-cf").arg("-");
+        for exclude in excludes {
+            tar.arg(format!("--exclude={exclude}"));
+        }
+        tar.args(members).stdout(Stdio::piped());
         let mut tar = tar.spawn().context("could not start tar")?;
         let stdout = tar.stdout.take().context("tar produced no stdout")?;
 

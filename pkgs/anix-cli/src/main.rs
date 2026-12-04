@@ -26,6 +26,7 @@ mod probe;
 mod proc;
 mod provision;
 mod rex;
+mod rex_mac;
 mod secrets;
 mod ssh;
 mod tailscale;

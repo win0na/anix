@@ -1379,7 +1379,7 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
     }
 }
 
-fn switch_mac(ui: &Ui, nix: &Nix) -> Result<()> {
+pub(crate) fn switch_mac(ui: &Ui, nix: &Nix) -> Result<()> {
     if ui.dry_run {
         ui.info("would run the first or normal darwin-rebuild switch");
         return Ok(());

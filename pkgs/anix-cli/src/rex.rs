@@ -117,26 +117,27 @@ pub struct RepairArgs {
     pub retry: bool,
 }
 
+/// The always-present universal helper inside the app bundle. Intel has no Nix
+/// CLI, and `Versions/Current` only appears after the app downloads its server.
+pub(crate) const APP_HELPER: &str =
+    "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
+
 pub fn run(ui: &Ui, args: &Args) -> Result<u8> {
     if let Command::Repair(repair) = &args.command {
         if repair.login || repair.retry {
             if env::consts::OS != "macos" {
-                ui.fail("strictly macOS: `--login` and `--retry` only run on the Mac; Mac support lands in the Mac pass");
+                ui.fail("usage: `--login` and `--retry` are macOS-only; run one of them on the Mac");
                 return Ok(2);
             }
-            ui.fail("Rex Mac support lands in the Mac pass; run this on anix.");
-            return Ok(3);
         }
     }
-    if env::consts::OS == "macos" {
-        ui.fail(
-            "anix rex is Linux-only for now; run it on anix. Mac support lands in the Mac pass.",
-        );
-        return Ok(3);
-    }
-    if env::consts::OS != "linux" {
-        ui.fail(&format!("anix rex does not support {}", env::consts::OS));
-        return Ok(3);
+    match env::consts::OS {
+        "macos" => return crate::rex_mac::run(ui, args),
+        "linux" => {}
+        other => {
+            ui.fail(&format!("anix rex does not support {other}"));
+            return Ok(3);
+        }
     }
 
     match &args.command {
@@ -171,21 +172,49 @@ fn flags() -> Result<Option<HostFlags>> {
     }
 }
 
-pub(crate) fn bin() -> Result<String> {
-    if let Some(value) = env::var_os("ANIX_REX_BIN") {
-        let path = PathBuf::from(value);
+pub(crate) fn app_helper() -> PathBuf {
+    PathBuf::from(APP_HELPER)
+}
+
+/// Rex binary precedence: `ANIX_REX_BIN` when it names a file, `rex` on PATH,
+/// then the app bundle helper that only exists on macOS. An explicit
+/// `ANIX_REX_BIN` that does not name a file is a hard error, never skipped.
+/// Pure, so a test can pin the order without touching the process environment.
+pub(crate) fn resolve_rex(
+    env_bin: Option<&Path>,
+    path_has_rex: bool,
+    helper: &Path,
+) -> Result<Option<PathBuf>> {
+    if let Some(path) = env_bin {
         if path.is_file() {
-            return Ok(path.display().to_string());
+            return Ok(Some(path.to_path_buf()));
         }
         bail!(
             "ANIX_REX_BIN={} is not a file; run the host switch or `anix rex enable`",
             path.display()
         );
     }
-    if crate::nix::on_path("rex") {
-        return Ok("rex".to_string());
+    if path_has_rex {
+        return Ok(Some(PathBuf::from("rex")));
     }
-    bail!("rex is not on PATH; run the host switch or `anix rex enable`")
+    // Present only on macOS in practice; keeping the check platform-free makes
+    // the precedence testable everywhere.
+    if helper.is_file() {
+        return Ok(Some(helper.to_path_buf()));
+    }
+    Ok(None)
+}
+
+pub(crate) fn bin() -> Result<String> {
+    let env_bin = env::var_os("ANIX_REX_BIN").map(PathBuf::from);
+    let helper = app_helper();
+    match resolve_rex(env_bin.as_deref(), crate::nix::on_path("rex"), &helper)? {
+        Some(path) => Ok(path.display().to_string()),
+        None => bail!(
+            "rex is not on PATH and {} is missing; run the host switch or `anix rex enable`",
+            helper.display()
+        ),
+    }
 }
 
 struct Rex<'a> {
@@ -260,7 +289,7 @@ pub(crate) fn server_status_json(ui: &Ui) -> Result<Value> {
     parse_json(&output)
 }
 
-fn parse_json(output: &Output) -> Result<Value> {
+pub(crate) fn parse_json(output: &Output) -> Result<Value> {
     let text = output.stdout.trim();
     if text.is_empty() {
         bail!(
@@ -283,6 +312,7 @@ pub(crate) struct Tsnet {
     pub https_url: Option<String>,
     pub allow_members: Option<bool>,
     pub auth_url: Option<String>,
+    pub error: Option<String>,
 }
 
 pub(crate) fn tsnet(status: &Value) -> Tsnet {
@@ -297,6 +327,7 @@ pub(crate) fn tsnet(status: &Value) -> Tsnet {
             .and_then(|value| value.get("allow_tailnet_members"))
             .and_then(Value::as_bool),
         auth_url: string(tail, "auth_url"),
+        error: string(tail, "error"),
     }
 }
 
@@ -308,12 +339,23 @@ fn string(value: Option<&Value>, key: &str) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+/// Linux/preview health. `allow_tailnet_members` may be absent from older
+/// preview status payloads, so it is not required here; the Mac app always
+/// reports it, and `healthy_mac` enforces it there.
 pub(crate) fn healthy(ts: &Tsnet) -> bool {
     ts.state.as_deref() == Some("running")
         && ts.https_state.as_deref() == Some("available")
         && ts.dns_name.is_some()
-        && !ts.allow_members.unwrap_or(false)
         && ts.https_url.is_some()
+        // A missing field is an older preview, not a failure; an explicit
+        // true is still exposed and unhealthy.
+        && ts.allow_members != Some(true)
+}
+
+/// macOS: the app's nested status includes the members flag, and leaving it
+/// true exposes the endpoint to the whole tailnet. Missing is not healthy.
+pub(crate) fn healthy_mac(ts: &Tsnet) -> bool {
+    healthy(ts) && ts.allow_members == Some(false)
 }
 
 pub(crate) fn needs_action(ts: &Tsnet) -> bool {
@@ -657,10 +699,15 @@ fn hosts_check(ui: &Ui) -> Result<u8> {
     if entries.is_empty() {
         return probe_builtin(ui, &rex, route.as_ref().unwrap());
     }
-    let home = raw.get("home");
+    Ok(check_entries(ui, &raw))
+}
 
+/// Map a parsed `rex hosts check --json` result to the documented exit codes.
+/// Shared by the Linux and macOS paths.
+pub(crate) fn check_entries(ui: &Ui, raw: &Value) -> u8 {
+    let home = raw.get("home");
     let mut result = 0;
-    for entry in entries {
+    for entry in entries(raw) {
         let name = entry_name(entry).unwrap_or_else(|| "unknown".to_string());
         let state = entry_status(entry).unwrap_or("unknown");
         match state {
@@ -690,7 +737,7 @@ fn hosts_check(ui: &Ui) -> Result<u8> {
             }
         }
     }
-    Ok(result)
+    result
 }
 
 fn probe_builtin(ui: &Ui, rex: &Rex, route: &Value) -> Result<u8> {
@@ -742,14 +789,14 @@ fn print_unverified(ui: &Ui) {
     ui.note("the CLI cannot route over the host node until it is running");
 }
 
-fn backend_running(status: &Value) -> bool {
+pub(crate) fn backend_running(status: &Value) -> bool {
     status
         .get("BackendState")
         .and_then(Value::as_str)
         .is_some_and(|state| state == "Running")
 }
 
-fn entries(value: &Value) -> Vec<&Value> {
+pub(crate) fn entries(value: &Value) -> Vec<&Value> {
     if let Some(array) = value.get("hosts").and_then(Value::as_array) {
         return array.iter().collect();
     }
@@ -776,7 +823,7 @@ fn field(value: &Value, keys: &[&str]) -> Option<String> {
     })
 }
 
-fn entry_name(value: &Value) -> Option<String> {
+pub(crate) fn entry_name(value: &Value) -> Option<String> {
     field(host_view(value), &["label", "name", "hostname", "id"])
         .or_else(|| field(value, &["label", "name", "hostname", "id"]))
 }
@@ -785,7 +832,7 @@ fn endpoint_text(value: &Value) -> Option<String> {
     field(value, &["endpoint", "url", "address"])
 }
 
-fn entry_endpoints(value: &Value) -> Vec<String> {
+pub(crate) fn entry_endpoints(value: &Value) -> Vec<String> {
     let host = host_view(value);
     let mut endpoints = Vec::new();
     if let Some(list) = host.get("endpoints").and_then(Value::as_array) {
@@ -810,7 +857,7 @@ fn entry_endpoints(value: &Value) -> Vec<String> {
     endpoints
 }
 
-fn entry_endpoint(value: &Value) -> Option<String> {
+pub(crate) fn entry_endpoint(value: &Value) -> Option<String> {
     entry_endpoints(value).into_iter().next()
 }
 
@@ -828,7 +875,7 @@ fn normalize_status(raw: &str) -> &str {
     }
 }
 
-fn entry_status(value: &Value) -> Option<&str> {
+pub(crate) fn entry_status(value: &Value) -> Option<&str> {
     let host = host_view(value);
     if let Some(raw) = status_text(host).or_else(|| status_text(value)) {
         return Some(normalize_status(raw));
@@ -852,14 +899,14 @@ fn entry_status(value: &Value) -> Option<&str> {
     None
 }
 
-fn local_endpoint(endpoint: &str) -> bool {
+pub(crate) fn local_endpoint(endpoint: &str) -> bool {
     endpoint.starts_with("unix:")
         || endpoint.contains("localhost")
         || endpoint.contains("127.0.0.1")
         || endpoint.contains("[::1]")
 }
 
-fn entry_local(value: &Value) -> bool {
+pub(crate) fn entry_local(value: &Value) -> bool {
     let host = host_view(value);
     for node in [value, host] {
         if ["this_machine", "local"]
@@ -877,7 +924,7 @@ fn entry_local(value: &Value) -> bool {
         .any(|endpoint| local_endpoint(endpoint))
 }
 
-fn entry_matches_home(value: &Value, home: &Value) -> bool {
+pub(crate) fn entry_matches_home(value: &Value, home: &Value) -> bool {
     let host = host_view(value);
     if let (Some(id), Some(home_id)) = (field(host, &["id"]), field(home, &["id"])) {
         if id == home_id {
@@ -1249,6 +1296,37 @@ mod tests {
         let ts = tsnet(&raw);
         assert!(healthy(&ts));
         assert_eq!(ts.dns_name.as_deref(), Some("anix-rex.tailnet.ts.net."));
+    }
+
+    #[test]
+    fn an_omitted_members_flag_is_healthy_on_linux_but_strict_on_mac() {
+        let raw: Value = serde_json::from_str(
+            r#"{
+                "tailscale": {
+                    "state": "running",
+                    "dns_name": "anix-rex.tailnet.ts.net.",
+                    "https": {"state": "available", "url": "https://anix-rex.tailnet.ts.net"}
+                }
+            }"#,
+        )
+        .unwrap();
+        let ts = tsnet(&raw);
+        assert!(healthy(&ts));
+        assert!(!healthy_mac(&ts));
+        let allowed: Value = serde_json::from_str(
+            r#"{"tailscale":{"state":"running","dns_name":"anix-rex.tailnet.ts.net.",
+                "allow_tailnet_members":true,
+                "https":{"state":"available","url":"https://anix-rex.tailnet.ts.net"}}}"#,
+        )
+        .unwrap();
+        assert!(!healthy(&tsnet(&allowed)));
+        let falsey: Value = serde_json::from_str(
+            r#"{"tailscale":{"state":"running","dns_name":"amac-rex.tailnet.ts.net.",
+                "allow_tailnet_members":false,
+                "https":{"state":"available","url":"https://amac-rex.tailnet.ts.net"}}}"#,
+        )
+        .unwrap();
+        assert!(healthy_mac(&tsnet(&falsey)));
     }
 
     #[test]

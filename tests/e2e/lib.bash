@@ -59,6 +59,7 @@ SOPS
     sed 's/^/  /' "$fx/home/.ssh/mac-builder"
     printf 'cachix-token: ""\n'
     printf 'mac-login-password: "macpass"\n'
+    printf 'tailscale-authkey: "tskey-test"\n'
   } >"$plain"
   sops --encrypt --age "$pub,$recovery" "$plain" >local/secrets/secrets.yaml
   rm -f "$plain"

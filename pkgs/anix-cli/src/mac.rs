@@ -293,10 +293,53 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         return Ok(3);
     }
 
+    // `anix mac` swaps the tree wholesale. Stop the old agents first: a
+    // running agent holds the old lock inode while the checkout moves aside,
+    // which would let it race the new tree's repair. The switch installs and
+    // loads the new agents again.
+    let _ = remote.key_run(&[
+        "for label in anix-rex-login anix-rex-retry; do /bin/launchctl bootout \"gui/$(id -u)/$label\" 2>/dev/null || true; done",
+    ])?;
+
+    // Preserve the Mac's own flags and enrolment record, and keep them out of
+    // the copy so anix's flags never overwrite the Mac's. A fresh Mac gets both
+    // features on; an upgrade with no flags stays off rather than silently
+    // re-enabling them.
+    let checkout_existed = remote
+        .key_capture(&["test", "-e", "$HOME/.config/anix"])
+        .map(|output| output.success())
+        .unwrap_or(false);
+    let old_host = read_mac_local(ui, &remote, "host.toml")?;
+    let old_enrol = read_mac_local(ui, &remote, "rex-enrol.json")?;
+    if let Some(text) = old_host.as_deref() {
+        toml::from_str::<crate::host::HostFlags>(text).with_context(|| {
+            "the Mac's local/host.toml is invalid; fix it before replacing the checkout"
+        })?;
+    }
+    let mac_flags = old_host
+        .as_deref()
+        .and_then(|text| toml::from_str::<crate::host::HostFlags>(text).ok())
+        .or_else(|| {
+            (!checkout_existed).then_some(crate::host::HostFlags {
+                tailscale: true,
+                rex: true,
+            })
+        })
+        .unwrap_or_default();
+    if (mac_flags.tailscale || mac_flags.rex) && secrets.tailscale_key().is_err() {
+        ui.warn("tailscale-authkey is missing on anix; the Mac will fall back to GUI login");
+        ui.note("run `anix tailscale key` on anix to enable headless enrolment");
+    }
+
     ui.step("Copying the repository to ~/.config/anix");
-    remote.copy(
+    remote.copy_excluding(
         &root,
         &["."],
+        &[
+            "./local/host.toml",
+            "./local/rex-enrol.json",
+            "./local/rex-enrol.lock",
+        ],
         "set -euo pipefail; rm -rf \"$HOME/.config/anix.new\"; mkdir -p \"$HOME/.config/anix.new\"; tar -xf - -C \"$HOME/.config/anix.new\"",
     )?;
     let swap = remote.key_run(&[
@@ -305,6 +348,18 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     if !swap.ok() {
         bail!("could not move the new checkout into place on the Mac");
     }
+
+    let seeded_host = if !checkout_existed {
+        Some("tailscale = true\nrex = true\n".to_string())
+    } else {
+        None
+    };
+    restore_mac_local(
+        ui,
+        &remote,
+        old_host.or(seeded_host).as_deref(),
+        old_enrol.as_deref(),
+    )?;
 
     ui.step("Generating the Mac host key");
     if !remote.sudo(&password, "set -eu\nsudo ssh-keygen -A\n")?.ok() {
@@ -561,6 +616,25 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         remote.key_run(&[
             "uname -m; mount | grep \" on /Users/\" || true; herdr plugin list 2>/dev/null || true",
         ])?;
+        if mac_flags.tailscale {
+            ui.step("Bringing up host Tailscale on the Mac");
+            let up = remote.key_run(&[
+                "env ANIX_TAILSCALE_NO_SWITCH=1 /run/current-system/sw/bin/anix tailscale enable",
+            ])?;
+            if !up.ok() {
+                ui.warn("host Tailscale did not finish; run `anix tailscale enable` on the Mac");
+            }
+        }
+        ui.step("Repairing Rex after the first switch");
+        let repair = remote.key_run(&[
+            "/run/current-system/sw/bin/anix",
+            "rex",
+            "repair",
+            "--login",
+        ])?;
+        if !repair.ok() {
+            ui.warn("Rex repair did not finish; the login LaunchAgent will retry");
+        }
         record_host_key(ui, &remote, &root, &config.mac_host)?;
         ui.step("Installing the Herdr plugins");
         let ran = remote.key_run(&[
@@ -1041,4 +1115,61 @@ fn check_screen_sharing(ui: &Ui, remote: &Remote, host: &str, user: &str) -> Res
 
 fn remote_target(host: &str, user: &str) -> String {
     format!("{user}@{host}")
+}
+
+fn read_mac_local(ui: &Ui, remote: &Remote, name: &str) -> Result<Option<String>> {
+    let command = format!(
+        "if [ -f \"$HOME/.config/anix/local/{name}\" ]; then cat \"$HOME/.config/anix/local/{name}\"; fi"
+    );
+    let output = remote.key_capture(&[command.as_str()])?;
+    if !output.success() {
+        bail!(
+            "could not read the Mac's local/{name}: {}",
+            output.stderr.trim()
+        );
+    }
+    if output.stdout.is_empty() {
+        Ok(None)
+    } else {
+        ui.info(&format!("preserving the Mac's local/{name}"));
+        Ok(Some(output.stdout))
+    }
+}
+
+fn restore_mac_local(
+    ui: &Ui,
+    remote: &Remote,
+    host: Option<&str>,
+    enrol: Option<&str>,
+) -> Result<()> {
+    let mut members = Vec::new();
+    let mut files = Vec::new();
+    if let Some(text) = host {
+        members.push("host.toml");
+        files.push(("host.toml", text));
+    }
+    if let Some(text) = enrol {
+        members.push("rex-enrol.json");
+        files.push(("rex-enrol.json", text));
+    }
+    if members.is_empty() {
+        return Ok(());
+    }
+
+    let dir = env::temp_dir().join(format!("anix-mac-local-{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    for (name, text) in &files {
+        fs::write(dir.join(name), text)?;
+    }
+    let command = "set -e; mkdir -p \"$HOME/.config/anix/local\"; tar -xf - -C \"$HOME/.config/anix/local\"; [ ! -f \"$HOME/.config/anix/local/host.toml\" ] || chmod 0644 \"$HOME/.config/anix/local/host.toml\"; [ ! -f \"$HOME/.config/anix/local/rex-enrol.json\" ] || chmod 0600 \"$HOME/.config/anix/local/rex-enrol.json\"";
+    let copied = remote.copy(&dir, &members, command);
+    let _ = fs::remove_dir_all(&dir);
+    copied.with_context(|| "could not restore the Mac's local flags")?;
+    if host.is_some() {
+        ui.ok("Mac host flags preserved");
+    }
+    if enrol.is_some() {
+        ui.ok("Mac Rex enrolment state preserved");
+    }
+    Ok(())
 }

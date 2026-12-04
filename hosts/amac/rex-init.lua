@@ -1,0 +1,4 @@
+-- Rex reads this path because programs.rex writes ~/.config/rex/init.lua.
+-- OpenCode already has a trusted built-in resume rule (`opencode --session
+-- <id>`), so there is nothing to add here. Keep host endpoints out: the
+-- built-in tsnet name and the two-Mac case make static addresses wrong.

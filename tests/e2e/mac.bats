@@ -143,6 +143,28 @@ mac() {
   [[ ${output%%Command Line Tools are missing*} == *"Screen Sharing is reachable"* ]]
 }
 
+@test "a re-run preserves the Mac host flags and enrolment state" {
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
+  printf 'tailscale = false\nrex = true\n' >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  printf '{"version":1,"hostname":"amac-rex","attempts":2}\n' \
+    >"$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json"
+  run mac --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "Mac host flags preserved"
+  assert_contains "$output" "Mac Rex enrolment state preserved"
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = $'tailscale = false\nrex = true' ]
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json")" = '{"version":1,"hostname":"amac-rex","attempts":2}' ]
+}
+
+@test "a fresh Mac seeds both host flags" {
+  rm -rf "$ANIX_E2E_MAC_HOME/.config/anix"
+  run mac --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -f "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
+  grep -q '^tailscale = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+}
+
 @test "fdesetup leaving FileVault on stops before the long wait" {
   export ANIX_E2E_FILEVAULT=on ANIX_E2E_FDESETUP_LEAVE_ON=1
   run mac --yes --disable-filevault

@@ -7,6 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use anyhow::{bail, Context, Result};
@@ -48,8 +49,13 @@ pub struct StatusArgs {
 }
 
 pub fn run(ui: &Ui, args: &Args) -> Result<u8> {
-    if let Some(code) = linux_only(ui)? {
-        return Ok(code);
+    match env::consts::OS {
+        "linux" => {}
+        "macos" => return run_mac(ui, args),
+        other => {
+            ui.fail(&format!("anix tailscale does not support {other}"));
+            return Ok(3);
+        }
     }
     match &args.command {
         Command::Status(options) => status(ui, options),
@@ -59,20 +65,436 @@ pub fn run(ui: &Ui, args: &Args) -> Result<u8> {
     }
 }
 
-/// Host Tailscale is a Linux feature in this pass. A Mac must get an action,
-/// never a claim that the host node was enabled.
-fn linux_only(ui: &Ui) -> Result<Option<u8>> {
-    match env::consts::OS {
-        "linux" => Ok(None),
-        "macos" => {
-            ui.fail(
-                "anix tailscale is Linux-only for now; run it on anix. Mac support lands in the Mac pass.",
-            );
-            Ok(Some(3))
+/// macOS: the app's own CLI, the Homebrew formula, or PATH. No fixed version
+/// floor; feature flags are probed instead.
+pub(crate) struct MacBin {
+    pub program: String,
+    pub env: Vec<(&'static str, &'static str)>,
+}
+
+pub(crate) const MAC_APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+pub(crate) const MAC_HOMEBREW_ARM: &str = "/opt/homebrew/bin/tailscale";
+pub(crate) const MAC_HOMEBREW_INTEL: &str = "/usr/local/bin/tailscale";
+
+fn mac_candidates() -> [(&'static str, bool); 3] {
+    [
+        (MAC_APP, true),
+        (MAC_HOMEBREW_ARM, false),
+        (MAC_HOMEBREW_INTEL, false),
+    ]
+}
+
+/// Which candidate to try, given which paths exist. Pure, for tests.
+#[cfg(test)]
+pub(crate) fn select_mac_candidate(exists: &[bool]) -> Option<usize> {
+    exists.iter().position(|present| *present)
+}
+
+fn run_mac(ui: &Ui, args: &Args) -> Result<u8> {
+    match &args.command {
+        Command::Status(options) => mac_status(ui, options),
+        Command::Enable => mac_enable(ui),
+        Command::Disable => disable(ui),
+        Command::Key => mac_key(ui),
+    }
+}
+
+fn mac_probe(bin: &MacBin) -> bool {
+    let output = ProcessCommand::new(&bin.program)
+        .args(["status", "--json"])
+        .envs(bin.env.iter().copied())
+        .output();
+    match output {
+        Ok(output) => {
+            // A logged-out node can exit non-zero; the JSON and its
+            // BackendState are what identify a usable CLI.
+            let text = String::from_utf8_lossy(&output.stdout);
+            serde_json::from_str::<Value>(&text)
+                .map(|value| value.get("BackendState").is_some())
+                .unwrap_or(false)
         }
-        other => {
-            ui.fail(&format!("anix tailscale does not support {other}"));
-            Ok(Some(3))
+        _ => false,
+    }
+}
+
+fn mac_bin() -> Result<MacBin> {
+    for (path, app_cli) in mac_candidates() {
+        if !Path::new(path).is_file() {
+            continue;
+        }
+        let bin = MacBin {
+            program: path.to_string(),
+            env: if app_cli {
+                vec![("TAILSCALE_BE_CLI", "1")]
+            } else {
+                Vec::new()
+            },
+        };
+        if mac_probe(&bin) {
+            return Ok(bin);
+        }
+    }
+    if crate::nix::on_path("tailscale") {
+        let bin = MacBin {
+            program: "tailscale".to_string(),
+            env: Vec::new(),
+        };
+        if mac_probe(&bin) {
+            return Ok(bin);
+        }
+    }
+    bail!(
+        "Tailscale CLI is missing or cannot report BackendState; install/update via `anix tailscale enable` or the host switch"
+    )
+}
+
+/// pflag prints `--auth-key` but not `--auth-key=file`; the description must
+/// mention `file:` separately. Old builds used `--authkey`.
+pub(crate) fn up_help_ok(help: &str) -> bool {
+    let help = help.to_ascii_lowercase();
+    (help.contains("--auth-key") || help.contains("--authkey")) && help.contains("file:")
+}
+
+pub(crate) fn set_help_ok(help: &str) -> bool {
+    help.contains("--hostname")
+}
+
+fn check_mac_features(ui: &Ui, bin: &MacBin) -> Result<()> {
+    let up = ui.capture_env(&bin.program, &["up", "--help"], &bin.env)?;
+    let up_text = format!("{}\n{}", up.stdout, up.stderr);
+    if !up_help_ok(&up_text) {
+        bail!("this Tailscale CLI cannot read `--auth-key=file:`; update it via the host switch");
+    }
+    let set = ui.capture_env(&bin.program, &["set", "--help"], &bin.env)?;
+    let set_text = format!("{}\n{}", set.stdout, set.stderr);
+    if !set_help_ok(&set_text) {
+        bail!("this Tailscale CLI lacks `tailscale set --hostname`; update it via the host switch");
+    }
+    Ok(())
+}
+
+fn mac_status_json(ui: &Ui) -> Result<Value> {
+    let bin = mac_bin()?;
+    let output = ui.capture_env(&bin.program, &["status", "--json"], &bin.env)?;
+    let text = output.stdout.trim();
+    if text.is_empty() {
+        bail!("tailscale status failed: {}", output.stderr.trim());
+    }
+    serde_json::from_str(text).context("could not parse tailscale status")
+}
+
+fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
+    let Some(root) = checkout() else {
+        ui.fail("no anix checkout; cannot read local/host.toml");
+        ui.note("run anix install first");
+        return Ok(3);
+    };
+    let flags = match HostFlags::load(&root) {
+        Ok(flags) => flags,
+        Err(error) => {
+            ui.fail(&format!("{error:#}"));
+            return Ok(3);
+        }
+    };
+    if !flags.tailscale {
+        if options.json {
+            let payload = json!({
+                "configured": false,
+                "backend_state": Value::Null,
+                "host": Value::Null,
+                "magic_dns_suffix": Value::Null,
+                "rex": Value::Null,
+                "windows": Value::Null,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            ui.info("host Tailscale: disabled in local/host.toml");
+            if flags.rex {
+                ui.note("Rex is enabled and keeps its own tsnet node.");
+            }
+        }
+        return Ok(0);
+    }
+
+    if let Err(error) = mac_bin().and_then(|bin| check_mac_features(ui, &bin)) {
+        ui.fail(&format!("{error:#}"));
+        ui.note("install/update Tailscale through `anix tailscale enable` and the host switch");
+        return Ok(3);
+    }
+    let status = match mac_status_json(ui) {
+        Ok(status) => status,
+        Err(error) => {
+            ui.fail(&format!("{error:#}"));
+            ui.note("install/update Tailscale through `anix tailscale enable` and the host switch");
+            return Ok(3);
+        }
+    };
+    let summary = summarize(&status);
+    let rex = rex_url_named(&summary, "amac-rex");
+    let running = summary.backend_state.as_deref() == Some("Running");
+    let identity_ok = host_named_flexible(&summary, "amac");
+    let magic_ok = summary.magic_dns_suffix.is_some();
+    let needs_login = matches!(
+        summary.backend_state.as_deref(),
+        Some("NeedsLogin") | Some("NeedsMachineAuth")
+    );
+
+    if options.json {
+        let payload = json!({
+            "configured": true,
+            "backend_state": summary.backend_state.clone(),
+            "host": {
+                "hostname": summary.hostname.clone(),
+                "dns_name": summary.dns_name.clone(),
+                "identity_ok": identity_ok,
+            },
+            "magic_dns_suffix": summary.magic_dns_suffix.clone(),
+            "magic_dns_ok": magic_ok,
+            "rex": {
+                "url": rex.clone(),
+                "verified": false,
+            },
+            "windows": summary.windows.as_ref().map(|node| json!({
+                "hostname": node.hostname,
+                "dns_name": node.dns_name,
+                "online": node.online,
+            })),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        let host = match (&summary.hostname, &summary.dns_name) {
+            (Some(name), Some(dns)) => format!("{name} ({dns})"),
+            (Some(name), None) => name.clone(),
+            (None, Some(dns)) => dns.clone(),
+            (None, None) => "unknown".to_string(),
+        };
+        if running && identity_ok {
+            ui.ok(&format!("host node: {host}"));
+        } else if running {
+            ui.fail(&format!("host node: {host} (expected amac)"));
+            ui.note("rename the node in the tailnet admin console, then rerun anix tailscale enable");
+        } else {
+            ui.fail(&format!(
+                "host node: {host} ({})",
+                summary.backend_state.as_deref().unwrap_or("down")
+            ));
+            if needs_login {
+                ui.note("run `anix tailscale enable` to log in the host node");
+            }
+        }
+        match &summary.magic_dns_suffix {
+            Some(suffix) => ui.info(&format!("MagicDNS: {suffix}")),
+            None => {
+                ui.info("MagicDNS: not reported");
+                ui.note("enable MagicDNS in the tailnet admin console");
+            }
+        }
+        match &rex {
+            Some(url) => ui.info(&format!("builtin Rex: {url} (unverified)")),
+            None => ui.info("builtin Rex: unavailable until MagicDNS is reported"),
+        }
+        match &summary.windows {
+            Some(node) => ui.info(&format!(
+                "Windows node: {} ({})",
+                node.hostname,
+                if node.online { "online" } else { "offline" }
+            )),
+            None => ui.info("Windows node: apc not announced"),
+        }
+    }
+
+    Ok(if !running {
+        if needs_login {
+            3
+        } else {
+            1
+        }
+    } else if identity_ok && magic_ok {
+        0
+    } else {
+        3
+    })
+}
+
+/// A cask that has never launched still has its app bundle but its CLI may not
+/// report a backend yet. Open the app once and retry briefly; keep "not
+/// installed" distinct from "installed but not running".
+fn mac_bin_with_app(ui: &Ui) -> Result<MacBin> {
+    if let Ok(bin) = mac_bin() {
+        return Ok(bin);
+    }
+    if !mac_installed() {
+        bail!(
+            "Tailscale is not installed; the host switch should install the cask, or install it from tailscale.com/download/mac"
+        );
+    }
+    ui.info("Tailscale.app is installed but its CLI is not ready; opening it");
+    let _ = ui.run("open", &["-a", "Tailscale"])?;
+    for attempt in 0..15 {
+        if let Ok(bin) = mac_bin() {
+            return Ok(bin);
+        }
+        if attempt < 14 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
+    bail!(
+        "Tailscale.app is installed but its CLI did not report BackendState; open Tailscale, finish login, then rerun `anix tailscale enable`"
+    )
+}
+
+fn mac_installed() -> bool {
+    Path::new("/Applications/Tailscale.app").is_dir()
+        || mac_candidates()
+            .iter()
+            .any(|(path, _)| Path::new(path).is_file())
+        || crate::nix::on_path("tailscale")
+}
+
+fn mac_enable(ui: &Ui) -> Result<u8> {
+    let root = require_checkout()?;
+    let nix = Nix::new(ui, &root, "amac");
+    let mut flags = HostFlags::load(&root)?;
+    flags.tailscale = true;
+    // `anix mac` already performed the first switch; the internal env asks for
+    // only the node-up half.
+    let no_switch = env::var_os("ANIX_TAILSCALE_NO_SWITCH").is_some();
+    if ui.dry_run {
+        ui.info(&format!(
+            "would write {}: tailscale = true, rex = {}",
+            host::path(&root).display(),
+            flags.rex
+        ));
+        if !no_switch {
+            ui.info("would switch the host");
+        }
+        ui.info("would open Tailscale if needed, then run `tailscale up --auth-key=file:… --hostname=amac`");
+        return Ok(0);
+    }
+    flags.write(&root)?;
+    ui.info(&format!("wrote {}", host::path(&root).display()));
+    if !no_switch {
+        install::switch_mac(ui, &nix)?;
+    }
+    mac_up(ui, &root)
+}
+
+/// After the first host switch, bring the host node up without rewriting
+/// `local/host.toml`. `mac.rs` can call this from the post-switch repair.
+pub(crate) fn mac_up(ui: &Ui, root: &Path) -> Result<u8> {
+    let nix = Nix::new(ui, root, "amac");
+    let bin = match mac_bin_with_app(ui) {
+        Ok(bin) => bin,
+        Err(error) => {
+            ui.fail(&format!("{error:#}"));
+            return Ok(3);
+        }
+    };
+    // `tailscale up` can trip over unrelated accidental-setting drift. If the
+    // node is already running under the right name, there is nothing to do.
+    if let Ok(status) = mac_status_json(ui) {
+        let summary = summarize(&status);
+        if summary.backend_state.as_deref() == Some("Running")
+            && host_named_flexible(&summary, "amac")
+        {
+            ui.ok("host Tailscale is already running as amac");
+            return Ok(0);
+        }
+    }
+    if let Err(error) = check_mac_features(ui, &bin) {
+        ui.fail(&format!("{error:#}"));
+        return Ok(3);
+    }
+
+    let secrets = Secrets::new(&nix);
+    let key = match secrets.tailscale_key() {
+        Ok(key) => key,
+        Err(_) => {
+            ui.warn("no readable tailscale-authkey on the Mac");
+            ui.note("open Tailscale.app and log in; the host node is named amac");
+            ui.note("or restore the age key from Apple Passwords, then rerun this command");
+            return Ok(3);
+        }
+    };
+    let keyfile = KeyFile::new(&key)?;
+    let auth = format!("--auth-key=file:{}", keyfile.path().display());
+    let ran = ui.run_env(
+        &bin.program,
+        &[
+            "up",
+            auth.as_str(),
+            "--hostname=amac",
+            "--accept-dns=true",
+            "--accept-routes=false",
+        ],
+        &bin.env,
+    )?;
+    // Removed on success, failure, and `?` unwinding; the signal handler covers
+    // Ctrl-C and SIGTERM.
+    drop(keyfile);
+    if !ran.ok() {
+        ui.fail("tailscale up failed; check the key, then rerun `anix tailscale enable`");
+        return Ok(1);
+    }
+    verify_mac_identity(ui)
+}
+
+fn verify_mac_identity(ui: &Ui) -> Result<u8> {
+    let mut last: Option<Summary> = None;
+    for attempt in 0..5 {
+        if let Ok(status) = mac_status_json(ui) {
+            let summary = summarize(&status);
+            if host_named_flexible(&summary, "amac") {
+                match (&summary.hostname, &summary.dns_name) {
+                    (Some(name), Some(dns)) => {
+                        ui.ok(&format!("host Tailscale is up as {name} ({dns})"))
+                    }
+                    (Some(name), None) => ui.ok(&format!("host Tailscale is up as {name}")),
+                    (None, Some(dns)) => ui.ok(&format!("host Tailscale is up as {dns}")),
+                    (None, None) => ui.ok("host Tailscale is up as amac"),
+                }
+                return Ok(0);
+            }
+            last = Some(summary);
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    match last {
+        Some(summary) => {
+            ui.fail(&format!(
+                "Tailscale ended on {}, not amac",
+                host_label(&summary)
+            ));
+            ui.note("check the node name in the tailnet admin console, then rerun anix tailscale enable");
+        }
+        None => {
+            ui.fail("Tailscale did not report its node identity after `tailscale up`");
+        }
+    }
+    Ok(3)
+}
+
+fn mac_key(ui: &Ui) -> Result<u8> {
+    let root = require_checkout()?;
+    let nix = Nix::new(ui, &root, "amac");
+    let secrets = Secrets::new(&nix);
+    if ui.dry_run {
+        ui.info("would read tailscale-authkey; macOS sops is read-only");
+        return Ok(0);
+    }
+    match secrets.tailscale_key() {
+        Ok(_) => {
+            ui.ok("tailscale-authkey: present");
+            ui.note("macOS sops is read-only; rotate the key on anix with `anix tailscale key`");
+            Ok(0)
+        }
+        Err(_) => {
+            ui.fail("tailscale-authkey is not readable on this Mac");
+            ui.note("restore the age key from Apple Passwords, then rerun");
+            ui.note("or log in through the Tailscale app; the host node is named amac");
+            Ok(3)
         }
     }
 }
@@ -321,6 +743,10 @@ pub(crate) fn host_identity_ok(status: &Value) -> bool {
     host_named(&summarize(status), "anix")
 }
 
+pub(crate) fn host_identity_mac_ok(status: &Value) -> bool {
+    host_named_flexible(&summarize(status), "amac")
+}
+
 fn host_named(summary: &Summary, wanted: &str) -> bool {
     summary
         .hostname
@@ -381,6 +807,9 @@ fn key(ui: &Ui) -> Result<u8> {
 }
 
 pub(crate) fn bin() -> Result<String> {
+    if env::consts::OS == "macos" {
+        return Ok(mac_bin()?.program);
+    }
     if crate::nix::on_path("tailscale") {
         Ok("tailscale".to_string())
     } else {
@@ -393,6 +822,9 @@ pub(crate) fn bin() -> Result<String> {
 /// Read the host node's JSON once. Shared with `anix rex` and `anix doctor` so
 /// every caller sees the same state.
 pub(crate) fn status_json(ui: &Ui) -> Result<Value> {
+    if env::consts::OS == "macos" {
+        return mac_status_json(ui);
+    }
     let bin = bin()?;
     let output = ui.capture(&bin, &["status", "--json"])?;
     let text = output.stdout.trim();
@@ -479,10 +911,27 @@ fn first_label(dns_name: &str) -> Option<&str> {
 }
 
 fn rex_url(summary: &Summary) -> Option<String> {
+    rex_url_named(summary, "anix-rex")
+}
+
+fn rex_url_named(summary: &Summary, host: &str) -> Option<String> {
     summary
         .magic_dns_suffix
         .as_ref()
-        .map(|suffix| format!("https://anix-rex.{suffix}"))
+        .map(|suffix| format!("https://{host}.{suffix}"))
+}
+
+/// The Mac accepts the shared `amac`/`amac-rex` name and the tailnet's `-1`
+/// suffix used when two Macs claim the same name.
+fn host_named_flexible(summary: &Summary, wanted: &str) -> bool {
+    summary
+        .hostname
+        .as_deref()
+        .is_some_and(|name| crate::rex_mac::identity_ok(Some(name), wanted))
+        || summary
+            .dns_name
+            .as_deref()
+            .is_some_and(|name| crate::rex_mac::identity_ok(Some(name), wanted))
 }
 
 /// The current temp key's paths, for the signal handler. `unlink` and `rmdir`
@@ -1119,5 +1568,59 @@ mod tests {
         drop(keyfile);
         assert!(!path.exists());
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn mac_binary_precedence_is_app_then_homebrew_then_intel() {
+        assert_eq!(
+            select_mac_candidate(&[true, true, true]),
+            Some(0),
+            "the app CLI wins"
+        );
+        assert_eq!(select_mac_candidate(&[false, true, true]), Some(1));
+        assert_eq!(select_mac_candidate(&[false, false, true]), Some(2));
+        assert_eq!(select_mac_candidate(&[false, false, false]), None);
+        assert!(MAC_APP.ends_with("/Tailscale.app/Contents/MacOS/Tailscale"));
+        assert!(MAC_HOMEBREW_ARM.starts_with("/opt/homebrew/"));
+        assert!(MAC_HOMEBREW_INTEL.starts_with("/usr/local/"));
+    }
+
+    #[test]
+    fn up_help_must_accept_a_file_key() {
+        let good = "  --auth-key string  path to a file with an auth key; use file:PATH";
+        assert!(up_help_ok(good));
+        assert!(up_help_ok("  --authkey string  use file:/tmp/key"));
+        // pflag prints the flag but not the `=file:` syntax.
+        assert!(!up_help_ok("  --auth-key string  auth key"));
+        assert!(!up_help_ok("  --hostname string  hostname"));
+        assert!(set_help_ok("  --hostname string  set the hostname"));
+        assert!(!set_help_ok("  --accept-dns"));
+    }
+
+    #[test]
+    fn mac_identity_accepts_the_shared_name_and_the_dash_one_suffix() {
+        let exact = Summary {
+            hostname: Some("amac".to_string()),
+            dns_name: Some("amac.tailnet.ts.net.".to_string()),
+            ..Summary::default()
+        };
+        assert!(host_named_flexible(&exact, "amac"));
+        let suffixed = Summary {
+            hostname: Some("amac-1".to_string()),
+            dns_name: Some("amac-1.tailnet.ts.net.".to_string()),
+            ..Summary::default()
+        };
+        assert!(host_named_flexible(&suffixed, "amac"));
+        let wrong = Summary {
+            hostname: Some("anix".to_string()),
+            ..Summary::default()
+        };
+        assert!(!host_named_flexible(&wrong, "amac"));
+        // Linux keeps the strict `anix` check: `anix-1` is not `anix`.
+        let linux_suffixed = Summary {
+            hostname: Some("anix-1".to_string()),
+            ..Summary::default()
+        };
+        assert!(!host_named(&linux_suffixed, "anix"));
     }
 }

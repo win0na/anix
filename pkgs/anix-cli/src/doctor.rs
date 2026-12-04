@@ -273,6 +273,10 @@ fn add_host_feature_checks(checks: &mut Vec<Check>, loaded: &Loaded) {
     // /run/rex socket, no sops key requirement). The Mac pass adds its own
     // app/LaunchAgent/pref checks; until then, a Mac with host.toml enabled
     // must not fail doctor for missing Linux paths.
+    if cfg!(target_os = "macos") {
+        mac_feature_checks(checks, loaded);
+        return;
+    }
     if !cfg!(target_os = "linux") {
         return;
     }
@@ -295,6 +299,68 @@ fn add_host_feature_checks(checks: &mut Vec<Check>, loaded: &Loaded) {
     }
     if flags.rex {
         rex_checks(checks, &flags);
+    }
+}
+
+fn mac_feature_checks(checks: &mut Vec<Check>, loaded: &Loaded) {
+    let Some(root) = &loaded.root else {
+        return;
+    };
+    let flags = match HostFlags::load(root) {
+        Ok(flags) => flags,
+        Err(error) => {
+            checks.push(
+                Check::fail("host-flags", "local/host.toml is invalid")
+                    .detail(format!("{error:#}"))
+                    .fix("fix local/host.toml, then rerun anix doctor"),
+            );
+            return;
+        }
+    };
+    let ui = Ui::new(false, true);
+    if flags.tailscale {
+        match tailscale::status_json(&ui) {
+            Ok(status)
+                if status
+                    .get("BackendState")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("Running")
+                    && tailscale::host_identity_mac_ok(&status) =>
+            {
+                checks.push(Check::ok("tailscale-node", "host node is running as amac"));
+            }
+            Ok(status) => {
+                let state = status
+                    .get("BackendState")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                checks.push(
+                    Check::action("tailscale-node", format!("host node is {state}"))
+                        .fix("run anix tailscale enable"),
+                );
+            }
+            Err(error) => {
+                checks.push(
+                    Check::action("tailscale-node", "host Tailscale is not reachable")
+                        .detail(format!("{error:#}"))
+                        .fix("run anix tailscale enable"),
+                );
+            }
+        }
+    }
+    if flags.rex {
+        match crate::rex_mac::healthy_now(&ui) {
+            Ok(true) => checks.push(Check::ok("rex", "Rex app and tsnet are healthy")),
+            Ok(false) => checks.push(
+                Check::action("rex", "Rex is installed but not healthy")
+                    .fix("run anix rex doctor, then anix rex repair --login"),
+            ),
+            Err(error) => checks.push(
+                Check::action("rex", "Rex is not ready")
+                    .detail(format!("{error:#}"))
+                    .fix("run anix rex doctor, then anix rex enable"),
+            ),
+        }
     }
 }
 
