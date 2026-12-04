@@ -102,6 +102,32 @@ if [[ -e local/anix.toml ]]; then
   fi
 fi
 
+# The git flake cannot see `local/`, so every eval above runs with both host
+# flags off and never forces `mkIf rexEnabled`/`tailscaleEnabled`. Evaluate a
+# copy with both on; this is the fresh-install path.
+echo "==> nix eval with host flags on"
+flags_tree="$tmp_dir/flags-on"
+mkdir -p "$flags_tree"
+tar -C "$repo_root" \
+  --exclude=./.git --exclude=./local --exclude=./.slim \
+  --exclude=./result --exclude=./result-* --exclude='./pkgs/*/target' \
+  --exclude=./node_modules -cf - . | tar -xf - -C "$flags_tree" ||
+  fail "could not copy the tree for the flags-on eval"
+mkdir -p "$flags_tree/local"
+printf 'tailscale = true\nrex = true\n' >"$flags_tree/local/host.toml"
+for config in nixosConfigurations.anix darwinConfigurations.amac darwinConfigurations.amac-intel; do
+  echo "==> nix eval path: (flags on) $config"
+  nix "${nix_flags[@]}" eval --raw \
+    "path:$flags_tree#$config.config.system.build.toplevel.drvPath" >/dev/null ||
+    fail "$config flags-on configuration eval failed"
+done
+
+echo "==> Rex build number"
+rex_build=$(sed -n 's/.*version = ".*-\([0-9][0-9]*\)";/\1/p' "$repo_root/pkgs/rex-app/default.nix" | head -n 1)
+[[ -n $rex_build ]] || fail "could not read the pinned Rex build from pkgs/rex-app/default.nix"
+grep -q "const MIN_VERSION: u32 = $rex_build;" "$repo_root/pkgs/anix-cli/src/rex_mac.rs" ||
+  fail "pkgs/rex-app is build $rex_build but MIN_VERSION does not match"
+
 echo "==> activation fragment: amac-intel"
 fragment="$tmp_dir/macports-activation.sh"
 # macOS ships bash 3.2, which rejects [[ -v ]]; run the fragment through nixpkgs
@@ -115,7 +141,7 @@ bash_syntax_check() {
 }
 printf '#!/usr/bin/env bash\n' >"$fragment"
 nix "${nix_flags[@]}" eval --raw \
-  ".#darwinConfigurations.amac-intel.config.system.activationScripts.postActivation.text" >>"$fragment" ||
+  "path:$flags_tree#darwinConfigurations.amac-intel.config.system.activationScripts.postActivation.text" >>"$fragment" ||
   fail "could not evaluate the Intel activation fragment"
 bash_syntax_check "$fragment" || fail "syntax error in the Intel activation fragment"
 if command -v shellcheck >/dev/null 2>&1; then
@@ -123,6 +149,20 @@ if command -v shellcheck >/dev/null 2>&1; then
 else
   nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#shellcheck -c \
     shellcheck -s bash "$fragment" || fail "shellcheck failed for the Intel activation fragment"
+fi
+
+echo "==> activation fragment: Rex app install"
+rex_fragment="$tmp_dir/rex-app-activation.sh"
+printf '#!/usr/bin/env bash\n' >"$rex_fragment"
+nix "${nix_flags[@]}" eval --raw \
+  "path:$flags_tree#darwinConfigurations.amac-intel.config.system.activationScripts.launchd.text" >>"$rex_fragment" ||
+  fail "could not evaluate the Rex app activation fragment"
+bash_syntax_check "$rex_fragment" || fail "syntax error in the Rex app activation fragment"
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck -s bash "$rex_fragment" || fail "shellcheck failed for the Rex app activation fragment"
+else
+  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#shellcheck -c \
+    shellcheck -s bash "$rex_fragment" || fail "shellcheck failed for the Rex app activation fragment"
 fi
 
 echo "==> bash -n scripts/*"
@@ -219,7 +259,7 @@ docs/operate.md 95 550
 docs/editor.md 75 450
 docs/troubleshooting.md 110 660
 docs/how-it-works.md 200 1400
-docs/rex.md 150 1000
+docs/rex.md 165 1200
 EOF
 
 

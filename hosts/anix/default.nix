@@ -108,12 +108,16 @@ in
       "--accept-routes=false"
       "--operator=${userName}"
     ];
+    # nixpkgs' autoconnect service passes the key as `--auth-key <value>`, so
+    # it is briefly visible in that process's argv. The 0400 file still keeps
+    # it out of the store and off disk for other users.
     authKeyFile = lib.mkIf sopsEnabled config.sops.secrets."tailscale-authkey".path;
   };
 
-  # WSL must hand DNS to tailscaled's per-link resolver. Mirror the settings
-  # nixos-wsl generates for NAT mode; the .wslconfig switch itself is handled
-  # by `anix tailscale enable` because it needs `wsl --shutdown`.
+  # WSL must hand DNS to tailscaled's per-link resolver. `10.255.255.254` is
+  # the gateway WSL's DNS-tunnelling mode exposes; `anix tailscale enable`
+  # writes the matching `.wslconfig` switch because it needs `wsl --shutdown`.
+  # nixos-wsl only disables its own resolv.conf generation here.
   wsl.wslConf.network.generateResolvConf = lib.mkIf tailscaleEnabled false;
   services.resolved = lib.mkIf tailscaleEnabled {
     enable = true;

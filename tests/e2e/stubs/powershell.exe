@@ -52,6 +52,7 @@ image_sha256=""
 yes=0
 migrate=0
 no_mac=0
+auth_key_file=""
 while (($#)); do
   case "$1" in
     -Action) action=$2; shift 2 ;;
@@ -60,6 +61,7 @@ while (($#)); do
     -User) user=$2; shift 2 ;;
     -ImageUrl) image_url=$2; shift 2 ;;
     -ImageSha256) image_sha256=$2; shift 2 ;;
+    -AuthKeyFile) auth_key_file=$2; shift 2 ;;
     -Yes) yes=1; shift ;;
     -Migrate) migrate=1; shift ;;
     -NoMac) no_mac=1; shift ;;
@@ -90,5 +92,13 @@ case "$action" in
     log "imported $distro for $user destination=$destination image=$image_url sha=$image_sha256 yes=$yes migrate=$migrate no_mac=$no_mac"
     ;;
   Firewall|KeepAlive|Tssh|Interop) log "$action $distro $user" ;;
+  Tailscale)
+    if [[ -n $auth_key_file ]]; then
+      log "Tailscale auth-key-file=$auth_key_file"
+    else
+      log "Tailscale no key"
+    fi
+    ;;
+
 esac
 exit 0

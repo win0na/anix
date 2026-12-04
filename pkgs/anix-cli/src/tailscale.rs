@@ -218,14 +218,18 @@ fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
 
     if let Err(error) = mac_bin().and_then(|bin| check_mac_features(ui, &bin)) {
         ui.fail(&format!("{error:#}"));
-        ui.note("install/update Tailscale through `anix tailscale enable` and the host switch");
+        if mac_installed() {
+            ui.note("Tailscale.app is installed but not ready; open it, then rerun `anix tailscale status`");
+        } else {
+            ui.note("install Tailscale with `anix tailscale enable` and the host switch");
+        }
         return Ok(3);
     }
     let status = match mac_status_json(ui) {
         Ok(status) => status,
         Err(error) => {
             ui.fail(&format!("{error:#}"));
-            ui.note("install/update Tailscale through `anix tailscale enable` and the host switch");
+            ui.note("open Tailscale, finish login, then rerun `anix tailscale status`");
             return Ok(3);
         }
     };
@@ -434,7 +438,7 @@ pub(crate) fn mac_up(ui: &Ui, root: &Path) -> Result<u8> {
     drop(keyfile);
     if !ran.ok() {
         ui.fail("tailscale up failed; check the key, then rerun `anix tailscale enable`");
-        return Ok(1);
+        return Ok(3);
     }
     verify_mac_identity(ui)
 }
@@ -701,9 +705,50 @@ fn enable(ui: &Ui) -> Result<u8> {
     )?;
     drop(keyfile);
     if !ran.ok() {
-        bail!("tailscale up failed; check the key and rerun anix tailscale enable");
+        ui.fail("tailscale up failed");
+        ui.note("check the key, then rerun `anix tailscale enable`");
+        return Ok(3);
     }
-    verify_host_identity(ui)
+    let code = verify_host_identity(ui)?;
+    ensure_windows_node(ui, &root)?;
+    Ok(code)
+}
+
+/// Install or rename the Windows host node `apc`. Warn-only: the Linux node
+/// and Rex do not depend on it, and a Windows GUI login is a valid fallback.
+pub(crate) fn ensure_windows_node(ui: &Ui, root: &Path) -> Result<()> {
+    if ui.dry_run || !probe::is_wsl() {
+        return Ok(());
+    }
+    let nix = Nix::new(ui, root, "anix");
+    let secrets = Secrets::new(&nix);
+    let keyfile = match secrets.tailscale_key() {
+        Ok(key) => Some(KeyFile::new(&key)?),
+        Err(_) => None,
+    };
+    let windows_key = keyfile.as_ref().and_then(|keyfile| {
+        crate::proc::probe(
+            "wslpath",
+            &["-w", &keyfile.path().display().to_string()],
+        )
+    });
+    let pairs: Vec<(&str, &str)> = windows_key
+        .as_deref()
+        .map(|path| vec![("AuthKeyFile", path)])
+        .unwrap_or_default();
+    match crate::windows::action(ui, root, "Tailscale", &pairs) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            ui.warn("Windows Tailscale setup did not finish");
+            ui.note("sign in through the Tailscale menu on apc, then rerun `anix tailscale enable`");
+            Ok(())
+        }
+        Err(error) => {
+            ui.warn(&format!("Windows Tailscale setup failed: {error:#}"));
+            ui.note("sign in through the Tailscale menu on apc, then rerun `anix tailscale enable`");
+            Ok(())
+        }
+    }
 }
 
 /// `tailscale up` returns before the control plane has necessarily applied the
@@ -921,17 +966,11 @@ fn rex_url_named(summary: &Summary, host: &str) -> Option<String> {
         .map(|suffix| format!("https://{host}.{suffix}"))
 }
 
-/// The Mac accepts the shared `amac`/`amac-rex` name and the tailnet's `-1`
-/// suffix used when two Macs claim the same name.
+/// Host nodes use their exact shared name. Only the Rex tsnet node accepts a
+/// numeric collision suffix (`amac-rex-1`), because two Macs may run Rex while
+/// only one is expected to own the host node.
 fn host_named_flexible(summary: &Summary, wanted: &str) -> bool {
-    summary
-        .hostname
-        .as_deref()
-        .is_some_and(|name| crate::rex_mac::identity_ok(Some(name), wanted))
-        || summary
-            .dns_name
-            .as_deref()
-            .is_some_and(|name| crate::rex_mac::identity_ok(Some(name), wanted))
+    host_named(summary, wanted)
 }
 
 /// The current temp key's paths, for the signal handler. `unlink` and `rmdir`
@@ -998,23 +1037,26 @@ impl KeyFile {
         fs::create_dir(&dir).with_context(|| format!("could not create {}", dir.display()))?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         let file = dir.join("authkey");
-        let mut handle = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&file)
-            .with_context(|| format!("could not create {}", file.display()))?;
-        handle.write_all(format!("{}\n", key.trim()).as_bytes())?;
-        handle.sync_all()?;
-        install_key_cleanup();
+        // Publish both paths before the key is written, so a signal in the
+        // window can still remove the file and directory.
         let dir_ptr = replace_path(&KEY_DIR, &dir)?;
         let file_ptr = replace_path(&KEY_FILE, &file)?;
-        Ok(Self {
+        let value = Self {
             dir,
             file,
             dir_ptr,
             file_ptr,
-        })
+        };
+        install_key_cleanup();
+        let mut handle = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&value.file)
+            .with_context(|| format!("could not create {}", value.file.display()))?;
+        handle.write_all(format!("{}\n", key.trim()).as_bytes())?;
+        handle.sync_all()?;
+        Ok(value)
     }
 
     fn path(&self) -> &Path {
@@ -1074,6 +1116,12 @@ pub(crate) fn wsl_gate(ui: &Ui) -> Result<Option<u8>> {
         "{} needs NAT networking and DNS tunneling for Tailscale:",
         path.display()
     ));
+    if text
+        .lines()
+        .any(|line| line.to_ascii_lowercase().contains("networkingmode=mirrored"))
+    {
+        ui.note("mirrored networking is replaced with nat so Tailscale can reach the host");
+    }
     for line in diff_lines(&text, &merged).lines() {
         ui.note(line);
     }
@@ -1086,7 +1134,7 @@ pub(crate) fn wsl_gate(ui: &Ui) -> Result<Option<u8>> {
         return Ok(Some(3));
     }
     if path.exists() {
-        let backup = path.with_file_name(".wslconfig.anix-backup");
+        let backup = backup_path(&path);
         fs::copy(&path, &backup)
             .with_context(|| format!("could not back up {}", path.display()))?;
         ui.info(&format!("backup: {}", backup.display()));
@@ -1097,10 +1145,21 @@ pub(crate) fn wsl_gate(ui: &Ui) -> Result<Option<u8>> {
     Ok(Some(3))
 }
 
+fn backup_path(path: &Path) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    path.with_file_name(format!(".wslconfig.anix-backup-{stamp}"))
+}
+
 fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     let dir = path.parent().context("the config file has no parent")?;
     let temp = dir.join(format!(".wslconfig.anix-{}", std::process::id()));
-    fs::write(&temp, contents).with_context(|| format!("could not write {}", temp.display()))?;
+    if let Err(error) = fs::write(&temp, contents) {
+        let _ = fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("could not write {}", temp.display()));
+    }
     if let Err(error) = fs::rename(&temp, path) {
         let _ = fs::remove_file(&temp);
         return Err(error).with_context(|| format!("could not write {}", path.display()));
@@ -1121,9 +1180,10 @@ fn merge_wslconfig(text: &str) -> (String, bool) {
     let mut lines = split_lines(text);
     let mut changed = false;
 
+    // WSL's parser uses the last duplicate section, so edit that one.
     let header = lines
         .iter()
-        .position(|line| section_name(&line.text).as_deref() == Some("wsl2"));
+        .rposition(|line| section_name(&line.text).as_deref() == Some("wsl2"));
     let header = match header {
         Some(index) => index,
         None => {
@@ -1138,7 +1198,7 @@ fn merge_wslconfig(text: &str) -> (String, bool) {
         if let Some((key, value)) = key_value(&lines[index].text) {
             if key.eq_ignore_ascii_case("networkingMode") {
                 networking = Some(index);
-                if !value.eq_ignore_ascii_case("nat") {
+                if !value_token(value).eq_ignore_ascii_case("nat") {
                     lines[index].text = replace_value(&lines[index].text, "nat");
                     changed = true;
                 }
@@ -1162,7 +1222,7 @@ fn merge_wslconfig(text: &str) -> (String, bool) {
         if let Some((key, value)) = key_value(&lines[index].text) {
             if key.eq_ignore_ascii_case("dnsTunneling") {
                 dns = Some(index);
-                if !value.eq_ignore_ascii_case("true") {
+                if !value_token(value).eq_ignore_ascii_case("true") {
                     lines[index].text = replace_value(&lines[index].text, "true");
                     changed = true;
                 }
@@ -1260,11 +1320,15 @@ fn section_end(lines: &[Line], header: usize) -> usize {
 
 fn section_name(text: &str) -> Option<String> {
     let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        Some(trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase())
-    } else {
-        None
+    let end = trimmed.find(']')?;
+    if !trimmed.starts_with('[') {
+        return None;
     }
+    let rest = trimmed[end + 1..].trim();
+    if !rest.is_empty() && !rest.starts_with('#') && !rest.starts_with(';') {
+        return None;
+    }
+    Some(trimmed[1..end].trim().to_ascii_lowercase())
 }
 
 fn key_value(text: &str) -> Option<(&str, &str)> {
@@ -1277,6 +1341,15 @@ fn key_value(text: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.trim()))
 }
 
+/// The value before an inline `#`/`;` comment, so `nat # managed` compares as
+/// `nat` and a second run does not rewrite an identical line.
+fn value_token(value: &str) -> &str {
+    let end = value
+        .find(|character: char| character == '#' || character == ';')
+        .unwrap_or(value.len());
+    value[..end].trim()
+}
+
 fn replace_value(line: &str, value: &str) -> String {
     let (prefix, rest) = line.split_once('=').expect("a key line has '='");
     // Keep the original spacing around `=` and any inline comment after the
@@ -1284,7 +1357,7 @@ fn replace_value(line: &str, value: &str) -> String {
     let after = rest.trim_start();
     let leading = &rest[..rest.len() - after.len()];
     let value_end = after
-        .find(|character: char| character.is_whitespace())
+        .find(|character: char| character.is_whitespace() || character == '#' || character == ';')
         .unwrap_or(after.len());
     let tail = &after[value_end..];
     format!("{prefix}={leading}{value}{tail}")
@@ -1412,6 +1485,38 @@ mod tests {
         let (text, changed) = merge_wslconfig(old);
         assert!(!changed);
         assert_eq!(text, old);
+    }
+
+    #[test]
+    fn nat_and_dns_true_with_inline_comments_need_no_change() {
+        let old = "[wsl2]\nnetworkingMode=nat # managed\ndnsTunneling=true ; managed\n";
+        let (text, changed) = merge_wslconfig(old);
+        assert!(!changed, "{text}");
+        assert_eq!(text, old);
+    }
+
+    #[test]
+    fn a_comment_without_space_still_survives() {
+        let old = "[wsl2]\nnetworkingMode=mirrored#keep\n";
+        let (text, changed) = merge_wslconfig(old);
+        assert!(changed);
+        assert!(text.contains("networkingMode=nat#keep"), "{text}");
+    }
+
+    #[test]
+    fn a_section_header_with_a_comment_is_the_same_section() {
+        let old = "[wsl2] # my settings\nnetworkingMode=nat\ndnsTunneling=true\n";
+        let (text, changed) = merge_wslconfig(old);
+        assert!(!changed, "{text}");
+        assert_eq!(text.matches("[wsl2]").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn the_last_duplicate_section_is_edited() {
+        let old = "[wsl2]\nnetworkingMode=nat\ndnsTunneling=true\n[wsl2]\nnetworkingMode=mirrored\ndnsTunneling=false\n";
+        let (text, changed) = merge_wslconfig(old);
+        assert!(changed);
+        assert!(text.ends_with("[wsl2]\nnetworkingMode=nat\ndnsTunneling=true\n"), "{text}");
     }
 
     #[test]
@@ -1598,7 +1703,7 @@ mod tests {
     }
 
     #[test]
-    fn mac_identity_accepts_the_shared_name_and_the_dash_one_suffix() {
+    fn host_identity_is_exact_on_both_platforms() {
         let exact = Summary {
             hostname: Some("amac".to_string()),
             dns_name: Some("amac.tailnet.ts.net.".to_string()),
@@ -1610,7 +1715,7 @@ mod tests {
             dns_name: Some("amac-1.tailnet.ts.net.".to_string()),
             ..Summary::default()
         };
-        assert!(host_named_flexible(&suffixed, "amac"));
+        assert!(!host_named_flexible(&suffixed, "amac"));
         let wrong = Summary {
             hostname: Some("anix".to_string()),
             ..Summary::default()

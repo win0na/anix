@@ -19,6 +19,26 @@ setup() {
   echo "$output" | grep -q '"ok": true'
 }
 
+@test "a fresh dry run seeds both host flags" {
+  rm -rf local
+  run "$ANIX_CLI" install --dry-run --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "tailscale = true, rex = true"
+}
+
+@test "an existing checkout without host.toml stays off" {
+  run "$ANIX_CLI" install --dry-run --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "tailscale = false, rex = false"
+}
+
+@test "--no-tailscale clears both flags on a fresh dry run" {
+  rm -rf local
+  run "$ANIX_CLI" install --dry-run --yes --no-tailscale
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "tailscale = false, rex = false"
+}
+
 @test "doctor fails on a broken local config" {
   printf 'anix = 3\n' >local/anix.toml
   run "$ANIX_CLI" doctor --json

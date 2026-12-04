@@ -120,13 +120,17 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
         }
     }
 
-    write_config(ui, &root, &cfg)?;
     let flags = host_flags(fresh, existing_flags, args.tailscale, args.no_tailscale);
-    write_host_flags(ui, &root, flags)?;
+    if args.no_tailscale && existing_flags.is_some_and(|existing| existing.rex) && !flags.rex {
+        ui.warn("--no-tailscale also disables Rex; the next switch ends its sessions");
+        ui.note("use `anix rex disable` explicitly if that is what you want");
+    }
     // This runs on every WSL install path, not only the Ubuntu migration:
     // NixOS-WSL reaches `anix()` below, and still needs NAT + DNS tunneling
     // before the switch starts tailscaled. A real `.wslconfig` change returns
-    // action 3 so the user can run `wsl --shutdown` and rerun.
+    // action 3 so the user can run `wsl --shutdown` and rerun. The gate runs
+    // before `write_config`, so a stopped first run stays fresh and does not
+    // leave a checkout that claims both features are on.
     if probe::is_wsl() && flags.tailscale {
         if let Some(code) = crate::tailscale::wsl_gate(ui)? {
             if !(ui.dry_run && code == 0) {
@@ -134,6 +138,8 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
             }
         }
     }
+    write_config(ui, &root, &cfg)?;
+    write_host_flags(ui, &root, flags)?;
     if !ui.dry_run && gitops::is_checkout(&root) {
         let _ = crate::commands::hooks(&root);
     }
@@ -178,9 +184,9 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     }
 }
 
-/// The host flags an install leaves behind. `fresh` means `local/anix.toml`
-/// did not exist at entry; `existing` is `None` when the checkout has no
-/// `host.toml` yet. Pure, for tests.
+/// The host flags an install leaves behind. `fresh` means `local/` did not
+/// exist at entry; `existing` is `None` when the checkout has no `host.toml`
+/// yet. Pure, for tests.
 fn host_flags(
     fresh: bool,
     existing: Option<HostFlags>,
@@ -477,6 +483,9 @@ fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config, no_mac: bool) -> Re
 
     switch_anix(ui, nix)?;
     let distro = env::var("WSL_DISTRO_NAME").unwrap_or_else(|_| "NixOS".into());
+    if crate::host::HostFlags::load(nix.root)?.tailscale {
+        crate::tailscale::ensure_windows_node(ui, nix.root)?;
+    }
     crate::windows::ensure_extras(ui, nix.root, &cfg.anix, &distro);
     // The tunnel is optional and `code` may not be installed; the rest of the
     // install must not fail with it.
@@ -645,6 +654,28 @@ fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
     }
 
     switch_mac(ui, nix)?;
+
+    let mac_flags = crate::host::HostFlags::load(nix.root)?;
+    if mac_flags.tailscale {
+        ui.step("bringing up host Tailscale");
+        match crate::tailscale::mac_up(ui, nix.root) {
+            Ok(0) => {}
+            Ok(code) => ui.warn(&format!(
+                "host Tailscale needs attention (status {code}); open Tailscale and rerun `anix tailscale enable`"
+            )),
+            Err(error) => ui.warn(&format!("host Tailscale did not start: {error:#}")),
+        }
+    }
+    if mac_flags.rex {
+        ui.step("repairing Rex after the first switch");
+        let ran = ui.run(
+            "/run/current-system/sw/bin/anix",
+            &["rex", "repair", "--login"],
+        )?;
+        if !ran.ok() {
+            ui.warn("Rex repair did not finish; the login LaunchAgent will retry");
+        }
+    }
 
     ui.step("after the switch");
     if ui.ask("Mount the NFS export now?", true)? {

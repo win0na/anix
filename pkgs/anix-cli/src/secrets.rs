@@ -460,7 +460,7 @@ impl<'a> Secrets<'a> {
             let cachix = self.ask_secret_or_empty("Cachix token (blank to skip):")?;
             let macpass = self.ask_secret_or_empty("Mac login password (blank to skip):")?;
             let tailscale = if require_tailscale_key {
-                self.ask_secret_or_empty("Tailscale auth key (blank to skip):")?
+                self.ask_secret_or_empty("Tailscale auth key (required; blank stops the install):")?
             } else {
                 String::new()
             };
@@ -578,7 +578,7 @@ impl<'a> Secrets<'a> {
         if require_tailscale_key {
             let current = self.get(TAILSCALE_AUTHKEY).unwrap_or_default();
             if is_empty_secret(&current) {
-                let key = self.ask_secret_or_empty("Tailscale auth key (blank to skip):")?;
+                let key = self.ask_secret_or_empty("Tailscale auth key (required; blank stops the install):")?;
                 self.set_value(TAILSCALE_AUTHKEY, key.trim())?;
                 if key.trim().is_empty() {
                     self.ui().warn(

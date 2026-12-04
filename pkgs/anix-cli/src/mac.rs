@@ -1,7 +1,8 @@
 use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -625,15 +626,17 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
                 ui.warn("host Tailscale did not finish; run `anix tailscale enable` on the Mac");
             }
         }
-        ui.step("Repairing Rex after the first switch");
-        let repair = remote.key_run(&[
-            "/run/current-system/sw/bin/anix",
-            "rex",
-            "repair",
-            "--login",
-        ])?;
-        if !repair.ok() {
-            ui.warn("Rex repair did not finish; the login LaunchAgent will retry");
+        if mac_flags.rex {
+            ui.step("Repairing Rex after the first switch");
+            let repair = remote.key_run(&[
+                "/run/current-system/sw/bin/anix",
+                "rex",
+                "repair",
+                "--login",
+            ])?;
+            if !repair.ok() {
+                ui.warn("Rex repair did not finish; the login LaunchAgent will retry");
+            }
         }
         record_host_key(ui, &remote, &root, &config.mac_host)?;
         ui.step("Installing the Herdr plugins");
@@ -1136,6 +1139,27 @@ fn read_mac_local(ui: &Ui, remote: &Remote, name: &str) -> Result<Option<String>
     }
 }
 
+fn secure_temp_dir() -> Result<PathBuf> {
+    use std::io::ErrorKind;
+    for attempt in 0..100 {
+        let dir = env::temp_dir().join(format!(
+            "anix-mac-local-{}-{attempt}",
+            std::process::id()
+        ));
+        match fs::create_dir(&dir) {
+            Ok(()) => {
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+                return Ok(dir);
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not create {}", dir.display()));
+            }
+        }
+    }
+    bail!("could not create a temporary directory for the Mac's local files")
+}
+
 fn restore_mac_local(
     ui: &Ui,
     remote: &Remote,
@@ -1156,10 +1180,22 @@ fn restore_mac_local(
         return Ok(());
     }
 
-    let dir = env::temp_dir().join(format!("anix-mac-local-{}", std::process::id()));
-    fs::create_dir_all(&dir)?;
-    for (name, text) in &files {
-        fs::write(dir.join(name), text)?;
+    let dir = secure_temp_dir()?;
+    let write = (|| -> Result<()> {
+        for (name, text) in &files {
+            let mut handle = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join(name))?;
+            handle.write_all(text.as_bytes())?;
+            handle.sync_all()?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = write {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(error);
     }
     let command = "set -e; mkdir -p \"$HOME/.config/anix/local\"; tar -xf - -C \"$HOME/.config/anix/local\"; [ ! -f \"$HOME/.config/anix/local/host.toml\" ] || chmod 0644 \"$HOME/.config/anix/local/host.toml\"; [ ! -f \"$HOME/.config/anix/local/rex-enrol.json\" ] || chmod 0600 \"$HOME/.config/anix/local/rex-enrol.json\"";
     let copied = remote.copy(&dir, &members, command);

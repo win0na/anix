@@ -14,7 +14,7 @@ import {
   stripToken,
 } from "../../home/default/opencode/rex-resume/osc.js";
 
-const TOKEN = "dummy-token-replace-me";
+const TEST_TOKEN = "test-token-not-a-secret";
 
 test("clear is suppressed once terminal loss is signalled", () => {
   const liveness = createLiveness();
@@ -25,14 +25,14 @@ test("clear is suppressed once terminal loss is signalled", () => {
 });
 
 test("forgetToken removes the token from an environment but keeps it in memory", () => {
-  const env = { [TOKEN_ENV]: TOKEN, PATH: "/bin" };
+  const env = { [TOKEN_ENV]: TEST_TOKEN, PATH: "/bin" };
   const store = {};
 
-  assert.equal(forgetToken(env, store), TOKEN);
+  assert.equal(forgetToken(env, store), TEST_TOKEN);
   assert.equal(env[TOKEN_ENV], undefined);
   assert.equal(env.PATH, "/bin");
-  assert.equal(store[Symbol.for("anix.rex.osc7577.token")], TOKEN);
-  assert.equal(recallToken(env, store), TOKEN);
+  assert.equal(store[Symbol.for("anix.rex.osc7577.token")], TEST_TOKEN);
+  assert.equal(recallToken(env, store), TEST_TOKEN);
 });
 
 test("recallToken prefers a live environment value", () => {
@@ -41,7 +41,7 @@ test("recallToken prefers a live environment value", () => {
 });
 
 test("stripToken removes the token from a shell hook input", () => {
-  const input = { command: "env", env: { [TOKEN_ENV]: TOKEN, HOME: "/home/x" } };
+  const input = { command: "env", env: { [TOKEN_ENV]: TEST_TOKEN, HOME: "/home/x" } };
   assert.equal(stripToken(input), input);
   assert.equal(input.env[TOKEN_ENV], undefined);
   assert.equal(input.env.HOME, "/home/x");
@@ -53,16 +53,16 @@ test("resumeReport encodes the OpenCode session and MAC", () => {
     pid: 74_877,
     argv: ["opencode", "--session", "ses_abc"],
     cwd: "/home/user/project",
-    token: TOKEN,
+    token: TEST_TOKEN,
     now,
   });
 
   const argv = ["opencode", "--session", "ses_abc"];
   const body = `pid=74877:time=1795543200:argv=${argv.map(base64).join(",")}:cwd=${base64("/home/user/project")}`;
-  const expected = `\x1b]7577;${body}:mac=${createHash("sha256").update(`${body}:${TOKEN}`).digest("hex")}\x1b\\`;
+  const expected = `\x1b]7577;${body}:mac=${createHash("sha256").update(`${body}:${TEST_TOKEN}`).digest("hex")}\x1b\\`;
 
   assert.equal(report, expected);
-  assert.equal(mac(body, TOKEN), createHash("sha256").update(`${body}:${TOKEN}`).digest("hex"));
+  assert.equal(mac(body, TEST_TOKEN), createHash("sha256").update(`${body}:${TEST_TOKEN}`).digest("hex"));
 });
 
 test("resumeReport omits a relative working directory", () => {
@@ -70,7 +70,7 @@ test("resumeReport omits a relative working directory", () => {
     pid: 1,
     argv: ["opencode"],
     cwd: "relative/dir",
-    token: TOKEN,
+    token: TEST_TOKEN,
     now: 1_795_543_200_000,
   });
   assert.match(report, /^\x1b\]7577;pid=1:time=1795543200:argv=.*:mac=[0-9a-f]{64}\x1b\\$/);
@@ -79,17 +79,17 @@ test("resumeReport omits a relative working directory", () => {
 
 test("clearReport emits the clear record for the same pid", () => {
   const now = 1_795_543_201_000;
-  const report = clearReport({ pid: 74_877, token: TOKEN, now });
+  const report = clearReport({ pid: 74_877, token: TEST_TOKEN, now });
   const body = "pid=74877:time=1795543201:clear=1";
   assert.equal(
     report,
-    `\x1b]7577;${body}:mac=${createHash("sha256").update(`${body}:${TOKEN}`).digest("hex")}\x1b\\`,
+    `\x1b]7577;${body}:mac=${createHash("sha256").update(`${body}:${TEST_TOKEN}`).digest("hex")}\x1b\\`,
   );
 });
 
 test("resumeReport rejects missing inputs instead of writing a bad report", () => {
-  assert.throws(() => resumeReport({ pid: 0, argv: ["x"], token: TOKEN }), /pid/);
-  assert.throws(() => resumeReport({ pid: 1, argv: [], token: TOKEN }), /argv/);
+  assert.throws(() => resumeReport({ pid: 0, argv: ["x"], token: TEST_TOKEN }), /pid/);
+  assert.throws(() => resumeReport({ pid: 1, argv: [], token: TEST_TOKEN }), /argv/);
   assert.throws(() => resumeReport({ pid: 1, argv: ["x"] }), /token/);
   assert.throws(() => clearReport({ pid: 1 }), /token/);
 });

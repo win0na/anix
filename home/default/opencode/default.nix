@@ -42,7 +42,8 @@
         if [ -e "$dst" ] && cmp -s "$src" "$dst"; then
           # Keep the managed mode without rewriting the file: the path unit
           # watches opencode.json and a content-preserving chmod is quiet.
-          chmod 644 "$dst"
+          # A symlink into the Nix store is read-only; leave its mode alone.
+          [ -L "$dst" ] || chmod 644 "$dst"
           return 0
         fi
         if [ -e "$dst" ]; then

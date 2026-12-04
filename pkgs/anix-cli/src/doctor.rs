@@ -452,20 +452,29 @@ fn key_expiry_check(expiry: Option<&str>) -> Check {
     if expiry.starts_with("0001-") {
         return Check::ok("tailscale-key", "host key does not expire");
     }
-    if expiry_expired(expiry, &probe::today()) {
+    let today = probe::today();
+    if expiry_date(expiry).as_deref() == Some(today.as_str()) {
+        return Check::warn("tailscale-key", format!("host key expires today ({expiry})"))
+            .fix("reauthenticate the host node in the admin console");
+    }
+    if expiry_expired(expiry, &today) {
         return Check::action("tailscale-key", format!("host key expired ({expiry})"))
             .fix("reauthenticate the host node in the admin console");
     }
     Check::ok("tailscale-key", format!("host key expires {expiry}"))
 }
 
-fn expiry_expired(expiry: &str, today: &str) -> bool {
+fn expiry_date(expiry: &str) -> Option<String> {
     let compact: String = expiry
         .chars()
         .take(10)
         .filter(|character| character.is_ascii_digit())
         .collect();
-    compact.len() == 8 && compact.as_str() <= today
+    (compact.len() == 8).then_some(compact)
+}
+
+fn expiry_expired(expiry: &str, today: &str) -> bool {
+    expiry_date(expiry).is_some_and(|date| date.as_str() < today)
 }
 
 fn has_peer(status: &serde_json::Value, wanted: &str) -> bool {
@@ -893,10 +902,15 @@ mod tests {
 
     #[test]
     fn key_expiry_compares_the_date_prefix() {
-        assert!(expiry_expired("2026-12-04T00:00:00Z", "20261204"));
+        // Same day is "expires today", not expired yet.
+        assert!(!expiry_expired("2026-12-04T00:00:00Z", "20261204"));
         assert!(expiry_expired("2026-12-03T00:00:00Z", "20261204"));
         assert!(!expiry_expired("2026-12-05T00:00:00Z", "20261204"));
         assert!(!expiry_expired("not-a-date", "20261204"));
+        assert_eq!(
+            expiry_date("2026-12-04T00:00:00Z").as_deref(),
+            Some("20261204")
+        );
     }
 
     #[test]

@@ -32,7 +32,7 @@ behavior belongs. A how-to links to it instead of explaining it.
 | a how-to: `editor` | 75 | 450 |
 | an explanation: `how-it-works` | 200 | 1400 |
 | `troubleshooting.md` | 110 | 660 |
-| `rex.md` | 150 | 1000 |
+| `rex.md` | 165 | 1200 |
 | `reference.md` | generated | - |
 
 `./scripts/check.sh` fails a page over its ceiling. `reference.md` and this page

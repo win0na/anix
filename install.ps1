@@ -1,12 +1,15 @@
 #Requires -Version 5.1
 # Windows side of the anix install; the CLI stages this to %LOCALAPPDATA%\anix and drives one -Action (elevated via gsudo).
 param(
-  [ValidateSet('Install', 'Import', 'Firewall', 'KeepAlive', 'Tssh', 'Interop')]
+  [ValidateSet('Install', 'Import', 'Firewall', 'KeepAlive', 'Tssh', 'Interop', 'Tailscale')]
   [string]$Action = 'Install',
   [switch]$Yes,
   [switch]$Migrate,
   [switch]$NoMac,
   [switch]$NoTailscale,
+  # WSL path of the reusable key. The action copies it to %TEMP%, uses a
+  # file: argument, and deletes the copy in finally; the key is never argv.
+  [string]$AuthKeyFile = '',
   [string]$Distro = 'NixOS',
   [string]$Destination = "$env:LOCALAPPDATA\anix\$Distro",
   [string]$ImageUrl = 'https://github.com/nix-community/NixOS-WSL/releases/download/2605.7.2/nixos.wsl',
@@ -308,6 +311,7 @@ or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH.
     '-Action', $Action, '-Distro', $Distro, '-Destination', $Destination,
     '-ImageUrl', $ImageUrl, '-ImageSha256', $ImageSha256, '-User', $User, '-Flake', $Flake,
     '-SelfUrl', $SelfUrl, '-ExpectedSid', $sid)
+  if ($AuthKeyFile) { $forward += @('-AuthKeyFile', $AuthKeyFile) }
   if ($scriptSha) { $forward += @('-StagedSha256', $scriptSha) }
   if ($Yes) { $forward += '-Yes' }
   if ($Migrate) { $forward += '-Migrate' }
@@ -495,6 +499,98 @@ function Install-Tssh {
     if ($LASTEXITCODE -ne 0) { Write-Warning 'could not install tssh; run: winget install trzsz.tssh' }
   } catch {
     Write-Warning "could not install tssh: $($_.Exception.Message)"
+  }
+}
+function Get-TailscaleExe {
+  $cmd = Get-Command tailscale.exe -ErrorAction SilentlyContinue
+  if ($cmd) { return $cmd.Source }
+  $exe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+  if (Test-Path -LiteralPath $exe -PathType Leaf) { return $exe }
+  $null
+}
+function Install-TailscaleExe {
+  $exe = Get-TailscaleExe
+  if ($exe) { return $exe }
+  if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) { return $null }
+  Say 'installing Tailscale'
+  try {
+    & winget.exe install --id Tailscale.Tailscale --exact --silent `
+      --accept-package-agreements --accept-source-agreements | Out-Host
+  } catch {
+    Write-Warning "could not install Tailscale: $($_.Exception.Message)"
+  }
+  for ($i = 0; $i -lt 15; $i++) {
+    Start-Sleep -Seconds 2
+    $exe = Get-TailscaleExe
+    if ($exe) { return $exe }
+  }
+  $null
+}
+function Get-TailscaleStatus([string]$Exe) {
+  $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  try {
+    $text = (& $Exe status --json 2>$null | Out-String)
+    $ok = ($LASTEXITCODE -eq 0)
+  } catch {
+    $text = ''; $ok = $false
+  }
+  $ErrorActionPreference = $saved
+  if (-not $ok -or [string]::IsNullOrWhiteSpace($text)) { return $null }
+  try { return ($text | ConvertFrom-Json) } catch { return $null }
+}
+function Test-TailscaleApc($Status) {
+  if (-not $Status -or -not $Status.Self) { return $false }
+  if ([string]$Status.Self.HostName -ieq 'apc') { return $true }
+  $dns = [string]$Status.Self.DNSName
+  if ($dns) {
+    $label = $dns.TrimEnd('.').Split('.')[0]
+    if ($label -ieq 'apc') { return $true }
+  }
+  return $false
+}
+function Set-Tailscale {
+  $exe = Install-TailscaleExe
+  if (-not $exe) {
+    Write-Warning 'Tailscale is not installed; install it from https://tailscale.com/download/windows, sign in, then rerun anix tailscale enable'
+    return
+  }
+  $service = Get-Service -Name Tailscale -ErrorAction SilentlyContinue
+  if ($service -and $service.Status -ne 'Running') {
+    try { Start-Service -Name Tailscale } catch { }
+  }
+  $status = $null
+  for ($i = 0; $i -lt 10; $i++) {
+    $status = Get-TailscaleStatus $exe
+    if ($status) { break }
+    Start-Sleep -Seconds 2
+  }
+  if (Test-TailscaleApc $status) { Say 'Tailscale is up as apc'; return }
+
+  $temp = $null
+  try {
+    if ($AuthKeyFile -and (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
+      $temp = Join-Path $env:TEMP ('anix-tailscale-' + [guid]::NewGuid().ToString('N') + '.key')
+      Copy-Item -LiteralPath $AuthKeyFile -Destination $temp -Force
+    }
+    if (-not $status -or -not $status.Self) {
+      if (-not $temp) {
+        Write-Warning 'Tailscale is installed but not signed in; sign in through the Tailscale menu on apc, then rerun anix tailscale enable'
+        return
+      }
+      & $exe up "--auth-key=file:$temp" --hostname=apc --accept-dns=true --accept-routes=false | Out-Host
+    } else {
+      & $exe set --hostname=apc | Out-Host
+    }
+    for ($i = 0; $i -lt 15; $i++) {
+      Start-Sleep -Seconds 2
+      $status = Get-TailscaleStatus $exe
+      if (Test-TailscaleApc $status) { Say 'Tailscale is up as apc'; return }
+    }
+    Write-Warning 'Tailscale did not report the node name apc; sign in through the menu and rerun anix tailscale enable'
+  } catch {
+    Write-Warning "Tailscale setup failed: $($_.Exception.Message)"
+  } finally {
+    if ($temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
   }
 }
 function Ensure-SshKey {
@@ -929,10 +1025,15 @@ function Invoke-Install {
   if ($Yes) { $install += '--yes' }
   if ($NoMac) { $install += '--no-mac' }
   if ($NoTailscale) { $install += '--no-tailscale' }
-  & wsl.exe @install | Out-Host
+  $installOutput = & wsl.exe @install 2>&1
+  $installOutput | Out-Host
   $code = $LASTEXITCODE
   if ($code -eq 3) {
-    Say 'WSL networking changed; run wsl --shutdown from Windows, then rerun this installer.'
+    if (($installOutput | Out-String) -match 'wsl --shutdown') {
+      Say 'WSL networking changed; run wsl --shutdown from Windows, then rerun this installer.'
+    } else {
+      Say 'anix install needs a human step; read the message above, then rerun this installer.'
+    }
     exit 3
   }
   if ($code -ne 0) { Fail 'anix install failed; rerun it inside the distro' }
@@ -941,13 +1042,14 @@ function Invoke-Install {
 
 if (-not (Test-Admin)) {
   if ($Action -eq 'Import') { Fail 'Import needs an elevated PowerShell; the anix CLI stages it through gsudo' }
-  if ($Action -in @('Install', 'Firewall', 'KeepAlive')) { Invoke-Elevated }
+  if ($Action -in @('Install', 'Firewall', 'KeepAlive', 'Tailscale')) { Invoke-Elevated }
 }
 switch ($Action) {
   'Import' { Invoke-Import }
   'Firewall' { Set-Firewall }
   'KeepAlive' { Set-KeepAlive }
   'Tssh' { Install-Tssh }
+  'Tailscale' { Set-Tailscale }
   # The CLI treats exit 3 as "no change" and skips the wsl --shutdown note.
   'Interop' {
     if (Set-Interop) {

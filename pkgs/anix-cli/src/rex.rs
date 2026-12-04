@@ -21,6 +21,15 @@ pub(crate) const DEFAULT_CONFIG: &str = "/etc/rex/init.lua";
 pub(crate) const SETTINGS_PATH: &str = "Rex → Settings → Server → Tailscale";
 const ENROL_REL: &str = "local/rex-enrol.json";
 const REX_ENV: [(&str, &str); 1] = [("REX_AUTOSTART", "0")];
+/// The system service writes its machine-local state under `/run/rex`; the
+/// CLI must point at the same directory or `hosts` reports an unreachable
+/// local half even when `REX_HOME` reaches the shared socket.
+const REX_RUNTIME_DIR: &str = "/run/rex";
+const HOME_ENV: [(&str, &str); 3] = [
+    ("REX_AUTOSTART", "0"),
+    ("REX_HOME", SOCKET),
+    ("REX_RUNTIME_DIR", REX_RUNTIME_DIR),
+];
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -268,18 +277,20 @@ impl<'a> Rex<'a> {
 
     fn home_capture(&self, tail: &[&str]) -> Result<Output> {
         let args = self.home_args(tail);
-        self.ui.capture_env(
-            &self.program,
-            &args,
-            &[("REX_AUTOSTART", "0"), ("REX_HOME", SOCKET)],
-        )
+        self.ui.capture_env(&self.program, &args, &HOME_ENV)
     }
 
+    /// A temporary `server tailscale on` must attach to the system server. It
+    /// must never autostart a detached server on the shared socket when
+    /// `rex.service` is down.
     fn run_temporary(&self, tail: &[&str]) -> Result<Ran> {
-        let mut args = vec!["-S".to_string(), SOCKET.to_string()];
+        let mut args = vec![
+            "-S".to_string(),
+            SOCKET.to_string(),
+            "--autostart=false".to_string(),
+        ];
         args.extend(tail.iter().map(|arg| arg.to_string()));
-        self.ui
-            .run_env(&self.program, &args, &[("REX_AUTOSTART", "1")])
+        self.ui.run_env(&self.program, &args, &REX_ENV)
     }
 }
 
@@ -535,6 +546,50 @@ fn endpoint(ui: &Ui) -> Result<u8> {
     host_fallback(ui)
 }
 
+/// The Rex node's DNS name from the host status, accepting the `-1` collision
+/// suffix. Falls back to `<preferred>.<suffix>` when the peer is not listed.
+pub(crate) fn rex_peer_dns(status: &Value, suffix: &str, preferred: &str) -> String {
+    let peer = status
+        .get("Peer")
+        .and_then(Value::as_object)
+        .and_then(|peers| {
+            peers.values().find(|node| {
+                let hostname = node.get("HostName").and_then(Value::as_str);
+                let label = node
+                    .get("DNSName")
+                    .and_then(Value::as_str)
+                    .map(|name| name.trim_end_matches('.'))
+                    .and_then(|name| name.split('.').next());
+                [hostname, label]
+                    .into_iter()
+                    .flatten()
+                    .any(|name| rex_name_matches(name, preferred))
+            })
+        });
+    let Some(peer) = peer else {
+        return format!("{preferred}.{suffix}");
+    };
+    if let Some(dns) = peer.get("DNSName").and_then(Value::as_str) {
+        let dns = dns.trim_end_matches('.');
+        if !dns.is_empty() {
+            return dns.to_string();
+        }
+    }
+    peer.get("HostName")
+        .and_then(Value::as_str)
+        .map(|hostname| format!("{hostname}.{suffix}"))
+        .unwrap_or_else(|| format!("{preferred}.{suffix}"))
+}
+
+fn rex_name_matches(name: &str, preferred: &str) -> bool {
+    if name.eq_ignore_ascii_case(preferred) {
+        return true;
+    }
+    name.strip_prefix(preferred)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+}
+
 fn host_fallback(ui: &Ui) -> Result<u8> {
     let status = match tailscale::status_json(ui) {
         Ok(status) => status,
@@ -560,7 +615,8 @@ fn host_fallback(ui: &Ui) -> Result<u8> {
         ui.fail("Rex is down; host Tailscale reports no MagicDNS suffix");
         return Ok(3);
     };
-    let url = format!("https://anix-rex.{suffix}");
+    let name = rex_peer_dns(&status, suffix, "anix-rex");
+    let url = format!("https://{name}");
     ui.warn(&format!("Rex service is down; host-node fallback (unverified): {url}"));
     ui.note("start Rex with `anix rex start`, then verify with `anix rex endpoint`");
     Ok(3)
@@ -568,9 +624,10 @@ fn host_fallback(ui: &Ui) -> Result<u8> {
 
 fn service(ui: &Ui, action: &str, confirm: bool) -> Result<u8> {
     if confirm
+        && !ui.assume_yes
         && !ui.ask(
             &format!("{action} rex.service? Running Rex sessions end."),
-            true,
+            false,
         )?
     {
         return Ok(0);
@@ -750,7 +807,12 @@ fn probe_builtin(ui: &Ui, rex: &Rex, route: &Value) -> Result<u8> {
         ui.fail("no hosts and host Tailscale reports no MagicDNS suffix");
         return Ok(3);
     };
-    let url = format!("https://anix-rex.{suffix}");
+    if ui.dry_run {
+        ui.info("would probe the builtin Rex endpoint with `whoami`");
+        return Ok(0);
+    }
+    let name = rex_peer_dns(route, suffix, "anix-rex");
+    let url = format!("https://{name}");
     ui.info(&format!("no hosts; probing {url}"));
     let output = rex.capture_target(&url, &["whoami"])?;
     if output.status.success() {
@@ -1350,6 +1412,23 @@ mod tests {
     }
 
     #[test]
+    fn a_collided_rex_peer_name_is_used_for_the_fallback() {
+        let status = json!({
+            "Peer": {
+                "n1": {"HostName": "anix-rex-1", "DNSName": "anix-rex-1.tailnet.ts.net."}
+            }
+        });
+        assert_eq!(
+            rex_peer_dns(&status, "tailnet.ts.net", "anix-rex"),
+            "anix-rex-1.tailnet.ts.net"
+        );
+        assert_eq!(
+            rex_peer_dns(&json!({"Peer": {}}), "tailnet.ts.net", "anix-rex"),
+            "anix-rex.tailnet.ts.net"
+        );
+    }
+
+    #[test]
     fn host_check_statuses_map_to_exit_codes() {
         assert_eq!(
             entry_status(&json!({"status": "reachable"})),
@@ -1441,8 +1520,24 @@ mod tests {
 
     #[test]
     fn a_bad_anix_rex_bin_is_an_action() {
-        std::env::set_var("ANIX_REX_BIN", "/no/such/rex");
-        assert!(bin().is_err());
-        std::env::remove_var("ANIX_REX_BIN");
+        let error = resolve_rex(
+            Some(Path::new("/no/such/rex")),
+            true,
+            Path::new("/no/helper"),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("ANIX_REX_BIN"));
+    }
+
+    #[test]
+    fn the_host_query_uses_the_service_runtime_dir() {
+        assert_eq!(
+            HOME_ENV,
+            [
+                ("REX_AUTOSTART", "0"),
+                ("REX_HOME", "/run/rex/server.sock"),
+                ("REX_RUNTIME_DIR", "/run/rex"),
+            ]
+        );
     }
 }

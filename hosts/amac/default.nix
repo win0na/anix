@@ -29,8 +29,9 @@ let
   rexAppInstall = lib.optionalString rexEnabled ''
     wanted=${rexBuild}
     installed=$(/usr/bin/defaults read "/Applications/Rex.app/Contents/Info.plist" CFBundleVersion 2>/dev/null || true)
-    installed=''${installed##*-}
-    installed=''${installed##*.}
+    # The build is not always the last run (`2275.1` and `1.0.0-2275` both
+    # occur), so compare the largest numeric component.
+    installed=$(printf '%s\n' "$installed" | /usr/bin/tr -cs '0-9' '\n' | /usr/bin/sort -n | /usr/bin/tail -n 1)
     case "$installed" in
       '''|*[!0-9]*) installed=0 ;;
     esac
@@ -235,6 +236,11 @@ in
       echo "warning: pmset rejected one or more settings on this Mac" >&2
   '';
 
+  # nix-darwin runs userLaunchd before postActivation. Install the app in the
+  # launchd script so the RunAtLoad login agent never starts before its bundle
+  # exists. This runs as root and does not need a sops secret.
+  system.activationScripts.launchd.text = lib.mkAfter rexAppInstall;
+
   # FileVault must be off for this to work. sops-nix writes the secret in
   # postActivation at priority 1500; 1600 runs after it.
   system.activationScripts.postActivation.text = lib.mkOrder 1600 ''
@@ -249,7 +255,6 @@ in
           < /run/secrets/mac-login-password || true
       fi
     fi
-    ${rexAppInstall}
   '';
 
   # Retry the NFS mount every five minutes until the WSL host is reachable.

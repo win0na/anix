@@ -642,10 +642,10 @@ Logins accept letters, digits, dot, underscore, and dash. `projectsDir` rejects 
 
 | `local/host.toml` key | Absent | Meaning |
 | --- | --- | --- |
-| `tailscale` | `false` | Run the host Tailscale node (`anix`, `amac`, or `apc`) for SSH, NFS, and Screen Sharing |
-| `rex` | `false` | Run the Rex server on the built-in tsnet node (`anix-rex` or `amac-rex`) |
+| `tailscale` | `false` | Run this host's Tailscale node (`anix` or `amac`) for SSH, NFS, and Screen Sharing; on WSL, `anix tailscale enable` also installs or renames the Windows node `apc` |
+| `rex` | `false` | Run the Rex server on the built-in tsnet node (`anix-rex` or `amac-rex`; a numeric collision suffix is accepted) |
 
-A fresh install writes both as `true`. An existing checkout with no `host.toml` keeps both off until `anix tailscale enable` or `anix rex enable`. `--no-tailscale` writes both off.
+A fresh install writes both as `true`. An existing checkout with no `host.toml` keeps both off until `anix tailscale enable` or `anix rex enable`. `--no-tailscale` writes both off. The file is host-local and machine-written: comments survive a rewrite, and an unknown key is rejected.
 
 ## Exit codes
 

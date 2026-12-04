@@ -247,12 +247,13 @@ fn plist_path() -> PathBuf {
 }
 
 pub(crate) fn parse_bundle_version(text: &str) -> Option<u32> {
-    let text = text.trim();
-    let end = text.rfind(|c: char| c.is_ascii_digit())? + 1;
-    let start = text[..end]
-        .rfind(|c: char| !c.is_ascii_digit())
-        .map_or(0, |index| index + 1);
-    text[start..end].parse().ok()
+    // CFBundleVersion is period- or dash-separated. The build is not always
+    // the last run (`2275.1` and `1.0.0-2275` both occur), so compare the
+    // largest numeric component. A component too large for u32 is ignored.
+    text.split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<u32>().ok())
+        .max()
 }
 
 fn app_version() -> Result<u32> {
@@ -331,15 +332,9 @@ fn action_hint(ui: &Ui, ts: &rex::Tsnet) {
     ui.note(&format!("open {}", rex::SETTINGS_PATH));
 }
 
-fn flags(ui: &Ui) -> Result<Option<HostFlags>> {
+fn flags(_ui: &Ui) -> Result<Option<HostFlags>> {
     match config::checkout_root(&env::current_dir().unwrap_or_else(|_| PathBuf::from("."))) {
-        Some(root) => match HostFlags::load(&root) {
-            Ok(flags) => Ok(Some(flags)),
-            Err(error) => {
-                ui.fail(&format!("{error:#}"));
-                Ok(None)
-            }
-        },
+        Some(root) => HostFlags::load(&root).map(Some),
         None => Ok(None),
     }
 }
@@ -466,8 +461,8 @@ fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
     Ok(code)
 }
 
-/// Accept the shared name, including the tailnet's `-1` suffix used when two
-/// Macs try to claim the same node name.
+/// Accept the shared name, including the tailnet's numeric collision suffix
+/// (`-1`, then `-2`) used when two Macs try to claim the same Rex node name.
 pub(crate) fn identity_ok(dns_name: Option<&str>, wanted: &str) -> bool {
     let Some(label) = dns_name
         .map(|name| name.trim_end_matches('.'))
@@ -697,7 +692,12 @@ fn probe_builtin(ui: &Ui, program: &str, route: &Value) -> Result<u8> {
         ui.fail("no hosts and host Tailscale reports no MagicDNS suffix");
         return Ok(3);
     };
-    let url = format!("https://{HOSTNAME}.{suffix}");
+    if ui.dry_run {
+        ui.info("would probe the builtin Rex endpoint with `whoami`");
+        return Ok(0);
+    }
+    let name = crate::rex::rex_peer_dns(route, suffix, HOSTNAME);
+    let url = format!("https://{name}");
     ui.info(&format!("no hosts; probing {url}"));
     let args = vec![
         "-S".to_string(),
@@ -834,7 +834,7 @@ fn restart(ui: &Ui) -> Result<u8> {
     if !app_running() {
         return start(ui);
     }
-    if !ui.ask("Restart Rex? Running Rex sessions end.", true)? {
+    if !ui.assume_yes && !ui.ask("Restart Rex? Running Rex sessions end.", false)? {
         return Ok(0);
     }
     if !quit_app(ui)? {
@@ -849,8 +849,14 @@ fn logs(ui: &Ui, options: &crate::rex::LogsArgs) -> Result<u8> {
         if let Some(socket) = socket {
             if !options.follow {
                 let rex = MacRex::new(ui)?;
-                let ran = rex.run_target(&socket, &["server", "logs"])?;
-                return Ok(if ran.ok() { 0 } else { 1 });
+                // The app starts its own server, so `server logs` often has
+                // nothing to show. Do not let an empty success hide the
+                // unified-log fallback below.
+                let output = rex.capture_target(&socket, &["server", "logs"])?;
+                if output.status.success() && !output.stdout.trim().is_empty() {
+                    print!("{}", output.stdout);
+                    return Ok(0);
+                }
             }
         }
     }
@@ -1230,6 +1236,9 @@ pub(crate) fn prefs_mismatch_values(
     if enabled.is_some_and(|value| !truthy(value)) {
         wrong.push(format!("{PREF_ENABLED} is not true"));
     }
+    if enabled.is_some_and(truthy) && hostname.is_none() {
+        wrong.push(format!("{PREF_HOSTNAME} is not set"));
+    }
     if hostname.is_some_and(|value| value != HOSTNAME) {
         wrong.push(format!("{PREF_HOSTNAME} is not {HOSTNAME}"));
     }
@@ -1249,6 +1258,13 @@ fn prefs_mismatch() -> Option<String> {
         pref(PREF_HOSTNAME).as_deref(),
         pref(PREF_MEMBERS).as_deref(),
     )
+}
+
+/// `tailnet-enabled` is the only preference that changes the app's startup
+/// mode. If it is absent (or any visible pref is wrong), the retry agent must
+/// keep trying to write it even while tsnet is otherwise healthy.
+fn prefs_incomplete() -> bool {
+    pref(PREF_ENABLED).is_none() || prefs_mismatch().is_some()
 }
 
 fn gui_uid() -> Option<String> {
@@ -1354,12 +1370,13 @@ fn asuser_defaults_read(uid: &str, key: &str) -> Option<String> {
     .filter(|value| !value.is_empty())
 }
 
-fn bootout(uid: &str, label: &str) {
-    let _ = proc::run(
+fn bootout(uid: &str, label: &str) -> bool {
+    proc::run(
         "launchctl",
         &["bootout", &format!("gui/{uid}/{label}")],
         Mode::Capture,
-    );
+    )
+    .is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -1794,7 +1811,8 @@ fn attempt_enrol(
     let error_text = ts.error.clone().unwrap_or_default();
     let class = classify_error(&error_text);
     if class == ErrorClass::Auth && state.key_sha256.as_deref() == Some(hash.as_str()) {
-        ui.warn(&format!("Rex rejected this auth key: {error_text}"));
+        let safe_error = redact_secret(&error_text, &key);
+        ui.warn(&format!("Rex rejected this auth key: {safe_error}"));
         ui.note("create a new tailscale-authkey on anix (`anix tailscale key`), then retry");
         ui.note("or log in through Rex → Settings → Server → Tailscale");
         return Ok(3);
@@ -2088,6 +2106,12 @@ fn retry(ui: &Ui, root: &Path, lock: &Lock) -> Result<u8> {
     };
     let ts = rex::tsnet(&raw);
     if rex::healthy_mac(&ts) {
+        if prefs_incomplete() {
+            let code = apply_prefs(ui)?;
+            if code != 0 {
+                return Ok(code);
+            }
+        }
         lock.mutate(root, |enrol| enrol.mark_healthy(now()))?;
         ui.ok("Rex is healthy; pending state cleared");
         return Ok(0);
@@ -2597,10 +2621,18 @@ mod tests {
     }
 
     #[test]
-    fn sha256_matches_the_standard_vector() {
+    fn sha256_matches_the_standard_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
         assert_eq!(
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
     }
 
@@ -2611,9 +2643,31 @@ mod tests {
     }
 
     #[test]
+    fn a_rejection_redacts_the_key() {
+        assert_eq!(
+            redact_secret("invalid key tskey-secret: no", "tskey-secret"),
+            "invalid key [redacted]: no"
+        );
+        assert_eq!(redact_secret("nothing", ""), "nothing");
+    }
+
+    #[test]
+    fn enabled_without_a_hostname_is_a_mismatch() {
+        assert_eq!(
+            prefs_mismatch_values(Some("true"), None, Some("false")).as_deref(),
+            Some("rex.server.tailnet-hostname is not set")
+        );
+        assert_eq!(prefs_mismatch_values(None, None, None), None);
+        assert_eq!(
+            prefs_mismatch_values(Some("true"), Some(HOSTNAME), Some("false")),
+            None
+        );
+    }
+
+    #[test]
     fn bundle_versions_must_be_integers() {
         assert_eq!(parse_bundle_version("2275"), Some(2275));
-        assert_eq!(parse_bundle_version("2275.1"), Some(1));
+        assert_eq!(parse_bundle_version("2275.1"), Some(2275));
         assert_eq!(parse_bundle_version(" 2275\n"), Some(2275));
         assert_eq!(parse_bundle_version("abc"), None);
         assert_eq!(parse_bundle_version("1.0.0-2275"), Some(2275));
