@@ -140,6 +140,24 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     validate(&config.mac_host, "mac host")?;
     validate(&config.amac, "mac user")?;
 
+    // A dry run must not need keys or tools; a fresh Mac inspects the plan
+    // before it has either.
+    if ui.dry_run {
+        ui.info(&format!(
+            "Mac host {}, user {}",
+            config.mac_host, config.amac
+        ));
+        ui.note("check SSH, install Nix if missing, copy ~/.config/anix, add the amac recipient,");
+        ui.note("keep the Mac awake, enable Screen Sharing, and verify 5900 locally and remotely");
+        if options.disable_filevault {
+            ui.note("disable FileVault and wait for decryption");
+        } else {
+            ui.note("leave FileVault alone unless the run prompts and you accept");
+        }
+        ui.note("set auto-login from mac-login-password, verify it, then open the first switch");
+        return Ok(0);
+    }
+
     let personal = secrets::personal_key()?;
     if !is_nonempty(&personal) {
         bail!("missing personal age key; run anix install to restore it from Apple Passwords");
@@ -160,22 +178,6 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     let nix = Nix::new(ui, &root, "anix");
     let secrets = Secrets::new(&nix);
     let remote = Remote::new(ui, &config.mac_host, &config.amac)?;
-
-    if ui.dry_run {
-        ui.info(&format!(
-            "Mac host {}, user {}",
-            config.mac_host, config.amac
-        ));
-        ui.note("check SSH, install Nix if missing, copy ~/.config/anix, add the amac recipient,");
-        ui.note("keep the Mac awake, enable Screen Sharing, and verify 5900 locally and remotely");
-        if options.disable_filevault {
-            ui.note("disable FileVault and wait for decryption");
-        } else {
-            ui.note("leave FileVault alone unless the run prompts and you accept");
-        }
-        ui.note("set auto-login from mac-login-password, verify it, then open the first switch");
-        return Ok(0);
-    }
 
     let (password, prompted) = read_password(ui, &secrets)?;
 

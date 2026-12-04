@@ -164,6 +164,14 @@ impl<'a> Secrets<'a> {
         self.ssh_to_age(&public).map(Some)
     }
 
+    fn host_recipient_quiet(&self) -> Option<String> {
+        let public = fs::read_to_string(host_key_pub()).ok()?;
+        if public.trim().is_empty() {
+            return None;
+        }
+        self.ssh_to_age(&public).ok()
+    }
+
     pub fn ensure_personal_key(&self, mac_side: bool) -> Result<String> {
         let key = personal_key()?;
         let exists = key.metadata().map(|m| m.len() > 0).unwrap_or(false);
@@ -909,10 +917,17 @@ impl<'a> Secrets<'a> {
     pub fn ensure_recovery_key(&self) -> Result<()> {
         let path = self.config();
         let text = fs::read_to_string(&path).unwrap_or_default();
-        if text
-            .lines()
-            .any(|line| line.starts_with("  recovery: &recovery "))
-        {
+        let recipients = encrypted_age_recipients(&self.file());
+        let personal = personal_key()
+            .ok()
+            .and_then(|key| self.age_pub(&key).ok());
+        let host = self.host_recipient_quiet();
+        if recovery_recipient_present(
+            &text,
+            &recipients,
+            personal.as_deref(),
+            host.as_deref(),
+        ) {
             self.ui().info("recovery recipient: present");
             return Ok(());
         }
@@ -1183,6 +1198,23 @@ fn temp_beside(path: &Path) -> Result<PathBuf> {
     Ok(dir.join(format!(".{}.tmp", name.to_string_lossy())))
 }
 
+/// A recreated `.sops.yaml` keeps the encrypted file's recipients but not
+/// their anchor names. Treat any recipient that is neither the personal key
+/// nor this host's key as preserved recovery material, so `install` does not
+/// generate a second recovery key over an old one.
+fn recovery_recipient_present(
+    text: &str,
+    recipients: &[String],
+    personal: Option<&str>,
+    host: Option<&str>,
+) -> bool {
+    text.lines()
+        .any(|line| line.starts_with("  recovery: &recovery "))
+        || recipients.iter().any(|recipient| {
+            Some(recipient.as_str()) != personal && Some(recipient.as_str()) != host
+        })
+}
+
 /// The `sops.age` recipient lines of an encrypted file. Reading them before a
 /// missing `.sops.yaml` is recreated keeps offline recovery keys from being
 /// silently dropped by `sops updatekeys`.
@@ -1361,6 +1393,33 @@ mod tests {
         assert!(text.contains("      - age1host"));
         assert!(text.contains("      - age1recovery"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unnamed_preserved_recipient_counts_as_recovery() {
+        let recipients = vec![
+            "age1personal".to_string(),
+            "age1host".to_string(),
+            "age1oldrecovery".to_string(),
+        ];
+        assert!(recovery_recipient_present(
+            "keys:\n  personal: &personal age1personal\n",
+            &recipients,
+            Some("age1personal"),
+            Some("age1host"),
+        ));
+        assert!(!recovery_recipient_present(
+            "keys:\n  personal: &personal age1personal\n",
+            &recipients[..2],
+            Some("age1personal"),
+            Some("age1host"),
+        ));
+        assert!(recovery_recipient_present(
+            "keys:\n  recovery: &recovery age1oldrecovery\n",
+            &[],
+            Some("age1personal"),
+            Some("age1host"),
+        ));
     }
 
     #[test]

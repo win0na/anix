@@ -161,7 +161,8 @@ seed_wslconfig() {
   assert_file "$ANIX_E2E_SYSTEM/switch.ok"
   log="$ANIX_E2E_WIN_ROOT/Users/e2e/AppData/Local/Temp/anix/anix-install.log"
   assert_file "$log"
-  grep -q 'Tailscale' "$log"
+  grep -q 'Tailscale auth-key-file=.*prefix=tskey-' "$log"
+  ! grep -q 'missing=1' "$log"
 }
 
 @test "tailscale key checks the WSL checkpoint before storing the key" {

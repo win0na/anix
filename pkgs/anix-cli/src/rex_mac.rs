@@ -266,12 +266,10 @@ pub(crate) fn parse_bundle_version(text: &str) -> Option<u32> {
         .filter(|part| !part.is_empty())
         .filter_map(|part| part.parse::<u32>().ok())
         .collect();
-    let latest = parts
-        .iter()
-        .copied()
+    parts
+        .into_iter()
         .filter(|part| *part < 1_000_000)
-        .max();
-    latest.or_else(|| parts.into_iter().max())
+        .max()
 }
 
 fn app_version() -> Result<u32> {
@@ -1792,7 +1790,10 @@ fn write_enrol_locked(root: &Path, enrol: &Enrol) -> Result<()> {
 
 /// Caller already holds the enrolment lock.
 fn remove_enrol_locked(root: &Path) -> Result<()> {
-    match fs::remove_file(enrol_path(root)) {
+    // A dotfile-managed record can be a symlink. Delete its target, not the
+    // link, so the next write keeps writing through the same link.
+    let path = crate::host::write_target(&enrol_path(root))?;
+    match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).context("could not delete local/rex-enrol.json"),
@@ -2627,6 +2628,32 @@ mod tests {
     }
 
     #[test]
+    fn disabling_follows_a_symlinked_enrolment_record() {
+        let dir = tempdir();
+        let target = dir.join("dotfiles/rex-enrol.json");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "{\"version\":1}\n").unwrap();
+        let link = dir.join(ENROL_REL);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        remove_enrol_locked(&dir).unwrap();
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!target.exists());
+
+        write_enrol_locked(&dir, &Enrol::default()).unwrap();
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(target.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn binary_precedence_prefers_a_real_file_then_path_then_helper() {
         let dir = tempdir();
         let env_bin = dir.join("env-rex");
@@ -3083,6 +3110,7 @@ mod tests {
         assert_eq!(parse_bundle_version("1.0.0-2275"), Some(2275));
         assert_eq!(parse_bundle_version("1.0.0.2275"), Some(2275));
         assert_eq!(parse_bundle_version("20261204.2275"), Some(2275));
+        assert_eq!(parse_bundle_version("20261204"), None);
         assert_eq!(parse_bundle_version(""), None);
     }
 }

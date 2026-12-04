@@ -55,10 +55,10 @@ let
             if /usr/bin/find "$lock" -maxdepth 0 -mmin +60 2>/dev/null | /usr/bin/grep -q .; then
               /bin/rmdir "$lock" 2>/dev/null || true
             fi
-          fi
-          if ! /bin/mkdir "$lock" 2>/dev/null; then
-            echo "another Rex.app update is running; leaving the current app" >&2
-            exit 0
+            if ! /bin/mkdir "$lock" 2>/dev/null; then
+              echo "another Rex.app update is running; leaving the current app" >&2
+              exit 0
+            fi
           fi
           trap '/bin/rm -rf "$stage"; /bin/rmdir "$lock" 2>/dev/null || true' EXIT
           # A previous activation killed mid-swap can leave the old bundle

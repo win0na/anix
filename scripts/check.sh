@@ -324,6 +324,37 @@ check_fragment() {
   fi
 }
 
+# Run the generated Rex.app lock block, not just its text. The first mkdir
+# succeeds on a free lock; a second unconditional mkdir would exit before the
+# stage path and leave every activation without an app.
+check_rex_lock() {
+  local config=$1 fragment=$2 dir=$3
+  local apps="$dir/rex-apps-$config" probe="$dir/rex-lock-$config.sh"
+  local log="$dir/rex-lock-$config.log"
+  rm -rf "$apps"
+  mkdir -p "$apps"
+  {
+    printf '#!/usr/bin/env bash\nset -eu\nwanted=1\ninstalled=0\napps=%q\n' "$apps"
+    awk '/if \[ "\$installed" -lt "\$wanted" \]; then/{on=1}
+         on && /trap .*rm -rf "\$stage"/{exit}
+         on{print}' "$fragment" |
+      sed 's#/Applications#$apps#g;
+           s#if /usr/bin/pgrep -x Rex >/dev/null 2>&1; then#if false; then#;
+           s#/bin/mkdir#mkdir#g; s#/bin/rmdir#rmdir#g;
+           s#/usr/bin/find#find#g; s#/usr/bin/grep#grep#g'
+    printf 'echo reached >"%s"\nexit 0\n)\nfi\nfi\n' "$apps/reached"
+  } >"$probe"
+  bash -n "$probe" || fail "$config Rex lock probe is not valid shell"
+  rm -f "$apps/reached"
+  bash "$probe" >"$log" 2>&1 ||
+    fail "$config Rex lock probe failed: $(tail -n 3 "$log")"
+  [[ -f "$apps/reached" ]] ||
+    fail "$config Rex app activation exits before acquiring the staging lock"
+  [[ -d "$apps/.Rex.app.lock" ]] ||
+    fail "$config Rex app activation did not hold the staging lock"
+  rm -rf "$apps"
+}
+
 for config in amac amac-intel; do
   echo "==> activation fragment: $config"
   check_fragment "$config postActivation" \
@@ -345,6 +376,7 @@ for config in amac amac-intel; do
     fail "$config Rex app install fragment does not sort the version numerically"
   grep -Fq 'tail -n 1' "$rex_fragment" ||
     fail "$config Rex app install fragment does not take the largest version component"
+  check_rex_lock "$config" "$rex_fragment" "$tmp_dir"
 done
 
 # The no-key flags-on path is the needs_login fallback: sops is absent, so
@@ -466,7 +498,7 @@ grep -Fq "if (\$NoMac) { \$forward += '-NoMac' }" "$repo_root/install.ps1" ||
   fail "install.ps1 drops -NoMac when it elevates"
 grep -Fq 'ANIX_TAILSCALE_KEY_FILE=' "$repo_root/install.ps1" ||
   fail "install.ps1 does not pass -AuthKeyFile into the WSL install"
-staging=$'if ($AuthKeyFile -and -not $NoTailscale) {\n    if (-not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {\n      Fail "-AuthKeyFile $AuthKeyFile does not exist"\n    }\n    $AuthKeyFile = (Resolve-Path -LiteralPath $AuthKeyFile).ProviderPath\n    try {\n      $stagedKey = New-RestrictedKeyFile (Read-TailscaleKeyBytes $AuthKeyFile)\n      $AuthKeyFile = $stagedKey\n    } catch {\n      Fail "could not stage the Tailscale key for elevation: $($_.Exception.Message)"\n    }\n  }'
+staging=$'if ($AuthKeyFile -and -not $NoTailscale) {\n    if (-not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {\n      Fail "-AuthKeyFile $AuthKeyFile does not exist or is not a file"\n    }\n    $AuthKeyFile = (Resolve-Path -LiteralPath $AuthKeyFile).ProviderPath\n    try {\n      $stagedKey = New-RestrictedKeyFile (Read-TailscaleKeyBytes $AuthKeyFile)\n      $AuthKeyFile = $stagedKey\n    } catch {\n      Fail "could not stage the Tailscale key for elevation: $($_.Exception.Message)"\n    }\n  }'
 grep -Fq "$staging" "$repo_root/install.ps1" ||
   fail "install.ps1 does not stage the key inside the elevation guard"
 grep -Fq 'if ($stagedKey) { Remove-KeyFile $stagedKey }' "$repo_root/install.ps1" ||

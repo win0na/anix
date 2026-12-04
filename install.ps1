@@ -395,7 +395,7 @@ or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH.
   }
   if ($AuthKeyFile -and -not $NoTailscale) {
     if (-not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
-      Fail "-AuthKeyFile $AuthKeyFile does not exist"
+      Fail "-AuthKeyFile $AuthKeyFile does not exist or is not a file"
     }
     $AuthKeyFile = (Resolve-Path -LiteralPath $AuthKeyFile).ProviderPath
     try {
@@ -1021,7 +1021,7 @@ function Invoke-Install {
       $keyEnv = ''
       if ($AuthKeyFile -and -not $NoTailscale) {
         if (-not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
-          Fail "-AuthKeyFile $AuthKeyFile does not exist"
+          Fail "-AuthKeyFile $AuthKeyFile does not exist or is not a file"
         }
         $resolvedKey = (Resolve-Path -LiteralPath $AuthKeyFile).ProviderPath
         $wslKey = (& wsl.exe -d $ubuntu -- wslpath -u $resolvedKey 2>$null | Select-Object -First 1)
@@ -1158,7 +1158,7 @@ function Invoke-Install {
   $installEnv = @("ANIX_FLAKE=$Flake")
   if ($AuthKeyFile -and -not $NoTailscale) {
     if (-not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
-      Fail "-AuthKeyFile $AuthKeyFile does not exist"
+      Fail "-AuthKeyFile $AuthKeyFile does not exist or is not a file"
     }
     # wslpath needs an absolute Windows path. The key itself never appears in
     # the command line.

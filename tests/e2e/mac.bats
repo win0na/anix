@@ -279,13 +279,32 @@ EOF
   grep -q '^no-switch= rex repair --login$' "$ANIX_E2E_MAC_HOME/anix-calls.log"
 }
 
-@test "a stuck Rex agent stops the checkout swap" {
+@test "a stuck Rex agent stops before the checkout swap" {
   export ANIX_E2E_LAUNCHCTL_STUCK=1
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
+  printf 'tailscale = false\nrex = true\n' \
+    >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  printf '{"version":1,"hostname":"amac-rex","attempts":2}\n' \
+    >"$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json"
   run mac --yes
   [ "$status" -ne 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "could not stop the Rex LaunchAgents"
-  [[ ! -e "$ANIX_E2E_MAC_HOME/.config/anix" ]]
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = \
+    $'tailscale = false\nrex = true' ]
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json")" = \
+    '{"version":1,"hostname":"amac-rex","attempts":2}' ]
   [[ ! -e "$ANIX_E2E_MAC_HOME/.config/anix.new" ]]
+  [[ -z $(compgen -G "$ANIX_E2E_MAC_HOME/.config/anix.bak.*" || true) ]]
+}
+
+@test "a dry run prints the plan without keys or secrets" {
+  rm -f "$HOME/.config/sops/age/keys.txt" "$HOME/.ssh/mac-builder" \
+    "$HOME/.ssh/mac-builder.pub" local/secrets/secrets.yaml local/.sops.yaml
+  run "$ANIX_CLI" mac --dry-run
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "Mac host amac, user $E2E_USER"
+  assert_contains "$output" "enable Screen Sharing"
+  [[ ! -e "$ANIX_E2E_MAC_HOME/.config/anix" ]]
 }
 
 @test "a failed local flag parse reloads the Rex agents" {
