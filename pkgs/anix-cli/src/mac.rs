@@ -325,31 +325,24 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         .map(|output| output.success())
         .unwrap_or(false);
 
-    // Stop the old agents before copying or swapping. A running agent can
+    // Stop the old agents before reading or copying. A running retry agent can
     // write an attempt after a snapshot, and it holds the old lock inode while
-    // the checkout moves aside. The switch loads them again.
+    // the checkout moves aside. The switch loads them again. Arm the guard
+    // before the bootout: a partial unload or a failed stop must reload what
+    // the loop already booted out.
+    let mut rex_agents = RexAgentsGuard {
+        remote: &remote,
+        armed: true,
+    };
     let stopped = remote.key_run(&[
         "for label in anix-rex-login anix-rex-retry; do launchctl bootout \"gui/$(id -u)/$label\" >/dev/null 2>&1 || true; done; i=0; while [ \"$i\" -lt 40 ]; do loaded=0; for label in anix-rex-login anix-rex-retry; do if launchctl print \"gui/$(id -u)/$label\" >/dev/null 2>&1; then loaded=1; fi; done; [ \"$loaded\" -eq 0 ] && exit 0; sleep 0.25; i=$((i+1)); done; echo 'could not stop the Rex LaunchAgents' >&2; exit 1",
     ])?;
     if !stopped.ok() {
         bail!("could not stop the Rex LaunchAgents before replacing the checkout");
     }
-    let mut rex_agents = RexAgentsGuard {
-        remote: &remote,
-        armed: true,
-    };
 
-    ui.step("Copying the repository to ~/.config/anix");
-    remote.copy_excluding(
-        &root,
-        &["."],
-        &[
-            "./local/host.toml",
-            "./local/rex-enrol.json",
-            "./local/rex-enrol.lock",
-        ],
-        "set -euo pipefail; rm -rf \"$HOME/.config/anix.new\"; mkdir -p \"$HOME/.config/anix.new\"; tar -xf - -C \"$HOME/.config/anix.new\"",
-    )?;
+    // Read and validate the stopped checkout before the full copy: an invalid
+    // host.toml should stop the run before it spends minutes over SSH.
     let old_host = read_mac_local(ui, &remote, "host.toml")?;
     let old_enrol = read_mac_local(ui, &remote, "rex-enrol.json")?;
     if let Some(text) = old_host.as_deref() {
@@ -371,6 +364,18 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         ui.warn("tailscale-authkey is missing on anix; the Mac will fall back to GUI login");
         ui.note("run `anix tailscale key` on anix to enable headless enrolment");
     }
+
+    ui.step("Copying the repository to ~/.config/anix");
+    remote.copy_excluding(
+        &root,
+        &["."],
+        &[
+            "./local/host.toml",
+            "./local/rex-enrol.json",
+            "./local/rex-enrol.lock",
+        ],
+        "set -euo pipefail; rm -rf \"$HOME/.config/anix.new\"; mkdir -p \"$HOME/.config/anix.new\"; tar -xf - -C \"$HOME/.config/anix.new\"",
+    )?;
 
     let seeded_host = if !checkout_existed {
         Some("tailscale = true\nrex = true\n".to_string())
@@ -701,6 +706,10 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         return Ok(1);
     }
 
+    // The switch may still be running; reloading the old agents now would
+    // race it. Leave them booted out and let the switch (or the next login)
+    // load the plists.
+    rex_agents.armed = false;
     ui.warn("no post.ok yet; inspect the first-switch log");
     ui.warn("the switch may still be running; wait for post.ok before rerunning, or two switches will race");
     Ok(1)
@@ -1215,12 +1224,24 @@ fn remote_anix(user: &str, command: &str) -> String {
     )
 }
 
-fn remote_link(remote: &Remote, name: &str) -> Option<String> {
-    let output = remote
-        .key_capture(&["readlink", &format!("$HOME/.config/anix/local/{name}")])
-        .ok()?;
-    let target = output.stdout.trim();
-    (output.success() && !target.is_empty()).then(|| target.to_string())
+/// Return the link target and whether it resolves inside the old checkout.
+/// A link into the old checkout cannot survive the swap (the target moves to
+/// `.bak.<timestamp>.<pid>`), so the preserved text must be written as a
+/// regular file instead. A dangling link also fails the probe; the caller
+/// then writes the text it already read.
+fn remote_link(remote: &Remote, name: &str) -> Option<(String, bool)> {
+    // macOS readlink has no -f; resolve one level with cd/pwd instead.
+    let command = format!(
+        "target=$(readlink \"$HOME/.config/anix/local/{name}\") || exit 1; case \"$target\" in /*) resolved=$target ;; *) resolved=\"$HOME/.config/anix/local/$target\" ;; esac; [ -e \"$resolved\" ] || exit 1; dir=$(CDPATH= cd \"$(dirname \"$resolved\")\" && pwd -P) || exit 1; resolved=$dir/$(basename \"$resolved\"); case \"$resolved\" in \"$HOME/.config/anix\"|\"$HOME/.config/anix/\"*) printf '1\\n' ;; *) printf '0\\n' ;; esac; printf '%s\\n' \"$target\""
+    );
+    let output = remote.key_capture(&[command.as_str()]).ok()?;
+    if !output.success() {
+        return None;
+    }
+    let mut lines = output.stdout.lines();
+    let inside = lines.next()? == "1";
+    let target = lines.next()?.to_string();
+    (!target.is_empty()).then_some((target, inside))
 }
 
 fn restore_mac_local(
@@ -1234,19 +1255,21 @@ fn restore_mac_local(
     let mut files = Vec::new();
     let mut links = Vec::new();
     if let Some(text) = host {
-        if let Some(target) = remote_link(remote, "host.toml") {
-            links.push(("host.toml", target));
-        } else {
-            members.push("host.toml");
-            files.push(("host.toml", text));
+        match remote_link(remote, "host.toml") {
+            Some((target, false)) => links.push(("host.toml", target)),
+            _ => {
+                members.push("host.toml");
+                files.push(("host.toml", text));
+            }
         }
     }
     if let Some(text) = enrol {
-        if let Some(target) = remote_link(remote, "rex-enrol.json") {
-            links.push(("rex-enrol.json", target));
-        } else {
-            members.push("rex-enrol.json");
-            files.push(("rex-enrol.json", text));
+        match remote_link(remote, "rex-enrol.json") {
+            Some((target, false)) => links.push(("rex-enrol.json", target)),
+            _ => {
+                members.push("rex-enrol.json");
+                files.push(("rex-enrol.json", text));
+            }
         }
     }
     if members.is_empty() && links.is_empty() {
@@ -1281,17 +1304,22 @@ fn restore_mac_local(
     if !links.is_empty() {
         let mut command = format!("set -e; mkdir -p \"{checkout}/local\"");
         for (name, target) in &links {
-            let path = format!("{checkout}/local/{name}");
+            // `checkout` is the literal `$HOME/.config/anix.new`; quote it
+            // with double quotes so the remote shell expands HOME. A
+            // single-quoted path created a literal `$HOME` directory and the
+            // link was silently lost.
+            let path = format!("\"{checkout}/local/{name}\"");
             command.push_str(&format!(
-                "; rm -f {}; ln -s {} {}",
-                crate::ssh::shell_word(&path),
-                crate::ssh::shell_word(target),
-                crate::ssh::shell_word(&path)
+                "; rm -f {path}; ln -s -- {} {path}",
+                crate::ssh::shell_word(target)
             ));
         }
-        remote
+        let ran = remote
             .key_run(&[command.as_str()])
             .with_context(|| "could not restore the Mac's local symlinks")?;
+        if !ran.ok() {
+            bail!("could not restore the Mac's local symlinks");
+        }
     }
     if host.is_some() {
         ui.ok("Mac host flags preserved");

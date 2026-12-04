@@ -344,9 +344,30 @@ impl<'a> Secrets<'a> {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(&example, &path)?;
-            self.ui()
-                .info("created local/.sops.yaml from .sops.yaml.example");
+            // The encrypted file records its current recipients. Copying the
+            // example alone would drop the host and recovery recipients on
+            // the next `sops updatekeys`, so rebuild the creation rule from
+            // that list whenever it is available.
+            let recipients = encrypted_age_recipients(&self.file());
+            if recipients.is_empty() {
+                fs::copy(&example, &path)?;
+                self.ui()
+                    .info("created local/.sops.yaml from .sops.yaml.example");
+            } else {
+                let mut created = format!(
+                    "keys:\n  personal: &personal {public}\n\ncreation_rules:\n  - path_regex: ^(local/)?secrets/[^/]+\\.yaml$\n    age:\n      - *personal\n"
+                );
+                for recipient in recipients
+                    .into_iter()
+                    .filter(|recipient| recipient != public)
+                {
+                    created.push_str(&format!("      - {recipient}\n"));
+                }
+                write_text(&path, &created)?;
+                self.ui().info(
+                    "created local/.sops.yaml from the recipients in the encrypted secrets file",
+                );
+            }
         }
 
         let text = fs::read_to_string(&path)?;
@@ -779,9 +800,8 @@ impl<'a> Secrets<'a> {
     /// then failing at the switch with a bare ENOENT.
     fn ensure_sops_for_existing(&self) -> Result<()> {
         let config = self.config();
-        let present = config
-            .metadata()
-            .map(|metadata| metadata.len() > 0)
+        let present = fs::read_to_string(&config)
+            .map(|text| !text.trim().is_empty())
             .unwrap_or(false);
         if present {
             return Ok(());
@@ -1163,6 +1183,28 @@ fn temp_beside(path: &Path) -> Result<PathBuf> {
     Ok(dir.join(format!(".{}.tmp", name.to_string_lossy())))
 }
 
+/// The `sops.age` recipient lines of an encrypted file. Reading them before a
+/// missing `.sops.yaml` is recreated keeps offline recovery keys from being
+/// silently dropped by `sops updatekeys`.
+fn encrypted_age_recipients(file: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    let mut recipients: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("- ").unwrap_or(line);
+        let Some(value) = line.strip_prefix("recipient:") else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"').trim_matches('\'');
+        if value.starts_with("age1") && !recipients.iter().any(|seen| seen == value) {
+            recipients.push(value.to_string());
+        }
+    }
+    recipients
+}
+
 fn write_text(path: &Path, contents: &str) -> Result<()> {
     // A dotfile manager may link .sops.yaml or the secrets file. Write through
     // the final target instead of replacing the link with a regular file.
@@ -1286,6 +1328,38 @@ mod tests {
         assert!(fs::read_to_string(secrets.config())
             .unwrap()
             .contains("personal: &personal age1example"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recreating_sops_keeps_every_encrypted_recipient() {
+        let dir = std::env::temp_dir().join(format!(
+            "anix-cli-sops-recipients-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("local/secrets")).unwrap();
+        fs::write(
+            dir.join(".sops.yaml.example"),
+            "keys:\n  personal: &personal age1example\ncreation_rules:\n  - age:\n      - *personal\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("local/secrets/secrets.yaml"),
+            "sops:\n    age:\n        - recipient: age1example\n        - recipient: age1host\n        - recipient: age1recovery\n",
+        )
+        .unwrap();
+        let ui = crate::ui::Ui::new(false, true);
+        let nix = crate::nix::Nix::new(&ui, &dir, "anix");
+        let secrets = Secrets::new(&nix);
+        secrets.ensure_sops_personal("age1example").unwrap();
+        let text = fs::read_to_string(secrets.config()).unwrap();
+        assert!(text.contains("personal: &personal age1example"));
+        assert!(text.contains("      - age1host"));
+        assert!(text.contains("      - age1recovery"));
         let _ = fs::remove_dir_all(&dir);
     }
 

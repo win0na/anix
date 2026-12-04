@@ -106,9 +106,12 @@ for config in amac amac-intel; do
     fail "$config flags-off activates the Rex app"
   post=$(nix "${nix_flags[@]}" eval --raw \
     ".#darwinConfigurations.$config.config.system.activationScripts.postActivation.text")
-  [[ $post == *'anix-rex-login.plist'* && $post == *'anix-rex-retry.plist'* ]] ||
-    fail "$config flags-off does not remove stale Rex plists"
   printf '#!/usr/bin/env bash\n%s\n' "$post" >"$tmp_dir/post-off-$config.sh"
+  grep -Eq '/bin/rm -f .*anix-rex-login\.plist' "$tmp_dir/post-off-$config.sh" ||
+    fail "$config flags-off does not remove the login plist"
+  grep -Eq '^[[:space:]]*"/Users/.*anix-rex-retry\.plist"' \
+    "$tmp_dir/post-off-$config.sh" ||
+    fail "$config flags-off does not remove the retry plist"
   bash -n "$tmp_dir/post-off-$config.sh" ||
     fail "$config flags-off postActivation has a syntax error"
 done
@@ -247,6 +250,20 @@ printf 'tailscale = true\nrex = false\n' >"$flags_tree/local/host.toml"
 [[ $(nix "${nix_flags[@]}" eval --json \
   "path:$flags_tree#nixosConfigurations.anix.config.services.rex.enable") == false ]] ||
   fail "tailscale=true, rex=false enables Rex"
+for config in amac amac-intel; do
+  agents=$(nix "${nix_flags[@]}" eval --json \
+    "path:$flags_tree#darwinConfigurations.$config.config.launchd.user.agents")
+  [[ $agents != *'"anix-rex-login":'* && $agents != *'"anix-rex-retry":'* ]] ||
+    fail "$config tailscale=true, rex=false installs a Rex LaunchAgent"
+  casks=$(nix "${nix_flags[@]}" eval --json \
+    "path:$flags_tree#darwinConfigurations.$config.config.homebrew.casks")
+  [[ $casks == *'"tailscale-app"'* ]] ||
+    fail "$config tailscale=true, rex=false omits the Tailscale cask"
+  [[ $(nix "${nix_flags[@]}" eval --json \
+    --apply 'users: builtins.length (builtins.attrNames users) > 0 && builtins.all (u: !users.${u}.programs.rex.enable) (builtins.attrNames users)' \
+    "path:$flags_tree#darwinConfigurations.$config.config.home-manager.users") == true ]] ||
+    fail "$config tailscale=true, rex=false enables programs.rex"
+done
 printf 'tailscale = false\nrex = true\n' >"$flags_tree/local/host.toml"
 [[ $(nix "${nix_flags[@]}" eval --json \
   "path:$flags_tree#nixosConfigurations.anix.config.services.tailscale.enable") == false ]] ||
@@ -254,6 +271,20 @@ printf 'tailscale = false\nrex = true\n' >"$flags_tree/local/host.toml"
 [[ $(nix "${nix_flags[@]}" eval --json \
   "path:$flags_tree#nixosConfigurations.anix.config.services.rex.enable") == true ]] ||
   fail "tailscale=false, rex=true does not enable Rex"
+for config in amac amac-intel; do
+  agents=$(nix "${nix_flags[@]}" eval --json \
+    "path:$flags_tree#darwinConfigurations.$config.config.launchd.user.agents")
+  [[ $agents == *'"anix-rex-login":'* && $agents == *'"anix-rex-retry":'* ]] ||
+    fail "$config tailscale=false, rex=true omits a Rex LaunchAgent"
+  casks=$(nix "${nix_flags[@]}" eval --json \
+    "path:$flags_tree#darwinConfigurations.$config.config.homebrew.casks")
+  [[ $casks != *'"tailscale-app"'* ]] ||
+    fail "$config tailscale=false, rex=true installs the Tailscale cask"
+  [[ $(nix "${nix_flags[@]}" eval --json \
+    --apply 'users: builtins.length (builtins.attrNames users) > 0 && builtins.all (u: users.${u}.programs.rex.enable) (builtins.attrNames users)' \
+    "path:$flags_tree#darwinConfigurations.$config.config.home-manager.users") == true ]] ||
+    fail "$config tailscale=false, rex=true disables programs.rex"
+done
 printf 'tailscale = true\nrex = true\n' >"$flags_tree/local/host.toml"
 
 echo "==> host.toml key list"
@@ -308,6 +339,8 @@ for config in amac amac-intel; do
     fail "$config Rex app install fragment does not compare CFBundleVersion"
   grep -Fq "tr -cs '0-9'" "$rex_fragment" ||
     fail "$config Rex app install fragment does not split the version into numbers"
+  grep -Fq "grep -E '^[0-9]{1,6}$'" "$rex_fragment" ||
+    fail "$config Rex app install fragment does not reject date-sized version components"
   grep -Fq 'sort -n' "$rex_fragment" ||
     fail "$config Rex app install fragment does not sort the version numerically"
   grep -Fq 'tail -n 1' "$rex_fragment" ||
@@ -433,16 +466,19 @@ grep -Fq "if (\$NoMac) { \$forward += '-NoMac' }" "$repo_root/install.ps1" ||
   fail "install.ps1 drops -NoMac when it elevates"
 grep -Fq 'ANIX_TAILSCALE_KEY_FILE=' "$repo_root/install.ps1" ||
   fail "install.ps1 does not pass -AuthKeyFile into the WSL install"
-grep -Fq '$stagedKey = New-RestrictedKeyFile' "$repo_root/install.ps1" ||
-  fail "install.ps1 does not stage the key before elevation"
+staging=$'if ($AuthKeyFile -and -not $NoTailscale) {\n    if (-not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {\n      Fail "-AuthKeyFile $AuthKeyFile does not exist"\n    }\n    $AuthKeyFile = (Resolve-Path -LiteralPath $AuthKeyFile).ProviderPath\n    try {\n      $stagedKey = New-RestrictedKeyFile (Read-TailscaleKeyBytes $AuthKeyFile)\n      $AuthKeyFile = $stagedKey\n    } catch {\n      Fail "could not stage the Tailscale key for elevation: $($_.Exception.Message)"\n    }\n  }'
+grep -Fq "$staging" "$repo_root/install.ps1" ||
+  fail "install.ps1 does not stage the key inside the elevation guard"
 grep -Fq 'if ($stagedKey) { Remove-KeyFile $stagedKey }' "$repo_root/install.ps1" ||
   fail "install.ps1 does not remove the staged key after elevation"
 grep -Fq "if (\$NoTailscale) { \$flags += ' --no-tailscale' }" "$repo_root/install.ps1" ||
   fail "install.ps1 drops -NoTailscale from the migrate command"
 grep -Fq '$keyEnv = " ANIX_TAILSCALE_KEY_FILE=' "$repo_root/install.ps1" ||
   fail "install.ps1 drops -AuthKeyFile from the migrate command"
-[[ $(grep -Fc 'if ($AuthKeyFile -and -not $NoTailscale) {' "$repo_root/install.ps1") -ge 2 ]] ||
-  fail "install.ps1 forwards or stages -AuthKeyFile under -NoTailscale"
+grep -Fq '$text = if ($bytes.Length -ge 2 -and $bytes[0] -eq 0) {' "$repo_root/install.ps1" ||
+  fail "install.ps1 does not detect a BOM-less big-endian UTF-16 key"
+grep -Fq '[Text.Encoding]::BigEndianUnicode.GetString($bytes)' "$repo_root/install.ps1" ||
+  fail "install.ps1 does not decode a BOM-less big-endian UTF-16 key"
 
 echo "==> cargo test pkgs/brew-shim"
 # A host cargo without a C compiler (a NixOS profile install, for example)

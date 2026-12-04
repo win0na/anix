@@ -645,7 +645,7 @@ Logins accept letters, digits, dot, underscore, and dash. `projectsDir` rejects 
 | `tailscale` | `false` | Run this host's Tailscale node (`anix` or `amac`) for SSH, NFS, and Screen Sharing; on WSL, `anix tailscale enable` also installs or renames the Windows node `apc` |
 | `rex` | `false` | Run the Rex server on the built-in tsnet node (`anix-rex` or `amac-rex`; a numeric collision suffix is accepted) |
 
-A fresh install writes both as `true`. An existing checkout with no `host.toml` keeps both off until `anix tailscale enable` (host node) or `anix rex enable` (Rex); a Mac with a copied `local/` is existing. `--no-tailscale` writes both off. The file is host-local and machine-written: comments survive a rewrite, and an unknown key is rejected.
+A fresh install writes both as `true`. An existing checkout with no `host.toml` keeps both off until `anix tailscale enable` or `anix install --tailscale` (host node) or `anix rex enable` (Rex); a Mac with a copied `local/` is existing. `--no-tailscale` writes both off. The file is host-local and machine-written: comments survive a rewrite, and an unknown key is rejected.
 
 ## Exit codes
 

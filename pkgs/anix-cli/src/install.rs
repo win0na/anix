@@ -126,10 +126,7 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     }
 
     let flags = host_flags(fresh, existing_flags, args.tailscale, args.no_tailscale);
-    if args.no_tailscale
-        && !flags.rex
-        && (fresh || existing_flags.is_some_and(|existing| existing.rex))
-    {
+    if args.no_tailscale && existing_flags.is_some_and(|existing| existing.rex) {
         ui.warn("--no-tailscale also disables Rex; the next switch ends its sessions");
         ui.note("use `anix rex disable` explicitly if that is what you want");
     }
@@ -206,8 +203,8 @@ fn fresh_checkout(root: &Path) -> bool {
     !nonempty(&root.join(config::CONFIG_RELATIVE))
         && !nonempty(&host::path(root))
         && !nonempty(&root.join(crate::secrets::SECRETS_REL))
-        && !root.join(crate::secrets::SOPS_REL).exists()
-        && !root.join(crate::secrets::BUILDER_PUB_REL).exists()
+        && !nonempty(&root.join(crate::secrets::SOPS_REL))
+        && !nonempty(&root.join(crate::secrets::BUILDER_PUB_REL))
 }
 
 /// The host flags an install leaves behind. `fresh` means the durable local
@@ -911,6 +908,11 @@ pub(crate) fn ensure_mac_recipient(ui: &Ui, nix: &Nix) -> Result<()> {
     let Some(recipient) = secrets.host_recipient()? else {
         bail!("{}", host_public_error(&crate::secrets::host_key_pub()));
     };
+    if !recipient.starts_with("age1") {
+        bail!(
+            "the Mac host key produced an invalid age recipient; check the ssh-to-age binary"
+        );
+    }
     // `anix mac` copies the encrypted file and the Mac host key, but not the
     // personal age key. If this Mac is already a recipient, there is nothing
     // to update and a switch must not demand the personal key. This is the
@@ -934,10 +936,29 @@ pub(crate) fn ensure_mac_recipient(ui: &Ui, nix: &Nix) -> Result<()> {
 
 pub(crate) fn ensure_host_recipient(ui: &Ui, secrets: &Secrets) -> Result<()> {
     let file = secrets.file();
-    let mut text = if file.exists() {
-        Some(fs::read_to_string(&file)?)
-    } else {
-        None
+    let mut text = match fs::read_to_string(&file) {
+        Ok(text) if !text.trim().is_empty() => Some(text),
+        Ok(_) => {
+            // Match `ensure_secrets`: a zero-byte file is an interrupted
+            // write, not a file sops can update.
+            if !ui.dry_run {
+                let target = crate::host::write_target(&file)?;
+                match fs::remove_file(&target) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("could not remove {}", target.display()));
+                    }
+                }
+                ui.warn("removed the empty secrets file; sops is not activated");
+            }
+            None
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", file.display()));
+        }
     };
     if text.is_none() {
         if !ui.dry_run {
@@ -1512,6 +1533,14 @@ fn mac_cli_after_switch() -> Option<PathBuf> {
     proc::probe("sh", &["-c", "command -v anix"])
         .map(PathBuf::from)
         .filter(|path| path.is_file())
+        .or_else(|| {
+            // The first switch may not have installed the profile and the
+            // invoking shell may not have anix on PATH. The running binary is
+            // still a usable CLI for the post-switch repair.
+            std::env::current_exe()
+                .ok()
+                .filter(|path| path.is_file())
+        })
 }
 
 pub(crate) fn switch_mac(ui: &Ui, nix: &Nix) -> Result<()> {

@@ -46,6 +46,18 @@
           [ -L "$dst" ] || chmod 644 "$dst" 2>/dev/null || true
           return 0
         fi
+        # A store symlink is read-only; install would follow it and fail.
+        # A symlink into a dotfiles repo is writable but owned by that repo:
+        # replacing it would silently detach the dotfile, so leave it alone.
+        if [ -L "$dst" ]; then
+          case "$(readlink "$dst")" in
+            /nix/store/*) rm -f "$dst" ;;
+            *)
+              echo "anix: $dst is a symlink outside /nix/store; leaving it unchanged" >&2
+              return 0
+              ;;
+          esac
+        fi
         if [ -e "$dst" ]; then
           backup_dir="$HOME/.local/state/anix/opencode-backups"
           mkdir -p "$backup_dir"
@@ -53,8 +65,6 @@
           cp -p "$dst" "$backup"
           echo "anix: backed up $dst to $backup"
         fi
-        # A store symlink is read-only; install would follow it and fail.
-        if [ -L "$dst" ]; then rm -f "$dst"; fi
         install -m 644 "$src" "$dst"
       }
       mkdir -p "$HOME/.config/opencode/opencode-quota"

@@ -34,7 +34,7 @@ On WSL, a `.wslconfig` change exits 3: run `wsl --shutdown`, restart, and rerun.
 
 ## macOS
 
-Copy `~/.config/sops/age/keys.txt`, `local/`, and `~/.ssh/mac-builder` with its `.pub` from anix first: without the personal key or `local/`, `anix install` stops. A Mac with no `~/.config/anix` is fresh, and `anix mac` seeds both flags true. A copied `local/` keeps its flags; a copy without `host.toml` leaves both off.
+Copy `~/.config/sops/age/keys.txt`, `local/`, and `~/.ssh/mac-builder` with its `.pub` from anix first: without the personal key or `local/`, `anix install` stops. A Mac with no `~/.config/anix/local` is fresh, and `anix mac` seeds both flags true. A copied `local/` keeps its flags; a copy without `host.toml` leaves both off.
 
 1. Run the installer.
    ```sh

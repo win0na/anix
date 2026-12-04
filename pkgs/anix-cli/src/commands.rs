@@ -47,9 +47,10 @@ pub fn rebuild(
     // rather than fails: a hard error would leave that user able to install
     // but unable to rebuild afterwards.
     let secrets = root.join("local/secrets/secrets.yaml");
-    if !secrets.exists() && root.join(crate::config::CONFIG_RELATIVE).exists() {
+    let secrets_len = secrets.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    if secrets_len == 0 && root.join(crate::config::CONFIG_RELATIVE).exists() {
         ui.warn(&format!(
-            "{} is missing; the switch will omit sops (mac-builder key, auto-login). Run anix install to create it.",
+            "{} is missing or empty; the switch will omit sops (mac-builder key, auto-login). Run anix install to create it.",
             secrets.display()
         ));
     }
@@ -117,6 +118,17 @@ pub fn rebuild(
                     update_lock(ui, root)?;
                 }
                 return rebuild_mac_local(ui, &nix);
+            }
+            if ui.dry_run {
+                if update {
+                    update_lock(ui, root)?;
+                }
+                ui.info(&format!(
+                    "would check the architecture of {} and sync the checkout",
+                    cfg.mac_host
+                ));
+                ui.info("would run sudo darwin-rebuild switch on the Mac");
+                return Ok(0);
             }
             let arch = remote(
                 ui,
@@ -220,9 +232,27 @@ fn remote(ui: &Ui, args: &[&str]) -> Result<String> {
 fn add_remote_mac_recipient(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
     let nix = nix::Nix::new(ui, root, "anix");
     let secrets = Secrets::new(&nix);
-    if !secrets.file().exists() {
-        return Ok(());
-    }
+    let file = secrets.file();
+    let text = match fs::read_to_string(&file) {
+        Ok(text) if !text.trim().is_empty() => text,
+        Ok(_) => {
+            let target = crate::host::write_target(&file)?;
+            match fs::remove_file(&target) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("could not remove {}", target.display()));
+                }
+            }
+            ui.warn("removed the empty secrets file; sops is not activated");
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", file.display()));
+        }
+    };
     let public = remote(
         ui,
         &[
@@ -241,6 +271,13 @@ fn add_remote_mac_recipient(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
         );
     }
     let recipient = secrets.ssh_to_age(public)?;
+    // `anix mac` copies the encrypted file and the Mac host key, but not the
+    // personal age key. If this Mac is already a recipient, a rebuild must
+    // not demand that key or re-encrypt the file.
+    if text.contains(&recipient) {
+        ui.info(&format!("amac recipient: {recipient}"));
+        return Ok(());
+    }
     // A restored checkout can be missing .sops.yaml; recreate it before
     // add_recipient reads it.
     let personal = secrets.ensure_personal_key(false)?;

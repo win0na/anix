@@ -134,8 +134,12 @@ pub(crate) const APP_HELPER: &str =
 
 pub fn run(ui: &Ui, args: &Args) -> Result<u8> {
     if crate::install::current_uid() == 0 {
-        ui.fail("run as your user, not root");
-        ui.note("sudo writes local/host.toml and the LaunchAgents as root");
+        if matches!(&args.command, Command::Status(options) if options.json) {
+            status_error_json(1, "run as your user, not root")?;
+        } else {
+            ui.fail("run as your user, not root");
+            ui.note("sudo writes local/host.toml and the LaunchAgents as root");
+        }
         return Ok(1);
     }
     if let Command::Repair(repair) = &args.command {
@@ -375,6 +379,16 @@ pub(crate) fn healthy_mac(ts: &Tsnet) -> bool {
     healthy(ts) && ts.allow_members == Some(false)
 }
 
+/// The DNS label must be the preferred Rex node or that name with a numeric
+/// collision suffix. Shared by status and doctor so they agree.
+pub(crate) fn identity_ok(ts: &Tsnet, preferred: &str) -> bool {
+    ts.dns_name
+        .as_deref()
+        .and_then(|name| name.split('.').next())
+        .and_then(|label| rex_name_rank(label, preferred))
+        .is_some()
+}
+
 pub(crate) fn needs_action(ts: &Tsnet) -> bool {
     matches!(
         ts.state.as_deref(),
@@ -471,12 +485,7 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         }
     };
     let ts = tsnet(&raw);
-    let identity_ok = ts
-        .dns_name
-        .as_deref()
-        .and_then(|name| name.split('.').next())
-        .and_then(|label| rex_name_rank(label, "anix-rex"))
-        .is_some();
+    let identity_ok = identity_ok(&ts, "anix-rex");
     let code = if healthy(&ts) && identity_ok {
         0
     } else if needs_action(&ts)
@@ -738,7 +747,7 @@ fn host_fallback(ui: &Ui) -> Result<u8> {
 fn service(ui: &Ui, action: &str, confirm: bool) -> Result<u8> {
     if confirm && !ui.assume_yes && !std::io::stdin().is_terminal() {
         ui.note("not changing rex.service without a terminal; pass --yes");
-        return Ok(0);
+        return Ok(3);
     }
     if confirm
         && !ui.assume_yes
@@ -1262,7 +1271,17 @@ fn doctor(ui: &Ui) -> Result<u8> {
     if let Some(raw) = &raw {
         let ts = tsnet(raw);
         if healthy(&ts) {
-            ui.ok("builtin tsnet: healthy");
+            if identity_ok(&ts, "anix-rex") {
+                ui.ok("builtin tsnet: healthy");
+            } else {
+                ui.warn("builtin tsnet: unexpected DNS name");
+                ui.info(&format!(
+                    "expected anix-rex or anix-rex-<n>, got {}",
+                    ts.dns_name.as_deref().unwrap_or("none")
+                ));
+                ui.note("check /etc/rex/init.lua and the tailnet DNS name");
+                actions = true;
+            }
         } else if needs_action(&ts) {
             ui.warn("builtin tsnet: action needed");
             if let Some(state) = &ts.state {

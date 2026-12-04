@@ -174,6 +174,56 @@ EOF
   grep -q '^rex repair --login$' "$ANIX_E2E_MAC_HOME/anix-calls.log"
 }
 
+@test "an external symlinked Mac host.toml survives as a symlink" {
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local" \
+    "$ANIX_E2E_MAC_HOME/dotfiles"
+  printf 'tailscale = false\nrex = true\n' \
+    >"$ANIX_E2E_MAC_HOME/dotfiles/host.toml"
+  ln -s "$ANIX_E2E_MAC_HOME/dotfiles/host.toml" \
+    "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  run mac --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -L "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
+  [ "$(readlink "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = \
+    "$ANIX_E2E_MAC_HOME/dotfiles/host.toml" ]
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = \
+    $'tailscale = false\nrex = true' ]
+}
+
+@test "a symlink into the old checkout becomes a regular host.toml" {
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
+  printf 'tailscale = false\nrex = true\n' \
+    >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.local"
+  ln -s host.local "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  run mac --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ ! -L "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = \
+    $'tailscale = false\nrex = true' ]
+}
+
+@test "rebuild amac preserves the Mac flags and adds its recipient" {
+  # The source checkout deliberately differs; the Mac's own files must survive
+  # the tar excludes and the pre-switch recipient update.
+  printf 'tailscale = true\nrex = false\n' >local/host.toml
+  printf '{"version":1,"hostname":"source-rex"}\n' >local/rex-enrol.json
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
+  printf 'tailscale = false\nrex = true\n' \
+    >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  printf '{"version":1,"hostname":"amac-rex","attempts":2}\n' \
+    >"$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json"
+  run "$ANIX_CLI" rebuild amac
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = \
+    $'tailscale = false\nrex = true' ]
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json")" = \
+    '{"version":1,"hostname":"amac-rex","attempts":2}' ]
+  recipient=$(ssh-to-age <"$ANIX_E2E_MAC_SYSTEM/etc/ssh/ssh_host_ed25519_key.pub")
+  grep -q "$recipient" local/.sops.yaml
+  assert_file "$ANIX_E2E_MAC_HOME/darwin-rebuild.log"
+  grep -q 'switch --flake path:.*#amac' "$ANIX_E2E_MAC_HOME/darwin-rebuild.log"
+}
+
 @test "an existing Mac checkout without host.toml keeps both flags off" {
   # The exclusion matters here: an existing Mac with no host.toml must not
   # inherit the source checkout's true/true file.
@@ -234,8 +284,8 @@ EOF
   run mac --yes
   [ "$status" -ne 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "could not stop the Rex LaunchAgents"
-  [[ ! -e "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]] ||
-    [[ $(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml") == $'tailscale = false\nrex = false' ]]
+  [[ ! -e "$ANIX_E2E_MAC_HOME/.config/anix" ]]
+  [[ ! -e "$ANIX_E2E_MAC_HOME/.config/anix.new" ]]
 }
 
 @test "a failed local flag parse reloads the Rex agents" {
@@ -246,7 +296,9 @@ EOF
     "$ANIX_E2E_MAC_HOME/Library/LaunchAgents/anix-rex-retry.plist"
   run mac --yes
   [ "$status" -ne 0 ] || { echo "$output"; return 1; }
-  grep -q 'bootstrap gui/' "$ANIX_E2E_MAC_SYSTEM/anix-e2e/launchctl.log"
+  log="$ANIX_E2E_MAC_SYSTEM/anix-e2e/launchctl.log"
+  grep 'bootstrap gui/' "$log" | grep -q 'anix-rex-login'
+  grep 'bootstrap gui/' "$log" | grep -q 'anix-rex-retry'
 }
 
 @test "fdesetup leaving FileVault on stops before the long wait" {

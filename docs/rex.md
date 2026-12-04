@@ -30,10 +30,11 @@ anix rex enable
 
 The command writes `rex = true` and switches the host. On Linux it starts the
 shared `rex.service` as your user. On the Mac it installs the app, opens it,
-and repairs tsnet. Run `anix tailscale enable` when the host node is still off.
-That command writes `tailscale = true`, switches the host, and enrolls the host
-node. On WSL it also installs Tailscale when missing, signs in, and renames the
-Windows node `apc`; if it cannot, it prints how to sign in.
+and repairs tsnet. On WSL it may exit 3 for the same `.wslconfig` shutdown
+checkpoint as `anix tailscale enable`. Run `anix tailscale enable` when the
+host node is still off; it writes `tailscale = true`, switches, and enrolls
+the node. On WSL it also installs Tailscale when missing, signs in, and renames
+the Windows node `apc`; if it cannot, it prints how to sign in.
 
 `anix install --no-tailscale` leaves both features off. It also skips the Mac
 preparation, because a Mac without the host node cannot mount the NFS share.
@@ -56,8 +57,7 @@ anix rex hosts check
 `anix rex hosts check` asks the Rex server to test the listed hosts. It needs
 the host Tailscale node for the MagicDNS suffix, but the probe goes through
 Rex. The built-in endpoint is `https://anix-rex.<tailnet>.ts.net`. The CLI
-prints the exact URL from the server, so use that rather than guessing the
-suffix.
+prints the exact URL; use that.
 
 A host switch that changes the Rex unit restarts `rex.service` and ends its
 sessions. Change the config without a restart when the server is already
@@ -84,7 +84,7 @@ across the checkout swap; the enrolment lock is recreated on demand. After the
 first switch it brings up the host node, then runs the Rex login repair when
 `local/host.toml` enables them. A fresh `anix install` on a Mac with both flags
 on does the same after its switch. Each swap leaves a full backup at
-`~/.config/anix.bak.<timestamp>`; remove old ones yourself. If the personal
+`~/.config/anix.bak.<timestamp>.<pid>`; remove old ones yourself. If the personal
 age key is missing, the Mac falls back to GUI login and the CLI reports an
 action.
 
@@ -128,7 +128,8 @@ Server → Tailscale** or **Tailscale** in the menu bar. The CLI reports
 The home configuration installs the first-party OpenCode modules.
 `rex-resume` lets OpenCode resume inside Rex, and `rex-status` reports done and
 error, plus clearing its own records. OpenCode's native working and blocked
-states remain the source of truth. No extra setup is needed.
+states remain the source of truth. `opencode.json` and `cli.json` register
+them; no extra setup is needed.
 
 ## Limits
 

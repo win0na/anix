@@ -50,8 +50,12 @@ pub struct StatusArgs {
 
 pub fn run(ui: &Ui, args: &Args) -> Result<u8> {
     if crate::install::current_uid() == 0 {
-        ui.fail("run as your user, not root");
-        ui.note("sudo writes local/host.toml and the sops key as root");
+        if matches!(&args.command, Command::Status(options) if options.json) {
+            status_json_error(1, "run as your user, not root")?;
+        } else {
+            ui.fail("run as your user, not root");
+            ui.note("sudo writes local/host.toml and the sops key as root");
+        }
         return Ok(1);
     }
     match env::consts::OS {
@@ -278,10 +282,23 @@ fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         summary.backend_state.as_deref(),
         Some("NeedsLogin") | Some("NeedsMachineAuth")
     );
+    let code = if !running {
+        if needs_login {
+            3
+        } else {
+            1
+        }
+    } else if identity_ok && magic_ok {
+        0
+    } else {
+        3
+    };
 
     if options.json {
         let payload = json!({
             "configured": true,
+            "healthy": running && identity_ok && magic_ok,
+            "exit_code": code,
             "backend_state": summary.backend_state.clone(),
             "host": {
                 "hostname": summary.hostname.clone(),
@@ -343,17 +360,7 @@ fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         }
     }
 
-    Ok(if !running {
-        if needs_login {
-            3
-        } else {
-            1
-        }
-    } else if identity_ok && magic_ok {
-        0
-    } else {
-        3
-    })
+    Ok(code)
 }
 
 /// A cask that has never launched still has its app bundle but its CLI may not
@@ -551,6 +558,7 @@ fn require_checkout() -> Result<PathBuf> {
 fn status_json_error(code: u8, error: &str) -> Result<()> {
     let payload = json!({
         "configured": false,
+        "healthy": false,
         "backend_state": Value::Null,
         "host": Value::Null,
         "magic_dns_suffix": Value::Null,
@@ -677,10 +685,23 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         summary.backend_state.as_deref(),
         Some("NeedsLogin") | Some("NeedsMachineAuth")
     );
+    let code = if !running {
+        if needs_login {
+            3
+        } else {
+            1
+        }
+    } else if identity_ok && magic_ok {
+        0
+    } else {
+        3
+    };
 
     if options.json {
         let payload = json!({
             "configured": true,
+            "healthy": running && identity_ok && magic_ok,
+            "exit_code": code,
             "backend_state": summary.backend_state.clone(),
             "host": {
                 "hostname": summary.hostname.clone(),
@@ -742,17 +763,7 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         }
     }
 
-    Ok(if !running {
-        if needs_login {
-            3
-        } else {
-            1
-        }
-    } else if identity_ok && magic_ok {
-        0
-    } else {
-        3
-    })
+    Ok(code)
 }
 
 fn enable(ui: &Ui) -> Result<u8> {
@@ -1017,22 +1028,27 @@ fn key(ui: &Ui) -> Result<u8> {
         ui.info("would prompt for a Tailscale auth key and store it as tailscale-authkey");
         return Ok(0);
     }
-    secrets.set_tailscale_key()?;
     let flags = HostFlags::load(&root)?;
-    // The switch starts tailscaled. On WSL that needs NAT and DNS tunneling
-    // before the first enrollment, exactly like `tailscale enable`; otherwise
-    // the node can fail to reach the control plane until a manual shutdown.
+    // Check the WSL networking gate before consuming the key. The gate needs
+    // only host.toml, and a checkpoint run would otherwise spend a single-use
+    // key and then prompt for another one on the rerun.
     if probe::is_wsl() && flags.tailscale {
         if let Some(code) = wsl_gate(ui, "`anix tailscale key`")? {
             return Ok(code);
         }
     }
+    secrets.set_tailscale_key()?;
     if flags.tailscale || flags.rex {
         // A key stored after a no-key `--yes` install is not wired into the
         // running system until a switch. Apply it now so the documented
         // recovery actually enrolls the nodes.
         ui.info("applying tailscale-authkey with a host switch");
         install::switch_anix(ui, &nix)?;
+        // The no-key install left `apc` signed out. The same reusable key
+        // serves Windows, so finish that enrollment on the recovery path.
+        if flags.tailscale {
+            ensure_windows_node(ui, &root)?;
+        }
         ui.ok("stored tailscale-authkey and applied the switch");
     } else {
         ui.ok("stored tailscale-authkey; host Tailscale and Rex are off");

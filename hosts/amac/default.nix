@@ -33,9 +33,10 @@ let
     esac
     installed=$(/usr/bin/defaults read "/Applications/Rex.app/Contents/Info.plist" CFBundleVersion 2>/dev/null || true)
     # The build is not always the last run (`2275.1` and `1.0.0-2275` both
-    # occur), so compare the largest numeric component. Keep this in step with
-    # parse_bundle_version in rex_mac.rs.
-    installed=$(printf '%s\n' "$installed" | /usr/bin/tr -cs '0-9' '\n' | /usr/bin/sort -n | /usr/bin/tail -n 1)
+    # occur), so compare the largest numeric component below one million. A
+    # date-based version such as `20261204.2275` must not mask the build.
+    # Keep this in step with parse_bundle_version in rex_mac.rs.
+    installed=$(printf '%s\n' "$installed" | /usr/bin/tr -cs '0-9' '\n' | /usr/bin/grep -E '^[0-9]{1,6}$' | /usr/bin/sort -n | /usr/bin/tail -n 1)
     case "$installed" in
       '''|*[!0-9]*) installed=0 ;;
     esac
@@ -46,6 +47,20 @@ let
         (
           stage="/Applications/.Rex.app.new"
           old="/Applications/.Rex.app.old"
+          lock="/Applications/.Rex.app.lock"
+          # Two activations (an interrupted switch plus a manual retry) must
+          # not delete each other's staging paths. A stale lock from a killed
+          # run is cleared after an hour.
+          if ! /bin/mkdir "$lock" 2>/dev/null; then
+            if /usr/bin/find "$lock" -maxdepth 0 -mmin +60 2>/dev/null | /usr/bin/grep -q .; then
+              /bin/rmdir "$lock" 2>/dev/null || true
+            fi
+          fi
+          if ! /bin/mkdir "$lock" 2>/dev/null; then
+            echo "another Rex.app update is running; leaving the current app" >&2
+            exit 0
+          fi
+          trap '/bin/rm -rf "$stage"; /bin/rmdir "$lock" 2>/dev/null || true' EXIT
           # A previous activation killed mid-swap can leave the old bundle
           # behind. Restore it only when the app is missing, otherwise clear
           # both fixed staging paths before starting.
@@ -53,7 +68,6 @@ let
             /bin/mv "$old" /Applications/Rex.app
           fi
           /bin/rm -rf "$stage" "$old"
-          trap '/bin/rm -rf "$stage"' EXIT
           if /usr/bin/ditto "${pkgs.rex-app}/Applications/Rex.app" "$stage"; then
             /usr/bin/touch "$stage"
             /usr/sbin/chown -R ${lib.escapeShellArg userName} "$stage"

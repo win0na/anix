@@ -159,15 +159,19 @@ seed_wslconfig() {
   grep -q 'anix: &anix' local/.sops.yaml
   grep -q '\*anix' local/.sops.yaml
   assert_file "$ANIX_E2E_SYSTEM/switch.ok"
+  log="$ANIX_E2E_WIN_ROOT/Users/e2e/AppData/Local/Temp/anix/anix-install.log"
+  assert_file "$log"
+  grep -q 'Tailscale' "$log"
 }
 
-@test "tailscale key stops at the WSL networking checkpoint" {
+@test "tailscale key checks the WSL checkpoint before storing the key" {
   rm -f "$ANIX_E2E_WIN_ROOT/Users/e2e/.wslconfig"
   printf 'tailscale = true\nrex = true\n' >local/host.toml
+  before=$(sha256sum local/secrets/secrets.yaml)
   run bash -c 'printf "%s\n" tskey-test-1234567890 | "$1" tailscale key' _ "$ANIX_CLI"
   [ "$status" -eq 3 ] || { echo "$output"; return 1; }
   assert_contains "$output" "wsl --shutdown"
-  [ -s local/secrets/secrets.yaml ]
+  [ "$(sha256sum local/secrets/secrets.yaml)" = "$before" ]
   [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]]
 }
 

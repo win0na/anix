@@ -134,7 +134,16 @@ function Read-TailscaleKeyBytes([string]$Path) {
     $zeroes = 0
     for ($i = 0; $i -lt $bytes.Length; $i++) { if ($bytes[$i] -eq 0) { $zeroes++ } }
     $utf16 = ($bytes.Length % 2 -eq 0) -and ($zeroes -gt [Math]::Max(1, [int]($bytes.Length / 4)))
-    $text = if ($utf16) { [Text.Encoding]::Unicode.GetString($bytes) } else { [Text.Encoding]::UTF8.GetString($bytes) }
+    if ($utf16) {
+      # A leading NUL means big-endian; 't\0s\0' means little-endian.
+      $text = if ($bytes.Length -ge 2 -and $bytes[0] -eq 0) {
+        [Text.Encoding]::BigEndianUnicode.GetString($bytes)
+      } else {
+        [Text.Encoding]::Unicode.GetString($bytes)
+      }
+    } else {
+      $text = [Text.Encoding]::UTF8.GetString($bytes)
+    }
   }
   [Text.Encoding]::UTF8.GetBytes(($text.Trim() + "`n"))
 }
@@ -381,6 +390,9 @@ or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH.
     Where-Object { $_.LastWriteTime -lt (Get-Date).AddHours(-1) } |
     ForEach-Object { Remove-KeyFile $_.FullName }
   $stagedKey = $null
+  if ($AuthKeyFile -and $NoTailscale) {
+    Write-Warning '-AuthKeyFile is ignored because -NoTailscale is set'
+  }
   if ($AuthKeyFile -and -not $NoTailscale) {
     if (-not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
       Fail "-AuthKeyFile $AuthKeyFile does not exist"
@@ -643,9 +655,6 @@ function Test-TailscaleApc($Status) {
   return ([string]$Status.Self.HostName -ieq 'apc')
 }
 function Set-Tailscale {
-  if ($AuthKeyFile -and -not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
-    Fail "-AuthKeyFile $AuthKeyFile does not exist or is not a file"
-  }
   $exe = Install-TailscaleExe
   if (-not $exe) {
     Write-Warning 'Tailscale is not installed; install it from https://tailscale.com/download/windows, sign in, then rerun anix tailscale enable'
@@ -665,6 +674,9 @@ function Set-Tailscale {
   # running node skips the enrollment/rename branch.
   if ($status -and $status.BackendState -eq 'Running' -and (Test-TailscaleApc $status)) {
     Say 'Tailscale is up as apc'; return $true
+  }
+  if ($AuthKeyFile -and -not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
+    Fail "-AuthKeyFile $AuthKeyFile does not exist or is not a file"
   }
 
   $temp = $null

@@ -609,7 +609,21 @@ fn rex_checks(checks: &mut Vec<Check>, flags: &HostFlags) {
             Ok(raw) => {
                 let ts = rex::tsnet(&raw);
                 if rex::healthy(&ts) {
-                    checks.push(Check::ok("rex-tsnet", "builtin tsnet is healthy"));
+                    if rex::identity_ok(&ts, "anix-rex") {
+                        checks.push(Check::ok("rex-tsnet", "builtin tsnet is healthy"));
+                    } else {
+                        checks.push(
+                            Check::action(
+                                "rex-tsnet",
+                                "builtin tsnet uses an unexpected DNS name",
+                            )
+                            .detail(format!(
+                                "expected anix-rex or anix-rex-<n>, got {}",
+                                ts.dns_name.as_deref().unwrap_or("none")
+                            ))
+                            .fix("check /etc/rex/init.lua and the tailnet DNS name"),
+                        );
+                    }
                 } else if rex::needs_action(&ts) {
                     let mut check = Check::action(
                         "rex-tsnet",
@@ -666,6 +680,13 @@ fn rex_checks(checks: &mut Vec<Check>, flags: &HostFlags) {
                 .fix("run anix tailscale enable"),
         );
     }
+}
+
+fn personal_age_key_usable() -> bool {
+    secrets::personal_key()
+        .ok()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .is_some_and(|contents| has_age_secret(&contents))
 }
 
 /// age writes one `AGE-SECRET-KEY-1...` line per key. Only the shape is
@@ -737,7 +758,26 @@ fn secrets_check(loaded: &Loaded, host: &'static str) -> Check {
     // every question it will not be asked.
     let ui = Ui::new(false, true);
     let nix = Nix::new(&ui, root, host);
-    match Secrets::new(&nix).missing_keys_for(host == "amac") {
+    let secrets = Secrets::new(&nix);
+    // `anix mac` copies `local/` and the encrypted file, but not the personal
+    // age key; the Mac decrypts with its SSH host key. Do not turn that
+    // supported shape into a hard doctor failure.
+    if host == "amac" && !personal_age_key_usable() {
+        if let Ok(Some(recipient)) = secrets.host_recipient() {
+            if fs::read_to_string(&file)
+                .map(|text| text.contains(&recipient))
+                .unwrap_or(false)
+            {
+                return Check::ok(
+                    "secrets",
+                    format!("{} lists the Mac host key", secrets::SECRETS_REL),
+                );
+            }
+        }
+        return Check::action("secrets", "the personal age key is missing on this Mac")
+            .fix("restore the personal key, or rerun `anix mac` from anix to add the host recipient");
+    }
+    match secrets.missing_keys_for(host == "amac") {
         Ok(missing) if missing.is_empty() => Check::ok(
             "secrets",
             format!(

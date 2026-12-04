@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Record the remote Mac switch the e2e fixture cannot run.
+set -u
+printf '%s\n' "$*" >>"${ANIX_E2E_MAC_HOME:?}/darwin-rebuild.log"
+exit 0

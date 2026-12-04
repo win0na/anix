@@ -258,11 +258,20 @@ fn plist_path() -> PathBuf {
 pub(crate) fn parse_bundle_version(text: &str) -> Option<u32> {
     // CFBundleVersion is period- or dash-separated. The build is not always
     // the last run (`2275.1` and `1.0.0-2275` both occur), so compare the
-    // largest numeric component. A component too large for u32 is ignored.
-    text.split(|c: char| !c.is_ascii_digit())
+    // largest numeric component. A date-based version such as
+    // `20261204.2275` would otherwise look newer than every build; values at
+    // or above one million are dates, not build numbers.
+    let parts: Vec<u32> = text
+        .split(|c: char| !c.is_ascii_digit())
         .filter(|part| !part.is_empty())
         .filter_map(|part| part.parse::<u32>().ok())
-        .max()
+        .collect();
+    let latest = parts
+        .iter()
+        .copied()
+        .filter(|part| *part < 1_000_000)
+        .max();
+    latest.or_else(|| parts.into_iter().max())
 }
 
 fn app_version() -> Result<u32> {
@@ -363,9 +372,27 @@ pub(crate) fn healthy_now(ui: &Ui) -> Result<bool> {
 }
 
 fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
-    let flags = match flags(ui)? {
-        Some(flags) => flags,
-        None => {
+    let flags = match flags(ui) {
+        Ok(Some(flags)) => flags,
+        Err(error) => {
+            if options.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "configured": false,
+                        "healthy": false,
+                        "exit_code": 1,
+                        "status": Value::Null,
+                        "error": format!("{error:#}"),
+                    }))?
+                );
+            } else {
+                ui.fail(&format!("{error:#}"));
+                ui.note("fix local/host.toml, then rerun");
+            }
+            return Ok(1);
+        }
+        Ok(None) => {
             if options.json {
                 println!(
                     "{}",
@@ -401,7 +428,6 @@ fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
     }
 
     if let Err(error) = checked_app_version() {
-        ui.fail(&format!("{error:#}"));
         if options.json {
             println!(
                 "{}",
@@ -414,6 +440,7 @@ fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
                 }))?
             );
         } else {
+            ui.fail(&format!("{error:#}"));
             ui.note("install Rex with `anix rex enable` or the host switch");
         }
         return Ok(3);
@@ -421,7 +448,6 @@ fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
     let raw = match local_status(ui) {
         Ok(raw) => raw,
         Err(error) => {
-            ui.fail(&format!("Rex is not reachable: {error:#}"));
             if options.json {
                 println!(
                     "{}",
@@ -434,6 +460,7 @@ fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
                     }))?
                 );
             } else {
+                ui.fail(&format!("Rex is not reachable: {error:#}"));
                 ui.note("start it with `anix rex start`, or open Rex");
             }
             return Ok(1);
@@ -1724,6 +1751,9 @@ fn read_enrol_locked(root: &Path) -> Result<Enrol> {
 
 fn write_enrol_locked(root: &Path, enrol: &Enrol) -> Result<()> {
     let path = enrol_path(root);
+    // `anix mac` can restore this file as a symlink to a dotfile. Replace the
+    // final target, not the link, or the first agent write detaches it.
+    let path = crate::host::write_target(&path)?;
     let parent = path.parent().context("the enrolment file has no parent")?;
     fs::create_dir_all(parent)?;
     let stamp = std::time::SystemTime::now()
@@ -3052,6 +3082,7 @@ mod tests {
         assert_eq!(parse_bundle_version("abc"), None);
         assert_eq!(parse_bundle_version("1.0.0-2275"), Some(2275));
         assert_eq!(parse_bundle_version("1.0.0.2275"), Some(2275));
+        assert_eq!(parse_bundle_version("20261204.2275"), Some(2275));
         assert_eq!(parse_bundle_version(""), None);
     }
 }
