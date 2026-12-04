@@ -51,6 +51,45 @@ setup() {
   assert_contains "$output" "host Tailscale: disabled in local/host.toml"
 }
 
+seed_wslconfig() {
+  mkdir -p "$ANIX_E2E_WIN_ROOT/Users/e2e"
+  printf '[wsl2]\nnetworkingMode=nat\ndnsTunneling=true\n' \
+    >"$ANIX_E2E_WIN_ROOT/Users/e2e/.wslconfig"
+}
+
+@test "a fresh install --yes completes without a Tailscale key" {
+  rm -rf local
+  seed_wslconfig
+  run "$ANIX_CLI" install --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "the install continues without sops"
+  [ -f local/host.toml ]
+  grep -q '^tailscale = true$' local/host.toml
+  grep -q '^rex = true$' local/host.toml
+  assert_file "$ANIX_E2E_SYSTEM/switch.ok"
+  [[ ! -e local/secrets/secrets.yaml ]]
+}
+
+@test "a fresh install --yes --no-tailscale completes" {
+  rm -rf local
+  run "$ANIX_CLI" install --yes --no-tailscale
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -f local/host.toml ]
+  grep -q '^tailscale = false$' local/host.toml
+  grep -q '^rex = false$' local/host.toml
+  assert_file "$ANIX_E2E_SYSTEM/switch.ok"
+}
+
+@test "tailscale enable sends the key to the Windows action" {
+  seed_wslconfig
+  run "$ANIX_CLI" tailscale enable --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "host Tailscale is up as anix"
+  log="$ANIX_E2E_WIN_ROOT/Users/e2e/AppData/Local/Temp/anix/anix-install.log"
+  assert_file "$log"
+  grep -q 'Tailscale auth-key-file=' "$log"
+}
+
 @test "rex endpoint asks the human to enable Rex" {
   run "$ANIX_CLI" rex endpoint
   [ "$status" -eq 3 ] || { echo "$output"; return 1; }

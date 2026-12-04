@@ -71,7 +71,7 @@ fn validate_user(key: &str, value: &str) -> Result<()> {
         bail!("{key} must not be empty");
     }
     if key == "anix" && value == "rex" {
-        bail!("anix cannot be rex; the Rex service creates a system user named rex");
+        bail!("anix cannot be rex; the Rex service reserves the rex account and group");
     }
     if value.starts_with('-') || value == "." || value == ".." {
         bail!("{key} is not a login name: {value:?}");
@@ -761,6 +761,8 @@ mod tests {
         assert!(validate_user("anix", "").is_err());
         assert!(validate_user("anix", "two words").is_err());
         assert!(validate_user("anix", "-n").is_err());
+        assert!(validate_user("anix", "rex").is_err());
+        assert!(validate_user("amac", "rex").is_ok());
         assert!(validate_user("anix", "a.b_c-d").is_ok());
     }
 

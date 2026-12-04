@@ -29,11 +29,11 @@ Windows, start the distro again, and rerun.
    ```
    The `anix install` prompts appear.
 2. Answer its prompts.
-3. Wait for the switch. The host is ready when `anix doctor` exits 0.
+3. Wait for the switch. The host is ready when `anix doctor` exits 0; a fresh host can exit 3 until the Tailscale and Rex nodes enroll. Follow the action lines.
 
 ## macOS
 
-Copy `~/.config/sops/age/keys.txt`, `local/`, and `~/.ssh/mac-builder` with its `.pub` from anix first: without the personal key or `local/`, `anix install` stops. A copied `local/` is existing: both stay off unless `anix mac` seeds them.
+Copy `~/.config/sops/age/keys.txt`, `local/`, and `~/.ssh/mac-builder` with its `.pub` from anix first: without the personal key or `local/`, `anix install` stops. A Mac with no `~/.config/anix` is fresh, and `anix mac` seeds both flags true. A copied `local/` is existing and keeps both off.
 
 1. Run the installer.
    ```sh
@@ -41,7 +41,7 @@ Copy `~/.config/sops/age/keys.txt`, `local/`, and `~/.ssh/mac-builder` with its 
    ```
    If Command Line Tools are missing, the run starts their installer and exits. Finish it and run the command again.
 2. Answer its prompts.
-3. Wait for the switch. The host is ready when `anix doctor` exits 0.
+3. Wait for the switch. The host is ready when `anix doctor` exits 0; a fresh host can exit 3 until the Tailscale and Rex nodes enroll. Follow the action lines.
 
 ## Windows
 
@@ -53,7 +53,7 @@ Copy `~/.config/sops/age/keys.txt`, `local/`, and `~/.ssh/mac-builder` with its 
 3. Wait for the import and the first switch. The host answers when `wsl -d NixOS -u USER` opens a shell.
 4. Run `anix doctor` in that shell. The host is ready when it exits 0.
 
-With `tailscale` on, the installer also installs Tailscale and names the Windows node `apc`.
+With `tailscale` on, the installer also installs Tailscale and names the Windows node `apc`; Windows asks for UAC for this step. Pass `-NoTailscale` to skip host Tailscale and Rex, or `-AuthKeyFile PATH` to supply the key for an unattended run.
 
 To keep an existing Ubuntu install, save the script and add `-Migrate`, as [Migration](migration.md) describes. A custom image needs `-ImageUrl` with its own `-ImageSha256`.
 

@@ -27,6 +27,8 @@ in
     ../../modules/nixos
     inputs.nixos-wsl.nixosModules.default
     inputs.home-manager.nixosModules.home-manager
+    # Kept unconditional so the option set does not change with the flags;
+    # every setting below is still behind `mkIf rexEnabled`/`tailscaleEnabled`.
     inputs.rex.nixosModules.default
   ] ++ lib.optional sopsEnabled ./sops.nix;
 

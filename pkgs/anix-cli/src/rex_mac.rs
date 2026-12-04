@@ -488,11 +488,20 @@ pub(crate) fn identity_ok(dns_name: Option<&str>, wanted: &str) -> bool {
 
 /// Host nodes use their exact shared name; only Rex nodes accept a collision
 /// suffix.
-fn host_exact(dns_name: Option<&str>, wanted: &str) -> bool {
-    dns_name
+fn host_exact(name: Option<&str>, wanted: &str) -> bool {
+    name
         .map(|name| name.trim_end_matches('.'))
         .and_then(|name| name.split('.').next())
         .is_some_and(|label| label.eq_ignore_ascii_case(wanted))
+}
+
+/// The tailnet identity is the DNS label when one exists; `HostName` alone
+/// can stay exact while the DNS name gains a collision suffix.
+fn host_identity(hostname: Option<&str>, dns_name: Option<&str>, wanted: &str) -> bool {
+    match dns_name {
+        Some(dns) => host_exact(Some(dns), wanted),
+        None => host_exact(hostname, wanted),
+    }
 }
 
 fn endpoint(ui: &Ui) -> Result<u8> {
@@ -517,19 +526,29 @@ fn endpoint(ui: &Ui) -> Result<u8> {
         Err(_) => return host_fallback(ui),
     };
     let ts = rex::tsnet(&raw);
-    if ts.allow_members != Some(false) {
-        ui.fail("Rex tsnet does not report tailnet members off; the endpoint is not verified");
-        ui.note(&format!("open {} and turn off Allow tailnet members", rex::SETTINGS_PATH));
-        return Ok(3);
-    }
-    if let (Some(url), Some("available")) = (ts.https_url.as_deref(), ts.https_state.as_deref()) {
-        ui.ok(&format!("Rex endpoint: {url}"));
-        ui.info("Rex → Add Remote Host: use the URL above");
-        return Ok(0);
-    }
+    // A node waiting for login or with tsnet off needs that action first; an
+    // older app may omit the members field entirely, so only enforce it on the
+    // path that can report success.
     if rex::needs_action(&ts) {
         action_hint(ui, &ts);
         return Ok(3);
+    }
+    if ts.state.as_deref() == Some("disabled") {
+        action_hint(ui, &ts);
+        return Ok(3);
+    }
+    if let (Some(url), Some("available")) = (ts.https_url.as_deref(), ts.https_state.as_deref()) {
+        if ts.allow_members != Some(false) {
+            ui.fail("Rex tsnet does not report tailnet members off; the endpoint is not verified");
+            ui.note(&format!(
+                "open {} and turn off Allow tailnet members",
+                rex::SETTINGS_PATH
+            ));
+            return Ok(3);
+        }
+        ui.ok(&format!("Rex endpoint: {url}"));
+        ui.info("Rex → Add Remote Host: use the URL above");
+        return Ok(0);
     }
     if let Some(dns) = &ts.dns_name {
         ui.warn(&format!(
@@ -1083,7 +1102,8 @@ fn doctor(ui: &Ui) -> Result<u8> {
     if flags.tailscale {
         host_tailscale_checks(ui, &mut actions);
     } else {
-        ui.info("host Tailscale: off in local/host.toml");
+        ui.warn("host Tailscale: off in local/host.toml");
+        ui.note("SSH and the NFS mount need the host node; run `anix tailscale enable`");
     }
 
     if tsnet_healthy {
@@ -1148,7 +1168,7 @@ fn host_tailscale_checks(ui: &Ui, actions: &mut bool) {
     let dns = self_node
         .and_then(|node| node.get("DNSName"))
         .and_then(Value::as_str);
-    let identity = host_exact(hostname, "amac") || host_exact(dns, "amac");
+    let identity = host_identity(hostname, dns, "amac");
     if identity {
         ui.ok(&format!(
             "host node: {} ({})",
@@ -1183,6 +1203,7 @@ fn host_tailscale_checks(ui: &Ui, actions: &mut bool) {
         Expiry::Today => {
             ui.warn("host node key: expires today");
             ui.note("re-auth the host node in the tailnet admin console");
+            *actions = true;
         }
         Expiry::Ok => ui.ok("host node key: not expired"),
         Expiry::Unknown => ui.info("host node key expiry: not locally available"),
@@ -1201,10 +1222,8 @@ fn has_peer(status: &Value, wanted: &str) -> bool {
         .and_then(Value::as_object)
         .is_some_and(|peers| {
             peers.values().any(|node| {
-                host_exact(
+                host_identity(
                     node.get("HostName").and_then(Value::as_str),
-                    wanted,
-                ) || host_exact(
                     node.get("DNSName").and_then(Value::as_str),
                     wanted,
                 )
@@ -1232,11 +1251,13 @@ pub(crate) fn expiry_state(expiry: Option<&str>, now: &str) -> Expiry {
     if now.is_empty() {
         return Expiry::Unknown;
     }
-    if expiry.get(..10) == now.get(..10) {
-        return Expiry::Today;
-    }
+    // Compare the full timestamp first: a key that expired this morning is
+    // expired, not merely "today".
     if expiry <= now {
-        Expiry::Expired
+        return Expiry::Expired;
+    }
+    if expiry.get(..10) == now.get(..10) {
+        Expiry::Today
     } else {
         Expiry::Ok
     }
@@ -1274,6 +1295,9 @@ pub(crate) fn prefs_mismatch_values(
     if enabled.is_some_and(truthy) && hostname.is_none() {
         wrong.push(format!("{PREF_HOSTNAME} is not set"));
     }
+    if enabled.is_some() && members.is_none() {
+        wrong.push(format!("{PREF_MEMBERS} is not set"));
+    }
     if hostname.is_some_and(|value| !identity_ok(Some(value), HOSTNAME)) {
         wrong.push(format!("{PREF_HOSTNAME} is not {HOSTNAME}"));
     }
@@ -1299,7 +1323,10 @@ fn prefs_mismatch() -> Option<String> {
 /// mode. If it is absent (or any visible pref is wrong), the retry agent must
 /// keep trying to write it even while tsnet is otherwise healthy.
 fn prefs_incomplete() -> bool {
-    pref(PREF_ENABLED).is_none() || prefs_mismatch().is_some()
+    pref(PREF_ENABLED).is_none()
+        || pref(PREF_HOSTNAME).is_none()
+        || pref(PREF_MEMBERS).is_none()
+        || prefs_mismatch().is_some()
 }
 
 fn gui_uid() -> Option<String> {
@@ -1384,6 +1411,22 @@ fn pref_value_matches(key: &str, expected: &str, kind: Option<&str>, actual: &st
 }
 
 fn defaults_write(uid: &str, key: &str, value: &str, kind: Option<&str>) -> bool {
+    defaults_write_with(Path::new("/usr/bin/defaults"), uid, key, value, kind)
+}
+
+fn defaults_write_with(
+    bin: &Path,
+    uid: &str,
+    key: &str,
+    value: &str,
+    kind: Option<&str>,
+) -> bool {
+    // `launchctl asuser` is a root-only operation and cannot write another
+    // user's preferences reliably; the login and retry agents already run as
+    // the target user, so direct execution is the supported path.
+    if gui_uid().as_deref() != Some(uid) {
+        return false;
+    }
     let mut args = vec![
         "write".to_string(),
         PREF_DOMAIN.to_string(),
@@ -1394,35 +1437,18 @@ fn defaults_write(uid: &str, key: &str, value: &str, kind: Option<&str>) -> bool
     }
     args.push(value.to_string());
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    if gui_uid().as_deref() == Some(uid) {
-        return run_ok("/usr/bin/defaults", &refs);
-    }
-    if gui_uid().as_deref() == Some("0") {
-        let mut asuser = vec![
-            "asuser".to_string(),
-            uid.to_string(),
-            "/usr/bin/defaults".to_string(),
-        ];
-        asuser.extend(args);
-        let refs: Vec<&str> = asuser.iter().map(String::as_str).collect();
-        return run_ok("launchctl", &refs);
-    }
-    false
+    run_ok(&bin.display().to_string(), &refs)
 }
 
 fn defaults_read(uid: &str, key: &str) -> Option<String> {
-    let args = ["read", PREF_DOMAIN, key];
-    let value = if gui_uid().as_deref() == Some(uid) {
-        proc::probe("/usr/bin/defaults", &args)
-    } else if gui_uid().as_deref() == Some("0") {
-        proc::probe(
-            "launchctl",
-            &["asuser", uid, "/usr/bin/defaults", "read", PREF_DOMAIN, key],
-        )
-    } else {
-        None
-    };
-    value
+    defaults_read_with(Path::new("/usr/bin/defaults"), uid, key)
+}
+
+fn defaults_read_with(bin: &Path, uid: &str, key: &str) -> Option<String> {
+    if gui_uid().as_deref() != Some(uid) {
+        return None;
+    }
+    proc::probe(&bin.display().to_string(), &["read", PREF_DOMAIN, key])
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
 }
@@ -1509,9 +1535,16 @@ impl Enrol {
     /// Write-ahead record: count the attempt before the child runs, so a crash
     /// cannot silently retry forever. Expiry runs first so a stale three-attempt
     /// record becomes attempt one, not four.
-    pub fn write_ahead(&mut self, now: i64, key_sha256: &str) {
+    pub fn write_ahead(&mut self, now: i64, key_sha256: &str, reset: bool) {
         self.normalize();
         self.expire(now);
+        if reset {
+            // An explicit `anix rex enable`/repair starts a fresh three-attempt
+            // budget, so a failed recovery does not leave the retry agent dead
+            // for another day.
+            self.attempts = 0;
+            self.last_attempt = None;
+        }
         let key_changed = self
             .key_sha256
             .as_deref()
@@ -1905,12 +1938,13 @@ fn attempt_enrol(
 
     // Write-ahead under the caller's lock, then act. `write_ahead` expires a
     // stale budget first, so three old attempts become this first attempt.
-    lock.mutate(root, |enrol| {
-        enrol.write_ahead(now(), &hash);
+    let after = lock.mutate(root, |enrol| {
+        enrol.write_ahead(now(), &hash, mode == Attempt::Repair);
         if mode != Attempt::Login {
             enrol.retry_due = false;
         }
     })?;
+    let retry_left = after.attempts < 3;
     let program = match rex::bin() {
         Ok(program) => program,
         Err(error) => {
@@ -2005,11 +2039,12 @@ fn attempt_enrol(
         }
         ErrorClass::Https => {
             ui.note("the key was accepted; fix HTTPS/MagicDNS/certificate, then retry with the same key");
-            ui.note("the retry LaunchAgent will try again");
+            retry_note(ui, retry_left);
             Ok(1)
         }
         ErrorClass::Transient => {
-            ui.note("transient failure; the retry LaunchAgent will try again");
+            ui.note("transient failure");
+            retry_note(ui, retry_left);
             Ok(1)
         }
         ErrorClass::Unknown => {
@@ -2034,6 +2069,21 @@ fn mode_allows(actionable: bool, mode: Attempt) -> bool {
     }
 }
 
+/// Never promise a background retry after the third failed attempt.
+fn retry_note(ui: &Ui, retry_left: bool) {
+    if retry_left {
+        ui.note("the retry LaunchAgent will try again");
+    } else {
+        ui.note("retry budget exhausted (3 attempts); run `anix rex repair --login` after fixing");
+    }
+}
+
+fn budget_left(root: &Path, lock: &Lock) -> bool {
+    lock.read(root)
+        .map(|state| state.attempts < 3)
+        .unwrap_or(false)
+}
+
 // ---------------------------------------------------------------------------
 // Repair
 // ---------------------------------------------------------------------------
@@ -2042,7 +2092,10 @@ fn repair(ui: &Ui, options: &crate::rex::RepairArgs) -> Result<u8> {
     if ui.dry_run {
         let flags = match flags(ui)? {
             Some(flags) => flags,
-            None => return Ok(3),
+            None => {
+                ui.note("no anix checkout; run anix install first");
+                return Ok(3);
+            }
         };
         if !flags.rex {
             ui.info("Rex: disabled in local/host.toml; nothing to repair");
@@ -2135,10 +2188,13 @@ fn login(ui: &Ui, root: &Path, lock: &Lock) -> Result<u8> {
     if ts.state.as_deref() == Some("disabled") {
         let code = attempt_enrol(ui, root, lock, &ts, Attempt::Login)?;
         if code == 0 {
+            // attempt_enrol applied the full preference set on success; the
+            // pre-enrol result is stale and must not fail the login agent.
             ui.ok("login session recorded");
-            return Ok(pref_code);
+            return Ok(0);
         } else if code == 1 {
-            ui.note("the login session is recorded; the retry LaunchAgent will try again");
+            ui.note("the login session is recorded");
+            retry_note(ui, budget_left(root, lock));
             return Ok(0);
         }
         return Ok(code);
@@ -2270,7 +2326,8 @@ fn default_repair(ui: &Ui, root: &Path, lock: &Lock, temporary: bool) -> Result<
         let pref_code = apply_pre_enrol_prefs(ui)?;
         let code = attempt_enrol(ui, root, lock, &ts, Attempt::Repair)?;
         if code == 1 {
-            ui.note("interactive repair made one attempt; the retry LaunchAgent will try again");
+            ui.note("interactive repair made one attempt");
+            retry_note(ui, budget_left(root, lock));
             return Ok(3);
         }
         if code == 0 {
@@ -2409,6 +2466,7 @@ fn disable(ui: &Ui) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     fn tempdir() -> PathBuf {
@@ -2520,7 +2578,7 @@ mod tests {
     fn enrolment_transitions_count_and_clear_budget() {
         let mut state = Enrol::default();
         assert!(!state.actionable());
-        state.write_ahead(100, "abc");
+        state.write_ahead(100, "abc", false);
         assert_eq!(state.attempts, 1);
         assert!(state.in_progress);
         assert_eq!(state.key_sha256.as_deref(), Some("abc"));
@@ -2528,7 +2586,7 @@ mod tests {
         state.finish_failure();
         assert!(!state.in_progress);
         assert!(state.pending());
-        state.write_ahead(200, "abc");
+        state.write_ahead(200, "abc", false);
         assert_eq!(state.attempts, 2);
         state.mark_healthy(300);
         assert_eq!(state.attempts, 0);
@@ -2546,10 +2604,25 @@ mod tests {
             retry_due: false,
             ..Enrol::default()
         };
-        state.write_ahead(1_000 + 24 * 60 * 60 + 1, "abc");
+        state.write_ahead(1_000 + 24 * 60 * 60 + 1, "abc", false);
         assert_eq!(state.attempts, 1);
         assert_eq!(state.last_attempt, Some(1_000 + 24 * 60 * 60 + 1));
         assert!(state.in_progress);
+    }
+
+    #[test]
+    fn an_explicit_repair_starts_a_fresh_budget() {
+        let mut state = Enrol {
+            attempts: 3,
+            last_attempt: Some(30),
+            last_healthy: Some(20),
+            retry_due: false,
+            ..Enrol::default()
+        };
+        state.write_ahead(100, "abc", true);
+        assert_eq!(state.attempts, 1);
+        assert_eq!(state.last_attempt, Some(100));
+        assert_eq!(state.last_healthy, Some(20));
     }
 
     #[test]
@@ -2585,7 +2658,7 @@ mod tests {
             retry_due: false,
             in_progress: false,
         };
-        state.write_ahead(40, "new");
+        state.write_ahead(40, "new", false);
         assert_eq!(state.attempts, 1);
         assert_eq!(state.last_attempt, Some(40));
         assert_eq!(state.last_healthy, None);
@@ -2706,6 +2779,10 @@ mod tests {
             Expiry::Today
         );
         assert_eq!(
+            expiry_state(Some("2026-12-04T02:00:00Z"), "2026-12-04T12:00:00Z"),
+            Expiry::Expired
+        );
+        assert_eq!(
             expiry_state(Some("2025-01-01T00:00:00Z"), "2026-12-04T00:00:00Z"),
             Expiry::Expired
         );
@@ -2756,6 +2833,64 @@ mod tests {
             prefs_mismatch_values(Some("true"), Some(HOSTNAME), Some("false")),
             None
         );
+        // Enabled and named but no member policy is not a complete set.
+        assert_eq!(
+            prefs_mismatch_values(Some("true"), Some(HOSTNAME), None).as_deref(),
+            Some("rex.server.tailnet-allow-tailnet-members is not set")
+        );
+    }
+
+    #[test]
+    fn defaults_write_and_read_use_the_given_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "anix-defaults-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let log = dir.join("calls");
+        let bin = dir.join("defaults");
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = read ]; then printf 'true\\n'; fi\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let uid = gui_uid().unwrap();
+        assert!(defaults_write_with(
+            &bin,
+            &uid,
+            PREF_ENABLED,
+            "true",
+            Some("-bool")
+        ));
+        assert_eq!(
+            defaults_read_with(&bin, &uid, PREF_ENABLED).as_deref(),
+            Some("true")
+        );
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(calls.contains(&format!("write {PREF_DOMAIN} {PREF_ENABLED} -bool true")));
+        assert!(calls.contains(&format!("read {PREF_DOMAIN} {PREF_ENABLED}")));
+
+        let failing = dir.join("failing");
+        fs::write(&failing, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&failing, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!defaults_write_with(
+            &failing,
+            &uid,
+            PREF_HOSTNAME,
+            HOSTNAME,
+            None
+        ));
+        assert!(defaults_read_with(&failing, &uid, PREF_HOSTNAME).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

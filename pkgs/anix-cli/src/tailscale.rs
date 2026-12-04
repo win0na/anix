@@ -1,14 +1,14 @@
 use std::env;
 use std::ffi::CString;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::raw::{c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::process::Command as ProcessCommand;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand};
@@ -453,7 +453,7 @@ fn verify_mac_identity(ui: &Ui) -> Result<u8> {
     for attempt in 0..5 {
         if let Ok(status) = mac_status_json(ui) {
             let summary = summarize(&status);
-            if host_named(&summary, "amac") {
+            if running_as(&summary, "amac") {
                 match (&summary.hostname, &summary.dns_name) {
                     (Some(name), Some(dns)) => {
                         ui.ok(&format!("host Tailscale is up as {name} ({dns})"))
@@ -679,10 +679,6 @@ fn enable(ui: &Ui) -> Result<u8> {
         }
     }
 
-    // The key must exist before a switch can hand it to the service. Keep the
-    // prompt after the WSL gate: an aborted first run must not ask for a key.
-    secrets.ensure_tailscale_key()?;
-
     let mut flags = HostFlags::load(&root)?;
     flags.tailscale = true;
     if ui.dry_run {
@@ -700,18 +696,17 @@ fn enable(ui: &Ui) -> Result<u8> {
     install::switch_anix(ui, &nix)?;
 
     // The switch starts tailscaled-autoconnect, which may already have used
-    // the key. Running `tailscale up` again with a single-use key would fail
-    // and skip the Windows step even though the host node is healthy.
-    if let Ok(status) = status_json(ui) {
-        if status.get("BackendState").and_then(Value::as_str) == Some("Running")
-            && host_identity_ok(&status)
-        {
-            ui.ok("host Tailscale is up as anix");
-            ensure_windows_node(ui, &root)?;
-            return Ok(0);
-        }
+    // the key. Give it a bounded window to reach Running before spending the
+    // key again; a single-use key makes the second `up` fail.
+    if wait_host_running(ui, 10) {
+        ui.ok("host Tailscale is up as anix");
+        ensure_windows_node(ui, &root)?;
+        return Ok(0);
     }
 
+    // Only prompt once the node is known not to be running. An existing
+    // checkout without sops must still report an already-enrolled host.
+    secrets.ensure_tailscale_key()?;
     let key = secrets.tailscale_key()?;
     let bin = bin()?;
     let keyfile = KeyFile::new(&key)?;
@@ -730,6 +725,14 @@ fn enable(ui: &Ui) -> Result<u8> {
     )?;
     drop(keyfile);
     if !ran.ok() {
+        // A single-use key may have enrolled the node just before `up`
+        // returned nonzero. Do not report failure over a running, correctly
+        // named node.
+        if wait_host_running(ui, 2) {
+            ui.ok("host Tailscale is up as anix");
+            ensure_windows_node(ui, &root)?;
+            return Ok(0);
+        }
         ui.fail("tailscale up failed");
         ui.note("check the key, then rerun `anix tailscale enable`");
         ensure_windows_node(ui, &root)?;
@@ -786,14 +789,34 @@ pub(crate) fn ensure_windows_node(ui: &Ui, root: &Path) -> Result<()> {
     }
 }
 
+fn running_as(summary: &Summary, wanted: &str) -> bool {
+    summary.backend_state.as_deref() == Some("Running") && host_named(summary, wanted)
+}
+
+/// Wait for the switch's autoconnect to finish without spending the key again.
+fn wait_host_running(ui: &Ui, attempts: u32) -> bool {
+    for attempt in 0..attempts {
+        if let Ok(status) = status_json(ui) {
+            if running_as(&summarize(&status), "anix") {
+                return true;
+            }
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    false
+}
+
 /// `tailscale up` returns before the control plane has necessarily applied the
-/// new name. Poll briefly, then refuse to report success on a different node.
+/// new name. Poll briefly, then refuse to report success on a different or
+/// still-starting node.
 fn verify_host_identity(ui: &Ui) -> Result<u8> {
     let mut last: Option<Summary> = None;
     for attempt in 0..5 {
         if let Ok(status) = status_json(ui) {
             let summary = summarize(&status);
-            if host_named(&summary, "anix") {
+            if running_as(&summary, "anix") {
                 ui.ok("host Tailscale is up as anix");
                 return Ok(0);
             }
@@ -827,16 +850,20 @@ pub(crate) fn host_identity_mac_ok(status: &Value) -> bool {
     host_named(&summarize(status), "amac")
 }
 
+/// Host nodes use their exact shared name. Only the Rex tsnet node accepts a
+/// numeric collision suffix (`amac-rex-1`), because two Macs may run Rex while
+/// only one is expected to own the host node.
 fn host_named(summary: &Summary, wanted: &str) -> bool {
+    // The tailnet name is the DNS label. On a collision Tailscale can keep
+    // `HostName = "amac"` while assigning `DNSName = "amac-1..."`; trusting
+    // HostName would hide exactly the collision this check exists for.
+    if let Some(label) = summary.dns_name.as_deref().and_then(first_label) {
+        return label.eq_ignore_ascii_case(wanted);
+    }
     summary
         .hostname
         .as_deref()
         .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
-        || summary
-            .dns_name
-            .as_deref()
-            .and_then(first_label)
-            .is_some_and(|label| label.eq_ignore_ascii_case(wanted))
 }
 
 fn host_label(summary: &Summary) -> String {
@@ -1010,9 +1037,6 @@ fn rex_url_named(summary: &Summary, host: &str) -> Option<String> {
         .map(|suffix| format!("https://{host}.{suffix}"))
 }
 
-/// Host nodes use their exact shared name. Only the Rex tsnet node accepts a
-/// numeric collision suffix (`amac-rex-1`), because two Macs may run Rex while
-/// only one is expected to own the host node.
 /// The current temp key's paths, for the signal handler. `unlink` and `rmdir`
 /// are async-signal-safe, so Ctrl-C, a terminal close, and SIGTERM do not
 /// strand the key.
@@ -1050,6 +1074,22 @@ fn c_path(path: &Path) -> Result<CString> {
         .with_context(|| format!("path contains a NUL: {}", path.display()))
 }
 
+/// A random suffix for temp names. `/dev/urandom` keeps the name
+/// unguessable; time and pid are only a fallback.
+fn random_suffix() -> String {
+    if let Ok(mut file) = fs::File::open("/dev/urandom") {
+        let mut bytes = [0u8; 16];
+        if file.read_exact(&mut bytes).is_ok() {
+            return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}", std::process::id())
+}
+
 fn replace_path(slot: &AtomicPtr<c_char>, path: &Path) -> Result<*mut c_char> {
     let ptr = c_path(path)?.into_raw();
     let old = slot.swap(ptr, Ordering::SeqCst);
@@ -1072,12 +1112,26 @@ struct KeyFile {
 
 impl KeyFile {
     fn new(key: &str) -> Result<Self> {
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("anix-tailscale-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir(&dir).with_context(|| format!("could not create {}", dir.display()))?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let dir = {
+            let mut created = None;
+            for _ in 0..8 {
+                let candidate = env::temp_dir()
+                    .join(format!("anix-tailscale-{}", random_suffix()));
+                match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                    Ok(()) => {
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("could not create {}", candidate.display())
+                        });
+                    }
+                }
+            }
+            created.context("could not create a private Tailscale key directory")?
+        };
         let file = dir.join("authkey");
         // Publish both paths before the key is written, so a signal in the
         // window can still remove the file and directory.
@@ -1140,7 +1194,7 @@ pub(crate) fn wsl_gate(ui: &Ui, rerun: &str) -> Result<Option<u8>> {
     }
     let profile = migrate::powershell(ui, "$env:USERPROFILE")?;
     let unix = migrate::wslpath_u(ui, &profile)?;
-    let path = PathBuf::from(unix).join(".wslconfig");
+    let path = resolve_config_link(&PathBuf::from(unix).join(".wslconfig"));
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -1189,6 +1243,34 @@ pub(crate) fn wsl_gate(ui: &Ui, rerun: &str) -> Result<Option<u8>> {
         "run `wsl --shutdown` from Windows, start the distro again, then rerun {rerun}"
     ));
     Ok(Some(3))
+}
+
+/// Follow a dotfile-managed `.wslconfig` symlink so the read, backup, and
+/// rename all touch the target instead of replacing the link with a file.
+fn resolve_config_link(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..8 {
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(_) => return current,
+        };
+        if !metadata.file_type().is_symlink() {
+            return current;
+        }
+        let target = match fs::read_link(&current) {
+            Ok(target) => target,
+            Err(_) => return current,
+        };
+        current = if target.is_absolute() {
+            target
+        } else {
+            current
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(target)
+        };
+    }
+    current
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -1497,8 +1579,28 @@ fn diff_lines(old: &str, new: &str) -> String {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt as _;
     use std::process::{Command, Stdio};
     use std::time::Duration;
+
+    #[test]
+    fn a_symlinked_wslconfig_resolves_to_its_target() {
+        let dir = env::temp_dir().join(format!(
+            "anix-wslconfig-link-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("dotfiles-wslconfig");
+        let link = dir.join(".wslconfig");
+        fs::write(&target, "[wsl2]\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(resolve_config_link(&link), target);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn sigterm_cleans_the_key_file() {

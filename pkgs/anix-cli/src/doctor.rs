@@ -347,6 +347,11 @@ fn mac_feature_checks(checks: &mut Vec<Check>, loaded: &Loaded) {
                 );
             }
         }
+    } else {
+        checks.push(
+            Check::warn("tailscale-node", "host Tailscale is off")
+                .fix("run anix tailscale enable if SSH or NFS should use the tailnet"),
+        );
     }
     if flags.rex {
         match crate::rex_mac::healthy_now(&ui) {
@@ -445,6 +450,10 @@ fn tailscale_checks(checks: &mut Vec<Check>) {
 }
 
 fn key_expiry_check(expiry: Option<&str>) -> Check {
+    key_expiry_check_at(expiry, &probe::now_utc())
+}
+
+fn key_expiry_check_at(expiry: Option<&str>, now: &str) -> Check {
     let Some(expiry) = expiry.filter(|value| !value.is_empty()) else {
         return Check::warn("tailscale-key", "host key expiry is not reported")
             .fix("check the host node's key expiry in the admin console");
@@ -452,13 +461,16 @@ fn key_expiry_check(expiry: Option<&str>) -> Check {
     if expiry.starts_with("0001-") {
         return Check::ok("tailscale-key", "host key does not expire");
     }
-    let today = probe::today_utc();
-    if expiry_date(expiry).as_deref() == Some(today.as_str()) {
-        return Check::warn("tailscale-key", format!("host key expires today ({expiry})"))
+    if now.is_empty() {
+        return Check::warn("tailscale-key", "cannot determine today's date")
+            .fix("check the host node's key expiry in the admin console");
+    }
+    if expiry <= now {
+        return Check::action("tailscale-key", format!("host key expired ({expiry})"))
             .fix("reauthenticate the host node in the admin console");
     }
-    if expiry_expired(expiry, &today) {
-        return Check::action("tailscale-key", format!("host key expired ({expiry})"))
+    if expiry_date(expiry) == expiry_date(now) {
+        return Check::action("tailscale-key", format!("host key expires today ({expiry})"))
             .fix("reauthenticate the host node in the admin console");
     }
     Check::ok("tailscale-key", format!("host key expires {expiry}"))
@@ -473,24 +485,23 @@ fn expiry_date(expiry: &str) -> Option<String> {
     (compact.len() == 8).then_some(compact)
 }
 
-fn expiry_expired(expiry: &str, today: &str) -> bool {
-    expiry_date(expiry).is_some_and(|date| date.as_str() < today)
-}
-
 fn has_peer(status: &serde_json::Value, wanted: &str) -> bool {
     status
         .get("Peer")
         .and_then(serde_json::Value::as_object)
         .is_some_and(|peers| {
             peers.values().any(|node| {
-                node.get("HostName")
+                let hostname = node
+                    .get("HostName")
+                    .and_then(serde_json::Value::as_str);
+                let dns = node
+                    .get("DNSName")
                     .and_then(serde_json::Value::as_str)
-                    .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
-                    || node
-                        .get("DNSName")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|name| name.trim_end_matches('.').split('.').next())
-                        .is_some_and(|label| label.eq_ignore_ascii_case(wanted))
+                    .and_then(|name| name.trim_end_matches('.').split('.').next());
+                match dns {
+                    Some(label) => label.eq_ignore_ascii_case(wanted),
+                    None => hostname.is_some_and(|name| name.eq_ignore_ascii_case(wanted)),
+                }
             })
         })
 }
@@ -901,12 +912,32 @@ mod tests {
     }
 
     #[test]
-    fn key_expiry_compares_the_date_prefix() {
-        // Same day is "expires today", not expired yet.
-        assert!(!expiry_expired("2026-12-04T00:00:00Z", "20261204"));
-        assert!(expiry_expired("2026-12-03T00:00:00Z", "20261204"));
-        assert!(!expiry_expired("2026-12-05T00:00:00Z", "20261204"));
-        assert!(!expiry_expired("not-a-date", "20261204"));
+    fn key_expiry_compares_the_full_timestamp() {
+        let now = "2026-12-04T12:00:00Z";
+        assert_eq!(
+            key_expiry_check_at(Some("2026-12-04T02:00:00Z"), now).status,
+            Status::Action
+        );
+        assert_eq!(
+            key_expiry_check_at(Some("2026-12-04T18:00:00Z"), now).status,
+            Status::Action
+        );
+        assert_eq!(
+            key_expiry_check_at(Some("2026-12-05T00:00:00Z"), now).status,
+            Status::Ok
+        );
+        assert_eq!(
+            key_expiry_check_at(Some("2026-12-03T00:00:00Z"), now).status,
+            Status::Action
+        );
+        assert_eq!(
+            key_expiry_check_at(Some("not-a-date"), now).status,
+            Status::Ok
+        );
+        assert_eq!(
+            key_expiry_check_at(Some("2026-12-04T18:00:00Z"), "").status,
+            Status::Warn
+        );
         assert_eq!(
             expiry_date("2026-12-04T00:00:00Z").as_deref(),
             Some("20261204")

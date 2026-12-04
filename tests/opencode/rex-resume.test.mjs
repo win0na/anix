@@ -12,6 +12,7 @@ import {
   mac,
   recallToken,
   resumeReport,
+  stripShellHook,
   stripToken,
 } from "../../home/default/opencode/rex-resume/osc.js";
 
@@ -28,6 +29,13 @@ test("the server plugin registers the shell-create hook", async () => {
   );
   assert.match(text, /Plugin\.define/);
   assert.match(text, /create\.before/);
+});
+
+test("the shell-create hook strips the token from the child environment", () => {
+  const input = { command: "env", env: { [TOKEN_ENV]: TEST_TOKEN, HOME: "/home/x" } };
+  assert.equal(stripShellHook(input), input);
+  assert.equal(input.env[TOKEN_ENV], undefined);
+  assert.equal(input.env.HOME, "/home/x");
 });
 
 test("clear is suppressed once terminal loss is signalled", () => {
@@ -77,6 +85,17 @@ test("resumeReport encodes the OpenCode session and MAC", () => {
 
   assert.equal(report, expected);
   assert.equal(mac(body, TEST_TOKEN), createHash("sha256").update(`${body}:${TEST_TOKEN}`).digest("hex"));
+});
+
+test("resumeReport omits a cwd with control characters", () => {
+  const report = resumeReport({
+    pid: 1,
+    argv: ["opencode"],
+    cwd: "/home/user/bad\nname",
+    token: TEST_TOKEN,
+    now: 1_795_543_200_000,
+  });
+  assert.ok(!report.includes("cwd="));
 });
 
 test("resumeReport omits a relative working directory", () => {

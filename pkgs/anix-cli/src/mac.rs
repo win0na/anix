@@ -302,27 +302,6 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         .key_capture(&["test", "-e", "$HOME/.config/anix"])
         .map(|output| output.success())
         .unwrap_or(false);
-    let old_host = read_mac_local(ui, &remote, "host.toml")?;
-    let old_enrol = read_mac_local(ui, &remote, "rex-enrol.json")?;
-    if let Some(text) = old_host.as_deref() {
-        toml::from_str::<crate::host::HostFlags>(text).with_context(|| {
-            "the Mac's local/host.toml is invalid; fix it before replacing the checkout"
-        })?;
-    }
-    let mac_flags = old_host
-        .as_deref()
-        .and_then(|text| toml::from_str::<crate::host::HostFlags>(text).ok())
-        .or_else(|| {
-            (!checkout_existed).then_some(crate::host::HostFlags {
-                tailscale: true,
-                rex: true,
-            })
-        })
-        .unwrap_or_default();
-    if (mac_flags.tailscale || mac_flags.rex) && secrets.tailscale_key().is_err() {
-        ui.warn("tailscale-authkey is missing on anix; the Mac will fall back to GUI login");
-        ui.note("run `anix tailscale key` on anix to enable headless enrolment");
-    }
 
     ui.step("Copying the repository to ~/.config/anix");
     remote.copy_excluding(
@@ -335,12 +314,37 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         ],
         "set -euo pipefail; rm -rf \"$HOME/.config/anix.new\"; mkdir -p \"$HOME/.config/anix.new\"; tar -xf - -C \"$HOME/.config/anix.new\"",
     )?;
-    // Stop the old agents immediately before the swap: a running agent holds
-    // the old lock inode while the checkout moves aside, which would let it
-    // race the new tree's repair. The switch installs and loads them again.
-    let _ = remote.key_run(&[
+    // Stop the old agents before reading their state or swapping. A running
+    // agent can write an attempt after a snapshot, and it holds the old lock
+    // inode while the checkout moves aside. The switch loads them again.
+    let stopped = remote.key_run(&[
         "for label in anix-rex-login anix-rex-retry; do /bin/launchctl bootout \"gui/$(id -u)/$label\" 2>/dev/null || true; done",
     ])?;
+    if !stopped.ok() {
+        bail!("could not stop the Rex LaunchAgents before replacing the checkout");
+    }
+    let old_host = read_mac_local(ui, &remote, "host.toml")?;
+    let old_enrol = read_mac_local(ui, &remote, "rex-enrol.json")?;
+    if let Some(text) = old_host.as_deref() {
+        crate::host::HostFlags::parse(text).with_context(|| {
+            "the Mac's local/host.toml is invalid; fix it before replacing the checkout"
+        })?;
+    }
+    let mac_flags = old_host
+        .as_deref()
+        .and_then(|text| crate::host::HostFlags::parse(text).ok())
+        .or_else(|| {
+            (!checkout_existed).then_some(crate::host::HostFlags {
+                tailscale: true,
+                rex: true,
+            })
+        })
+        .unwrap_or_default();
+    if (mac_flags.tailscale || mac_flags.rex) && secrets.tailscale_key().is_err() {
+        ui.warn("tailscale-authkey is missing on anix; the Mac will fall back to GUI login");
+        ui.note("run `anix tailscale key` on anix to enable headless enrolment");
+    }
+
     let swap = remote.key_run(&[
         "set -euo pipefail; if [ -e \"$HOME/.config/anix\" ]; then mv \"$HOME/.config/anix\" \"$HOME/.config/anix.bak.$(date +%Y%m%d%H%M%S)\"; fi; mv \"$HOME/.config/anix.new\" \"$HOME/.config/anix\"",
     ])?;
@@ -617,30 +621,27 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         ])?;
         if mac_flags.tailscale {
             ui.step("Bringing up host Tailscale on the Mac");
-            let up = remote.key_run(&[
-                "env ANIX_TAILSCALE_NO_SWITCH=1 \"$HOME/.nix-profile/bin/anix\" tailscale enable",
-            ])?;
+            let command = remote_anix(
+                &config.amac,
+                "env ANIX_TAILSCALE_NO_SWITCH=1 \"$cli\" tailscale enable",
+            );
+            let up = remote.key_run(&[command.as_str()])?;
             if !up.ok() {
                 ui.warn("host Tailscale did not finish; run `anix tailscale enable` on the Mac");
             }
         }
         if mac_flags.rex {
             ui.step("Repairing Rex after the first switch");
-            let repair = remote.key_run(&[
-                "\"$HOME/.nix-profile/bin/anix\"",
-                "rex",
-                "repair",
-                "--login",
-            ])?;
+            let command = remote_anix(&config.amac, "\"$cli\" rex repair --login");
+            let repair = remote.key_run(&[command.as_str()])?;
             if !repair.ok() {
                 ui.warn("Rex repair did not finish; the login LaunchAgent will retry");
             }
         }
         record_host_key(ui, &remote, &root, &config.mac_host)?;
         ui.step("Installing the Herdr plugins");
-        let ran = remote.key_run(&[
-            "anix herdr plugins",
-        ])?;
+        let command = remote_anix(&config.amac, "\"$cli\" herdr plugins");
+        let ran = remote.key_run(&[command.as_str()])?;
         if !ran.ok() {
             ui.warn("Herdr plugin install failed; rerun it after the first GUI login");
         }
@@ -1153,6 +1154,23 @@ fn secure_temp_dir() -> Result<PathBuf> {
         }
     }
     bail!("could not create a temporary directory for the Mac's local files")
+}
+
+/// Resolve the CLI on a Mac the way a login shell would. Home Manager with
+/// nix-darwin installs into `/etc/profiles/per-user/<user>`; `~/.nix-profile`
+/// is the Nix-installer profile, so try both before `PATH`.
+fn remote_anix(user: &str, command: &str) -> String {
+    // The e2e fake Mac runs on the Linux host, where the real
+    // /etc/profiles/per-user path exists. Let the fixture move that prefix so
+    // the test exercises the preferred path instead of the fallback.
+    let prefix = if std::env::var_os("ANIX_E2E_SOURCE").is_some() {
+        std::env::var("ANIX_E2E_PROFILE_ROOT").unwrap_or_default()
+    } else {
+        String::new()
+    };
+    format!(
+        "cli={prefix}/etc/profiles/per-user/{user}/bin/anix; [ -x \"$cli\" ] || cli=\"$HOME/.nix-profile/bin/anix\"; [ -x \"$cli\" ] || cli=$(command -v anix || true); [ -n \"$cli\" ] || {{ echo 'anix CLI not found on the Mac; run anix install' >&2; exit 3; }}; {command}"
+    )
 }
 
 fn restore_mac_local(

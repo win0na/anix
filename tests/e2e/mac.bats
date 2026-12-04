@@ -5,6 +5,7 @@ setup() {
   load lib
   e2e_setup
   state=$ANIX_E2E_MAC_SYSTEM/anix-e2e
+  export ANIX_E2E_PROFILE_ROOT=$fx/mac-root
 }
 
 teardown() {
@@ -144,16 +145,21 @@ mac() {
 }
 
 @test "a re-run preserves the Mac host flags and enrolment state" {
-  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local" "$ANIX_E2E_MAC_HOME/.nix-profile/bin"
+  # Different values in the source checkout: if the copy stopped excluding
+  # these files, the Mac would receive these and the assertions below fail.
+  printf 'tailscale = true\nrex = false\n' >local/host.toml
+  printf '{"version":1,"hostname":"source-rex"}\n' >local/rex-enrol.json
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local" \
+    "$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin"
   printf 'tailscale = false\nrex = true\n' >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
   printf '{"version":1,"hostname":"amac-rex","attempts":2}\n' \
     >"$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json"
-  cat >"$ANIX_E2E_MAC_HOME/.nix-profile/bin/anix" <<'EOF'
+  cat >"$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin/anix" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>"$ANIX_E2E_MAC_HOME/anix-calls.log"
 exit 0
 EOF
-  chmod +x "$ANIX_E2E_MAC_HOME/.nix-profile/bin/anix"
+  chmod +x "$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin/anix"
   mkdir -p "$ANIX_E2E_MAC_SYSTEM/etc/ssh"
   rm -f "$ANIX_E2E_MAC_SYSTEM/etc/ssh/ssh_host_ed25519_key" \
     "$ANIX_E2E_MAC_SYSTEM/etc/ssh/ssh_host_ed25519_key.pub"
@@ -174,6 +180,23 @@ EOF
   [ -f "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
   grep -q '^tailscale = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
   grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+}
+
+@test "a fresh Mac brings up host Tailscale and Rex after the first switch" {
+  rm -rf "$ANIX_E2E_MAC_HOME/.config/anix"
+  mkdir -p "$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin"
+  cat >"$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin/anix" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$ANIX_E2E_MAC_HOME/anix-calls.log"
+exit 0
+EOF
+  chmod +x "$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin/anix"
+  run "$ANIX_CLI" mac --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  grep -q '^tailscale = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  grep -q '^tailscale enable$' "$ANIX_E2E_MAC_HOME/anix-calls.log"
+  grep -q '^rex repair --login$' "$ANIX_E2E_MAC_HOME/anix-calls.log"
 }
 
 @test "fdesetup leaving FileVault on stops before the long wait" {

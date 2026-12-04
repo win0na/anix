@@ -34,8 +34,15 @@ impl HostFlags {
                 return Err(error).with_context(|| format!("could not read {}", file.display()));
             }
         };
-        toml::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
-            .with_context(|| format!("could not parse {}", file.display()))
+        Self::parse(&text).with_context(|| format!("could not parse {}", file.display()))
+    }
+
+    /// Parse a host file body. A UTF-8 BOM is accepted because the writer
+    /// preserves one and Windows editors add it; every caller uses this so a
+    /// Mac copy and a Linux reload agree.
+    pub fn parse(text: &str) -> Result<Self> {
+        toml::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
+            .context("invalid host.toml")
     }
 
     /// Write both keys through a sibling temp file and one rename. A crash
@@ -53,12 +60,19 @@ impl HostFlags {
                 return Err(error).with_context(|| format!("could not read {}", file.display()));
             }
         };
+        // Refuse to rewrite a file that is not already a valid flag document.
+        // That keeps a malformed multi-line string from being edited line by
+        // line and leaving a corrupt file behind.
+        if !existing.trim().is_empty() {
+            Self::parse(&existing)?;
+        }
         let bom = existing.starts_with('\u{feff}');
         let existing = existing.strip_prefix('\u{feff}').unwrap_or(&existing);
         let mut contents = render(existing, self);
         if bom {
             contents.insert(0, '\u{feff}');
         }
+        let permissions = fs::metadata(&file).ok().map(|metadata| metadata.permissions());
         let temp = temp_path(&file);
         let write = || -> Result<()> {
             let mut handle = fs::OpenOptions::new()
@@ -69,6 +83,9 @@ impl HostFlags {
             handle.write_all(contents.as_bytes())?;
             handle.sync_all()?;
             drop(handle);
+            if let Some(permissions) = &permissions {
+                fs::set_permissions(&temp, permissions.clone())?;
+            }
             fs::rename(&temp, &file)?;
             if let Some(parent) = file.parent() {
                 if let Ok(directory) = fs::File::open(parent) {
@@ -248,6 +265,48 @@ mod tests {
         assert_eq!(
             fs::read_to_string(path(&dir)).unwrap(),
             "\u{feff}tailscale = true\r\n# keep\r\nrex = true\r\n"
+        );
+    }
+
+    #[test]
+    fn parse_accepts_a_bom_and_rejects_unknown_keys() {
+        assert_eq!(
+            HostFlags::parse("\u{feff}tailscale = true\n").unwrap(),
+            HostFlags {
+                tailscale: true,
+                rex: false
+            }
+        );
+        assert!(HostFlags::parse("unknown = true\n").is_err());
+    }
+
+    #[test]
+    fn a_rewrite_refuses_a_file_that_does_not_parse() {
+        let dir = tempdir();
+        fs::write(path(&dir), "tailscale = \"\"\"true\"\"\"\n").unwrap();
+        assert!(HostFlags {
+            tailscale: true,
+            rex: false,
+        }
+        .write(&dir)
+        .is_err());
+    }
+
+    #[test]
+    fn a_rewrite_keeps_the_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir();
+        fs::write(path(&dir), "tailscale = false\nrex = false\n").unwrap();
+        fs::set_permissions(path(&dir), fs::Permissions::from_mode(0o600)).unwrap();
+        HostFlags {
+            tailscale: true,
+            rex: true,
+        }
+        .write(&dir)
+        .unwrap();
+        assert_eq!(
+            fs::metadata(path(&dir)).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 

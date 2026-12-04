@@ -141,9 +141,10 @@ alone. `anix tailscale disable` leaves the Rex tsnet node alone. Rex still
 works with host Tailscale off, but `anix rex doctor` warns because SSH, NFS,
 and the host fallback need it.
 
-The Mac retry agent stops after three attempts. `anix rex enable` or a
-successful login resets the budget. If Rex is running when activation finds a
-newer pinned build, the app update waits; quit Rex and run `anix rebuild`.
+The Mac retry agent stops after three attempts. `anix rex enable` starts a
+fresh budget, and a successful login resets it. If Rex is running when
+activation finds a newer pinned build, the app update waits; quit Rex and run
+`anix rebuild`.
 
 ## Troubleshoot
 
@@ -153,7 +154,7 @@ enrolment needs you: login, machine approval, or tailnet members on. A host
 with host Tailscale off warns but does not fail. A `needs_login` or
 `needs_machine_approval` state is an action, not a server failure.
 
-If `anix rex status` says the socket is missing on Linux, check the service and
+If `anix rex doctor` reports the socket missing on Linux, check the service and
 your groups:
 
 ```sh

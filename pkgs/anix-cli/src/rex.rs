@@ -608,7 +608,11 @@ fn rex_name_rank(name: &str, preferred: &str) -> Option<u32> {
     if name.eq_ignore_ascii_case(preferred) {
         return Some(0);
     }
-    name.strip_prefix(preferred)
+    let head = name.get(..preferred.len())?;
+    if !head.eq_ignore_ascii_case(preferred) {
+        return None;
+    }
+    name.get(preferred.len()..)
         .and_then(|rest| rest.strip_prefix('-'))
         .filter(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
         .and_then(|suffix| suffix.parse::<u32>().ok())
@@ -641,7 +645,7 @@ fn host_fallback(ui: &Ui) -> Result<u8> {
     };
     let name = rex_peer_dns(&status, suffix, "anix-rex");
     let url = format!("https://{name}");
-    ui.warn(&format!("Rex service is down; host-node fallback (unverified): {url}"));
+    ui.warn(&format!("Rex service is down; Rex-node fallback (unverified): {url}"));
     ui.note("start Rex with `anix rex start`, then verify with `anix rex endpoint`");
     Ok(3)
 }
@@ -1394,7 +1398,7 @@ fn disable(ui: &Ui) -> Result<u8> {
         ui.info(&format!("deleted {}", enrol.display()));
     }
     ui.info(&format!("wrote {}", host::path(&root).display()));
-    ui.note("Rex is disabled in local/host.toml; the running server stops after a switch or quit");
+    ui.note("Rex is disabled in local/host.toml; the running server stops after the next switch");
     Ok(0)
 }
 

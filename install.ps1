@@ -363,7 +363,7 @@ function Set-Interop {
     Say 'interop already set'
     return $false
   }
-  $tmp = "$path.tmp"
+  $tmp = "$path.$([guid]::NewGuid().ToString('N')).tmp"
   try {
     # Write beside the target, then rename: an interrupted write never leaves a
     # truncated .wslconfig that WSL would fail to parse.
@@ -530,13 +530,14 @@ function Install-TailscaleExe {
 function Get-TailscaleStatus([string]$Exe) {
   $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   try {
+    # A NeedsLogin node can print valid JSON and exit nonzero. The JSON is
+    # still the best description of the node, so parse it before deciding.
     $text = (& $Exe status --json 2>$null | Out-String)
-    $ok = ($LASTEXITCODE -eq 0)
   } catch {
-    $text = ''; $ok = $false
+    $text = ''
   }
   $ErrorActionPreference = $saved
-  if (-not $ok -or [string]::IsNullOrWhiteSpace($text)) { return $null }
+  if ([string]::IsNullOrWhiteSpace($text)) { return $null }
   try { return ($text | ConvertFrom-Json) } catch { return $null }
 }
 function Test-TailscaleApc($Status) {
@@ -553,7 +554,7 @@ function Set-Tailscale {
   $exe = Install-TailscaleExe
   if (-not $exe) {
     Write-Warning 'Tailscale is not installed; install it from https://tailscale.com/download/windows, sign in, then rerun anix tailscale enable'
-    return
+    return $false
   }
   $service = Get-Service -Name Tailscale -ErrorAction SilentlyContinue
   if ($service -and $service.Status -ne 'Running') {
@@ -565,22 +566,27 @@ function Set-Tailscale {
     if ($status) { break }
     Start-Sleep -Seconds 2
   }
-  if (Test-TailscaleApc $status) { Say 'Tailscale is up as apc'; return }
+  # A node named apc that is stopped or waiting for login is not up. Only a
+  # running node skips the enrollment/rename branch.
+  if ($status -and $status.BackendState -eq 'Running' -and (Test-TailscaleApc $status)) {
+    Say 'Tailscale is up as apc'; return $true
+  }
 
   $temp = $null
   try {
     if ($AuthKeyFile -and (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
       $temp = Join-Path $env:TEMP ('anix-tailscale-' + [guid]::NewGuid().ToString('N') + '.key')
-      Copy-Item -LiteralPath $AuthKeyFile -Destination $temp -Force
-      # The Tailscale service reads this as SYSTEM. Drop inherited ACLs and
-      # grant only the current user and SYSTEM before the key exists in place.
+      # Create the target before copying so the ACL is restricted before any
+      # key byte reaches %TEMP%. Copy-Item -Force keeps the existing ACL.
+      $stream = [IO.File]::Create($temp); $stream.Close()
       & icacls.exe $temp /inheritance:r /grant:r "$($env:USERNAME):(R)" /grant:r '*S-1-5-18:(R)' | Out-Null
-      if ($LASTEXITCODE -ne 0) { Write-Warning 'could not restrict the temporary Tailscale key ACL' }
+      if ($LASTEXITCODE -ne 0) { throw 'could not restrict the temporary Tailscale key ACL' }
+      Copy-Item -LiteralPath $AuthKeyFile -Destination $temp -Force
     }
     if (-not $status -or -not $status.Self -or $status.BackendState -ne 'Running') {
       if (-not $temp) {
         Write-Warning 'Tailscale is installed but not signed in; sign in through the Tailscale menu on apc, then rerun anix tailscale enable'
-        return
+        return $false
       }
       & $exe up "--auth-key=file:$temp" --hostname=apc --accept-dns=true --accept-routes=false | Out-Host
     } else {
@@ -589,11 +595,15 @@ function Set-Tailscale {
     for ($i = 0; $i -lt 15; $i++) {
       Start-Sleep -Seconds 2
       $status = Get-TailscaleStatus $exe
-      if (Test-TailscaleApc $status) { Say 'Tailscale is up as apc'; return }
+      if ($status -and $status.BackendState -eq 'Running' -and (Test-TailscaleApc $status)) {
+        Say 'Tailscale is up as apc'; return $true
+      }
     }
     Write-Warning 'Tailscale did not report the node name apc; sign in through the menu and rerun anix tailscale enable'
+    return $false
   } catch {
     Write-Warning "Tailscale setup failed: $($_.Exception.Message)"
+    return $false
   } finally {
     if ($temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
   }
@@ -1032,15 +1042,27 @@ function Invoke-Install {
   if ($NoTailscale) { $install += '--no-tailscale' }
   # Windows PowerShell 5.1 turns native stderr into ErrorRecords under
   # $ErrorActionPreference='Stop'; one nix warning would abort the install.
-  # Stream the output instead of buffering it, so interactive prompts appear.
+  # An interactive run must inherit stdio: piping through ForEach-Object waits
+  # for a complete line, so an unterminated prompt is not shown before the
+  # answer. Only the non-interactive -Yes path captures output for the exit-3
+  # hint.
   $installText = ''
   $oldEap = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
   try {
-    & wsl.exe @install 2>&1 | ForEach-Object {
-      $line = "$_"
-      $installText += "$line`n"
-      Write-Host $line
+    if ($Yes) {
+      & wsl.exe @install 2>&1 | ForEach-Object {
+        $line = "$_"
+        # Only the tail is needed for the exit-3 marker; do not retain a long
+        # install log in memory.
+        $installText += "$line`n"
+        if ($installText.Length -gt 8192) {
+          $installText = $installText.Substring($installText.Length - 8192)
+        }
+        Write-Host $line
+      }
+    } else {
+      & wsl.exe @install
     }
     $code = $LASTEXITCODE
   } finally {
@@ -1067,7 +1089,7 @@ switch ($Action) {
   'Firewall' { Set-Firewall }
   'KeepAlive' { Set-KeepAlive }
   'Tssh' { Install-Tssh }
-  'Tailscale' { Set-Tailscale }
+  'Tailscale' { if (-not (Set-Tailscale)) { exit 3 } }
   # The CLI treats exit 3 as "no change" and skips the wsl --shutdown note.
   'Interop' {
     if (Set-Interop) {

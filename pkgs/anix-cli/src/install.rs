@@ -121,7 +121,10 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     }
 
     let flags = host_flags(fresh, existing_flags, args.tailscale, args.no_tailscale);
-    if args.no_tailscale && existing_flags.is_some_and(|existing| existing.rex) && !flags.rex {
+    if args.no_tailscale
+        && !flags.rex
+        && (fresh || existing_flags.is_some_and(|existing| existing.rex))
+    {
         ui.warn("--no-tailscale also disables Rex; the next switch ends its sessions");
         ui.note("use `anix rex disable` explicitly if that is what you want");
     }
@@ -670,11 +673,21 @@ fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
         ui.step("repairing Rex after the first switch");
         // anix-cli is a Home Manager package on macOS, not a system package.
         // The running binary is the same CLI, so use its path instead of the
-        // Linux system profile.
-        let exe = env::current_exe().context("could not find the running anix binary")?;
-        let ran = ui.run(&exe.display().to_string(), &["rex", "repair", "--login"])?;
-        if !ran.ok() {
-            ui.warn("Rex repair did not finish; the login LaunchAgent will retry");
+        // Linux system profile. This is advisory: never abort the rest of the
+        // install after a successful switch if the path disappeared.
+        match env::current_exe() {
+            Ok(exe) => match ui.run(&exe.display().to_string(), &["rex", "repair", "--login"]) {
+                Ok(ran) if ran.ok() => {}
+                Ok(_) => ui.warn("Rex repair did not finish; the login LaunchAgent will retry"),
+                Err(error) => {
+                    ui.warn(&format!("could not run Rex repair: {error:#}"));
+                    ui.warn("the login LaunchAgent will retry");
+                }
+            },
+            Err(error) => {
+                ui.warn(&format!("could not find the running anix binary: {error:#}"));
+                ui.warn("the login LaunchAgent will retry Rex repair");
+            }
         }
     }
 

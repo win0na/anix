@@ -101,12 +101,14 @@ export default Plugin.define({
     const handlers = new Map();
     for (const signal of ["SIGHUP", "SIGTERM"]) {
       const handler = () => {
-        // A listener suppresses Node's default termination. If this plugin is
-        // the only listener, mark terminal loss and re-raise. With another
-        // listener present, do not make `dying` sticky: that listener may keep
-        // the process alive into a normal, clearable shutdown.
-        if (process.listenerCount(signal) === 1) {
+        // SIGHUP means the terminal is gone; never send a clear after it.
+        // SIGTERM may be a normal shutdown, so only treat it as terminal loss
+        // when this plugin is the only listener. A listener suppresses Node's
+        // default termination, so re-raise when we own the signal.
+        if (signal === "SIGHUP" || process.listenerCount(signal) === 1) {
           liveness.signal();
+        }
+        if (process.listenerCount(signal) === 1) {
           process.off(signal, handler);
           process.kill(process.pid, signal);
         }

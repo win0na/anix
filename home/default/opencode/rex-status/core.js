@@ -343,11 +343,12 @@ export function createStatusReporter(options) {
         if (visible) clearRoot(id);
         return;
       case "session.deleted":
-        // Cleanup must still run after the last tab closes; only terminal
-        // queueing and the root summary require the native view.
+        // Cleanup must still run after the last tab closes. clearRoot re-checks
+        // other busy families and native working/blocked records, so a deleted
+        // session must not leave its root done/error record behind.
         cancelPending(id);
         clearRecord(id);
-        if (visible) clearRoot(id);
+        clearRoot(id);
         return;
       default:
         return;

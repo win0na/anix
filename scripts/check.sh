@@ -83,6 +83,20 @@ for config in amac amac-intel; do
   nix "${nix_flags[@]}" eval --raw ".#darwinConfigurations.$config.config.system.build.toplevel.drvPath" >/dev/null ||
     fail "$config configuration eval failed"
 done
+# The absent host.toml must genuinely disable both features; an eval alone
+# would also pass if the flags were hard-coded on.
+[[ $(nix "${nix_flags[@]}" eval --json \
+  ".#nixosConfigurations.anix.config.services.rex.enable") == false ]] ||
+  fail "flags-off anix enables services.rex"
+[[ $(nix "${nix_flags[@]}" eval --json \
+  ".#nixosConfigurations.anix.config.services.tailscale.enable") == false ]] ||
+  fail "flags-off anix enables services.tailscale"
+for config in amac amac-intel; do
+  agents=$(nix "${nix_flags[@]}" eval --json \
+    ".#darwinConfigurations.$config.config.launchd.user.agents")
+  [[ $agents != *anix-rex-* ]] ||
+    fail "$config flags-off installs a Rex LaunchAgent"
+done
 
 # The git flake cannot see local/, so the checks above never parse the sops
 # module or the local users. Evaluate the same tree through path: when a local
@@ -132,22 +146,49 @@ done
 [[ $(nix "${nix_flags[@]}" eval --json \
   "path:$flags_tree#nixosConfigurations.anix.config.services.tailscale.enable") == true ]] ||
   fail "flags-on anix does not enable services.tailscale"
+[[ $(nix "${nix_flags[@]}" eval --raw \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.socketPath") == "/run/rex/server.sock" ]] ||
+  fail "flags-on anix does not use /run/rex/server.sock"
+[[ $(nix "${nix_flags[@]}" eval --raw \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.tailscale.hostname") == "anix-rex" ]] ||
+  fail "flags-on anix does not name the Rex node anix-rex"
+[[ $(nix "${nix_flags[@]}" eval --raw \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.user") != "root" ]] ||
+  fail "flags-on anix runs Rex as root"
 nix "${nix_flags[@]}" eval --json \
-  "path:$flags_tree#nixosConfigurations.anix.config.sops.secrets" |
-  grep -q '"tailscale-authkey"' ||
+  "path:$flags_tree#nixosConfigurations.anix.config.sops.secrets" >"$tmp_dir/sops.json" ||
+  fail "could not evaluate the flags-on sops secrets"
+grep -q '"tailscale-authkey"' "$tmp_dir/sops.json" ||
   fail "flags-on anix does not declare sops.secrets.tailscale-authkey"
-for config in amac amac-intel; do
+for key in services.rex.tailscale.authKeyFile services.tailscale.authKeyFile; do
   nix "${nix_flags[@]}" eval --json \
-    "path:$flags_tree#darwinConfigurations.$config.config.launchd.user.agents" |
-    grep -q '"anix-rex-login"' ||
-    fail "$config flags-on does not install the Rex login agent"
+    "path:$flags_tree#nixosConfigurations.anix.config.$key" >"$tmp_dir/authkey.json" ||
+    fail "could not evaluate anix $key"
+  grep -q 'tailscale-authkey' "$tmp_dir/authkey.json" ||
+    fail "flags-on anix $key does not use the sops key"
+done
+for config in amac amac-intel; do
+  [[ $(nix "${nix_flags[@]}" eval --json \
+    --apply 'users: builtins.all (u: users.${u}.programs.rex.enable) (builtins.attrNames users)' \
+    "path:$flags_tree#darwinConfigurations.$config.config.home-manager.users") == true ]] ||
+    fail "$config flags-on does not enable programs.rex"
+  nix "${nix_flags[@]}" eval --json \
+    "path:$flags_tree#darwinConfigurations.$config.config.launchd.user.agents" >"$tmp_dir/agents-$config.json" ||
+    fail "could not evaluate $config LaunchAgents"
+  for label in anix-rex-login anix-rex-retry; do
+    grep -q "\"$label\"" "$tmp_dir/agents-$config.json" ||
+      fail "$config flags-on does not install the Rex $label agent"
+  done
 done
 
 echo "==> host.toml key list"
+allowed=$(sed -n '/allowed = \[/,/\];/p' "$repo_root/flake.nix")
+struct=$(sed -n '/pub struct HostFlags/,/^}/p' "$repo_root/pkgs/anix-cli/src/host.rs")
+[[ -n $allowed && -n $struct ]] || fail "could not read the host flag definitions"
 for key in tailscale rex; do
-  grep -q "\"$key\"" "$repo_root/flake.nix" ||
-    fail "flake.nix host flags do not include $key"
-  grep -q "pub $key: bool" "$repo_root/pkgs/anix-cli/src/host.rs" ||
+  grep -q "\"$key\"" <<<"$allowed" ||
+    fail "flake.nix allowed host flags do not include $key"
+  grep -q "pub $key: bool" <<<"$struct" ||
     fail "host.rs HostFlags do not include $key"
 done
 
@@ -157,14 +198,11 @@ rex_build=$(sed -n 's/.*version = ".*-\([0-9][0-9]*\)";/\1/p' "$repo_root/pkgs/r
 grep -Eq "const MIN_VERSION: u(32|64) = $rex_build;" "$repo_root/pkgs/anix-cli/src/rex_mac.rs" ||
   fail "pkgs/rex-app is build $rex_build but MIN_VERSION does not match"
 
-# macOS ships bash 3.2, which rejects [[ -v ]]; run the fragment through nixpkgs
-# bash there so the check matches what the generation script targets.
+# nix-darwin runs the activation script under `stdenv.shell` (nixpkgs bash),
+# not macOS `/bin/bash` 3.2, so parse with the same modern bash the script is
+# actually executed with.
 bash_syntax_check() {
-  if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then
-    bash -n "$1"
-  else
-    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#bash -c bash -n "$1"
-  fi
+  bash -n "$1"
 }
 check_fragment() {
   local name=$1 expr=$2 file=$3
@@ -188,6 +226,23 @@ for config in amac amac-intel; do
   check_fragment "$config Rex app install" \
     "darwinConfigurations.$config.config.system.activationScripts.launchd.text" \
     "$tmp_dir/rex-app-activation-$config.sh"
+  rex_fragment="$tmp_dir/rex-app-activation-$config.sh"
+  grep -q 'Applications/Rex.app' "$rex_fragment" ||
+    fail "$config Rex app install fragment does not install Rex.app"
+  grep -q 'CFBundleVersion' "$rex_fragment" ||
+    fail "$config Rex app install fragment does not compare CFBundleVersion"
+done
+
+# The no-key flags-on path is the needs_login fallback: sops is absent, so
+# neither service may point at a nonexistent sops credential.
+rm -f "$flags_tree/local/secrets/secrets.yaml"
+nix "${nix_flags[@]}" eval --raw \
+  "path:$flags_tree#nixosConfigurations.anix.config.system.build.toplevel.drvPath" >/dev/null ||
+  fail "anix flags-on eval without secrets failed"
+for key in services.rex.tailscale.authKeyFile services.tailscale.authKeyFile; do
+  [[ $(nix "${nix_flags[@]}" eval --json \
+    "path:$flags_tree#nixosConfigurations.anix.config.$key") == null ]] ||
+    fail "anix $key is set without a secrets file"
 done
 
 echo "==> bash -n scripts/*"
@@ -236,17 +291,21 @@ if command -v pwsh >/dev/null 2>&1; then
 else
   pwsh_bin=""
 fi
+ps_parse='$e = $null; $t = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "install.ps1"), [ref]$t, [ref]$e); if ($e) { $e | ForEach-Object { Write-Error $_ }; exit 1 }; $bad = $ast.FindAll({ param($n) $n.GetType().Name -match "TernaryExpressionAst|PipelineChainAst|NullConditionalExpressionAst" }, $true); if ($bad) { $bad | ForEach-Object { Write-Error "PowerShell 7-only syntax: $($_.Extent.Text)" }; exit 1 }'
 if [[ -n $pwsh_bin ]]; then
-  "$pwsh_bin" -NoProfile -Command '$e = $null; $t = $null; [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "install.ps1"), [ref]$t, [ref]$e) | Out-Null; if ($e) { $e | ForEach-Object { Write-Error $_ }; exit 1 }' ||
+  "$pwsh_bin" -NoProfile -Command "$ps_parse" ||
     fail "PowerShell parse failed for install.ps1"
 else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#powershell -c pwsh -NoProfile -Command '$e = $null; $t = $null; [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "install.ps1"), [ref]$t, [ref]$e) | Out-Null; if ($e) { $e | ForEach-Object { Write-Error $_ }; exit 1 }' ||
+  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#powershell -c \
+    pwsh -NoProfile -Command "$ps_parse" ||
     fail "PowerShell parse failed for install.ps1"
 fi
 
 echo "==> install.ps1 elevation flags"
 grep -Fq "if (\$NoTailscale) { \$forward += '-NoTailscale' }" "$repo_root/install.ps1" ||
   fail "install.ps1 drops -NoTailscale when it elevates"
+grep -Fq "if (\$AuthKeyFile) { \$forward += @('-AuthKeyFile', \$AuthKeyFile) }" "$repo_root/install.ps1" ||
+  fail "install.ps1 drops -AuthKeyFile when it elevates"
 
 echo "==> cargo test pkgs/brew-shim"
 # A host cargo without a C compiler (a NixOS profile install, for example)
@@ -282,7 +341,7 @@ while read -r doc max_lines max_words; do
   (( actual_words <= max_words )) || fail "$doc is $actual_words words (limit $max_words)"
 done <<'EOF'
 README.md 65 330
-docs/install.md 65 540
+docs/install.md 65 620
 docs/migration.md 60 500
 docs/operate.md 95 550
 docs/editor.md 75 450

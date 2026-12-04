@@ -41,7 +41,8 @@ anix ios           # build an iOS app on the Mac
 
 Run `anix install` again to update a host. `anix mount-src` and `anix projects`
 share the project root, `anix apw` backs up secrets, and `anix herdr` and
-`anix ttt` wire the editor. Every command takes `--yes` and `--dry-run`.
+`anix ttt` wire the editor. Most commands take `--yes` and `--dry-run`; commands
+that must read a secret refuse `--yes`.
 [Reference](docs/reference.md) lists them all.
 
 ## Requirements

@@ -1,8 +1,13 @@
+use std::ffi::CString;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::raw::{c_char, c_int};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -16,32 +21,139 @@ use crate::ui::{Ran, Ui};
 /// authorized yet. The password lives in a 0600 file inside a 0700 directory.
 pub struct Askpass {
     dir: PathBuf,
+    password_file: PathBuf,
+    helper: PathBuf,
+    dir_ptr: *mut c_char,
+    password_ptr: *mut c_char,
+    helper_ptr: *mut c_char,
+}
+
+static ASKPASS_DIR: AtomicPtr<c_char> = AtomicPtr::new(ptr::null_mut());
+static ASKPASS_PASSWORD: AtomicPtr<c_char> = AtomicPtr::new(ptr::null_mut());
+static ASKPASS_HELPER: AtomicPtr<c_char> = AtomicPtr::new(ptr::null_mut());
+static ASKPASS_HOOK: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn cleanup_askpass(_signal: c_int) {
+    unsafe {
+        let password = ASKPASS_PASSWORD.load(Ordering::SeqCst);
+        if !password.is_null() {
+            libc::unlink(password);
+        }
+        let helper = ASKPASS_HELPER.load(Ordering::SeqCst);
+        if !helper.is_null() {
+            libc::unlink(helper);
+        }
+        let dir = ASKPASS_DIR.load(Ordering::SeqCst);
+        if !dir.is_null() {
+            libc::rmdir(dir);
+        }
+    }
+}
+
+fn install_askpass_cleanup() {
+    if ASKPASS_HOOK.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        libc::signal(libc::SIGINT, cleanup_askpass as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, cleanup_askpass as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGHUP, cleanup_askpass as *const () as libc::sighandler_t);
+    }
+}
+
+fn c_path(path: &Path) -> Result<CString> {
+    CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("path contains a NUL: {}", path.display()))
+}
+
+fn publish(slot: &AtomicPtr<c_char>, path: &Path) -> Result<*mut c_char> {
+    let pointer = c_path(path)?.into_raw();
+    let old = slot.swap(pointer, Ordering::SeqCst);
+    if !old.is_null() {
+        unsafe {
+            drop(CString::from_raw(old));
+        }
+    }
+    Ok(pointer)
+}
+
+fn clear(slot: &AtomicPtr<c_char>, pointer: *mut c_char) {
+    if slot.load(Ordering::SeqCst) != pointer {
+        return;
+    }
+    slot.store(ptr::null_mut(), Ordering::SeqCst);
+    unsafe {
+        drop(CString::from_raw(pointer));
+    }
+}
+
+fn suffix() -> String {
+    use std::io::Read as _;
+    if let Ok(mut file) = fs::File::open("/dev/urandom") {
+        let mut bytes = [0u8; 16];
+        if file.read_exact(&mut bytes).is_ok() {
+            return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}", std::process::id())
 }
 
 impl Askpass {
     pub fn new(password: &str) -> Result<Self> {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "anix-askpass-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let dir = {
+            let mut created = None;
+            for _ in 0..8 {
+                let candidate = std::env::temp_dir().join(format!("anix-askpass-{}", suffix()));
+                match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                    Ok(()) => {
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("could not create {}", candidate.display()));
+                    }
+                }
+            }
+            created.context("could not create a private askpass directory")?
+        };
 
         let password_file = dir.join("password");
-        fs::write(&password_file, format!("{password}\n"))?;
-        fs::set_permissions(&password_file, fs::Permissions::from_mode(0o600))?;
-
         let helper = dir.join("askpass");
+        // Publish the paths before any secret is written, so a signal in the
+        // window still removes the files and directory.
+        let dir_ptr = publish(&ASKPASS_DIR, &dir)?;
+        let password_ptr = publish(&ASKPASS_PASSWORD, &password_file)?;
+        let helper_ptr = publish(&ASKPASS_HELPER, &helper)?;
+        let value = Self {
+            dir,
+            password_file,
+            helper,
+            dir_ptr,
+            password_ptr,
+            helper_ptr,
+        };
+        install_askpass_cleanup();
+
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&value.password_file)
+            .with_context(|| format!("could not create {}", value.password_file.display()))?;
+        file.write_all(format!("{password}\n").as_bytes())?;
+        file.sync_all()?;
         fs::write(
-            &helper,
+            &value.helper,
             "#!/bin/sh\nexec cat \"$(dirname \"$0\")/password\"\n",
         )?;
-        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
-        Ok(Self { dir })
+        fs::set_permissions(&value.helper, fs::Permissions::from_mode(0o700))?;
+        Ok(value)
     }
 
     fn env(&self) -> Vec<(String, String)> {
@@ -62,6 +174,9 @@ impl Askpass {
 impl Drop for Askpass {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
+        clear(&ASKPASS_DIR, self.dir_ptr);
+        clear(&ASKPASS_PASSWORD, self.password_ptr);
+        clear(&ASKPASS_HELPER, self.helper_ptr);
     }
 }
 

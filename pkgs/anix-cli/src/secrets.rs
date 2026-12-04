@@ -445,6 +445,19 @@ impl<'a> Secrets<'a> {
                 self.ui().info("would create the encrypted secrets file");
                 return Ok(());
             }
+            if self.ui().assume_yes && require_tailscale_key {
+                // An unattended fresh install has no way to enter the key.
+                // Continue without sops: the module leaves both nodes in
+                // needs_login, and a later interactive install can add the
+                // key and run the switch.
+                self.ui().warn(
+                    "tailscale-authkey is missing; the install continues without sops",
+                );
+                self.ui().note(
+                    "the host and Rex nodes start in needs_login; rerun `anix install` without --yes to store the key",
+                );
+                return Ok(());
+            }
             if !self
                 .ui()
                 .ask(&format!("Create {} now?", file.display()), true)?
@@ -625,10 +638,7 @@ impl<'a> Secrets<'a> {
             );
         }
         let key = self.ui().ask_secret("Tailscale auth key: ")?;
-        let key = key.trim();
-        if key.is_empty() {
-            bail!("tailscale-authkey must not be empty");
-        }
+        let key = valid_tailscale_key(&key)?;
         self.set_value(TAILSCALE_AUTHKEY, key)?;
         self.ui().info("tailscale-authkey: stored");
         Ok(())
@@ -651,10 +661,7 @@ impl<'a> Secrets<'a> {
             bail!("storing a Tailscale key needs a prompt; rerun without --yes");
         }
         let key = self.ui().ask_secret("Tailscale auth key: ")?;
-        let key = key.trim();
-        if key.is_empty() {
-            bail!("tailscale-authkey must not be empty");
-        }
+        let key = valid_tailscale_key(&key)?;
         self.set_value(TAILSCALE_AUTHKEY, key)?;
         Ok(())
     }
@@ -667,6 +674,9 @@ impl<'a> Secrets<'a> {
         let value = self.get(TAILSCALE_AUTHKEY).unwrap_or_default();
         if is_empty_secret(&value) {
             bail!("tailscale-authkey is missing or empty; run `anix tailscale key`");
+        }
+        if !value.trim().starts_with("tskey-") {
+            bail!("tailscale-authkey does not look like a Tailscale key; run `anix tailscale key`");
         }
         Ok(value.trim().to_string())
     }
@@ -924,6 +934,19 @@ fn exit_reason(output: &Output) -> String {
 fn is_empty_secret(value: &str) -> bool {
     let value = value.trim();
     value.is_empty() || matches!(value, "''" | "\"\"" | "null" | "~")
+}
+
+/// Reject an obvious paste error before it is encrypted and only fails at the
+/// next enrollment, after a switch.
+fn valid_tailscale_key(value: &str) -> Result<&str> {
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("tailscale-authkey must not be empty");
+    }
+    if !value.starts_with("tskey-") || value.len() < 10 {
+        bail!("that does not look like a Tailscale auth key (expected tskey-…)");
+    }
+    Ok(value)
 }
 
 fn tailscale_key_present(decrypted: &str) -> bool {

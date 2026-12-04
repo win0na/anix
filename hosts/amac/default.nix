@@ -52,15 +52,17 @@ let
             /usr/sbin/chown -R ${lib.escapeShellArg userName} "$stage"
             /bin/chmod -R u+w,go-w "$stage"
             if [ -e /Applications/Rex.app ]; then
+              /bin/rm -rf "$old"
               /bin/mv /Applications/Rex.app "$old"
             fi
             if /bin/mv "$stage" /Applications/Rex.app; then
               /bin/rm -rf "$old"
             else
-              if [ -e "$old" ]; then
-                /bin/mv "$old" /Applications/Rex.app
+              if [ -e "$old" ] && /bin/mv "$old" /Applications/Rex.app; then
+                echo "warning: could not replace Rex.app; the previous app was restored" >&2
+              else
+                echo "warning: could not replace Rex.app; the previous app may be at $old" >&2
               fi
-              echo "warning: could not replace Rex.app; the previous app was restored" >&2
             fi
           else
             echo "warning: could not stage Rex.app" >&2

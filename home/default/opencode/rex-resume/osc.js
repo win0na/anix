@@ -38,6 +38,13 @@ export function forgetToken(env = process.env, store = globalThis) {
   return value;
 }
 
+/// The shell-create hook body, exported so its behavior is testable without
+/// loading the OpenCode plugin runtime.
+export function stripShellHook(input) {
+  stripToken(input);
+  return input;
+}
+
 export function stripToken(input) {
   if (input && input.env && Object.hasOwn(input.env, TOKEN_ENV)) {
     delete input.env[TOKEN_ENV];
@@ -82,7 +89,15 @@ export function resumeReport({ pid, argv, cwd, token, now = Date.now() }) {
   if (typeof token !== "string" || token.length === 0) throw new Error("token is required");
 
   const fields = [`pid=${pid}`, `time=${seconds(now)}`, `argv=${argv.map(base64).join(",")}`];
-  if (typeof cwd === "string" && isAbsolute(cwd)) fields.push(`cwd=${base64(cwd)}`);
+  // OSC 7577 forbids control characters in the decoded cwd. A newline in a
+  // directory name would invalidate the whole report, so omit it instead.
+  if (
+    typeof cwd === "string" &&
+    isAbsolute(cwd) &&
+    !/[\u0000-\u001f\u007f-\u009f]/.test(cwd)
+  ) {
+    fields.push(`cwd=${base64(cwd)}`);
+  }
   const body = fields.join(":");
   return `\x1b]7577;${body}:mac=${mac(body, token)}\x1b\\`;
 }

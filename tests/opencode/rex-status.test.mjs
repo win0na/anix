@@ -233,6 +233,24 @@ test("session.deleted drops the pending result", () => {
   assert.equal(events.filter((event) => event.state === "done").length, 0);
 });
 
+test("deleting a session after it leaves the view clears its root record", () => {
+  const sessions = [{ id: "ses_abc", title: "Fix tests" }];
+  const { clock, events, reporter } = harness({ sessions });
+
+  reporter.handle({ type: "session.execution.succeeded", data: { sessionID: "ses_abc" } });
+  clock.advance(250);
+  const before = events.length;
+
+  // The session is gone from the native view before the delete event.
+  sessions.length = 0;
+  reporter.handle({ type: "session.deleted", data: { sessionID: "ses_abc" } });
+
+  assert.deepEqual(events.slice(before), [
+    { state: "clear", id: "ses_abc" },
+    { state: "idle", app: "opencode" },
+  ]);
+});
+
 test("focus clears the per-session record and restores root idle", () => {
   const sessions = [{ id: "ses_abc", title: "Fix tests" }];
   const { clock, events, reporter } = harness({ sessions });

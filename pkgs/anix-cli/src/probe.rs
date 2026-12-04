@@ -39,9 +39,9 @@ pub fn today() -> String {
     probe("date", &["+%Y%m%d"]).unwrap_or_else(|| "recovery".to_string())
 }
 
-/// Today in UTC, for comparing Tailscale's RFC 3339 UTC key expiry.
-pub fn today_utc() -> String {
-    probe("date", &["-u", "+%Y%m%d"]).unwrap_or_else(|| "recovery".to_string())
+/// The current UTC time as RFC 3339, for comparing a key expiry exactly.
+pub fn now_utc() -> String {
+    probe("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"]).unwrap_or_default()
 }
 
 /// The Nix system for this machine, such as `x86_64-linux` or `aarch64-darwin`.

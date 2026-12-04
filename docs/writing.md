@@ -26,7 +26,7 @@ behavior belongs. A how-to links to it instead of explaining it.
 | Page | Lines | Words |
 | --- | --- | --- |
 | `README.md` | 65 | 330 |
-| a how-to: `install` | 65 | 540 |
+| a how-to: `install` | 65 | 620 |
 | a how-to: `migration` | 60 | 500 |
 | a runbook: `operate` | 95 | 550 |
 | a how-to: `editor` | 75 | 450 |
