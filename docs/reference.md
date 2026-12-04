@@ -29,6 +29,8 @@ anix [OPTIONS] <COMMAND>
 | `anix herdr` | Herdr shortcuts, IDE layout, and plugins |
 | `anix ttt` | Open files in a Mac editor |
 | `anix doctor` | Check this machine and report what is missing |
+| `anix tailscale` | Report or change host Tailscale |
+| `anix rex` | Operate the Rex server |
 | `anix interop` | Check Windows interop and elevation, and print the fix (WSL) |
 | `anix rebuild` | Rebuild a host |
 | `anix mount-src` | Mount the anix project root over NFS (macOS) |
@@ -53,6 +55,8 @@ Install or update this host
 | --- | --- | --- |
 | `--migrate` |  | Export Ubuntu before importing NixOS (Ubuntu WSL only) |
 | `--no-mac` |  | Skip preparing the Mac after the switch |
+| `--tailscale` |  | Enable host Tailscale. A fresh install also enables Rex |
+| `--no-tailscale` |  | Leave host Tailscale and Rex off (CI/scratch only; implies --no-mac) |
 | `--provision-user <NAME>` |  | Provision the first non-root user in a fresh NixOS-WSL image (root only) |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
@@ -318,6 +322,233 @@ Check this machine and report what is missing
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
 
+### `anix tailscale`
+
+Report or change host Tailscale
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+| Command | What it does |
+| --- | --- |
+| `anix tailscale status` | Report the host node, MagicDNS, builtin Rex path, and Windows node |
+| `anix tailscale enable` | Enable host Tailscale and apply the switch |
+| `anix tailscale disable` | Disable host Tailscale in local/host.toml only |
+| `anix tailscale key` | Set or rotate the sops tailscale-authkey |
+
+### `anix tailscale status`
+
+Report the host node, MagicDNS, builtin Rex path, and Windows node
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--json` |  | Print machine-readable JSON |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+### `anix tailscale enable`
+
+Enable host Tailscale and apply the switch
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+### `anix tailscale disable`
+
+Disable host Tailscale in local/host.toml only
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+### `anix tailscale key`
+
+Set or rotate the sops tailscale-authkey
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+### `anix rex`
+
+Operate the Rex server
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+| Command | What it does |
+| --- | --- |
+| `anix rex status` | Report Rex and the builtin tsnet state |
+| `anix rex endpoint` | Print the builtin endpoint and GUI Add Remote Host values |
+| `anix rex start` | Start rex.service |
+| `anix rex stop` | Stop rex.service |
+| `anix rex restart` | Restart rex.service |
+| `anix rex logs` | Read the Rex service journal |
+| `anix rex hosts` | Print the Rex CLI host list, or check it |
+| `anix rex config` | Check or reload the Rex server config |
+| `anix rex doctor` | Check Rex, tsnet, groups, and host Tailscale |
+| `anix rex repair` | Verify builtin tsnet and report the switch that applies config |
+| `anix rex enable` | Enable Rex in local/host.toml and switch |
+| `anix rex disable` | Disable Rex in local/host.toml only |
+
+### `anix rex status`
+
+Report Rex and the builtin tsnet state
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--json` |  | Print machine-readable JSON |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+### `anix rex endpoint`
+
+Print the builtin endpoint and GUI Add Remote Host values
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+### `anix rex start`
+
+Start rex.service
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+### `anix rex stop`
+
+Stop rex.service
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+### `anix rex restart`
+
+Restart rex.service
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+### `anix rex logs`
+
+Read the Rex service journal
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--follow` |  | Follow the journal as it grows |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+### `anix rex hosts`
+
+Print the Rex CLI host list, or check it
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+| Command | What it does |
+| --- | --- |
+| `anix rex hosts check` | Check reachability through the host Tailscale node |
+
+### `anix rex hosts check`
+
+Check reachability through the host Tailscale node
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+### `anix rex config`
+
+Check or reload the Rex server config
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+| Command | What it does |
+| --- | --- |
+| `anix rex config check` | Check a Rex Lua config file |
+| `anix rex config reload` | Reload the running server's config over the local socket |
+
+### `anix rex config check`
+
+Check a Rex Lua config file
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `[path]` |  | Config file to check. Defaults to /etc/rex/init.lua |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+### `anix rex config reload`
+
+Reload the running server's config over the local socket
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+### `anix rex doctor`
+
+Check Rex, tsnet, groups, and host Tailscale
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+### `anix rex repair`
+
+Verify builtin tsnet and report the switch that applies config
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--temporary` |  | Run a runtime `rex server tailscale on`; it is not persisted |
+| `--login` |  | macOS only: open Rex and record a login session |
+| `--retry` |  | macOS only: make one retry attempt |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+### `anix rex enable`
+
+Enable Rex in local/host.toml and switch
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
+### `anix rex disable`
+
+Disable Rex in local/host.toml only
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--yes` |  | Accept defaults and never prompt |
+| `--dry-run` |  | Print the plan without changing anything |
+
 ### `anix interop`
 
 Check Windows interop and elevation, and print the fix (WSL)
@@ -393,11 +624,12 @@ Build and install an iOS app on the Mac
 | `--configuration <CONFIGURATION>` | `Release` |  |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+
 <!-- cli:end -->
 
 ## Configuration
 
-`local/anix.toml` is the only machine config. It is gitignored and read by the CLI and by `flake.nix` through a `path:` flake ref.
+`local/anix.toml` holds the machine config. `local/host.toml` holds the two host feature flags. Both are gitignored; the machine config is read by the CLI and by `flake.nix` through a `path:` flake ref.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -409,6 +641,13 @@ Build and install an iOS app on the Mac
 
 Logins accept letters, digits, dot, underscore, and dash. `projectsDir` rejects `/`, empty segments, hidden segments, a bare `/mnt/<letter>` or `/mnt/<letter>/`, `/mnt/wsl*`, and protected names such as `Documents` or `Library`.
 
+| `local/host.toml` key | Absent | Meaning |
+| --- | --- | --- |
+| `tailscale` | `false` | Run the host Tailscale node (`anix`, `amac`, or `apc`) for SSH, NFS, and Screen Sharing |
+| `rex` | `false` | Run the Rex server on the built-in tsnet node (`anix-rex` or `amac-rex`) |
+
+A fresh install writes both as `true`. An existing checkout with no `host.toml` keeps both off until `anix tailscale enable` or `anix rex enable`. `--no-tailscale` writes both off.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -416,15 +655,16 @@ Logins accept letters, digits, dot, underscore, and dash. `projectsDir` rejects 
 | 0 | The command finished |
 | 1 | The command failed |
 | 2 | Bad usage or an invalid value |
-| 3 | A human has to act first: a password, App Management, FileVault, Remote Login |
+| 3 | A human has to act first: a password, Tailscale login or key, Rex enrollment, WSL networking, App Management, FileVault, Remote Login |
 
 ## Paths
 
 | Path | What lives there |
 | --- | --- |
 | `local/anix.toml` | Machine config |
+| `local/host.toml` | Host Tailscale and Rex feature flags |
 | `local/.sops.yaml` | sops recipients: personal, the two hosts, and an optional recovery key |
-| `local/secrets/secrets.yaml` | Encrypted secrets: `mac-builder-key`, `cachix-token`, `mac-login-password` |
+| `local/secrets/secrets.yaml` | Encrypted secrets: `mac-builder-key`, `cachix-token`, `mac-login-password`, `tailscale-authkey` |
 | `local/mac-builder.pub` | Builder public key installed on the Mac |
 | `~/.config/sops/age/keys.txt` | Personal age key |
 | `~/.ssh/mac-builder` | Builder key used for host-to-host SSH |

@@ -74,6 +74,12 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+
+    # Rex ships its own NixOS module and package. Do not follow our nixpkgs:
+    # the flake packages a released binary and pins its own helpers.
+    rex = {
+      url = "https://pkgs.superlogical.com/rex/nix/preview.tar.gz";
+    };
   };
 
   outputs = inputs@{ self, nixpkgs, nixpkgs-2605, nix-darwin, ... }:
@@ -202,6 +208,34 @@
         else
           value;
 
+      # Host-local feature flags. `local/` is gitignored, so an absent file is
+      # the normal CI and pre-install state and means both features are off.
+      # The key list is shared with pkgs/anix-cli/src/host.rs; keep them equal.
+      hostFlags =
+        let
+          file = ./local/host.toml;
+          allowed = [
+            "tailscale"
+            "rex"
+          ];
+          data =
+            if builtins.pathExists file then
+              builtins.fromTOML (builtins.readFile file)
+            else
+              { };
+          unknown = builtins.filter (name: !builtins.elem name allowed) (builtins.attrNames data);
+          notBool = builtins.filter (name: !builtins.isBool data.${name}) (builtins.attrNames data);
+        in
+        if unknown != [ ] then
+          throw "local/host.toml has unknown keys: ${lib.concatStringsSep ", " unknown}; allowed: ${lib.concatStringsSep ", " allowed}"
+        else if notBool != [ ] then
+          throw "local/host.toml values must be true or false: ${lib.concatStringsSep ", " notBool}"
+        else
+          {
+            tailscale = data.tailscale or false;
+            rex = data.rex or false;
+          };
+
       darwinFor = hostSystem: nix-darwin.lib.darwinSystem {
         system = hostSystem;
         modules = [ ./hosts/amac ];
@@ -209,6 +243,8 @@
           inherit inputs hostSystem projectsDir builderKey;
           macHost = users.macHost or "amac";
           userName = users.amac;
+          rexEnabled = hostFlags.rex;
+          tailscaleEnabled = hostFlags.tailscale;
         };
       };
     in
@@ -221,6 +257,8 @@
           macHost = users.macHost or "amac";
           userName = users.anix;
           macUserName = users.amac;
+          rexEnabled = hostFlags.rex;
+          tailscaleEnabled = hostFlags.tailscale;
         };
       };
 

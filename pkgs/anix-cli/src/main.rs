@@ -16,6 +16,7 @@ mod doctor;
 mod editor;
 mod gitops;
 mod help;
+mod host;
 mod install;
 mod interop;
 mod mac;
@@ -24,8 +25,10 @@ mod nix;
 mod probe;
 mod proc;
 mod provision;
+mod rex;
 mod secrets;
 mod ssh;
+mod tailscale;
 mod ui;
 mod windows;
 
@@ -62,6 +65,8 @@ fn run() -> Result<u8> {
             Ok(0)
         }
         Command::Doctor(args) => doctor::run(args),
+        Command::Tailscale(args) => tailscale::run(&ui, &args),
+        Command::Rex(args) => rex::run(&ui, &args),
         Command::Interop(args) => interop::run(&ui, &args),
         Command::Install(args) => install::run(&ui, &args),
         Command::Mac(args) => match args.command {

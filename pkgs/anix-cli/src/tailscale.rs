@@ -1,0 +1,1123 @@
+use std::env;
+use std::ffi::CString;
+use std::fs;
+use std::io::Write as _;
+use std::os::raw::{c_char, c_int};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+
+use anyhow::{bail, Context, Result};
+use clap::{Args as ClapArgs, Subcommand};
+use serde_json::{json, Value};
+
+use crate::config;
+use crate::host::{self, HostFlags};
+use crate::install;
+use crate::migrate;
+use crate::nix::Nix;
+use crate::probe;
+use crate::secrets::Secrets;
+use crate::ui::Ui;
+
+#[derive(Debug, ClapArgs)]
+pub struct Args {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Report the host node, MagicDNS, builtin Rex path, and Windows node.
+    Status(StatusArgs),
+    /// Enable host Tailscale and apply the switch.
+    Enable,
+    /// Disable host Tailscale in local/host.toml only.
+    Disable,
+    /// Set or rotate the sops tailscale-authkey.
+    Key,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct StatusArgs {
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+pub fn run(ui: &Ui, args: &Args) -> Result<u8> {
+    if let Some(code) = linux_only(ui)? {
+        return Ok(code);
+    }
+    match &args.command {
+        Command::Status(options) => status(ui, options),
+        Command::Enable => enable(ui),
+        Command::Disable => disable(ui),
+        Command::Key => key(ui),
+    }
+}
+
+/// Host Tailscale is a Linux feature in this pass. A Mac must get an action,
+/// never a claim that the host node was enabled.
+fn linux_only(ui: &Ui) -> Result<Option<u8>> {
+    match env::consts::OS {
+        "linux" => Ok(None),
+        "macos" => {
+            ui.fail(
+                "anix tailscale is Linux-only for now; run it on anix. Mac support lands in the Mac pass.",
+            );
+            Ok(Some(3))
+        }
+        other => {
+            ui.fail(&format!("anix tailscale does not support {other}"));
+            Ok(Some(3))
+        }
+    }
+}
+
+fn checkout() -> Option<PathBuf> {
+    let cwd = env::current_dir().ok()?;
+    config::checkout_root(&cwd)
+}
+
+fn require_checkout() -> Result<PathBuf> {
+    checkout().context("no anix checkout; run anix install first")
+}
+
+fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
+    let Some(root) = checkout() else {
+        ui.fail("no anix checkout; cannot read local/host.toml");
+        ui.note("run anix install first");
+        return Ok(3);
+    };
+    let flags = match HostFlags::load(&root) {
+        Ok(flags) => flags,
+        Err(error) => {
+            ui.fail(&format!("{error:#}"));
+            return Ok(3);
+        }
+    };
+
+    if !flags.tailscale {
+        if options.json {
+            let payload = json!({
+                "configured": false,
+                "backend_state": Value::Null,
+                "host": Value::Null,
+                "magic_dns_suffix": Value::Null,
+                "rex": Value::Null,
+                "windows": Value::Null,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            ui.info("host Tailscale: disabled in local/host.toml");
+            if flags.rex {
+                ui.note("Rex is enabled and keeps its own tsnet node.");
+            }
+        }
+        return Ok(0);
+    }
+
+    let bin = match bin() {
+        Ok(bin) => bin,
+        Err(error) => {
+            ui.fail(&format!("{error:#}"));
+            return Ok(3);
+        }
+    };
+    let output = ui.capture(&bin, &["status", "--json"])?;
+    let text = output.stdout.trim();
+    if text.is_empty() {
+        ui.fail(&format!(
+            "tailscale status failed: {}",
+            output.stderr.trim()
+        ));
+        return Ok(1);
+    }
+    let status: Value = match serde_json::from_str(text) {
+        Ok(status) => status,
+        Err(error) => {
+            ui.fail(&format!("could not parse tailscale status: {error}"));
+            return Ok(1);
+        }
+    };
+    let summary = summarize(&status);
+    let rex = rex_url(&summary);
+    let running = summary.backend_state.as_deref() == Some("Running");
+    let identity_ok = host_named(&summary, "anix");
+    let magic_ok = summary.magic_dns_suffix.is_some();
+    let needs_login = matches!(
+        summary.backend_state.as_deref(),
+        Some("NeedsLogin") | Some("NeedsMachineAuth")
+    );
+
+    if options.json {
+        let payload = json!({
+            "configured": true,
+            "backend_state": summary.backend_state.clone(),
+            "host": {
+                "hostname": summary.hostname.clone(),
+                "dns_name": summary.dns_name.clone(),
+                "identity_ok": identity_ok,
+            },
+            "magic_dns_suffix": summary.magic_dns_suffix.clone(),
+            "magic_dns_ok": magic_ok,
+            "rex": {
+                "url": rex.clone(),
+                "verified": false,
+            },
+            "windows": summary.windows.as_ref().map(|node| json!({
+                "hostname": node.hostname,
+                "dns_name": node.dns_name,
+                "online": node.online,
+            })),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        let host = match (&summary.hostname, &summary.dns_name) {
+            (Some(name), Some(dns)) => format!("{name} ({dns})"),
+            (Some(name), None) => name.clone(),
+            (None, Some(dns)) => dns.clone(),
+            (None, None) => "unknown".to_string(),
+        };
+        if running && identity_ok {
+            ui.ok(&format!("host node: {host}"));
+        } else if running {
+            ui.fail(&format!("host node: {host} (expected anix)"));
+            ui.note("rename the host node in the tailnet admin console, then rerun anix tailscale enable");
+        } else {
+            ui.fail(&format!(
+                "host node: {host} ({})",
+                summary.backend_state.as_deref().unwrap_or("down")
+            ));
+            if needs_login {
+                ui.note("run `anix tailscale enable` to log in the host node");
+            }
+        }
+        match &summary.magic_dns_suffix {
+            Some(suffix) => ui.info(&format!("MagicDNS: {suffix}")),
+            None => {
+                ui.info("MagicDNS: not reported");
+                ui.note("enable MagicDNS in the tailnet admin console");
+            }
+        }
+        match rex {
+            Some(url) => ui.info(&format!("builtin Rex: {url} (unverified)")),
+            None => ui.info("builtin Rex: unavailable until MagicDNS is reported"),
+        }
+        match &summary.windows {
+            Some(node) => ui.info(&format!(
+                "Windows node: {} ({})",
+                node.hostname,
+                if node.online { "online" } else { "offline" }
+            )),
+            None => ui.info("Windows node: apc not announced"),
+        }
+    }
+
+    Ok(if !running {
+        if needs_login {
+            3
+        } else {
+            1
+        }
+    } else if identity_ok && magic_ok {
+        0
+    } else {
+        3
+    })
+}
+
+fn enable(ui: &Ui) -> Result<u8> {
+    let root = require_checkout()?;
+    let nix = Nix::new(ui, &root, "anix");
+    let secrets = Secrets::new(&nix);
+    // The key must exist before a switch can hand it to the service.
+    secrets.ensure_tailscale_key()?;
+
+    if probe::is_wsl() {
+        if let Some(code) = wsl_gate(ui)? {
+            if !(ui.dry_run && code == 0) {
+                return Ok(code);
+            }
+        }
+    }
+
+    let mut flags = HostFlags::load(&root)?;
+    flags.tailscale = true;
+    if ui.dry_run {
+        ui.info(&format!(
+            "would write {}: tailscale = true, rex = {}",
+            host::path(&root).display(),
+            flags.rex
+        ));
+        ui.info("would switch anix and run tailscale up with the sops key");
+        return Ok(0);
+    }
+    flags.write(&root)?;
+    ui.info(&format!("wrote {}", host::path(&root).display()));
+
+    install::switch_anix(ui, &nix)?;
+
+    let key = secrets.tailscale_key()?;
+    let bin = bin()?;
+    let keyfile = KeyFile::new(&key)?;
+    let auth = format!("--auth-key=file:{}", keyfile.path().display());
+    let operator = format!("--operator={}", config::current_user());
+    let ran = ui.run(
+        &bin,
+        &[
+            "up",
+            auth.as_str(),
+            "--hostname=anix",
+            "--accept-dns=true",
+            "--accept-routes=false",
+            operator.as_str(),
+        ],
+    )?;
+    drop(keyfile);
+    if !ran.ok() {
+        bail!("tailscale up failed; check the key and rerun anix tailscale enable");
+    }
+    verify_host_identity(ui)
+}
+
+/// `tailscale up` returns before the control plane has necessarily applied the
+/// new name. Poll briefly, then refuse to report success on a different node.
+fn verify_host_identity(ui: &Ui) -> Result<u8> {
+    let mut last: Option<Summary> = None;
+    for attempt in 0..5 {
+        if let Ok(status) = status_json(ui) {
+            let summary = summarize(&status);
+            if host_named(&summary, "anix") {
+                ui.ok("host Tailscale is up as anix");
+                return Ok(0);
+            }
+            last = Some(summary);
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    match last {
+        Some(summary) => {
+            ui.fail(&format!(
+                "Tailscale ended on {}, not anix",
+                host_label(&summary)
+            ));
+            ui.note("check the node name in the tailnet admin console, then rerun anix tailscale enable");
+        }
+        None => {
+            ui.fail("Tailscale did not report its node identity after `tailscale up`");
+            ui.note("check `tailscale status`, then rerun anix tailscale enable");
+        }
+    }
+    Ok(3)
+}
+
+pub(crate) fn host_identity_ok(status: &Value) -> bool {
+    host_named(&summarize(status), "anix")
+}
+
+fn host_named(summary: &Summary, wanted: &str) -> bool {
+    summary
+        .hostname
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
+        || summary
+            .dns_name
+            .as_deref()
+            .and_then(first_label)
+            .is_some_and(|label| label.eq_ignore_ascii_case(wanted))
+}
+
+fn host_label(summary: &Summary) -> String {
+    match (&summary.hostname, &summary.dns_name) {
+        (Some(name), Some(dns)) => format!("{name} ({dns})"),
+        (Some(name), None) => name.clone(),
+        (None, Some(dns)) => dns.clone(),
+        (None, None) => "an unknown node".to_string(),
+    }
+}
+
+fn disable(ui: &Ui) -> Result<u8> {
+    let root = require_checkout()?;
+    let mut flags = HostFlags::load(&root)?;
+    flags.tailscale = false;
+
+    if env::var_os("SSH_CONNECTION").is_some() {
+        ui.warn("this looks like an SSH session; if you connected over the tailnet, disabling can lock you out");
+    }
+    ui.warn("the Mac NFS mount and host SSH use the anix node; unmount or switch routes first");
+    ui.note("Rex is unchanged and stays reachable through its own tsnet node.");
+
+    if ui.dry_run {
+        ui.info(&format!(
+            "would write {}: tailscale = false, rex = {}",
+            host::path(&root).display(),
+            flags.rex
+        ));
+        return Ok(0);
+    }
+    flags.write(&root)?;
+    ui.info(&format!("wrote {}", host::path(&root).display()));
+    ui.note("services are not stopped; run the next switch to apply the change.");
+    Ok(0)
+}
+
+fn key(ui: &Ui) -> Result<u8> {
+    let root = require_checkout()?;
+    let nix = Nix::new(ui, &root, "anix");
+    let secrets = Secrets::new(&nix);
+    if ui.dry_run {
+        ui.info("would prompt for a Tailscale auth key and store it as tailscale-authkey");
+        return Ok(0);
+    }
+    secrets.set_tailscale_key()?;
+    ui.ok("stored tailscale-authkey; existing enrolled nodes are unaffected");
+    Ok(0)
+}
+
+pub(crate) fn bin() -> Result<String> {
+    if crate::nix::on_path("tailscale") {
+        Ok("tailscale".to_string())
+    } else {
+        bail!(
+            "tailscale is not on PATH; enable host Tailscale with `anix tailscale enable` and rerun the switch"
+        )
+    }
+}
+
+/// Read the host node's JSON once. Shared with `anix rex` and `anix doctor` so
+/// every caller sees the same state.
+pub(crate) fn status_json(ui: &Ui) -> Result<Value> {
+    let bin = bin()?;
+    let output = ui.capture(&bin, &["status", "--json"])?;
+    let text = output.stdout.trim();
+    if text.is_empty() {
+        bail!("tailscale status failed: {}", output.stderr.trim());
+    }
+    serde_json::from_str(text).context("could not parse tailscale status")
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Summary {
+    backend_state: Option<String>,
+    magic_dns_suffix: Option<String>,
+    hostname: Option<String>,
+    dns_name: Option<String>,
+    windows: Option<WindowsNode>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct WindowsNode {
+    hostname: String,
+    dns_name: Option<String>,
+    online: bool,
+}
+
+fn summarize(status: &Value) -> Summary {
+    let backend_state = string(status, "BackendState");
+    // The plan only trusts MagicDNS while the backend is running. A stale
+    // suffix from a stopped or logged-out daemon must not become a Rex URL.
+    let magic_dns_suffix = if backend_state.as_deref() == Some("Running") {
+        string(status, "MagicDNSSuffix")
+            .map(|suffix| suffix.trim_end_matches('.').to_string())
+            .filter(|suffix| !suffix.is_empty())
+    } else {
+        None
+    };
+    let own = status.get("Self");
+    let hostname = own.and_then(|node| string(node, "HostName"));
+    let dns_name = own.and_then(|node| string(node, "DNSName"));
+    let windows = status
+        .get("Peer")
+        .and_then(Value::as_object)
+        .and_then(|peers| peers.values().find_map(windows_node));
+    Summary {
+        backend_state,
+        magic_dns_suffix,
+        hostname,
+        dns_name,
+        windows,
+    }
+}
+
+fn windows_node(node: &Value) -> Option<WindowsNode> {
+    let hostname = string(node, "HostName");
+    let dns_name = string(node, "DNSName");
+    let named = hostname
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case("apc"))
+        || dns_name
+            .as_deref()
+            .and_then(first_label)
+            .is_some_and(|label| label.eq_ignore_ascii_case("apc"));
+    if !named {
+        return None;
+    }
+    Some(WindowsNode {
+        hostname: hostname.unwrap_or_else(|| "apc".to_string()),
+        dns_name,
+        online: node.get("Online").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+fn string(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|text| !text.is_empty())
+}
+
+fn first_label(dns_name: &str) -> Option<&str> {
+    let name = dns_name.trim_end_matches('.');
+    name.split('.').next().filter(|label| !label.is_empty())
+}
+
+fn rex_url(summary: &Summary) -> Option<String> {
+    summary
+        .magic_dns_suffix
+        .as_ref()
+        .map(|suffix| format!("https://anix-rex.{suffix}"))
+}
+
+/// The current temp key's paths, for the signal handler. `unlink` and `rmdir`
+/// are async-signal-safe, so Ctrl-C and SIGTERM do not strand the key.
+static KEY_DIR: AtomicPtr<c_char> = AtomicPtr::new(ptr::null_mut());
+static KEY_FILE: AtomicPtr<c_char> = AtomicPtr::new(ptr::null_mut());
+static KEY_HOOK: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn cleanup_key(signal: c_int) {
+    unsafe {
+        let file = KEY_FILE.load(Ordering::SeqCst);
+        if !file.is_null() {
+            libc::unlink(file);
+        }
+        let dir = KEY_DIR.load(Ordering::SeqCst);
+        if !dir.is_null() {
+            libc::rmdir(dir);
+        }
+        libc::_exit(128 + signal);
+    }
+}
+
+fn install_key_cleanup() {
+    if KEY_HOOK.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        libc::signal(libc::SIGINT, cleanup_key as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, cleanup_key as *const () as libc::sighandler_t);
+    }
+}
+
+fn c_path(path: &Path) -> Result<CString> {
+    CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("path contains a NUL: {}", path.display()))
+}
+
+fn replace_path(slot: &AtomicPtr<c_char>, path: &Path) -> Result<*mut c_char> {
+    let ptr = c_path(path)?.into_raw();
+    let old = slot.swap(ptr, Ordering::SeqCst);
+    if !old.is_null() {
+        unsafe {
+            drop(CString::from_raw(old));
+        }
+    }
+    Ok(ptr)
+}
+
+/// A Tailscale auth key in a private temp directory. The key content never
+/// reaches argv; Drop removes it, and SIGINT/SIGTERM remove it before exiting.
+struct KeyFile {
+    dir: PathBuf,
+    file: PathBuf,
+    dir_ptr: *mut c_char,
+    file_ptr: *mut c_char,
+}
+
+impl KeyFile {
+    fn new(key: &str) -> Result<Self> {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("anix-tailscale-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let file = dir.join("authkey");
+        let mut handle = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)
+            .with_context(|| format!("could not create {}", file.display()))?;
+        handle.write_all(format!("{}\n", key.trim()).as_bytes())?;
+        handle.sync_all()?;
+        install_key_cleanup();
+        let dir_ptr = replace_path(&KEY_DIR, &dir)?;
+        let file_ptr = replace_path(&KEY_FILE, &file)?;
+        Ok(Self {
+            dir,
+            file,
+            dir_ptr,
+            file_ptr,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.file
+    }
+}
+
+fn clear_path(slot: &AtomicPtr<c_char>, ptr: *mut c_char) {
+    if slot.load(Ordering::SeqCst) != ptr {
+        return;
+    }
+    slot.store(ptr::null_mut(), Ordering::SeqCst);
+    unsafe {
+        drop(CString::from_raw(ptr));
+    }
+}
+
+impl Drop for KeyFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.file);
+        let _ = fs::remove_dir(&self.dir);
+        clear_path(&KEY_DIR, self.dir_ptr);
+        clear_path(&KEY_FILE, self.file_ptr);
+    }
+}
+
+/// Inspect `.wslconfig` before the switch. Returns `Some(code)` when the
+/// caller must stop: the file needs a change and the user has to run
+/// `wsl --shutdown`, or a dry run only reported it.
+pub(crate) fn wsl_gate(ui: &Ui) -> Result<Option<u8>> {
+    if let Err(error) = migrate::ensure_windows_tools(ui) {
+        if ui.dry_run {
+            ui.note("would check Windows tools and %USERPROFILE%\\.wslconfig");
+            return Ok(Some(0));
+        }
+        ui.fail(&format!("cannot check .wslconfig: {error:#}"));
+        ui.note("set [wsl2] networkingMode=nat and dnsTunneling=true manually, then run wsl --shutdown");
+        return Ok(Some(3));
+    }
+    let profile = migrate::powershell(ui, "$env:USERPROFILE")?;
+    let unix = migrate::wslpath_u(ui, &profile)?;
+    let path = PathBuf::from(unix).join(".wslconfig");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", path.display()));
+        }
+    };
+    let (merged, changed) = merge_wslconfig(&text);
+    if !changed {
+        return Ok(None);
+    }
+
+    ui.step("WSL networking");
+    ui.info(&format!(
+        "{} needs NAT networking and DNS tunneling for Tailscale:",
+        path.display()
+    ));
+    for line in diff_lines(&text, &merged).lines() {
+        ui.note(line);
+    }
+    if ui.dry_run {
+        ui.note("dry run: .wslconfig not written");
+        return Ok(Some(0));
+    }
+    if !ui.assume_yes && !ui.ask("Write this change to .wslconfig now?", true)? {
+        ui.note("no change written; edit .wslconfig, then run `wsl --shutdown` from Windows");
+        return Ok(Some(3));
+    }
+    if path.exists() {
+        let backup = path.with_file_name(".wslconfig.anix-backup");
+        fs::copy(&path, &backup)
+            .with_context(|| format!("could not back up {}", path.display()))?;
+        ui.info(&format!("backup: {}", backup.display()));
+    }
+    write_atomic(&path, &merged)?;
+    ui.ok(&format!("wrote {}", path.display()));
+    ui.note("run `wsl --shutdown` from Windows, start the distro again, then rerun `anix tailscale enable`");
+    Ok(Some(3))
+}
+
+fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+    let dir = path.parent().context("the config file has no parent")?;
+    let temp = dir.join(format!(".wslconfig.anix-{}", std::process::id()));
+    fs::write(&temp, contents).with_context(|| format!("could not write {}", temp.display()))?;
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("could not write {}", path.display()));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Line {
+    text: String,
+    ending: String,
+}
+
+/// Merge the two keys Tailscale needs into `.wslconfig`, preserving every
+/// other key, comment, the BOM, and each line's own ending. Pure, for tests.
+fn merge_wslconfig(text: &str) -> (String, bool) {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines = split_lines(text);
+    let mut changed = false;
+
+    let header = lines
+        .iter()
+        .position(|line| section_name(&line.text).as_deref() == Some("wsl2"));
+    let header = match header {
+        Some(index) => index,
+        None => {
+            push_line(&mut lines, "[wsl2]", newline);
+            changed = true;
+            lines.len() - 1
+        }
+    };
+
+    let mut networking = None;
+    for index in header + 1..section_end(&lines, header) {
+        if let Some((key, value)) = key_value(&lines[index].text) {
+            if key.eq_ignore_ascii_case("networkingMode") {
+                networking = Some(index);
+                if !value.eq_ignore_ascii_case("nat") {
+                    lines[index].text = replace_value(&lines[index].text, "nat");
+                    changed = true;
+                }
+                break;
+            }
+        }
+    }
+    let networking = match networking {
+        Some(index) => index,
+        None => {
+            insert_after(&mut lines, header, "networkingMode=nat", newline);
+            changed = true;
+            header + 1
+        }
+    };
+
+    let mut dns = None;
+    // `dnsTunneling` may appear before `networkingMode`; scan the whole
+    // [wsl2] section so a second key is never added.
+    for index in header + 1..section_end(&lines, header) {
+        if let Some((key, value)) = key_value(&lines[index].text) {
+            if key.eq_ignore_ascii_case("dnsTunneling") {
+                dns = Some(index);
+                if !value.eq_ignore_ascii_case("true") {
+                    lines[index].text = replace_value(&lines[index].text, "true");
+                    changed = true;
+                }
+                break;
+            }
+        }
+    }
+    if dns.is_none() {
+        insert_after(&mut lines, networking, "dnsTunneling=true", newline);
+        changed = true;
+    }
+
+    (join_lines(&lines), changed)
+}
+
+fn split_lines(text: &str) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        if byte != b'\n' {
+            continue;
+        }
+        let raw = &text[start..index];
+        let (content, ending) = match raw.strip_suffix('\r') {
+            Some(content) => (content, "\r\n"),
+            None => (raw, "\n"),
+        };
+        lines.push(Line {
+            text: content.to_string(),
+            ending: ending.to_string(),
+        });
+        start = index + 1;
+    }
+    if start < text.len() {
+        lines.push(Line {
+            text: text[start..].to_string(),
+            ending: String::new(),
+        });
+    }
+    lines
+}
+
+fn join_lines(lines: &[Line]) -> String {
+    let mut out = String::new();
+    for line in lines {
+        out.push_str(&line.text);
+        out.push_str(&line.ending);
+    }
+    out
+}
+
+fn push_line(lines: &mut Vec<Line>, text: &str, newline: &str) {
+    if let Some(last) = lines.last_mut() {
+        if last.ending.is_empty() {
+            last.ending = newline.to_string();
+        }
+    }
+    lines.push(Line {
+        text: text.to_string(),
+        ending: String::new(),
+    });
+}
+
+fn insert_after(lines: &mut Vec<Line>, index: usize, text: &str, newline: &str) {
+    let ending = lines[index].ending.clone();
+    if ending.is_empty() {
+        lines[index].ending = newline.to_string();
+        lines.insert(
+            index + 1,
+            Line {
+                text: text.to_string(),
+                ending: String::new(),
+            },
+        );
+    } else {
+        lines.insert(
+            index + 1,
+            Line {
+                text: text.to_string(),
+                ending,
+            },
+        );
+    }
+}
+
+fn section_end(lines: &[Line], header: usize) -> usize {
+    lines
+        .iter()
+        .enumerate()
+        .skip(header + 1)
+        .find(|(_, line)| section_name(&line.text).is_some())
+        .map(|(index, _)| index)
+        .unwrap_or(lines.len())
+}
+
+fn section_name(text: &str) -> Option<String> {
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        Some(trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn key_value(text: &str) -> Option<(&str, &str)> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('#') || trimmed.starts_with(';') {
+        return None;
+    }
+    let (key, value) = text.split_once('=')?;
+    Some((key.trim(), value.trim()))
+}
+
+fn replace_value(line: &str, value: &str) -> String {
+    let (prefix, rest) = line.split_once('=').expect("a key line has '='");
+    // Keep the original spacing around `=` and any inline comment after the
+    // value. Only the value token changes.
+    let after = rest.trim_start();
+    let leading = &rest[..rest.len() - after.len()];
+    let value_end = after
+        .find(|character: char| character.is_whitespace())
+        .unwrap_or(after.len());
+    let tail = &after[value_end..];
+    format!("{prefix}={leading}{value}{tail}")
+}
+
+/// A line diff for the prompt. The files are tiny, so an LCS table is fine.
+fn diff_lines(old: &str, new: &str) -> String {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    let (n, m) = (a.len(), b.len());
+    let mut table = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            table[i][j] = if a[i] == b[j] {
+                table[i + 1][j + 1] + 1
+            } else {
+                table[i + 1][j].max(table[i][j + 1])
+            };
+        }
+    }
+    let mut out = String::from("--- .wslconfig\n+++ .wslconfig (proposed)\n");
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push(' ');
+            out.push_str(a[i]);
+            out.push('\n');
+            i += 1;
+            j += 1;
+        } else if table[i + 1][j] >= table[i][j + 1] {
+            out.push('-');
+            out.push_str(a[i]);
+            out.push('\n');
+            i += 1;
+        } else {
+            out.push('+');
+            out.push_str(b[j]);
+            out.push('\n');
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push('-');
+        out.push_str(a[i]);
+        out.push('\n');
+        i += 1;
+    }
+    while j < m {
+        out.push('+');
+        out.push_str(b[j]);
+        out.push('\n');
+        j += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    #[test]
+    fn sigterm_cleans_the_key_file() {
+        if env::var_os("ANIX_KEY_CHILD").is_some() {
+            let key = KeyFile::new("tskey-test").unwrap();
+            println!("KEYDIR={}", key.dir.display());
+            std::io::stdout().flush().unwrap();
+            unsafe {
+                libc::raise(libc::SIGTERM);
+            }
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+
+        let exe = env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "tailscale::tests::sigterm_cleans_the_key_file",
+                "--nocapture",
+            ])
+            .env("ANIX_KEY_CHILD", "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut dir = String::new();
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            if let Some(path) = line.strip_prefix("KEYDIR=") {
+                dir = path.to_string();
+                break;
+            }
+        }
+        assert!(!dir.is_empty(), "child did not create a key file");
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+        assert!(!Path::new(&dir).exists(), "{} survived SIGTERM", dir);
+    }
+
+    #[test]
+    fn an_empty_file_gets_a_wsl2_section() {
+        let (text, changed) = merge_wslconfig("");
+        assert!(changed);
+        assert_eq!(text, "[wsl2]\nnetworkingMode=nat\ndnsTunneling=true");
+    }
+
+    #[test]
+    fn a_mirrored_file_changes_only_the_two_keys() {
+        let old = "[wsl2]\n# keep this\nnetworkingMode=mirrored\ndnsTunneling=false\nvmIdleTimeout=60000\n";
+        let (text, changed) = merge_wslconfig(old);
+        assert!(changed);
+        assert!(text.contains("# keep this"), "{text}");
+        assert!(text.contains("vmIdleTimeout=60000"), "{text}");
+        assert!(text.contains("networkingMode=nat"), "{text}");
+        assert!(text.contains("dnsTunneling=true"), "{text}");
+        assert!(!text.contains("mirrored"));
+    }
+
+    #[test]
+    fn nat_and_dns_true_need_no_change() {
+        let old = "[wsl2]\nnetworkingMode=nat\ndnsTunneling=true\n";
+        let (text, changed) = merge_wslconfig(old);
+        assert!(!changed);
+        assert_eq!(text, old);
+    }
+
+    #[test]
+    fn missing_dns_tunneling_is_added() {
+        let old = "[wsl2]\nnetworkingMode=nat\n";
+        let (text, changed) = merge_wslconfig(old);
+        assert!(changed);
+        assert_eq!(text, "[wsl2]\nnetworkingMode=nat\ndnsTunneling=true\n");
+    }
+
+    #[test]
+    fn dns_tunneling_before_networking_is_not_duplicated() {
+        let old = "[wsl2]\ndnsTunneling=true\nnetworkingMode=nat\n";
+        let (text, changed) = merge_wslconfig(old);
+        assert!(!changed, "{text}");
+        assert_eq!(text, old);
+        assert_eq!(text.matches("dnsTunneling").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn dns_tunneling_before_networking_is_fixed_in_place() {
+        let old = "[wsl2]\ndnsTunneling=false\nnetworkingMode=mirrored\n";
+        let (text, changed) = merge_wslconfig(old);
+        assert!(changed);
+        assert!(text.contains("dnsTunneling=true\n"), "{text}");
+        assert!(text.contains("networkingMode=nat\n"), "{text}");
+        assert_eq!(text.matches("dnsTunneling").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn an_inline_comment_and_spacing_survive() {
+        let old = "[wsl2]\nnetworkingMode = mirrored # keep this\n";
+        let (text, changed) = merge_wslconfig(old);
+        assert!(changed);
+        assert!(text.contains("networkingMode = nat # keep this"), "{text}");
+        assert!(text.contains("dnsTunneling=true"), "{text}");
+    }
+
+    #[test]
+    fn a_crlf_file_stays_crlf() {
+        let old = "[wsl2]\r\nnetworkingMode=mirrored\r\nother=1\r\n";
+        let (text, changed) = merge_wslconfig(old);
+        assert!(changed);
+        assert!(text.contains("networkingMode=nat\r\n"), "{text:?}");
+        assert!(text.contains("dnsTunneling=true\r\n"), "{text:?}");
+        assert!(!text.contains("\n") || text.contains("\r\n"), "{text:?}");
+        assert_eq!(text.matches("\r\n").count(), 4);
+    }
+
+    #[test]
+    fn a_bom_and_comments_survive() {
+        let old = "\u{feff}# top\r\n[wsl2]\r\n# comment\r\nnetworkingMode=mirrored\r\n";
+        let (text, changed) = merge_wslconfig(old);
+        assert!(changed);
+        assert!(text.starts_with('\u{feff}'), "{text:?}");
+        assert!(text.contains("# top"), "{text:?}");
+        assert!(text.contains("# comment"), "{text:?}");
+        assert!(text.contains("networkingMode=nat"), "{text:?}");
+    }
+
+    #[test]
+    fn an_absent_section_is_appended() {
+        let old = "[experimental]\nautoMemoryReclaim=gradual\n";
+        let (text, changed) = merge_wslconfig(old);
+        assert!(changed);
+        assert!(text.starts_with(old), "{text:?}");
+        assert!(text.contains("[wsl2]\nnetworkingMode=nat\ndnsTunneling=true"), "{text:?}");
+    }
+
+    #[test]
+    fn the_diff_marks_both_sides() {
+        let old = "[wsl2]\nnetworkingMode=mirrored\n";
+        let (new, _) = merge_wslconfig(old);
+        let diff = diff_lines(old, &new);
+        assert!(diff.contains("-networkingMode=mirrored"), "{diff}");
+        assert!(diff.contains("+networkingMode=nat"), "{diff}");
+        assert!(diff.contains("+dnsTunneling=true"), "{diff}");
+    }
+
+    #[test]
+    fn summarizes_a_running_tailnet() {
+        let json: Value = serde_json::from_str(
+            r#"{
+                "BackendState": "Running",
+                "MagicDNSSuffix": "tailnet.ts.net.",
+                "Self": {"HostName": "anix", "DNSName": "anix.tailnet.ts.net."},
+                "Peer": {
+                    "node1": {"HostName": "apc", "DNSName": "apc.tailnet.ts.net.", "Online": true}
+                }
+            }"#,
+        )
+        .unwrap();
+        let summary = summarize(&json);
+        assert_eq!(summary.backend_state.as_deref(), Some("Running"));
+        assert_eq!(summary.magic_dns_suffix.as_deref(), Some("tailnet.ts.net"));
+        assert_eq!(summary.hostname.as_deref(), Some("anix"));
+        assert_eq!(
+            rex_url(&summary).as_deref(),
+            Some("https://anix-rex.tailnet.ts.net")
+        );
+        let windows = summary.windows.unwrap();
+        assert_eq!(windows.hostname, "apc");
+        assert!(windows.online);
+    }
+
+    #[test]
+    fn a_down_node_has_no_rex_url() {
+        let json: Value =
+            serde_json::from_str(r#"{"BackendState": "NeedsLogin", "Self": {"HostName": "anix"}}"#)
+                .unwrap();
+        let summary = summarize(&json);
+        assert_eq!(summary.backend_state.as_deref(), Some("NeedsLogin"));
+        assert!(rex_url(&summary).is_none());
+        assert!(summary.windows.is_none());
+    }
+
+    #[test]
+    fn a_dns_first_label_finds_apc() {
+        assert_eq!(first_label("apc.tailnet.ts.net."), Some("apc"));
+        assert_eq!(first_label("."), None);
+    }
+
+    #[test]
+    fn host_identity_accepts_name_or_dns_first_label() {
+        let by_name = Summary {
+            hostname: Some("anix".to_string()),
+            ..Summary::default()
+        };
+        assert!(host_named(&by_name, "anix"));
+        let by_dns = Summary {
+            dns_name: Some("anix.tailnet.ts.net.".to_string()),
+            ..Summary::default()
+        };
+        assert!(host_named(&by_dns, "anix"));
+        let wrong = Summary {
+            hostname: Some("anix-1".to_string()),
+            dns_name: Some("anix-1.tailnet.ts.net.".to_string()),
+            ..Summary::default()
+        };
+        assert!(!host_named(&wrong, "anix"));
+    }
+
+    #[test]
+    fn the_key_file_is_private_and_removed() {
+        let keyfile = KeyFile::new("tskey-secret").unwrap();
+        let path = keyfile.path().to_path_buf();
+        assert!(path.exists());
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "tskey-secret\n");
+        let dir = keyfile.dir.clone();
+        drop(keyfile);
+        assert!(!path.exists());
+        assert!(!dir.exists());
+    }
+}

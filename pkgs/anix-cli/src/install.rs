@@ -9,8 +9,10 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::{self, Config};
 use crate::gitops;
+use crate::host::{self, HostFlags};
 use crate::interop;
 use crate::nix::{self, Nix};
+use crate::probe;
 use crate::proc;
 use crate::secrets::Secrets;
 use crate::ui::Ui;
@@ -92,6 +94,15 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     if let Some(error) = &loaded.error {
         bail!("local/anix.toml: {error}");
     }
+    // A checkout with no `local/` is fresh. Using `local/anix.toml` alone
+    // would re-enable a partial checkout that lost its config but kept its
+    // secrets or flags. The directory is the durable install marker.
+    let fresh = !root.join("local").exists();
+    let existing_flags = if host::path(&root).exists() {
+        Some(HostFlags::load(&root)?)
+    } else {
+        None
+    };
     let mut cfg = loaded.config.clone();
     configure(ui, &root, &mut cfg)?;
     confirm_time_zone(ui, &mut cfg, loaded.time_zone_set)?;
@@ -110,6 +121,19 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     }
 
     write_config(ui, &root, &cfg)?;
+    let flags = host_flags(fresh, existing_flags, args.tailscale, args.no_tailscale);
+    write_host_flags(ui, &root, flags)?;
+    // This runs on every WSL install path, not only the Ubuntu migration:
+    // NixOS-WSL reaches `anix()` below, and still needs NAT + DNS tunneling
+    // before the switch starts tailscaled. A real `.wslconfig` change returns
+    // action 3 so the user can run `wsl --shutdown` and rerun.
+    if probe::is_wsl() && flags.tailscale {
+        if let Some(code) = crate::tailscale::wsl_gate(ui)? {
+            if !(ui.dry_run && code == 0) {
+                return Ok(code);
+            }
+        }
+    }
     if !ui.dry_run && gitops::is_checkout(&root) {
         let _ = crate::commands::hooks(&root);
     }
@@ -122,6 +146,7 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     if !ubuntu_wsl && args.migrate {
         ui.warn("--migrate only applies to Ubuntu WSL; continuing with a normal install");
     }
+    let no_mac = args.no_mac || args.no_tailscale;
     let tty = std::io::stdin().is_terminal();
     let backup_tar = env::var_os("ANIX_BACKUP_TAR").is_some_and(|value| !value.is_empty());
     let export = asks_export(
@@ -147,10 +172,68 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     if os == "macos" {
         mac(ui, &nix, &secrets, &cfg)
     } else if is_nixos() {
-        anix(ui, &nix, &secrets, &cfg, args.no_mac)
+        anix(ui, &nix, &secrets, &cfg, no_mac)
     } else {
-        wsl(ui, &nix, &secrets, &cfg, &root, migration, args.no_mac)
+        wsl(ui, &nix, &secrets, &cfg, &root, migration, no_mac)
     }
+}
+
+/// The host flags an install leaves behind. `fresh` means `local/anix.toml`
+/// did not exist at entry; `existing` is `None` when the checkout has no
+/// `host.toml` yet. Pure, for tests.
+fn host_flags(
+    fresh: bool,
+    existing: Option<HostFlags>,
+    tailscale: bool,
+    no_tailscale: bool,
+) -> HostFlags {
+    if no_tailscale {
+        return HostFlags {
+            tailscale: false,
+            rex: false,
+        };
+    }
+    match existing {
+        // An existing host.toml wins even when local/anix.toml is missing: a
+        // partial checkout must not silently re-enable a machine.
+        Some(flags) if tailscale => HostFlags {
+            tailscale: true,
+            rex: flags.rex,
+        },
+        Some(flags) => flags,
+        None if fresh => HostFlags {
+            tailscale: true,
+            rex: true,
+        },
+        None if tailscale => HostFlags {
+            tailscale: true,
+            rex: false,
+        },
+        None => HostFlags::default(),
+    }
+}
+
+/// Report the host flags on a dry run and write them otherwise. This runs
+/// after `write_config`, never before.
+fn write_host_flags(ui: &Ui, root: &Path, flags: HostFlags) -> Result<()> {
+    let path = host::path(root);
+    if ui.dry_run {
+        ui.info(&format!(
+            "would write {}: tailscale = {}, rex = {}",
+            path.display(),
+            flags.tailscale,
+            flags.rex
+        ));
+        return Ok(());
+    }
+    flags.write(root)?;
+    ui.info(&format!(
+        "host flags: {} (tailscale = {}, rex = {})",
+        path.display(),
+        flags.tailscale,
+        flags.rex
+    ));
+    Ok(())
 }
 
 fn current_uid() -> u32 {
@@ -1208,7 +1291,7 @@ fn failed_unit_names(failed: &str) -> Vec<String> {
         .collect()
 }
 
-fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
+pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
     if ui.dry_run {
         ui.info(&format!(
             "would run sudo nixos-rebuild switch --flake {}#anix",
@@ -1778,5 +1861,89 @@ mod tests {
         assert_eq!(keys, vec!["ssh-ed25519 AAAA mine".to_string()]);
         assert!(!keys.iter().any(|key| key.contains("BBBB")));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fresh_install_enables_tailscale_and_rex() {
+        assert_eq!(
+            host_flags(true, None, false, false),
+            HostFlags {
+                tailscale: true,
+                rex: true
+            }
+        );
+        // --tailscale does not change a fresh install.
+        assert_eq!(
+            host_flags(true, None, true, false),
+            HostFlags {
+                tailscale: true,
+                rex: true
+            }
+        );
+        // --no-tailscale is the CI/scratch branch.
+        assert_eq!(
+            host_flags(true, None, false, true),
+            HostFlags {
+                tailscale: false,
+                rex: false
+            }
+        );
+    }
+
+    #[test]
+    fn an_existing_checkout_without_host_flags_stays_off() {
+        assert_eq!(
+            host_flags(false, None, false, false),
+            HostFlags {
+                tailscale: false,
+                rex: false
+            }
+        );
+        assert_eq!(
+            host_flags(false, None, true, false),
+            HostFlags {
+                tailscale: true,
+                rex: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_partial_checkout_with_flags_is_not_re_enabled() {
+        let flags = HostFlags {
+            tailscale: false,
+            rex: false,
+        };
+        assert_eq!(host_flags(true, Some(flags), false, false), flags);
+        assert_eq!(
+            host_flags(true, Some(flags), true, false),
+            HostFlags {
+                tailscale: true,
+                rex: false
+            }
+        );
+    }
+
+    #[test]
+    fn existing_host_flags_are_preserved_unless_flagged() {
+        let flags = HostFlags {
+            tailscale: false,
+            rex: true,
+        };
+        assert_eq!(host_flags(false, Some(flags), false, false), flags);
+        assert_eq!(
+            host_flags(false, Some(flags), true, false),
+            HostFlags {
+                tailscale: true,
+                rex: true
+            }
+        );
+        assert_eq!(
+            host_flags(false, Some(flags), false, true),
+            HostFlags {
+                tailscale: false,
+                rex: false
+            }
+        );
     }
 }

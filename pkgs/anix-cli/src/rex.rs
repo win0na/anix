@@ -1,0 +1,1370 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use clap::{Args as ClapArgs, Subcommand};
+use serde_json::{json, Value};
+
+use crate::config;
+use crate::host::{self, HostFlags};
+use crate::install;
+use crate::nix::Nix;
+use crate::proc::{self, Output};
+use crate::secrets::Secrets;
+use crate::tailscale;
+use crate::ui::{Ran, Ui};
+
+pub(crate) const SOCKET: &str = "/run/rex/server.sock";
+pub(crate) const SERVICE: &str = "rex.service";
+pub(crate) const DEFAULT_CONFIG: &str = "/etc/rex/init.lua";
+pub(crate) const SETTINGS_PATH: &str = "Rex → Settings → Server → Tailscale";
+const ENROL_REL: &str = "local/rex-enrol.json";
+const REX_ENV: [(&str, &str); 1] = [("REX_AUTOSTART", "0")];
+
+#[derive(Debug, ClapArgs)]
+pub struct Args {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Report Rex and the builtin tsnet state.
+    Status(StatusArgs),
+    /// Print the builtin endpoint and GUI Add Remote Host values.
+    Endpoint,
+    /// Start rex.service.
+    Start,
+    /// Stop rex.service.
+    Stop,
+    /// Restart rex.service.
+    Restart,
+    /// Read the Rex service journal.
+    Logs(LogsArgs),
+    /// Print the Rex CLI host list, or check it.
+    Hosts(HostsArgs),
+    /// Check or reload the Rex server config.
+    Config(ConfigArgs),
+    /// Check Rex, tsnet, groups, and host Tailscale.
+    Doctor,
+    /// Verify builtin tsnet and report the switch that applies config.
+    Repair(RepairArgs),
+    /// Enable Rex in local/host.toml and switch.
+    Enable,
+    /// Disable Rex in local/host.toml only.
+    Disable,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct StatusArgs {
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct LogsArgs {
+    /// Follow the journal as it grows.
+    #[arg(long)]
+    pub follow: bool,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct HostsArgs {
+    #[command(subcommand)]
+    pub command: Option<HostsCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HostsCommand {
+    /// Check reachability through the host Tailscale node.
+    Check,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub command: ConfigCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Check a Rex Lua config file.
+    Check(ConfigCheckArgs),
+    /// Reload the running server's config over the local socket.
+    Reload,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct ConfigCheckArgs {
+    /// Config file to check. Defaults to /etc/rex/init.lua.
+    pub path: Option<String>,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct RepairArgs {
+    /// Run a runtime `rex server tailscale on`; it is not persisted.
+    #[arg(long)]
+    pub temporary: bool,
+
+    /// macOS only: open Rex and record a login session.
+    #[arg(long, conflicts_with = "retry")]
+    pub login: bool,
+
+    /// macOS only: make one retry attempt.
+    #[arg(long)]
+    pub retry: bool,
+}
+
+pub fn run(ui: &Ui, args: &Args) -> Result<u8> {
+    if let Command::Repair(repair) = &args.command {
+        if repair.login || repair.retry {
+            if env::consts::OS != "macos" {
+                ui.fail("strictly macOS: `--login` and `--retry` only run on the Mac; Mac support lands in the Mac pass");
+                return Ok(2);
+            }
+            ui.fail("Rex Mac support lands in the Mac pass; run this on anix.");
+            return Ok(3);
+        }
+    }
+    if env::consts::OS == "macos" {
+        ui.fail(
+            "anix rex is Linux-only for now; run it on anix. Mac support lands in the Mac pass.",
+        );
+        return Ok(3);
+    }
+    if env::consts::OS != "linux" {
+        ui.fail(&format!("anix rex does not support {}", env::consts::OS));
+        return Ok(3);
+    }
+
+    match &args.command {
+        Command::Status(options) => status(ui, options),
+        Command::Endpoint => endpoint(ui),
+        Command::Start => service(ui, "start", false),
+        Command::Stop => service(ui, "stop", true),
+        Command::Restart => service(ui, "restart", true),
+        Command::Logs(options) => logs(ui, options),
+        Command::Hosts(options) => hosts(ui, options),
+        Command::Config(options) => config(ui, options),
+        Command::Doctor => doctor(ui),
+        Command::Repair(options) => repair(ui, options),
+        Command::Enable => enable(ui),
+        Command::Disable => disable(ui),
+    }
+}
+
+fn checkout() -> Option<PathBuf> {
+    let cwd = env::current_dir().ok()?;
+    config::checkout_root(&cwd)
+}
+
+fn require_checkout() -> Result<PathBuf> {
+    checkout().context("no anix checkout; run anix install first")
+}
+
+fn flags() -> Result<Option<HostFlags>> {
+    match checkout() {
+        Some(root) => HostFlags::load(&root).map(Some),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn bin() -> Result<String> {
+    if let Some(value) = env::var_os("ANIX_REX_BIN") {
+        let path = PathBuf::from(value);
+        if path.is_file() {
+            return Ok(path.display().to_string());
+        }
+        bail!(
+            "ANIX_REX_BIN={} is not a file; run the host switch or `anix rex enable`",
+            path.display()
+        );
+    }
+    if crate::nix::on_path("rex") {
+        return Ok("rex".to_string());
+    }
+    bail!("rex is not on PATH; run the host switch or `anix rex enable`")
+}
+
+struct Rex<'a> {
+    ui: &'a Ui,
+    program: String,
+}
+
+impl<'a> Rex<'a> {
+    fn new(ui: &'a Ui) -> Result<Self> {
+        Ok(Self {
+            ui,
+            program: bin()?,
+        })
+    }
+
+    fn args(&self, tail: &[&str]) -> Vec<String> {
+        let mut args = vec![
+            "-S".to_string(),
+            SOCKET.to_string(),
+            "--autostart=false".to_string(),
+        ];
+        args.extend(tail.iter().map(|arg| arg.to_string()));
+        args
+    }
+
+    fn capture(&self, tail: &[&str]) -> Result<Output> {
+        let args = self.args(tail);
+        self.ui.capture_env(&self.program, &args, &REX_ENV)
+    }
+
+    fn run(&self, tail: &[&str]) -> Result<Ran> {
+        let args = self.args(tail);
+        self.ui.run_env(&self.program, &args, &REX_ENV)
+    }
+
+    fn capture_target(&self, target: &str, tail: &[&str]) -> Result<Output> {
+        let mut args = vec![
+            "-S".to_string(),
+            target.to_string(),
+            "--autostart=false".to_string(),
+        ];
+        args.extend(tail.iter().map(|arg| arg.to_string()));
+        self.ui.capture_env(&self.program, &args, &REX_ENV)
+    }
+
+    fn home_args(&self, tail: &[&str]) -> Vec<String> {
+        let mut args = vec!["--autostart=false".to_string()];
+        args.extend(tail.iter().map(|arg| arg.to_string()));
+        args
+    }
+
+    fn home_capture(&self, tail: &[&str]) -> Result<Output> {
+        let args = self.home_args(tail);
+        self.ui.capture_env(
+            &self.program,
+            &args,
+            &[("REX_AUTOSTART", "0"), ("REX_HOME", SOCKET)],
+        )
+    }
+
+    fn run_temporary(&self, tail: &[&str]) -> Result<Ran> {
+        let mut args = vec!["-S".to_string(), SOCKET.to_string()];
+        args.extend(tail.iter().map(|arg| arg.to_string()));
+        self.ui
+            .run_env(&self.program, &args, &[("REX_AUTOSTART", "1")])
+    }
+}
+
+pub(crate) fn server_status_json(ui: &Ui) -> Result<Value> {
+    let rex = Rex::new(ui)?;
+    let output = rex.capture(&["server", "status", "--json"])?;
+    parse_json(&output)
+}
+
+fn parse_json(output: &Output) -> Result<Value> {
+    let text = output.stdout.trim();
+    if text.is_empty() {
+        bail!(
+            "Rex did not return JSON: {}",
+            if output.stderr.trim().is_empty() {
+                "no output"
+            } else {
+                output.stderr.trim()
+            }
+        );
+    }
+    serde_json::from_str(text).context("could not parse Rex JSON")
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Tsnet {
+    pub state: Option<String>,
+    pub https_state: Option<String>,
+    pub dns_name: Option<String>,
+    pub https_url: Option<String>,
+    pub allow_members: Option<bool>,
+    pub auth_url: Option<String>,
+}
+
+pub(crate) fn tsnet(status: &Value) -> Tsnet {
+    let tail = status.get("tailscale");
+    let https = tail.and_then(|value| value.get("https"));
+    Tsnet {
+        state: string(tail, "state"),
+        https_state: string(https, "state"),
+        dns_name: string(tail, "dns_name"),
+        https_url: string(https, "url"),
+        allow_members: tail
+            .and_then(|value| value.get("allow_tailnet_members"))
+            .and_then(Value::as_bool),
+        auth_url: string(tail, "auth_url"),
+    }
+}
+
+fn string(value: Option<&Value>, key: &str) -> Option<String> {
+    value
+        .and_then(|value| value.get(key))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|text| !text.is_empty())
+}
+
+pub(crate) fn healthy(ts: &Tsnet) -> bool {
+    ts.state.as_deref() == Some("running")
+        && ts.https_state.as_deref() == Some("available")
+        && ts.dns_name.is_some()
+        && !ts.allow_members.unwrap_or(false)
+        && ts.https_url.is_some()
+}
+
+pub(crate) fn needs_action(ts: &Tsnet) -> bool {
+    matches!(
+        ts.state.as_deref(),
+        Some("needs_login") | Some("needs_machine_approval")
+    ) || ts.allow_members == Some(true)
+}
+
+fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
+    let flags = match checkout().as_deref().map(HostFlags::load).transpose() {
+        Ok(flags) => flags,
+        Err(error) => {
+            ui.fail(&format!("{error:#}"));
+            return Ok(3);
+        }
+    };
+    if flags.is_some_and(|flags| !flags.rex) {
+        if options.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "configured": false,
+                    "healthy": false,
+                    "exit_code": 0,
+                    "status": Value::Null,
+                }))?
+            );
+        } else {
+            ui.info("Rex: disabled in local/host.toml");
+        }
+        return Ok(0);
+    }
+
+    let rex = match Rex::new(ui) {
+        Ok(rex) => rex,
+        Err(error) => {
+            ui.fail(&format!("{error:#}"));
+            return Ok(3);
+        }
+    };
+    let output = rex.capture(&["server", "status", "--json"])?;
+    let raw = match parse_json(&output) {
+        Ok(raw) => raw,
+        Err(error) => {
+            return status_unreachable(ui, &format!("{error:#}"));
+        }
+    };
+    let ts = tsnet(&raw);
+    let code = if healthy(&ts) {
+        0
+    } else if needs_action(&ts) || ts.state.as_deref() == Some("disabled") {
+        3
+    } else {
+        1
+    };
+
+    if options.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "configured": true,
+                "healthy": healthy(&ts),
+                "exit_code": code,
+                "status": raw,
+            }))?
+        );
+    } else {
+        match code {
+            0 => ui.ok("Rex: healthy"),
+            3 => ui.warn("Rex: action needed"),
+            _ => ui.fail("Rex: enabled but not healthy"),
+        }
+        ui.info(&format!(
+            "tsnet: {}",
+            ts.state.as_deref().unwrap_or("not reported")
+        ));
+        ui.info(&format!(
+            "HTTPS: {} {}",
+            ts.https_state.as_deref().unwrap_or("not reported"),
+            ts.https_url.as_deref().unwrap_or("")
+        ));
+        ui.info(&format!(
+            "MagicDNS: {}",
+            ts.dns_name.as_deref().unwrap_or("not reported")
+        ));
+        ui.info(&format!(
+            "allow tailnet members: {}",
+            match ts.allow_members {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "not reported",
+            }
+        ));
+        if let Some(auth) = &ts.auth_url {
+            ui.info(&format!("auth URL: {auth}"));
+        }
+        if needs_action(&ts) {
+            ui.note(&format!("open {SETTINGS_PATH} to finish enrollment"));
+        }
+        if ts.state.as_deref() == Some("disabled") {
+            ui.note("the server is running without tsnet; run `anix rebuild` to apply Rex");
+        }
+        if code == 1 {
+            ui.note("start it with `anix rex start`, or run the host switch");
+        }
+    }
+    Ok(code)
+}
+
+fn status_unreachable(ui: &Ui, message: &str) -> Result<u8> {
+    if message.to_ascii_lowercase().contains("permission denied") {
+        ui.fail("cannot read /run/rex/server.sock: permission denied");
+        ui.note("add your user to the rex group, then log out and back in");
+        return Ok(3);
+    }
+    ui.fail(&format!("Rex is not reachable: {message}"));
+    ui.note("start it with `anix rex start`, or run the host switch");
+    Ok(1)
+}
+
+fn endpoint(ui: &Ui) -> Result<u8> {
+    if flags()?.is_some_and(|flags| !flags.rex) {
+        ui.fail("Rex: disabled in local/host.toml");
+        ui.note("run `anix rex enable` or the host install to enable it");
+        return Ok(3);
+    }
+    let rex = match Rex::new(ui) {
+        Ok(rex) => rex,
+        Err(error) => {
+            ui.fail(&format!("{error:#}"));
+            return Ok(3);
+        }
+    };
+    let output = match rex.capture(&["server", "status", "--json"]) {
+        Ok(output) => output,
+        Err(error) => {
+            ui.fail(&format!("{error:#}"));
+            return Ok(3);
+        }
+    };
+    if let Ok(raw) = parse_json(&output) {
+        let ts = tsnet(&raw);
+        if let (Some(url), Some("available")) =
+            (ts.https_url.as_deref(), ts.https_state.as_deref())
+        {
+            ui.ok(&format!("Rex endpoint: {url}"));
+            ui.info("Rex → Add Remote Host: use the URL above");
+            return Ok(0);
+        }
+        if needs_action(&ts) {
+            if let Some(state) = &ts.state {
+                ui.fail(&format!("Rex tsnet state: {state}"));
+            }
+            if let Some(auth) = &ts.auth_url {
+                ui.info(&format!("auth URL: {auth}"));
+            }
+            ui.note(&format!("open {SETTINGS_PATH} to finish enrollment"));
+            return Ok(3);
+        }
+        if let Some(dns) = &ts.dns_name {
+            let url = format!("https://{}", dns.trim_end_matches('.'));
+            ui.warn(&format!("Rex endpoint (unverified): {url}"));
+            ui.note("HTTPS is not available yet; this name comes from tailscale.dns_name");
+            return Ok(3);
+        }
+        if let Some(state) = &ts.state {
+            ui.fail(&format!("Rex tsnet state: {state}"));
+            if let Some(auth) = &ts.auth_url {
+                ui.info(&format!("auth URL: {auth}"));
+            }
+            ui.note(&format!("open {SETTINGS_PATH} to finish enrollment"));
+            return Ok(3);
+        }
+    }
+
+    host_fallback(ui)
+}
+
+fn host_fallback(ui: &Ui) -> Result<u8> {
+    let status = match tailscale::status_json(ui) {
+        Ok(status) => status,
+        Err(error) => {
+            ui.fail(&format!("Rex is down and the host node is unavailable: {error:#}"));
+            return Ok(3);
+        }
+    };
+    let state = status
+        .get("BackendState")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if state != "Running" {
+        ui.fail(&format!("Rex is down; host Tailscale is {state}"));
+        return Ok(3);
+    }
+    let suffix = status
+        .get("MagicDNSSuffix")
+        .and_then(Value::as_str)
+        .map(|suffix| suffix.trim_end_matches('.'))
+        .filter(|suffix| !suffix.is_empty());
+    let Some(suffix) = suffix else {
+        ui.fail("Rex is down; host Tailscale reports no MagicDNS suffix");
+        return Ok(3);
+    };
+    let url = format!("https://anix-rex.{suffix}");
+    ui.warn(&format!("Rex service is down; host-node fallback (unverified): {url}"));
+    ui.note("start Rex with `anix rex start`, then verify with `anix rex endpoint`");
+    Ok(3)
+}
+
+fn service(ui: &Ui, action: &str, confirm: bool) -> Result<u8> {
+    if confirm
+        && !ui.ask(
+            &format!("{action} rex.service? Running Rex sessions end."),
+            true,
+        )?
+    {
+        return Ok(0);
+    }
+    let ran = ui.run("sudo", &["systemctl", action, SERVICE])?;
+    if !ran.ok() {
+        bail!("systemctl {action} {SERVICE} failed");
+    }
+    Ok(0)
+}
+
+fn logs(ui: &Ui, options: &LogsArgs) -> Result<u8> {
+    let mut args = vec!["-u".to_string(), SERVICE.to_string()];
+    if options.follow {
+        args.push("-f".to_string());
+    }
+    let ran = ui.run("journalctl", &args)?;
+    if !ran.ok() {
+        ui.warn("journalctl failed; the systemd-journal group applies at the next login");
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+fn hosts(ui: &Ui, options: &HostsArgs) -> Result<u8> {
+    match options.command {
+        Some(HostsCommand::Check) => hosts_check(ui),
+        None => hosts_list(ui),
+    }
+}
+
+fn hosts_list(ui: &Ui) -> Result<u8> {
+    let rex = match Rex::new(ui) {
+        Ok(rex) => rex,
+        Err(error) => {
+            ui.fail(&format!("{error:#}"));
+            return Ok(3);
+        }
+    };
+    let output = match rex.home_capture(&["hosts", "--json"]) {
+        Ok(output) => output,
+        Err(error) => {
+            ui.fail(&format!("Rex is not reachable: {error:#}"));
+            ui.note("start it with `anix rex start`");
+            return Ok(3);
+        }
+    };
+    let raw = match parse_json(&output) {
+        Ok(raw) => raw,
+        Err(error) if !output.status.success() => {
+            ui.fail(&format!("Rex is not reachable: {error:#}"));
+            ui.note("start it with `anix rex start`");
+            return Ok(3);
+        }
+        Err(error) => {
+            ui.fail(&format!("Rex returned an invalid host list: {error:#}"));
+            return Ok(1);
+        }
+    };
+    if raw
+        .get("home")
+        .and_then(|home| home.get("reached"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        ui.fail("the Rex server is not reachable; the host list may be incomplete");
+        ui.note("start it with `anix rex start`, or run the host switch");
+        return Ok(3);
+    }
+    let entries = entries(&raw);
+    if entries.is_empty() {
+        ui.info("no hosts in the Rex CLI list");
+    } else {
+        for entry in entries {
+            let name = entry_name(entry).unwrap_or_else(|| "unknown".to_string());
+            let endpoint = entry_endpoint(entry).unwrap_or_else(|| "no endpoint".to_string());
+            ui.info(&format!("{name}: {endpoint}"));
+        }
+    }
+    ui.note("this is the CLI list; the Rex GUI may differ");
+    Ok(0)
+}
+
+fn hosts_check(ui: &Ui) -> Result<u8> {
+    let route = match tailscale::status_json(ui) {
+        Ok(status) if backend_running(&status) => Some(status),
+        Ok(status) => {
+            let state = status
+                .get("BackendState")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            ui.fail(&format!("host Tailscale is {state}; there is no local Rex route"));
+            print_unverified(ui);
+            return Ok(3);
+        }
+        Err(error) => {
+            ui.fail(&format!("host Tailscale is unavailable: {error:#}"));
+            print_unverified(ui);
+            return Ok(3);
+        }
+    };
+
+    let rex = match Rex::new(ui) {
+        Ok(rex) => rex,
+        Err(error) => {
+            ui.fail(&format!("{error:#}"));
+            print_unverified(ui);
+            return Ok(3);
+        }
+    };
+    let output = rex.home_capture(&["hosts", "check", "--json"])?;
+    let raw = match parse_json(&output) {
+        Ok(raw) => raw,
+        Err(error) => {
+            let text = format!("{error:#}");
+            if text.to_ascii_lowercase().contains("permission denied") {
+                ui.fail("cannot read the rex socket: permission denied");
+                ui.note("add your user to the rex group, then log out and back in");
+                return Ok(3);
+            }
+            ui.fail(&format!("Rex is down or returned no host check: {text}"));
+            return Ok(1);
+        }
+    };
+    let entries = entries(&raw);
+    if entries.is_empty() {
+        return probe_builtin(ui, &rex, route.as_ref().unwrap());
+    }
+    let home = raw.get("home");
+
+    let mut result = 0;
+    for entry in entries {
+        let name = entry_name(entry).unwrap_or_else(|| "unknown".to_string());
+        let state = entry_status(entry).unwrap_or("unknown");
+        match state {
+            "reachable" => ui.ok(&format!("{name}: reachable")),
+            "down" => {
+                ui.fail(&format!("{name}: down"));
+                result = 1;
+            }
+            "not reachable" => {
+                if entry_local(entry)
+                    || home.is_some_and(|home| entry_matches_home(entry, home))
+                {
+                    ui.fail(&format!("{name}: not reachable (local host)"));
+                    result = 1;
+                } else {
+                    ui.warn(&format!("{name}: not reachable from this route"));
+                    if result == 0 {
+                        result = 3;
+                    }
+                }
+            }
+            other => {
+                ui.warn(&format!("{name}: {other}"));
+                if result == 0 {
+                    result = 3;
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn probe_builtin(ui: &Ui, rex: &Rex, route: &Value) -> Result<u8> {
+    let suffix = route
+        .get("MagicDNSSuffix")
+        .and_then(Value::as_str)
+        .map(|suffix| suffix.trim_end_matches('.'))
+        .filter(|suffix| !suffix.is_empty());
+    let Some(suffix) = suffix else {
+        ui.fail("no hosts and host Tailscale reports no MagicDNS suffix");
+        return Ok(3);
+    };
+    let url = format!("https://anix-rex.{suffix}");
+    ui.info(&format!("no hosts; probing {url}"));
+    let output = rex.capture_target(&url, &["whoami"])?;
+    if output.status.success() {
+        ui.ok("builtin Rex answered whoami");
+        Ok(0)
+    } else {
+        ui.fail(&format!("Rex is down: {}", output.stderr.trim()));
+        Ok(1)
+    }
+}
+
+fn print_unverified(ui: &Ui) {
+    let mut printed = false;
+    if let Ok(rex) = Rex::new(ui) {
+        if let Ok(output) = rex.capture(&["server", "status", "--json"]) {
+            if let Ok(raw) = parse_json(&output) {
+                let ts = tsnet(&raw);
+                if let Some(url) = ts.https_url {
+                    ui.info(&format!("unverified app/server endpoint: {url}"));
+                    printed = true;
+                } else if let Some(dns) = ts.dns_name {
+                    ui.info(&format!(
+                        "unverified app/server endpoint: https://{}",
+                        dns.trim_end_matches('.')
+                    ));
+                    printed = true;
+                }
+            }
+        }
+    }
+    if printed {
+        ui.note("app/server reachable, CLI cannot route over the host node");
+    } else {
+        ui.info("no verified or unverified Rex endpoint is available from this route");
+    }
+    ui.note("the CLI cannot route over the host node until it is running");
+}
+
+fn backend_running(status: &Value) -> bool {
+    status
+        .get("BackendState")
+        .and_then(Value::as_str)
+        .is_some_and(|state| state == "Running")
+}
+
+fn entries(value: &Value) -> Vec<&Value> {
+    if let Some(array) = value.get("hosts").and_then(Value::as_array) {
+        return array.iter().collect();
+    }
+    value
+        .as_array()
+        .map(|array| array.iter().collect())
+        .unwrap_or_default()
+}
+
+fn host_view(value: &Value) -> &Value {
+    value
+        .get("host")
+        .filter(|host| host.is_object())
+        .unwrap_or(value)
+}
+
+fn field(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .filter(|text| !text.is_empty())
+    })
+}
+
+fn entry_name(value: &Value) -> Option<String> {
+    field(host_view(value), &["label", "name", "hostname", "id"])
+        .or_else(|| field(value, &["label", "name", "hostname", "id"]))
+}
+
+fn endpoint_text(value: &Value) -> Option<String> {
+    field(value, &["endpoint", "url", "address"])
+}
+
+fn entry_endpoints(value: &Value) -> Vec<String> {
+    let host = host_view(value);
+    let mut endpoints = Vec::new();
+    if let Some(list) = host.get("endpoints").and_then(Value::as_array) {
+        endpoints.extend(
+            list.iter()
+                .filter_map(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string),
+        );
+    }
+    if let Some(endpoint) = endpoint_text(host) {
+        endpoints.push(endpoint);
+    }
+    if let Some(attempts) = value.get("attempts").and_then(Value::as_array) {
+        endpoints.extend(attempts.iter().filter_map(endpoint_text));
+    }
+    if endpoints.is_empty() {
+        if let Some(endpoint) = endpoint_text(value) {
+            endpoints.push(endpoint);
+        }
+    }
+    endpoints
+}
+
+fn entry_endpoint(value: &Value) -> Option<String> {
+    entry_endpoints(value).into_iter().next()
+}
+
+fn status_text(value: &Value) -> Option<&str> {
+    ["status", "state", "reachability"]
+        .iter()
+        .find_map(|key| value.get(key).and_then(Value::as_str))
+}
+
+fn normalize_status(raw: &str) -> &str {
+    match raw {
+        "unreachable_from_here" | "not_reachable_from_here" | "unreachable"
+        | "not_reachable" | "not reachable" | "no_route" | "timeout" => "not reachable",
+        _ => raw,
+    }
+}
+
+fn entry_status(value: &Value) -> Option<&str> {
+    let host = host_view(value);
+    if let Some(raw) = status_text(host).or_else(|| status_text(value)) {
+        return Some(normalize_status(raw));
+    }
+    if let Some(attempts) = value.get("attempts").and_then(Value::as_array) {
+        for attempt in attempts.iter().rev() {
+            if let Some(raw) = status_text(attempt) {
+                return Some(normalize_status(raw));
+            }
+        }
+    }
+    for node in [host, value] {
+        if let Some(reachable) = node.get("reachable").and_then(Value::as_bool) {
+            return Some(if reachable {
+                "reachable"
+            } else {
+                "not reachable"
+            });
+        }
+    }
+    None
+}
+
+fn local_endpoint(endpoint: &str) -> bool {
+    endpoint.starts_with("unix:")
+        || endpoint.contains("localhost")
+        || endpoint.contains("127.0.0.1")
+        || endpoint.contains("[::1]")
+}
+
+fn entry_local(value: &Value) -> bool {
+    let host = host_view(value);
+    for node in [value, host] {
+        if ["this_machine", "local"]
+            .iter()
+            .any(|key| node.get(key).and_then(Value::as_bool) == Some(true))
+        {
+            return true;
+        }
+    }
+    if entry_name(value).is_some_and(|name| name.eq_ignore_ascii_case("this machine")) {
+        return true;
+    }
+    entry_endpoints(value)
+        .iter()
+        .any(|endpoint| local_endpoint(endpoint))
+}
+
+fn entry_matches_home(value: &Value, home: &Value) -> bool {
+    let host = host_view(value);
+    if let (Some(id), Some(home_id)) = (field(host, &["id"]), field(home, &["id"])) {
+        if id == home_id {
+            return true;
+        }
+    }
+    match (field(host, &["label"]), field(home, &["label"])) {
+        (Some(label), Some(home_label)) => label.eq_ignore_ascii_case(&home_label),
+        _ => false,
+    }
+}
+
+fn config(ui: &Ui, options: &ConfigArgs) -> Result<u8> {
+    let rex = match Rex::new(ui) {
+        Ok(rex) => rex,
+        Err(error) => {
+            ui.fail(&format!("{error:#}"));
+            return Ok(3);
+        }
+    };
+    match &options.command {
+        ConfigCommand::Check(args) => {
+            let path = args.path.as_deref().unwrap_or(DEFAULT_CONFIG);
+            let ran = rex.run(&["config", "check", path])?;
+            Ok(if ran.ok() { 0 } else { 1 })
+        }
+        ConfigCommand::Reload => {
+            let ran = rex.run(&["config", "reload"])?;
+            Ok(if ran.ok() { 0 } else { 1 })
+        }
+    }
+}
+
+fn doctor(ui: &Ui) -> Result<u8> {
+    let flags = match flags() {
+        Ok(flags) => flags,
+        Err(error) => {
+            ui.fail(&format!("{error:#}"));
+            return Ok(3);
+        }
+    };
+    if flags.is_some_and(|flags| !flags.rex) {
+        ui.info("Rex: disabled in local/host.toml; nothing to check");
+        return Ok(0);
+    }
+
+    let mut failures = false;
+    let mut actions = false;
+
+    let mut have_binary = false;
+    if let Err(error) = Rex::new(ui) {
+        ui.warn(&format!("{error:#}"));
+        actions = true;
+    } else {
+        have_binary = true;
+        ui.ok("rex binary: found");
+    }
+
+    if Path::new(SOCKET).exists() {
+        ui.ok(&format!("socket: {SOCKET}"));
+    } else {
+        ui.warn(&format!("socket: {SOCKET} is missing"));
+        ui.note("run `anix rex start`, or run the host switch");
+        actions = true;
+    }
+
+    match proc::probe("systemctl", &["is-active", SERVICE]) {
+        Some(state) if state == "active" => ui.ok(&format!("service: {SERVICE} active")),
+        Some(state) => {
+            ui.warn(&format!("service: {SERVICE} {state}"));
+            ui.note("run `anix rex start`, or run the host switch");
+            actions = true;
+        }
+        None => {
+            ui.warn(&format!("service: {SERVICE} is not active"));
+            actions = true;
+        }
+    }
+
+    if let Some(groups) = proc::probe("id", &["-nG"]) {
+        let groups: Vec<&str> = groups.split_whitespace().collect();
+        for group in ["rex", "systemd-journal"] {
+            if groups.contains(&group) {
+                ui.ok(&format!("group: {group}"));
+            } else {
+                ui.warn(&format!("group: {group} is missing"));
+                ui.note(&format!(
+                    "run `sudo usermod -aG {group} {}` and log out and back in",
+                    config::current_user()
+                ));
+                actions = true;
+            }
+        }
+    } else {
+        ui.warn("could not read the current user's groups");
+        actions = true;
+    }
+
+    let raw = if have_binary {
+        match server_status_json(ui) {
+            Ok(raw) => Some(raw),
+            Err(error) => {
+                let text = format!("{error:#}");
+                if text.to_ascii_lowercase().contains("permission denied") {
+                    ui.warn("rex socket: permission denied");
+                    ui.note("add your user to the rex group, then log out and back in");
+                    actions = true;
+                } else {
+                    ui.warn(&format!("Rex server status: {text}"));
+                    ui.note("run `anix rex start`, or run the host switch");
+                    actions = true;
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(raw) = &raw {
+        let ts = tsnet(raw);
+        if healthy(&ts) {
+            ui.ok("builtin tsnet: healthy");
+        } else if needs_action(&ts) {
+            ui.warn("builtin tsnet: action needed");
+            if let Some(state) = &ts.state {
+                ui.info(&format!("tsnet state: {state}"));
+            }
+            if let Some(auth) = &ts.auth_url {
+                ui.info(&format!("auth URL: {auth}"));
+            }
+            ui.note(&format!("open {SETTINGS_PATH} to finish enrollment"));
+            actions = true;
+        } else {
+            match ts.state.as_deref() {
+                Some(state) => {
+                    ui.warn(&format!("builtin tsnet: {state}; not ready"));
+                    ui.note(&format!("check {SETTINGS_PATH} and the tailnet admin console"));
+                    actions = true;
+                }
+                None => {
+                    ui.fail("builtin tsnet: state is not reported");
+                    failures = true;
+                }
+            }
+        }
+        if ts.https_state.as_deref() != Some("available") || ts.dns_name.is_none() {
+            ui.warn("MagicDNS/HTTPS: not ready");
+            ui.note(&format!("check {SETTINGS_PATH} and the tailnet admin console"));
+            actions = true;
+        }
+    }
+
+    let flags = flags.unwrap_or_default();
+    if !flags.tailscale {
+        ui.warn("host Tailscale: off, but Rex is configured");
+        ui.note("SSH and the Mac NFS mount may be unreachable over the tailnet");
+        ui.note("run `anix tailscale enable` to re-enable the host node");
+        actions = true;
+    } else {
+        match tailscale::status_json(ui) {
+            Ok(status) if backend_running(&status) => {
+                ui.ok("host Tailscale: running");
+                if status
+                    .get("MagicDNSSuffix")
+                    .and_then(Value::as_str)
+                    .is_none_or(|suffix| suffix.is_empty())
+                {
+                    ui.warn("host MagicDNS: not reported");
+                    actions = true;
+                }
+            }
+            Ok(status) => {
+                let state = status
+                    .get("BackendState")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                ui.warn(&format!("host Tailscale: {state}"));
+                ui.note("run `anix tailscale enable`");
+                actions = true;
+            }
+            Err(error) => {
+                ui.warn(&format!("host Tailscale: unavailable: {error:#}"));
+                actions = true;
+            }
+        }
+    }
+
+    Ok(if failures {
+        1
+    } else if actions {
+        3
+    } else {
+        0
+    })
+}
+
+fn repair(ui: &Ui, options: &RepairArgs) -> Result<u8> {
+    let flags = match flags() {
+        Ok(flags) => flags,
+        Err(error) => {
+            ui.fail(&format!("{error:#}"));
+            return Ok(3);
+        }
+    };
+    if flags.is_some_and(|flags| !flags.rex) {
+        ui.info("Rex: disabled in local/host.toml; nothing to repair");
+        return Ok(0);
+    }
+    let rex = match Rex::new(ui) {
+        Ok(rex) => rex,
+        Err(error) => {
+            ui.fail(&format!("{error:#}"));
+            return Ok(3);
+        }
+    };
+
+    if ui.dry_run {
+        ui.info("would run `rex skill setup --agent opencode`");
+        ui.info("would check builtin tsnet and report the next step");
+        if options.temporary {
+            ui.info("would try a temporary `rex server tailscale on` if the server is up");
+        }
+        return Ok(0);
+    }
+
+    // Keep Rex's built-in OpenCode resume rule installed. This is idempotent
+    // and does not write any resume.trust setting.
+    let skill_failed = match rex.capture(&["skill", "setup", "--agent", "opencode"]) {
+        Ok(output) if output.status.success() => {
+            ui.ok("OpenCode resume rule: installed");
+            false
+        }
+        Ok(output) => {
+            ui.warn(&format!(
+                "rex skill setup failed: {}",
+                if output.stderr.trim().is_empty() {
+                    "no output"
+                } else {
+                    output.stderr.trim()
+                }
+            ));
+            true
+        }
+        Err(error) => {
+            ui.warn(&format!("rex skill setup failed: {error:#}"));
+            true
+        }
+    };
+
+    let output = rex.capture(&["server", "status", "--json"])?;
+    let raw = match parse_json(&output) {
+        Ok(raw) => raw,
+        Err(error) => {
+            if options.temporary {
+                return temporary_repair(ui, &rex, skill_failed);
+            }
+            ui.fail(&format!("{error:#}"));
+            ui.note("run `anix rebuild` to apply Rex, or `anix rex start` to start it");
+            return Ok(if skill_failed { 1 } else { 3 });
+        }
+    };
+    let ts = tsnet(&raw);
+    if healthy(&ts) {
+        ui.ok("builtin tsnet is healthy");
+        ui.note("config changes apply with `anix rebuild`");
+        return Ok(if skill_failed { 1 } else { 0 });
+    }
+    if needs_action(&ts) {
+        if let Some(state) = &ts.state {
+            ui.warn(&format!("builtin tsnet: {state}"));
+        }
+        if let Some(auth) = &ts.auth_url {
+            ui.info(&format!("auth URL: {auth}"));
+        }
+        ui.note(&format!("open {SETTINGS_PATH} to finish enrollment"));
+        return Ok(3);
+    }
+
+    if options.temporary {
+        return temporary_repair(ui, &rex, skill_failed);
+    }
+
+    ui.warn("builtin tsnet is not running");
+    ui.note("run `anix rebuild` to apply Rex, or `anix rex start` to start it");
+    Ok(if skill_failed { 1 } else { 3 })
+}
+
+fn temporary_repair(ui: &Ui, rex: &Rex, skill_failed: bool) -> Result<u8> {
+    ui.warn("--temporary runs `rex server tailscale on`; it is not persisted");
+    let ran = rex.run_temporary(&["server", "tailscale", "on"])?;
+    if !ran.ok() {
+        bail!("temporary tsnet enable failed");
+    }
+    ui.note("verify with `anix rex status`; run `anix rebuild` to persist the config");
+    Ok(if skill_failed { 1 } else { 0 })
+}
+
+fn enable(ui: &Ui) -> Result<u8> {
+    let root = require_checkout()?;
+    let nix = Nix::new(ui, &root, "anix");
+    let secrets = Secrets::new(&nix);
+    secrets.ensure_tailscale_key()?;
+
+    let mut flags = HostFlags::load(&root)?;
+    flags.rex = true;
+    if ui.dry_run {
+        ui.info(&format!(
+            "would write {}: tailscale = {}, rex = true",
+            host::path(&root).display(),
+            flags.tailscale
+        ));
+        ui.info("would switch anix; Rex may restart and end running sessions");
+        return Ok(0);
+    }
+    flags.write(&root)?;
+    ui.info(&format!("wrote {}", host::path(&root).display()));
+    install::switch_anix(ui, &nix)?;
+    ui.ok("Rex is enabled in local/host.toml and the switch applied");
+    ui.note("Rex may restart on a switch; running sessions end");
+    ui.note("check the builtin tsnet with `anix rex status`");
+    Ok(0)
+}
+
+fn disable(ui: &Ui) -> Result<u8> {
+    let root = require_checkout()?;
+    let mut flags = HostFlags::load(&root)?;
+    flags.rex = false;
+    if ui.dry_run {
+        ui.info(&format!(
+            "would write {}: tailscale = {}, rex = false",
+            host::path(&root).display(),
+            flags.tailscale
+        ));
+        ui.info(&format!(
+            "would delete {} if present",
+            root.join(ENROL_REL).display()
+        ));
+        return Ok(0);
+    }
+    flags.write(&root)?;
+    let enrol = root.join(ENROL_REL);
+    if enrol.exists() {
+        fs::remove_file(&enrol)
+            .with_context(|| format!("could not delete {}", enrol.display()))?;
+        ui.info(&format!("deleted {}", enrol.display()));
+    }
+    ui.info(&format!("wrote {}", host::path(&root).display()));
+    ui.note("Rex is disabled in local/host.toml; the running server stops after a switch or quit");
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_nested_tsnet_shape() {
+        let raw: Value = serde_json::from_str(
+            r#"{
+                "tailscale": {
+                    "state": "running",
+                    "dns_name": "anix-rex.tailnet.ts.net.",
+                    "allow_tailnet_members": false,
+                    "https": {"state": "available", "url": "https://anix-rex.tailnet.ts.net"}
+                }
+            }"#,
+        )
+        .unwrap();
+        let ts = tsnet(&raw);
+        assert!(healthy(&ts));
+        assert_eq!(ts.dns_name.as_deref(), Some("anix-rex.tailnet.ts.net."));
+    }
+
+    #[test]
+    fn needs_login_is_an_action() {
+        let raw: Value =
+            serde_json::from_str(r#"{"tailscale":{"state":"needs_login","auth_url":"https://login"}}"#)
+                .unwrap();
+        let ts = tsnet(&raw);
+        assert!(!healthy(&ts));
+        assert!(needs_action(&ts));
+        assert_eq!(ts.auth_url.as_deref(), Some("https://login"));
+    }
+
+    #[test]
+    fn a_true_allow_members_is_an_action() {
+        let raw: Value = serde_json::from_str(
+            r#"{"tailscale":{"state":"running","allow_tailnet_members":true,"https":{"state":"available"}}}"#,
+        )
+        .unwrap();
+        assert!(needs_action(&tsnet(&raw)));
+    }
+
+    #[test]
+    fn host_check_statuses_map_to_exit_codes() {
+        assert_eq!(
+            entry_status(&json!({"status": "reachable"})),
+            Some("reachable")
+        );
+        assert_eq!(
+            entry_status(&json!({"reachable": false})),
+            Some("not reachable")
+        );
+        assert_eq!(entry_status(&json!({"status": "down"})), Some("down"));
+        assert!(entry_local(&json!({"this_machine": true})));
+        assert!(entry_local(&json!({"local": true})));
+        assert!(entry_local(&json!({"endpoint": "unix:///run/rex/server.sock"})));
+        assert!(entry_local(&json!({"endpoint": "https://127.0.0.1:443"})));
+        assert!(!entry_local(&json!({"endpoint": "https://anix-rex.tailnet.ts.net"})));
+        assert!(!entry_local(&json!({})));
+
+        // The preview CLI nests the host and puts the reachable endpoint in
+        // `endpoints`; capture that shape rather than the flat guess.
+        let local = json!({
+            "host": {
+                "id": "h1",
+                "label": "proj",
+                "endpoints": ["unix:///run/rex/server.sock"],
+                "added_from": "anix"
+            },
+            "from": "home",
+            "held": true
+        });
+        assert_eq!(entry_name(&local).as_deref(), Some("proj"));
+        assert_eq!(
+            entry_endpoint(&local).as_deref(),
+            Some("unix:///run/rex/server.sock")
+        );
+        assert!(entry_local(&local));
+        assert!(entry_matches_home(
+            &local,
+            &json!({"id": "h1", "label": "proj"})
+        ));
+        let remote = json!({
+            "host": {
+                "id": "h2",
+                "label": "remote",
+                "endpoints": ["https://remote.tailnet.ts.net"]
+            },
+            "from": "peer",
+            "attempts": [{
+                "endpoint": "https://remote.tailnet.ts.net",
+                "status": "unreachable_from_here"
+            }]
+        });
+        assert_eq!(entry_status(&remote), Some("not reachable"));
+        assert!(!entry_local(&remote));
+        assert_eq!(entry_endpoint(&remote).as_deref(), Some("https://remote.tailnet.ts.net"));
+    }
+
+    #[test]
+    fn reads_a_hosts_list_or_bare_array() {
+        let wrapped = json!({"hosts": [{"name": "anix"}, {"name": "amac"}]});
+        assert_eq!(entries(&wrapped).len(), 2);
+        let bare = json!([{"name": "anix"}]);
+        assert_eq!(entries(&bare).len(), 1);
+        assert!(entries(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn server_args_use_the_fixed_socket_and_no_autostart() {
+        let ui = Ui::new(false, true);
+        let rex = Rex {
+            ui: &ui,
+            program: "rex".to_string(),
+        };
+        assert_eq!(
+            rex.args(&["server", "status", "--json"]),
+            vec![
+                "-S",
+                "/run/rex/server.sock",
+                "--autostart=false",
+                "server",
+                "status",
+                "--json"
+            ]
+        );
+        assert_eq!(
+            rex.home_args(&["hosts", "--json"]),
+            vec!["--autostart=false", "hosts", "--json"]
+        );
+    }
+
+    #[test]
+    fn a_bad_anix_rex_bin_is_an_action() {
+        std::env::set_var("ANIX_REX_BIN", "/no/such/rex");
+        assert!(bin().is_err());
+        std::env::remove_var("ANIX_REX_BIN");
+    }
+}

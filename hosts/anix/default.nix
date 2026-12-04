@@ -1,7 +1,8 @@
-{ config, lib, pkgs, inputs, userName, macUserName, macHost, builderHostKey, projectsDir, timeZone, ... }:
+{ config, lib, pkgs, inputs, userName, macUserName, macHost, builderHostKey, projectsDir, timeZone, rexEnabled, tailscaleEnabled, ... }:
 
 let
   secretsFile = ../../local/secrets/secrets.yaml;
+  sopsEnabled = builtins.pathExists secretsFile;
   projectsPath =
     if builtins.substring 0 1 projectsDir == "/" then projectsDir
     else "/home/${userName}/${projectsDir}";
@@ -26,7 +27,8 @@ in
     ../../modules/nixos
     inputs.nixos-wsl.nixosModules.default
     inputs.home-manager.nixosModules.home-manager
-  ] ++ lib.optional (builtins.pathExists secretsFile) ./sops.nix;
+    inputs.rex.nixosModules.default
+  ] ++ lib.optional sopsEnabled ./sops.nix;
 
   nixpkgs.hostPlatform = "x86_64-linux";
   nixpkgs.config.allowUnfreePredicate = p: builtins.elem (lib.getName p) [ "vscode-cli" ];
@@ -52,6 +54,73 @@ in
   users.users.${userName} = {
     shell = pkgs.zsh;
     linger = true;
+    # The journal group applies at the next login. Rex sessions and the
+    # operator commands use the shared socket through the rex group.
+    extraGroups = lib.mkIf rexEnabled [
+      "rex"
+      "systemd-journal"
+    ];
+  };
+
+  # Rex is one shared server for this host, running as the human account so
+  # sessions see the same home and tools. Built-in tsnet is the only remote
+  # listener; no host Tailscale Serve mapping is involved.
+  services.rex = lib.mkIf rexEnabled {
+    enable = true;
+    user = userName;
+    group = "rex";
+    installClient = true;
+    socketPath = "/run/rex/server.sock";
+    socketMode = "0660";
+    allowAnonymous = false;
+    tailnetAllowIdentified = false;
+    environment.REX_CONFIG = "/etc/rex/init.lua";
+    tailscale = {
+      enable = true;
+      hostname = "anix-rex";
+      allowTailnetMembers = false;
+    };
+    # With no secrets file the node starts in needs_login and prints an
+    # auth_url; `anix rex doctor` reports it instead of failing the switch.
+    tailscale.authKeyFile = lib.mkIf sopsEnabled config.sops.secrets."tailscale-authkey".path;
+  };
+
+  environment.etc."rex/init.lua" = lib.mkIf rexEnabled {
+    source = ./rex-init.lua;
+    mode = "0444";
+  };
+  environment.sessionVariables.REX_SERVER = lib.mkIf rexEnabled "/run/rex/server.sock";
+
+  # Host Tailscale stays a separate node for SSH, NFS, and Screen Sharing.
+  # Rex never uses this node for its listener.
+  services.tailscale = lib.mkIf tailscaleEnabled {
+    enable = true;
+    useRoutingFeatures = "none";
+    openFirewall = false;
+    extraUpFlags = [
+      "--hostname=anix"
+      "--accept-dns=true"
+      "--accept-routes=false"
+      "--operator=${userName}"
+    ];
+    extraSetFlags = [
+      "--accept-dns=true"
+      "--accept-routes=false"
+      "--operator=${userName}"
+    ];
+    authKeyFile = lib.mkIf sopsEnabled config.sops.secrets."tailscale-authkey".path;
+  };
+
+  # WSL must hand DNS to tailscaled's per-link resolver. Mirror the settings
+  # nixos-wsl generates for NAT mode; the .wslconfig switch itself is handled
+  # by `anix tailscale enable` because it needs `wsl --shutdown`.
+  wsl.wslConf.network.generateResolvConf = lib.mkIf tailscaleEnabled false;
+  services.resolved = lib.mkIf tailscaleEnabled {
+    enable = true;
+    settings.Resolve = {
+      DNS = [ "10.255.255.254" ];
+      FallbackDNS = [ "1.1.1.1" "8.8.8.8" ];
+    };
   };
 
   # The OpenCode config reaches Headroom at 127.0.0.1:8787 as an MCP server,

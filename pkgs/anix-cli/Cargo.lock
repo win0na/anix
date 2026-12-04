@@ -9,6 +9,7 @@ dependencies = [
  "anyhow",
  "clap",
  "console",
+ "libc",
  "rpassword",
  "serde",
  "serde_json",

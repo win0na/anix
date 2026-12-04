@@ -42,6 +42,11 @@ pub fn host_key_pub() -> PathBuf {
 /// sops-nix declares these keys on both hosts.
 const REQUIRED_KEYS: [&str; 3] = ["mac-builder-key", "cachix-token", "mac-login-password"];
 
+/// The reusable Tailscale auth key. Linux requires it when host Tailscale or
+/// Rex is enabled; macOS reads it only when present and otherwise uses GUI
+/// login.
+pub const TAILSCALE_AUTHKEY: &str = "tailscale-authkey";
+
 /// Key and secret handling for one checkout.
 pub struct Secrets<'a> {
     pub nix: &'a Nix<'a>,
@@ -427,6 +432,10 @@ impl<'a> Secrets<'a> {
     pub fn ensure_secrets(&self, mac_side: bool) -> Result<()> {
         let file = self.file();
         let exists = file.metadata().map(|m| m.len() > 0).unwrap_or(false);
+        // The Linux side needs the key whenever host Tailscale or Rex is on.
+        // The Mac side is read-only and falls back to GUI login, so it never
+        // requires it.
+        let require_tailscale_key = !mac_side && self.tailscale_key_required()?;
 
         if !exists {
             if mac_side {
@@ -450,12 +459,23 @@ impl<'a> Secrets<'a> {
                 .with_context(|| format!("cannot read {}", builder.display()))?;
             let cachix = self.ask_secret_or_empty("Cachix token (blank to skip):")?;
             let macpass = self.ask_secret_or_empty("Mac login password (blank to skip):")?;
-            let yaml = format!(
+            let tailscale = if require_tailscale_key {
+                self.ask_secret_or_empty("Tailscale auth key (blank to skip):")?
+            } else {
+                String::new()
+            };
+            let mut yaml = format!(
                 "mac-builder-key: |\n{}cachix-token: {}\nmac-login-password: {}\n",
                 indent(&builder_text),
                 yaml_quote(&cachix),
                 yaml_quote(&macpass)
             );
+            if require_tailscale_key {
+                yaml.push_str(&format!(
+                    "{TAILSCALE_AUTHKEY}: {}\n",
+                    yaml_quote(&tailscale)
+                ));
+            }
 
             let personal = personal_key()?;
             let public = self.age_pub(&personal)?;
@@ -494,7 +514,7 @@ impl<'a> Secrets<'a> {
             self.ui().info(
                 "back it up: grep AGE-SECRET-KEY ~/.config/sops/age/keys.txt | anix apw secret set anix-sops-age-key --value-stdin",
             );
-            self.check_keys()?;
+            self.check_keys_requiring(require_tailscale_key)?;
             return Ok(());
         }
 
@@ -555,13 +575,145 @@ impl<'a> Secrets<'a> {
                 );
             }
         }
-        self.check_keys()?;
+        if require_tailscale_key {
+            let current = self.get(TAILSCALE_AUTHKEY).unwrap_or_default();
+            if is_empty_secret(&current) {
+                let key = self.ask_secret_or_empty("Tailscale auth key (blank to skip):")?;
+                self.set_value(TAILSCALE_AUTHKEY, key.trim())?;
+                if key.trim().is_empty() {
+                    self.ui().warn(
+                        "tailscale-authkey is empty; the install stops until you run `anix tailscale key`",
+                    );
+                }
+            }
+        }
+        self.check_keys_requiring(require_tailscale_key)?;
         Ok(())
     }
 
-    /// Decrypt once and confirm every declared key is present. sops-nix fails
-    /// the switch with "the key cannot be found" otherwise, without saying why.
+    /// Whether Linux needs the reusable Tailscale auth key for the flags in
+    /// `local/host.toml`. macOS never needs it here: the app can log in
+    /// through its GUI.
+    fn tailscale_key_required(&self) -> Result<bool> {
+        if self.nix.host != "anix" {
+            return Ok(false);
+        }
+        let flags = crate::host::HostFlags::load(self.nix.root)?;
+        Ok(flags.tailscale || flags.rex)
+    }
+
+    /// Ensure the reusable Tailscale key is present, prompting on Linux. This
+    /// is the prompt `anix install` and `anix tailscale enable` share.
+    pub fn ensure_tailscale_key(&self) -> Result<()> {
+        if self.ui().dry_run {
+            self.ui().info("would check the Tailscale auth key");
+            return Ok(());
+        }
+        if self.tailscale_key_present() {
+            self.ui().info("tailscale-authkey: present");
+            return Ok(());
+        }
+        if !self.file().exists() {
+            bail!(
+                "{} is missing; run anix install first",
+                self.file().display()
+            );
+        }
+        if self.ui().assume_yes {
+            bail!(
+                "tailscale-authkey is missing; rerun `anix tailscale key` without --yes to enter it"
+            );
+        }
+        let key = self.ui().ask_secret("Tailscale auth key: ")?;
+        let key = key.trim();
+        if key.is_empty() {
+            bail!("tailscale-authkey must not be empty");
+        }
+        self.set_value(TAILSCALE_AUTHKEY, key)?;
+        self.ui().info("tailscale-authkey: stored");
+        Ok(())
+    }
+
+    /// Prompt for and replace the Tailscale key. Existing enrolled nodes keep
+    /// working: only a new enrollment reads the value.
+    pub fn set_tailscale_key(&self) -> Result<()> {
+        if self.ui().dry_run {
+            self.ui().info("would prompt for a Tailscale auth key and store it");
+            return Ok(());
+        }
+        if !self.file().exists() {
+            bail!(
+                "{} is missing; run anix install first",
+                self.file().display()
+            );
+        }
+        if self.ui().assume_yes {
+            bail!("storing a Tailscale key needs a prompt; rerun without --yes");
+        }
+        let key = self.ui().ask_secret("Tailscale auth key: ")?;
+        let key = key.trim();
+        if key.is_empty() {
+            bail!("tailscale-authkey must not be empty");
+        }
+        self.set_value(TAILSCALE_AUTHKEY, key)?;
+        Ok(())
+    }
+
+    /// Read the key for `tailscale up`. Never prints it.
+    pub fn tailscale_key(&self) -> Result<String> {
+        if self.ui().dry_run {
+            bail!("cannot read a secret in a dry run");
+        }
+        let value = self.get(TAILSCALE_AUTHKEY).unwrap_or_default();
+        if is_empty_secret(&value) {
+            bail!("tailscale-authkey is missing or empty; run `anix tailscale key`");
+        }
+        Ok(value.trim().to_string())
+    }
+
+    fn tailscale_key_present(&self) -> bool {
+        self.has(TAILSCALE_AUTHKEY) && !is_empty_secret(&self.get(TAILSCALE_AUTHKEY).unwrap_or_default())
+    }
+
+    /// Decrypt once and confirm every key the local flags require. sops-nix
+    /// fails the switch with "the key cannot be found" otherwise, without
+    /// saying why.
     pub fn check_keys(&self) -> Result<()> {
+        self.check_keys_requiring(self.tailscale_key_required()?)
+    }
+
+    /// Like `check_keys`, with the Tailscale requirement made explicit so the
+    /// Mac side can verify the shared keys without demanding the auth key.
+    pub fn check_keys_requiring(&self, require_tailscale_key: bool) -> Result<()> {
+        let missing = self.missing_keys(require_tailscale_key)?;
+        if missing.is_empty() {
+            return Ok(());
+        }
+        if missing.len() == 1 && missing[0] == TAILSCALE_AUTHKEY {
+            bail!(
+                "{} is missing {}; run `anix tailscale key` to store it (CI can install with `--no-tailscale`)",
+                self.file().display(),
+                TAILSCALE_AUTHKEY
+            );
+        }
+        bail!(
+            "{} is missing {}; sops-nix would fail the switch",
+            self.file().display(),
+            missing.join(", ")
+        );
+    }
+
+    /// The missing-key list, using the host flags to decide whether the
+    /// Tailscale key is required. Kept separate so doctor can distinguish a
+    /// missing Tailscale key (action) from any other broken secret (failure).
+    /// The missing-key list with the Mac exception: a Mac may use GUI login,
+    /// so the Tailscale key is optional there even when its flags are on.
+    pub fn missing_keys_for(&self, mac_side: bool) -> Result<Vec<String>> {
+        let require_tailscale = !mac_side && self.tailscale_key_required()?;
+        self.missing_keys(require_tailscale)
+    }
+
+    fn missing_keys(&self, require_tailscale_key: bool) -> Result<Vec<String>> {
         let output = self.sops(&["decrypt", &self.file().display().to_string()])?;
         if !output.success() {
             bail!(
@@ -588,19 +740,16 @@ impl<'a> Secrets<'a> {
                 found.push(key.to_string());
             }
         }
-        let missing: Vec<&str> = REQUIRED_KEYS
-            .iter()
-            .copied()
-            .filter(|key| !found.iter().any(|value| value == key))
-            .collect();
-        if !missing.is_empty() {
-            bail!(
-                "{} is missing {}; sops-nix would fail the switch",
-                self.file().display(),
-                missing.join(", ")
-            );
+        let mut missing: Vec<String> = Vec::new();
+        for key in REQUIRED_KEYS {
+            if !found.iter().any(|value| value.as_str() == key) {
+                missing.push(key.to_string());
+            }
         }
-        Ok(())
+        if require_tailscale_key && !tailscale_key_present(&output.stdout) {
+            missing.push(TAILSCALE_AUTHKEY.to_string());
+        }
+        Ok(missing)
     }
 
     pub fn ensure_recovery_key(&self) -> Result<()> {
@@ -770,6 +919,32 @@ fn exit_reason(output: &Output) -> String {
     }
 }
 
+/// A decrypted value that is a YAML null or an empty quoted string is as
+/// unusable as a missing key for enrollment.
+fn is_empty_secret(value: &str) -> bool {
+    let value = value.trim();
+    value.is_empty() || matches!(value, "''" | "\"\"" | "null" | "~")
+}
+
+fn tailscale_key_present(decrypted: &str) -> bool {
+    let prefix = format!("{TAILSCALE_AUTHKEY}:");
+    let mut lines = decrypted.lines().peekable();
+    while let Some(line) = lines.next() {
+        let line = line.strip_prefix('\u{feff}').unwrap_or(line);
+        let Some(value) = line.strip_prefix(prefix.as_str()) else {
+            continue;
+        };
+        let value = value.trim();
+        if matches!(value, "|" | ">" | "|-" | ">-") {
+            return lines.next().is_some_and(|next| {
+                (next.starts_with(' ') || next.starts_with('\t')) && !next.trim().is_empty()
+            });
+        }
+        return !is_empty_secret(value);
+    }
+    false
+}
+
 fn indent(text: &str) -> String {
     let mut out = String::new();
     for line in text.lines() {
@@ -873,5 +1048,20 @@ mod tests {
                 .unwrap(),
             ""
         );
+    }
+
+    #[test]
+    fn the_tailscale_key_must_have_a_value() {
+        assert!(tailscale_key_present("tailscale-authkey: 'tskey-abc'\n"));
+        assert!(tailscale_key_present("tailscale-authkey: |\n  tskey-abc\n"));
+        assert!(!tailscale_key_present("tailscale-authkey: ''\n"));
+        assert!(!tailscale_key_present("tailscale-authkey:\n"));
+        assert!(!tailscale_key_present(
+            "tailscale-authkey: |\nmac-builder-key: value\n"
+        ));
+        assert!(!tailscale_key_present("other: value\n"));
+        assert!(is_empty_secret("~"));
+        assert!(is_empty_secret("\"\""));
+        assert!(!is_empty_secret("'tskey-abc'"));
     }
 }

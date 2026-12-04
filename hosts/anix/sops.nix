@@ -1,4 +1,4 @@
-{ inputs, lib, ... }:
+{ inputs, lib, rexEnabled, tailscaleEnabled, ... }:
 
 let
   # Gitignored; flake and CLI refs use `path:` so this file is visible.
@@ -19,5 +19,12 @@ in
     };
 
     secrets."cachix-token" = { };
+
+    # One reusable key enrolls both the embedded Rex node and the host node.
+    # Declared only when a feature that reads it is enabled, so a Mac-only or
+    # CI tree does not fail the switch for a key it never uses.
+    secrets."tailscale-authkey" = lib.mkIf (tailscaleEnabled || rexEnabled) {
+      mode = "0400";
+    };
   };
 }

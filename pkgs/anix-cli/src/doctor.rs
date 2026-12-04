@@ -5,9 +5,12 @@ use serde::Serialize;
 
 use crate::cli::{DoctorArgs, Host};
 use crate::config::{self, Loaded};
+use crate::host::HostFlags;
 use crate::nix::Nix;
 use crate::probe::{self, Facts};
+use crate::rex;
 use crate::secrets::{self, Secrets};
+use crate::tailscale;
 use crate::ui::Ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -258,7 +261,296 @@ fn inspect(facts: &Facts, loaded: &Loaded, requested: Option<Host>) -> Vec<Check
         checks.push(secrets_check(loaded, facts.host));
     }
 
+    add_host_feature_checks(&mut checks, loaded);
+
     checks
+}
+
+/// Rex and host Tailscale are host-local features. Disabled flags add no
+/// checks, so the existing no-flag doctor run still passes.
+fn add_host_feature_checks(checks: &mut Vec<Check>, loaded: &Loaded) {
+    // The Linux checks below are not meaningful on macOS (no systemctl, no
+    // /run/rex socket, no sops key requirement). The Mac pass adds its own
+    // app/LaunchAgent/pref checks; until then, a Mac with host.toml enabled
+    // must not fail doctor for missing Linux paths.
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let Some(root) = &loaded.root else {
+        return;
+    };
+    let flags = match HostFlags::load(root) {
+        Ok(flags) => flags,
+        Err(error) => {
+            checks.push(
+                Check::fail("host-flags", "local/host.toml is invalid")
+                    .detail(format!("{error:#}"))
+                    .fix("fix local/host.toml, then rerun anix doctor"),
+            );
+            return;
+        }
+    };
+    if flags.tailscale {
+        tailscale_checks(checks);
+    }
+    if flags.rex {
+        rex_checks(checks, &flags);
+    }
+}
+
+fn tailscale_checks(checks: &mut Vec<Check>) {
+    if let Err(error) = tailscale::bin() {
+        checks.push(
+            Check::action("tailscale", "host Tailscale is not installed")
+                .detail(format!("{error:#}"))
+                .fix("run anix rebuild, then anix tailscale enable"),
+        );
+        return;
+    }
+    checks.push(Check::ok("tailscale", "tailscale is installed"));
+
+    let ui = Ui::new(false, true);
+    let status = match tailscale::status_json(&ui) {
+        Ok(status) => status,
+        Err(error) => {
+            checks.push(
+                Check::action("tailscale-node", "host Tailscale is not reachable")
+                    .detail(format!("{error:#}"))
+                    .fix("run anix tailscale enable"),
+            );
+            return;
+        }
+    };
+
+    let state = status
+        .get("BackendState")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    if state == "Running" {
+        if tailscale::host_identity_ok(&status) {
+            checks.push(Check::ok("tailscale-node", "host node is running as anix"));
+        } else {
+            let name = status
+                .get("Self")
+                .and_then(|own| own.get("HostName"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            checks.push(
+                Check::action("tailscale-node", format!("host node is {name}, expected anix"))
+                    .fix("rename the node in the tailnet admin console, then rerun anix tailscale enable"),
+            );
+        }
+    } else {
+        checks.push(
+            Check::action("tailscale-node", format!("host node is {state}"))
+                .fix("run anix tailscale enable"),
+        );
+    }
+
+    if state == "Running" {
+        let suffix = status
+            .get("MagicDNSSuffix")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if suffix.is_empty() {
+            checks.push(
+                Check::action("tailscale-magicdns", "MagicDNS is not reported")
+                    .fix("enable MagicDNS in the tailnet admin console"),
+            );
+        } else {
+            checks.push(Check::ok("tailscale-magicdns", suffix.trim_end_matches('.')));
+        }
+    }
+
+    let expiry = status
+        .get("Self")
+        .and_then(|own| own.get("KeyExpiry"))
+        .and_then(serde_json::Value::as_str);
+    checks.push(key_expiry_check(expiry));
+
+    if has_peer(&status, "apc") {
+        checks.push(Check::ok("tailscale-apc", "Windows node apc is announced"));
+    } else {
+        checks.push(
+            Check::warn("tailscale-apc", "Windows node apc is not announced")
+                .fix("install and log in to Tailscale on apc"),
+        );
+    }
+}
+
+fn key_expiry_check(expiry: Option<&str>) -> Check {
+    let Some(expiry) = expiry.filter(|value| !value.is_empty()) else {
+        return Check::warn("tailscale-key", "host key expiry is not reported")
+            .fix("check the host node's key expiry in the admin console");
+    };
+    if expiry.starts_with("0001-") {
+        return Check::ok("tailscale-key", "host key does not expire");
+    }
+    if expiry_expired(expiry, &probe::today()) {
+        return Check::action("tailscale-key", format!("host key expired ({expiry})"))
+            .fix("reauthenticate the host node in the admin console");
+    }
+    Check::ok("tailscale-key", format!("host key expires {expiry}"))
+}
+
+fn expiry_expired(expiry: &str, today: &str) -> bool {
+    let compact: String = expiry
+        .chars()
+        .take(10)
+        .filter(|character| character.is_ascii_digit())
+        .collect();
+    compact.len() == 8 && compact.as_str() <= today
+}
+
+fn has_peer(status: &serde_json::Value, wanted: &str) -> bool {
+    status
+        .get("Peer")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|peers| {
+            peers.values().any(|node| {
+                node.get("HostName")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
+                    || node
+                        .get("DNSName")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|name| name.trim_end_matches('.').split('.').next())
+                        .is_some_and(|label| label.eq_ignore_ascii_case(wanted))
+            })
+        })
+}
+
+fn rex_checks(checks: &mut Vec<Check>, flags: &HostFlags) {
+    let ui = Ui::new(false, true);
+    let mut have_binary = false;
+    if let Err(error) = rex::bin() {
+        checks.push(
+            Check::action("rex", "rex is not on PATH")
+                .detail(format!("{error:#}"))
+                .fix("run anix rebuild, or anix rex enable"),
+        );
+    } else {
+        have_binary = true;
+        checks.push(Check::ok("rex", "rex is installed"));
+    }
+
+    if std::path::Path::new(rex::SOCKET).exists() {
+        checks.push(Check::ok("rex-socket", rex::SOCKET));
+    } else {
+        checks.push(
+            Check::action("rex-socket", format!("{} is missing", rex::SOCKET))
+                .fix("run anix rex start, or run the host switch"),
+        );
+    }
+
+    match crate::proc::probe("systemctl", &["is-active", rex::SERVICE]) {
+        Some(state) if state == "active" => {
+            checks.push(Check::ok("rex-service", format!("{} is active", rex::SERVICE)))
+        }
+        Some(state) => checks.push(
+            Check::action("rex-service", format!("{} is {state}", rex::SERVICE))
+                .fix("run anix rex start, or run the host switch"),
+        ),
+        None => checks.push(
+            Check::action("rex-service", format!("{} is not active", rex::SERVICE))
+                .fix("run anix rex start, or run the host switch"),
+        ),
+    }
+
+    match crate::proc::probe("id", &["-nG"]) {
+        Some(groups) => {
+            let groups: Vec<&str> = groups.split_whitespace().collect();
+            for group in ["rex", "systemd-journal"] {
+                if groups.contains(&group) {
+                    checks.push(Check::ok(
+                        if group == "rex" { "rex-group" } else { "journal-group" },
+                        format!("{group} group is present"),
+                    ));
+                } else {
+                    checks.push(
+                        Check::action(
+                            if group == "rex" { "rex-group" } else { "journal-group" },
+                            format!("{group} group is missing"),
+                        )
+                        .fix(format!(
+                            "run sudo usermod -aG {group} {} and log out and back in",
+                            config::current_user()
+                        )),
+                    );
+                }
+            }
+        }
+        None => checks.push(
+            Check::action("rex-group", "could not read the current user's groups")
+                .fix("add the rex and systemd-journal groups, then log out and back in"),
+        ),
+    }
+
+    if have_binary {
+        match rex::server_status_json(&ui) {
+            Ok(raw) => {
+                let ts = rex::tsnet(&raw);
+                if rex::healthy(&ts) {
+                    checks.push(Check::ok("rex-tsnet", "builtin tsnet is healthy"));
+                } else if rex::needs_action(&ts) {
+                    let mut check = Check::action(
+                        "rex-tsnet",
+                        "builtin tsnet needs enrollment in Rex",
+                    )
+                    .fix(format!("open {}", rex::SETTINGS_PATH));
+                    if let Some(state) = &ts.state {
+                        check = check.detail(format!("tsnet state: {state}"));
+                    }
+                    if let Some(auth) = &ts.auth_url {
+                        check = check.detail(format!("auth URL: {auth}"));
+                    }
+                    checks.push(check);
+                } else if ts.state.as_deref() == Some("disabled") {
+                    checks.push(
+                        Check::action("rex-tsnet", "builtin tsnet is disabled")
+                            .fix("run anix rebuild; the service needs --tailscale"),
+                    );
+                } else {
+                    checks.push(
+                        Check::fail("rex-tsnet", "builtin tsnet is not healthy")
+                            .fix("run anix rex doctor and anix rex repair"),
+                    );
+                }
+                if ts.https_state.as_deref() != Some("available") || ts.dns_name.is_none() {
+                    checks.push(
+                        Check::action("rex-https", "MagicDNS/HTTPS is not ready")
+                            .fix(format!(
+                                "check {} and the tailnet admin console",
+                                rex::SETTINGS_PATH
+                            )),
+                    );
+                }
+            }
+            Err(error) => {
+                let text = format!("{error:#}");
+                if text.to_ascii_lowercase().contains("permission denied") {
+                    checks.push(
+                        Check::action("rex-tsnet", "the rex socket is permission denied")
+                            .fix("add your user to the rex group, then log out and back in"),
+                    );
+                } else {
+                    checks.push(
+                        Check::action("rex-tsnet", "Rex server status is unavailable")
+                            .detail(text)
+                            .fix("run anix rex start, or run the host switch"),
+                    );
+                }
+            }
+        }
+    }
+
+    if !flags.tailscale {
+        checks.push(
+            Check::action("rex-host-tailscale", "Rex is configured but host Tailscale is off")
+                .detail("SSH and the Mac NFS mount may be unreachable over the tailnet")
+                .fix("run anix tailscale enable"),
+        );
+    }
 }
 
 /// age writes one `AGE-SECRET-KEY-1...` line per key. Only the shape is
@@ -320,28 +612,56 @@ fn secrets_check(loaded: &Loaded, host: &'static str) -> Check {
         return Check::action("secrets", format!("{} is missing", secrets::SECRETS_REL))
             .fix("run anix install to create and encrypt it");
     }
+    if let Err(error) = HostFlags::load(root) {
+        return Check::warn("secrets", "not checked while local/host.toml is invalid")
+            .detail(format!("{error:#}"))
+            .fix("fix local/host.toml, then rerun anix doctor");
+    }
 
     // Doctor only captures output, so it never prompts: no dry run, and yes to
     // every question it will not be asked.
     let ui = Ui::new(false, true);
     let nix = Nix::new(&ui, root, host);
-    match Secrets::new(&nix).check_keys() {
-        Ok(()) => Check::ok(
+    match Secrets::new(&nix).missing_keys_for(host == "amac") {
+        Ok(missing) if missing.is_empty() => Check::ok(
             "secrets",
             format!(
                 "{} decrypts with the personal age key",
                 secrets::SECRETS_REL
             ),
         ),
-        Err(error) => Check::fail(
+        Ok(missing)
+            if missing.len() == 1 && missing[0] == secrets::TAILSCALE_AUTHKEY =>
+        {
+            Check::action("secrets", "tailscale-authkey is missing or empty")
+                .detail(format!(
+                    "{} is missing {}",
+                    secrets::SECRETS_REL,
+                    secrets::TAILSCALE_AUTHKEY
+                ))
+                .fix("run anix tailscale key, or use `anix install --no-tailscale` for CI")
+        }
+        Ok(missing) => Check::fail(
             "secrets",
             format!(
-                "{} failed to decrypt or is missing a key",
-                secrets::SECRETS_REL
+                "{} is missing {}",
+                secrets::SECRETS_REL,
+                missing.join(", ")
             ),
         )
-        .detail(format!("{error:#}"))
         .fix("restore the age key that matches local/.sops.yaml, or run anix install"),
+        Err(error) => {
+            let text = format!("{error:#}");
+            Check::fail(
+                "secrets",
+                format!(
+                    "{} failed to decrypt or is missing a key",
+                    secrets::SECRETS_REL
+                ),
+            )
+            .detail(text)
+            .fix("restore the age key that matches local/.sops.yaml, or run anix install")
+        }
     }
 }
 
@@ -503,5 +823,27 @@ mod tests {
         assert!(!has_age_secret("# public key: age1xyz\n"));
         assert!(!has_age_secret("AGE-SECRET-KEY-\n"));
         assert!(!has_age_secret("SOPS_AGE_KEY=AGE-SECRET-KEY-1ABC\n"));
+    }
+
+    #[test]
+    fn key_expiry_compares_the_date_prefix() {
+        assert!(expiry_expired("2026-12-04T00:00:00Z", "20261204"));
+        assert!(expiry_expired("2026-12-03T00:00:00Z", "20261204"));
+        assert!(!expiry_expired("2026-12-05T00:00:00Z", "20261204"));
+        assert!(!expiry_expired("not-a-date", "20261204"));
+    }
+
+    #[test]
+    fn apc_is_found_by_name_or_dns_label() {
+        let by_name = serde_json::json!({
+            "Peer": {"n": {"HostName": "apc"}}
+        });
+        assert!(has_peer(&by_name, "apc"));
+        let by_dns = serde_json::json!({
+            "Peer": {"n": {"DNSName": "apc.tailnet.ts.net."}}
+        });
+        assert!(has_peer(&by_dns, "apc"));
+        let absent = serde_json::json!({"Peer": {}});
+        assert!(!has_peer(&absent, "apc"));
     }
 }

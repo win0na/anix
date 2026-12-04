@@ -6,6 +6,7 @@ param(
   [switch]$Yes,
   [switch]$Migrate,
   [switch]$NoMac,
+  [switch]$NoTailscale,
   [string]$Distro = 'NixOS',
   [string]$Destination = "$env:LOCALAPPDATA\anix\$Distro",
   [string]$ImageUrl = 'https://github.com/nix-community/NixOS-WSL/releases/download/2605.7.2/nixos.wsl',
@@ -927,8 +928,14 @@ function Invoke-Install {
     "$Flake#anix", '--', 'install')
   if ($Yes) { $install += '--yes' }
   if ($NoMac) { $install += '--no-mac' }
+  if ($NoTailscale) { $install += '--no-tailscale' }
   & wsl.exe @install | Out-Host
-  if ($LASTEXITCODE -ne 0) { Fail 'anix install failed; rerun it inside the distro' }
+  $code = $LASTEXITCODE
+  if ($code -eq 3) {
+    Say 'WSL networking changed; run wsl --shutdown from Windows, then rerun this installer.'
+    exit 3
+  }
+  if ($code -ne 0) { Fail 'anix install failed; rerun it inside the distro' }
   Say 'done'; Write-Host 'anix install adds the firewall rule, the keep-alive task, and tssh through the helper.'
 }
 

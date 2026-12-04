@@ -34,6 +34,10 @@ pub enum Command {
     Ttt(crate::editor::TttArgs),
     /// Check this machine and report what is missing.
     Doctor(DoctorArgs),
+    /// Report or change host Tailscale.
+    Tailscale(crate::tailscale::Args),
+    /// Operate the Rex server.
+    Rex(crate::rex::Args),
     /// Check Windows interop and elevation, and print the fix (WSL).
     Interop(InteropArgs),
     /// Rebuild a host.
@@ -65,6 +69,14 @@ pub struct InstallArgs {
     /// Skip preparing the Mac after the switch.
     #[arg(long)]
     pub no_mac: bool,
+
+    /// Enable host Tailscale. A fresh install also enables Rex.
+    #[arg(long, conflicts_with = "no_tailscale")]
+    pub tailscale: bool,
+
+    /// Leave host Tailscale and Rex off (CI/scratch only; implies --no-mac).
+    #[arg(long)]
+    pub no_tailscale: bool,
 
     /// Provision the first non-root user in a fresh NixOS-WSL image (root only).
     #[arg(long, value_name = "NAME", conflicts_with = "migrate")]
