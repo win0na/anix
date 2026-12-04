@@ -62,6 +62,7 @@
       }
     },
     "./dcp-fix",
+    "./rex-resume",
     "opencode-mobile-notifications"
   ],
   "compaction": {

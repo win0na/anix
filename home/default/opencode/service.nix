@@ -25,6 +25,9 @@ lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
   # `opencode upgrade` replaces the binary and `opencode service set` rewrites
   # service.json after stopping the server. Restart the supervised service when
   # either changes; the guard leaves `service stop` and `disabled: true` alone.
+  # opencode.json is watched because plugins load there. install_config skips an
+  # unchanged file, so a switch with identical config does not touch it; a real
+  # change restarts the shared server and can interrupt running sessions.
   systemd.user.paths.opencode-restart = {
     Unit = {
       Description = "Watch the OpenCode binary and service configuration";
@@ -33,6 +36,7 @@ lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
       PathChanged = [
         "%h/.opencode/bin/opencode"
         "%h/.config/opencode/service.json"
+        "%h/.config/opencode/opencode.json"
       ];
       Unit = "opencode-restart.service";
     };

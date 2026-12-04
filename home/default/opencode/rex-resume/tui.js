@@ -1,0 +1,126 @@
+// TUI half of the Rex resume integration.
+//
+// The TUI is the process that owns the terminal inside a Rex block, so it
+// reports how to bring itself back: `opencode --session <root>`. The record is
+// replaced by a new report and cleared when the TUI disposes.
+import { Plugin } from "@opencode/plugin/tui";
+import { clearReport, createLiveness, forgetToken, recallToken, resumeReport } from "./osc.js";
+
+const STATE = Symbol.for("anix.rex.resume.tui");
+const ROUTE_POLL_MS = 100;
+
+function sessionID(context) {
+  const route = context.ui.router.current();
+  const id = route?.type === "session" ? route.sessionID : undefined;
+  return typeof id === "string" && id && id !== "dummy" ? id : undefined;
+}
+
+function rootOf(context, id) {
+  try {
+    const root = context.data.session.root(id);
+    return typeof root === "string" && root ? root : id;
+  } catch {
+    return id;
+  }
+}
+
+function directoryOf(context, id) {
+  const directory = context.data.session.get(id)?.location?.directory;
+  if (typeof directory === "string" && directory) return directory;
+  return typeof context.location?.directory === "string" ? context.location.directory : process.cwd();
+}
+
+export default Plugin.define({
+  id: "rex-resume.tui",
+  setup(context) {
+    const token = recallToken();
+    if (!token) return;
+    // The symbol keeps the token for this report; removing it from the
+    // environment stops TUI-spawned children from inheriting it.
+    forgetToken();
+    const liveness = createLiveness();
+
+    const previous = globalThis[STATE];
+    previous?.dispose?.();
+
+    let disposed = false;
+    let lastRoot;
+    let lastReported = 0;
+
+    function write(report) {
+      try {
+        process.stdout.write(report);
+      } catch {}
+    }
+
+    function clear() {
+      if (lastRoot === undefined || !liveness.allowClear()) return;
+      // The clear must be strictly newer than the report's seconds.
+      const now = Math.max(Date.now(), (lastReported + 1) * 1000);
+      write(clearReport({ pid: process.pid, token, now }));
+      lastRoot = undefined;
+    }
+
+    function publish(id) {
+      if (typeof id !== "string" || !id || id === "dummy") return;
+      const root = rootOf(context, id);
+      if (!root || root === lastRoot) return;
+      const now = Math.max(Date.now(), lastReported * 1000);
+      write(resumeReport({
+        pid: process.pid,
+        argv: ["opencode", "--session", root],
+        cwd: directoryOf(context, root),
+        token,
+        now,
+      }));
+      lastRoot = root;
+      lastReported = Math.floor(now / 1000);
+    }
+
+    function poll() {
+      if (disposed) return;
+      const id = sessionID(context);
+      if (id) publish(id);
+    }
+
+    const unsubscribe = context.data.listen(({ details }) => {
+      if (disposed) return;
+      const data = details?.data;
+      if (details?.type === "session.deleted" && data?.sessionID === lastRoot) clear();
+    });
+
+    const handlers = new Map();
+    for (const signal of ["SIGHUP", "SIGTERM"]) {
+      const handler = () => {
+        // A listener suppresses Node's default termination. If this plugin is
+        // the only listener, mark terminal loss and re-raise. With another
+        // listener present, do not make `dying` sticky: that listener may keep
+        // the process alive into a normal, clearable shutdown.
+        if (process.listenerCount(signal) === 1) {
+          liveness.signal();
+          process.off(signal, handler);
+          process.kill(process.pid, signal);
+        }
+      };
+      handlers.set(signal, handler);
+      process.on(signal, handler);
+    }
+
+    const timer = setInterval(poll, ROUTE_POLL_MS);
+    poll();
+
+    function dispose() {
+      if (disposed) return;
+      disposed = true;
+      clearInterval(timer);
+      unsubscribe();
+      for (const [signal, handler] of handlers) process.off(signal, handler);
+      clear();
+      if (globalThis[STATE] === handle) delete globalThis[STATE];
+    }
+
+    const handle = { dispose };
+    globalThis[STATE] = handle;
+    return dispose;
+  },
+});

@@ -20,6 +20,13 @@
     "opencode/plugins/rtk.ts".source = ./plugins/rtk.ts;
     "opencode/dcp-fix".source = ../../../pkgs/opencode-dcp-fix;
     "opencode/oc-title-strip/tui.js".source = ./oc-title-strip/tui.js;
+    # Rex resume: server hook strips OSC7577_TOKEN, TUI emits OSC 7577.
+    "opencode/rex-resume/index.js".source = ./rex-resume/index.js;
+    "opencode/rex-resume/osc.js".source = ./rex-resume/osc.js;
+    "opencode/rex-resume/tui.js".source = ./rex-resume/tui.js;
+    # Rex terminal status: TUI-only OSC 7501 done/error fill-in.
+    "opencode/rex-status/core.js".source = ./rex-status/core.js;
+    "opencode/rex-status/tui.js".source = ./rex-status/tui.js;
     "opencode/dcp-prompts".source = ./dcp-prompts;
   };
 
@@ -29,7 +36,16 @@
     if [ -z "''${DRY_RUN:-}" ]; then
       install_config() {
         local src=$1 dst=$2 backup_dir backup
-        if [ -e "$dst" ] && ! cmp -s "$src" "$dst"; then
+        # Unchanged files must not touch the destination: opencode-restart.path
+        # watches opencode.json, and an unconditional install would restart the
+        # shared server on every switch.
+        if [ -e "$dst" ] && cmp -s "$src" "$dst"; then
+          # Keep the managed mode without rewriting the file: the path unit
+          # watches opencode.json and a content-preserving chmod is quiet.
+          chmod 644 "$dst"
+          return 0
+        fi
+        if [ -e "$dst" ]; then
           backup_dir="$HOME/.local/state/anix/opencode-backups"
           mkdir -p "$backup_dir"
           backup="$backup_dir/$(basename "$dst").$(date +%Y%m%d%H%M%S).$$"

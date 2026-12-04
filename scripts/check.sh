@@ -18,6 +18,7 @@ Validate the repository without installing anything:
   - run the anix-cli Rust tests
   - compare docs/reference.md with `anix help --markdown`
   - run the opencode-dcp-fix Node tests
+  - run the OpenCode Rex plugin tests in tests/opencode
   - syntax-check and shellcheck the Intel activation fragment
   - run the apw adapter self-test through the CLI
   - run typos over the repository when typos is on PATH
@@ -227,6 +228,14 @@ if command -v node >/dev/null 2>&1; then
 else
   nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#nodejs -c \
     node --test "$repo_root"/pkgs/opencode-dcp-fix/test/*.test.mjs || fail "opencode-dcp-fix tests failed"
+fi
+
+echo "==> node --test tests/opencode"
+if command -v node >/dev/null 2>&1; then
+  node --test "$repo_root"/tests/opencode/*.test.mjs || fail "OpenCode Rex tests failed"
+else
+  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#nodejs -c \
+    node --test "$repo_root"/tests/opencode/*.test.mjs || fail "OpenCode Rex tests failed"
 fi
 
 echo "==> apw adapter self-test"
