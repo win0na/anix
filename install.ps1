@@ -316,6 +316,7 @@ or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH.
   if ($Yes) { $forward += '-Yes' }
   if ($Migrate) { $forward += '-Migrate' }
   if ($NoMac) { $forward += '-NoMac' }
+  if ($NoTailscale) { $forward += '-NoTailscale' }
   Say 'restarting elevated with gsudo'
   & $gsudo -- powershell.exe @forward
   $code = $LASTEXITCODE
@@ -346,7 +347,7 @@ function Set-Interop {
   $lines = @(); if (Test-Path -LiteralPath $path) { $lines = @(Get-Content -LiteralPath $path) }
   $kept = New-Object System.Collections.Generic.List[string]; $skip = $false
   foreach ($line in $lines) {
-    if ($line -match '^\s*\[interop\]\s*$') { $skip = $true; continue }
+    if ($line -match '^\s*\[interop\]\s*(?:[#;].*)?$') { $skip = $true; continue }
     if ($skip -and $line -match '^\s*\[') { $skip = $false }
     if (-not $skip) { $kept.Add($line) }
   }
@@ -571,15 +572,19 @@ function Set-Tailscale {
     if ($AuthKeyFile -and (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
       $temp = Join-Path $env:TEMP ('anix-tailscale-' + [guid]::NewGuid().ToString('N') + '.key')
       Copy-Item -LiteralPath $AuthKeyFile -Destination $temp -Force
+      # The Tailscale service reads this as SYSTEM. Drop inherited ACLs and
+      # grant only the current user and SYSTEM before the key exists in place.
+      & icacls.exe $temp /inheritance:r /grant:r "$($env:USERNAME):(R)" /grant:r '*S-1-5-18:(R)' | Out-Null
+      if ($LASTEXITCODE -ne 0) { Write-Warning 'could not restrict the temporary Tailscale key ACL' }
     }
-    if (-not $status -or -not $status.Self) {
+    if (-not $status -or -not $status.Self -or $status.BackendState -ne 'Running') {
       if (-not $temp) {
         Write-Warning 'Tailscale is installed but not signed in; sign in through the Tailscale menu on apc, then rerun anix tailscale enable'
         return
       }
       & $exe up "--auth-key=file:$temp" --hostname=apc --accept-dns=true --accept-routes=false | Out-Host
     } else {
-      & $exe set --hostname=apc | Out-Host
+      & $exe set --hostname=apc --accept-dns=true --accept-routes=false | Out-Host
     }
     for ($i = 0; $i -lt 15; $i++) {
       Start-Sleep -Seconds 2
@@ -1025,11 +1030,24 @@ function Invoke-Install {
   if ($Yes) { $install += '--yes' }
   if ($NoMac) { $install += '--no-mac' }
   if ($NoTailscale) { $install += '--no-tailscale' }
-  $installOutput = & wsl.exe @install 2>&1
-  $installOutput | Out-Host
-  $code = $LASTEXITCODE
+  # Windows PowerShell 5.1 turns native stderr into ErrorRecords under
+  # $ErrorActionPreference='Stop'; one nix warning would abort the install.
+  # Stream the output instead of buffering it, so interactive prompts appear.
+  $installText = ''
+  $oldEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    & wsl.exe @install 2>&1 | ForEach-Object {
+      $line = "$_"
+      $installText += "$line`n"
+      Write-Host $line
+    }
+    $code = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $oldEap
+  }
   if ($code -eq 3) {
-    if (($installOutput | Out-String) -match 'wsl --shutdown') {
+    if ($installText -match 'wsl --shutdown') {
       Say 'WSL networking changed; run wsl --shutdown from Windows, then rerun this installer.'
     } else {
       Say 'anix install needs a human step; read the message above, then rerun this installer.'

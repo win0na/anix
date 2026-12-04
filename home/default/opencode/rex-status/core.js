@@ -256,7 +256,15 @@ export function createStatusReporter(options) {
 
   function wait(id, entry) {
     if (disposed || pending.get(id) !== entry) return;
-    if (isWorking(id)) {
+    let working = false;
+    try {
+      working = isWorking(id);
+    } catch {
+      pending.delete(id);
+      entry.timer = undefined;
+      return;
+    }
+    if (working) {
       if (now() - entry.startedAt >= maxWait) {
         // Native never left working. Drop the notification rather than claim
         // a terminal state the store does not support.
@@ -276,9 +284,14 @@ export function createStatusReporter(options) {
     if (disposed || pending.get(id) !== entry) return;
     pending.delete(id);
     entry.timer = undefined;
-    // Re-check at emit time: a status or permission flip during the delay wins.
-    if (isWorking(id) || isBlocked(id)) return;
-    commit(id, entry);
+    try {
+      // Re-check at emit time: a status or permission flip during the delay wins.
+      if (isWorking(id) || isBlocked(id)) return;
+      commit(id, entry);
+    } catch {
+      // A session can disappear between the timer and the view lookup. Fail
+      // closed instead of letting the exception escape the timer callback.
+    }
   }
 
   function queue(id, state, errorMessage) {

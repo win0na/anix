@@ -13,7 +13,9 @@ Rex.
 ## Enable Rex
 
 Both features are off in an existing checkout until you enable them. A fresh
-install turns both on. The flags live in `local/host.toml`:
+install turns both on. A Mac provisioned by `anix mac` seeds both on; a bare
+`anix install` with a copied `local/` is an existing checkout and leaves them
+off until you enable them. The flags live in `local/host.toml`:
 
 ```toml
 tailscale = true
@@ -30,8 +32,8 @@ The command writes `rex = true` and switches the host. On Linux it starts the
 shared `rex.service` as your user. On the Mac it installs the app, opens it,
 and repairs tsnet. Run `anix tailscale enable` when the host node is still off.
 That command writes `tailscale = true`, switches the host, and enrolls the host
-node. On WSL it also installs or renames the Windows node `apc` when Tailscale
-is present, or prints how to sign in.
+node. On WSL it also installs Tailscale when missing, signs in, and renames the
+Windows node `apc`; if it cannot, it prints how to sign in.
 
 `anix install --no-tailscale` leaves both features off. It also skips the Mac
 preparation, because a Mac without the host node cannot mount the NFS share.
@@ -41,8 +43,9 @@ Use it only for CI or a scratch machine.
 
 The Linux server runs as your Linux user in the `rex` group. Its socket is
 `/run/rex/server.sock`, its state is in `/var/lib/rex`, and its config is
-`/etc/rex/init.lua`. Add yourself to `rex` and `systemd-journal` if another
-account will use the CLI, then log out and back in.
+`/etc/rex/init.lua`. The service user is already in `rex`. If another account
+will use the CLI, add that account to `rex` and `systemd-journal`, then log out
+and back in.
 
 ```sh
 anix rex status
@@ -56,8 +59,9 @@ Rex. The built-in endpoint is `https://anix-rex.<tailnet>.ts.net`. The CLI
 prints the exact URL from the server, so use that rather than guessing the
 suffix.
 
-A host switch restarts `rex.service` and ends its sessions. Change the config
-without a restart when the server is already running:
+A host switch that changes the Rex unit restarts `rex.service` and ends its
+sessions. Change the config without a restart when the server is already
+running:
 
 ```sh
 anix rex config check
@@ -77,8 +81,10 @@ only installs a missing or older bundle and never downgrades a newer one.
 
 `anix mac` preserves the Mac's `local/host.toml` and `local/rex-enrol.json`
 across the checkout swap; the enrolment lock is recreated on demand. After the
-first switch it brings up the host node, then runs the Rex login repair. A
-fresh `anix install` on the Mac does the same after its switch. If the personal
+first switch it brings up the host node, then runs the Rex login repair when
+`local/host.toml` enables them. A fresh `anix install` on a Mac with both flags
+on does the same after its switch. Each swap leaves a full backup at
+`~/.config/anix.bak.<timestamp>`; remove old ones yourself. If the personal
 age key is missing, the Mac falls back to GUI login and the CLI reports an
 action.
 
@@ -91,13 +97,14 @@ Server → Tailscale** or **Tailscale** in the menu bar. The CLI reports
 ## Commands
 
 - `anix rex status` reports the server and the built-in tsnet state. `--json`
-  prints the raw status.
+  prints a wrapper with the parsed status.
 - `anix rex endpoint` prints the verified HTTPS URL. When the app server is
-  down it may print a host-node fallback and exit 3.
-- `anix rex doctor` checks the app, tsnet, groups, LaunchAgents, and host node.
-- `anix rex repair` makes one repair attempt and runs the OpenCode skill setup.
-  `--login` and `--retry` are for the Mac LaunchAgents; run them only on the
-  Mac.
+  down it may print a Rex-node fallback and exit 3.
+- `anix rex doctor` checks the app, tsnet, and host node. On Linux it also
+  checks the service groups; on the Mac it checks both LaunchAgents.
+- `anix rex repair` makes one repair attempt. On Linux it also runs the
+  OpenCode skill setup; on the Mac it repairs the app and tsnet. `--login` and
+  `--retry` are for the Mac LaunchAgents; run them only on the Mac.
 - `anix rex start`, `anix rex stop`, and `anix rex restart` control the server.
   On the Mac they open or quit the app as well.
 - `anix rex logs` reads the server log. `--follow` keeps it open. On Linux it
@@ -134,12 +141,17 @@ alone. `anix tailscale disable` leaves the Rex tsnet node alone. Rex still
 works with host Tailscale off, but `anix rex doctor` warns because SSH, NFS,
 and the host fallback need it.
 
+The Mac retry agent stops after three attempts. `anix rex enable` or a
+successful login resets the budget. If Rex is running when activation finds a
+newer pinned build, the app update waits; quit Rex and run `anix rebuild`.
+
 ## Troubleshoot
 
 `anix doctor` exits 0 when healthy, 1 on a failure, and 3 when a person must
-act. `anix rex status` uses 1 when an enabled server is down and 3 when the
-next step is yours. A `needs_login` or `needs_machine_approval` state is an
-action, not a server failure.
+act. `anix rex status` returns 1 when the server or HTTPS is down and 3 when
+enrolment needs you: login, machine approval, or tailnet members on. A host
+with host Tailscale off warns but does not fail. A `needs_login` or
+`needs_machine_approval` state is an action, not a server failure.
 
 If `anix rex status` says the socket is missing on Linux, check the service and
 your groups:
@@ -152,7 +164,8 @@ journalctl -u rex.service
 If the Mac app is running but tsnet is disabled, open **Rex → Settings → Server
 → Tailscale** and turn on **Serve over Tailscale**. Keep **Allow tailnet
 members** off. If the app is older than the pinned build, quit it and run
-`anix rebuild` or `anix rex repair`.
+`anix rebuild`; activation installs the pinned build. `anix rex repair` cannot
+replace the bundle.
 
 [Reference](reference.md) lists every flag and exit code. [How it works](how-it-works.md)
 explains the service, tsnet, and OpenCode hooks.

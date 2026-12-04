@@ -39,6 +39,24 @@ setup() {
   assert_contains "$output" "tailscale = false, rex = false"
 }
 
+@test "rex status reports the disabled host flags" {
+  run "$ANIX_CLI" rex status
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "Rex: disabled in local/host.toml"
+}
+
+@test "tailscale status reports the disabled host flags" {
+  run "$ANIX_CLI" tailscale status
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "host Tailscale: disabled in local/host.toml"
+}
+
+@test "rex endpoint asks the human to enable Rex" {
+  run "$ANIX_CLI" rex endpoint
+  [ "$status" -eq 3 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "Rex: disabled in local/host.toml"
+}
+
 @test "doctor fails on a broken local config" {
   printf 'anix = 3\n' >local/anix.toml
   run "$ANIX_CLI" doctor --json

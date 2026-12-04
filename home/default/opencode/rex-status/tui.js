@@ -68,11 +68,16 @@ export default Plugin.define({
 
     let current;
     function focus() {
-      const route = context.ui.router.current();
-      const id = route?.type === "session" ? route.sessionID : undefined;
-      if (!id || id === current) return;
-      current = id;
-      reporter.focus(id);
+      try {
+        const route = context.ui.router.current();
+        const id = route?.type === "session" ? route.sessionID : undefined;
+        if (!id || id === current) return;
+        current = id;
+        reporter.focus(id);
+      } catch {
+        // A route can change between the timer and the lookup; keep the TUI
+        // alive and retry on the next tick.
+      }
     }
 
     focus();

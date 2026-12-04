@@ -18,6 +18,9 @@ A WSL1 distro stops the installer, so run `wsl --set-version <distro> 2` from Wi
 2. Answer its prompts.
 3. Wait for the switch. The host is ready when `anix doctor` exits 0.
 
+On WSL, if the run updates `.wslconfig`, it exits 3. Run `wsl --shutdown` from
+Windows, start the distro again, and rerun.
+
 ## NixOS-WSL
 
 1. Run the installer.
@@ -30,7 +33,7 @@ A WSL1 distro stops the installer, so run `wsl --set-version <distro> 2` from Wi
 
 ## macOS
 
-Copy `~/.config/sops/age/keys.txt`, `local/`, and `~/.ssh/mac-builder` with its `.pub` from anix first: without the personal key or `local/`, `anix install` stops.
+Copy `~/.config/sops/age/keys.txt`, `local/`, and `~/.ssh/mac-builder` with its `.pub` from anix first: without the personal key or `local/`, `anix install` stops. A copied `local/` is existing: both stay off unless `anix mac` seeds them.
 
 1. Run the installer.
    ```sh
@@ -49,6 +52,8 @@ Copy `~/.config/sops/age/keys.txt`, `local/`, and `~/.ssh/mac-builder` with its 
 2. Approve the elevation prompt. The run continues as administrator.
 3. Wait for the import and the first switch. The host answers when `wsl -d NixOS -u USER` opens a shell.
 4. Run `anix doctor` in that shell. The host is ready when it exits 0.
+
+With `tailscale` on, the installer also installs Tailscale and names the Windows node `apc`.
 
 To keep an existing Ubuntu install, save the script and add `-Migrate`, as [Migration](migration.md) describes. A custom image needs `-ImageUrl` with its own `-ImageSha256`.
 

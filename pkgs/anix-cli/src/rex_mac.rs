@@ -9,7 +9,7 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
@@ -25,7 +25,7 @@ use crate::host::{self, HostFlags};
 use crate::install;
 use crate::nix::Nix;
 use crate::proc::{self, Mode, Output};
-use crate::rex::{self, Command as RexCommand};
+use crate::rex::{self, Command as RexCommand, ENROL_REL};
 use crate::secrets::Secrets;
 use crate::tailscale;
 use crate::ui::{Ran, Ui};
@@ -37,7 +37,6 @@ const PREF_HOSTNAME: &str = "rex.server.tailnet-hostname";
 const PREF_MEMBERS: &str = "rex.server.tailnet-allow-tailnet-members";
 const HOSTNAME: &str = "amac-rex";
 const MIN_VERSION: u32 = 2275;
-const ENROL_REL: &str = "local/rex-enrol.json";
 const LOCK_REL: &str = "local/rex-enrol.lock";
 const ENROL_VERSION: u32 = 1;
 const LOGIN_LABEL: &str = "anix-rex-login";
@@ -233,13 +232,20 @@ fn local_status_with_socket(ui: &Ui) -> Result<(Value, Option<String>)> {
 
 /// A status that first validates the app bundle and its `CFBundleVersion`.
 fn app_status(ui: &Ui) -> Result<Value> {
+    checked_app_version()?;
+    local_status(ui)
+}
+
+/// The pinned build is the minimum the CLI will call healthy. An older app can
+/// still run, but its tsnet/status payload is not trusted until it updates.
+fn checked_app_version() -> Result<u32> {
     let version = app_version()?;
     if version < MIN_VERSION {
         bail!(
             "Rex.app is version {version}, older than {MIN_VERSION}; open Rex and update it with Sparkle"
         );
     }
-    local_status(ui)
+    Ok(version)
 }
 
 fn plist_path() -> PathBuf {
@@ -347,7 +353,7 @@ pub(crate) fn healthy_now(ui: &Ui) -> Result<bool> {
     if !flags.rex {
         return Ok(true);
     }
-    app_version()?;
+    checked_app_version()?;
     let raw = local_status(ui)?;
     Ok(rex::healthy_mac(&rex::tsnet(&raw)))
 }
@@ -377,7 +383,7 @@ fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
         return Ok(0);
     }
 
-    if let Err(error) = app_version() {
+    if let Err(error) = checked_app_version() {
         ui.fail(&format!("{error:#}"));
         if options.json {
             println!(
@@ -431,7 +437,7 @@ fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
                 "healthy": rex::healthy_mac(&ts),
                 "identity_ok": identity,
                 "exit_code": code,
-                "status": raw,
+                "status": rex::redact_status_json(raw),
             }))?
         );
     } else {
@@ -480,6 +486,15 @@ pub(crate) fn identity_ok(dns_name: Option<&str>, wanted: &str) -> bool {
         .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// Host nodes use their exact shared name; only Rex nodes accept a collision
+/// suffix.
+fn host_exact(dns_name: Option<&str>, wanted: &str) -> bool {
+    dns_name
+        .map(|name| name.trim_end_matches('.'))
+        .and_then(|name| name.split('.').next())
+        .is_some_and(|label| label.eq_ignore_ascii_case(wanted))
+}
+
 fn endpoint(ui: &Ui) -> Result<u8> {
     match flags(ui)? {
         Some(flags) if !flags.rex => {
@@ -493,7 +508,7 @@ fn endpoint(ui: &Ui) -> Result<u8> {
             return Ok(3);
         }
     }
-    if let Err(error) = app_version() {
+    if let Err(error) = checked_app_version() {
         ui.fail(&format!("{error:#}"));
         return Ok(3);
     }
@@ -502,6 +517,11 @@ fn endpoint(ui: &Ui) -> Result<u8> {
         Err(_) => return host_fallback(ui),
     };
     let ts = rex::tsnet(&raw);
+    if ts.allow_members != Some(false) {
+        ui.fail("Rex tsnet does not report tailnet members off; the endpoint is not verified");
+        ui.note(&format!("open {} and turn off Allow tailnet members", rex::SETTINGS_PATH));
+        return Ok(3);
+    }
     if let (Some(url), Some("available")) = (ts.https_url.as_deref(), ts.https_state.as_deref()) {
         ui.ok(&format!("Rex endpoint: {url}"));
         ui.info("Rex → Add Remote Host: use the URL above");
@@ -556,8 +576,9 @@ fn host_fallback(ui: &Ui) -> Result<u8> {
         ui.fail("Rex is down; host Tailscale reports no MagicDNS suffix");
         return Ok(3);
     };
+    let name = crate::rex::rex_peer_dns(&status, suffix, HOSTNAME);
     ui.warn(&format!(
-        "Rex app server is down; host-node fallback (unverified): https://{HOSTNAME}.{suffix}"
+        "Rex app server is down; Rex-node fallback (unverified): https://{name}"
     ));
     ui.note("open Rex, then verify with `anix rex endpoint`");
     Ok(3)
@@ -677,7 +698,11 @@ fn hosts_check(ui: &Ui) -> Result<u8> {
         }
     };
     if rex::entries(&raw).is_empty() {
-        return probe_builtin(ui, &program, route.as_ref().unwrap());
+        let Some(route) = route.as_ref() else {
+            ui.fail("no hosts and host Tailscale reports no MagicDNS suffix");
+            return Ok(3);
+        };
+        return probe_builtin(ui, &program, route);
     }
     Ok(rex::check_entries(ui, &raw))
 }
@@ -814,7 +839,7 @@ fn stop(ui: &Ui, confirm: bool) -> Result<u8> {
         ui.info("Rex is not running; nothing to stop");
         return Ok(0);
     }
-    if confirm && !ui.ask("Quit Rex? Running Rex sessions end.", true)? {
+    if confirm && !ui.assume_yes && !ui.ask("Quit Rex? Running Rex sessions end.", false)? {
         return Ok(0);
     }
     if !quit_app(ui)? {
@@ -933,7 +958,10 @@ fn config_reload(ui: &Ui) -> Result<u8> {
 fn doctor(ui: &Ui) -> Result<u8> {
     let flags = match flags(ui)? {
         Some(flags) => flags,
-        None => return Ok(3),
+        None => {
+            ui.note("no anix checkout; run anix install first");
+            return Ok(3);
+        }
     };
     if !flags.rex {
         ui.info("Rex: disabled in local/host.toml; nothing to check");
@@ -1120,8 +1148,7 @@ fn host_tailscale_checks(ui: &Ui, actions: &mut bool) {
     let dns = self_node
         .and_then(|node| node.get("DNSName"))
         .and_then(Value::as_str);
-    let identity = hostname.is_some_and(|name| identity_ok(Some(name), "amac"))
-        || dns.is_some_and(|name| identity_ok(Some(name), "amac"));
+    let identity = host_exact(hostname, "amac") || host_exact(dns, "amac");
     if identity {
         ui.ok(&format!(
             "host node: {} ({})",
@@ -1153,6 +1180,10 @@ fn host_tailscale_checks(ui: &Ui, actions: &mut bool) {
             ui.note("re-auth the host node in the tailnet admin console");
             *actions = true;
         }
+        Expiry::Today => {
+            ui.warn("host node key: expires today");
+            ui.note("re-auth the host node in the tailnet admin console");
+        }
         Expiry::Ok => ui.ok("host node key: not expired"),
         Expiry::Unknown => ui.info("host node key expiry: not locally available"),
     }
@@ -1170,13 +1201,13 @@ fn has_peer(status: &Value, wanted: &str) -> bool {
         .and_then(Value::as_object)
         .is_some_and(|peers| {
             peers.values().any(|node| {
-                node.get("HostName")
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
-                    || node
-                        .get("DNSName")
-                        .and_then(Value::as_str)
-                        .is_some_and(|name| identity_ok(Some(name), wanted))
+                host_exact(
+                    node.get("HostName").and_then(Value::as_str),
+                    wanted,
+                ) || host_exact(
+                    node.get("DNSName").and_then(Value::as_str),
+                    wanted,
+                )
             })
         })
 }
@@ -1184,6 +1215,7 @@ fn has_peer(status: &Value, wanted: &str) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Expiry {
     Expired,
+    Today,
     Ok,
     Unknown,
 }
@@ -1199,6 +1231,9 @@ pub(crate) fn expiry_state(expiry: Option<&str>, now: &str) -> Expiry {
     }
     if now.is_empty() {
         return Expiry::Unknown;
+    }
+    if expiry.get(..10) == now.get(..10) {
+        return Expiry::Today;
     }
     if expiry <= now {
         Expiry::Expired
@@ -1239,7 +1274,7 @@ pub(crate) fn prefs_mismatch_values(
     if enabled.is_some_and(truthy) && hostname.is_none() {
         wrong.push(format!("{PREF_HOSTNAME} is not set"));
     }
-    if hostname.is_some_and(|value| value != HOSTNAME) {
+    if hostname.is_some_and(|value| !identity_ok(Some(value), HOSTNAME)) {
         wrong.push(format!("{PREF_HOSTNAME} is not {HOSTNAME}"));
     }
     if members.is_some_and(truthy) {
@@ -1273,13 +1308,9 @@ fn gui_uid() -> Option<String> {
 
 fn gui_session() -> Option<String> {
     let uid = gui_uid()?;
-    if run_ok("launchctl", &["print", &format!("gui/{uid}")]) {
-        return Some(uid);
-    }
-    if run_ok("launchctl", &["asuser", &uid, "/usr/bin/true"]) {
-        return Some(uid);
-    }
-    None
+    // This is the user's own GUI domain. `launchctl asuser` is a root-only
+    // operation; the login/retry agents already run as the user.
+    run_ok("launchctl", &["print", &format!("gui/{uid}")]).then_some(uid)
 }
 
 /// Before key enrolment, only the name and member policy may be written.
@@ -1297,34 +1328,38 @@ fn apply_prefs(ui: &Ui) -> Result<u8> {
 
 fn apply_prefs_values(ui: &Ui, include_enabled: bool) -> Result<u8> {
     let Some(uid) = gui_session() else {
-        ui.note("no GUI session; Rex preferences are deferred to the login LaunchAgent");
-        return Ok(0);
+        ui.note("no GUI session; Rex preferences were not written");
+        ui.note("run `anix rex repair --login` from the Mac's own GUI session");
+        return Ok(3);
     };
+    // Write the name and policy first; `tailnet-enabled` is last so a partial
+    // failure cannot leave the app enabled with the wrong hostname.
     let mut wanted = vec![
         (PREF_HOSTNAME, HOSTNAME, None),
         (PREF_MEMBERS, "false", Some("-bool")),
     ];
     if include_enabled {
-        wanted.insert(0, (PREF_ENABLED, "true", Some("-bool")));
+        wanted.push((PREF_ENABLED, "true", Some("-bool")));
     }
     for (key, value, kind) in &wanted {
-        if !asuser_defaults_write(&uid, key, value, *kind) {
+        if !defaults_write(&uid, key, value, *kind) {
             ui.note(&format!(
-                "could not write {PREF_DOMAIN} {key} through the GUI session; deferred"
+                "could not write {PREF_DOMAIN} {key} through the GUI session"
             ));
-            return Ok(0);
+            ui.note("run `anix rex repair --login` from the Mac's own GUI session");
+            return Ok(3);
         }
     }
     let mut wrong = Vec::new();
     for (key, value, kind) in &wanted {
-        match asuser_defaults_read(&uid, key) {
-            Some(actual) if pref_value_matches(value, *kind, &actual) => {}
+        match defaults_read(&uid, key) {
+            Some(actual) if pref_value_matches(key, value, *kind, &actual) => {}
             Some(actual) => wrong.push(format!("{key} is {actual}, expected {value}")),
             None => {
                 ui.note(&format!(
-                    "could not determine the effective defaults domain for {key}; deferred"
+                    "could not determine the effective defaults domain for {key}"
                 ));
-                return Ok(0);
+                return Ok(3);
             }
         }
     }
@@ -1337,18 +1372,19 @@ fn apply_prefs_values(ui: &Ui, include_enabled: bool) -> Result<u8> {
     Ok(0)
 }
 
-fn pref_value_matches(expected: &str, kind: Option<&str>, actual: &str) -> bool {
+fn pref_value_matches(key: &str, expected: &str, kind: Option<&str>, actual: &str) -> bool {
+    // The app may store the effective collision name (`amac-rex-1`).
+    if key == PREF_HOSTNAME {
+        return identity_ok(Some(actual), expected);
+    }
     match kind {
         Some(_) => truthy(actual) == (expected == "true"),
         None => actual == expected,
     }
 }
 
-fn asuser_defaults_write(uid: &str, key: &str, value: &str, kind: Option<&str>) -> bool {
+fn defaults_write(uid: &str, key: &str, value: &str, kind: Option<&str>) -> bool {
     let mut args = vec![
-        "asuser".to_string(),
-        uid.to_string(),
-        "/usr/bin/defaults".to_string(),
         "write".to_string(),
         PREF_DOMAIN.to_string(),
         key.to_string(),
@@ -1358,16 +1394,37 @@ fn asuser_defaults_write(uid: &str, key: &str, value: &str, kind: Option<&str>) 
     }
     args.push(value.to_string());
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_ok("launchctl", &refs)
+    if gui_uid().as_deref() == Some(uid) {
+        return run_ok("/usr/bin/defaults", &refs);
+    }
+    if gui_uid().as_deref() == Some("0") {
+        let mut asuser = vec![
+            "asuser".to_string(),
+            uid.to_string(),
+            "/usr/bin/defaults".to_string(),
+        ];
+        asuser.extend(args);
+        let refs: Vec<&str> = asuser.iter().map(String::as_str).collect();
+        return run_ok("launchctl", &refs);
+    }
+    false
 }
 
-fn asuser_defaults_read(uid: &str, key: &str) -> Option<String> {
-    proc::probe(
-        "launchctl",
-        &["asuser", uid, "/usr/bin/defaults", "read", PREF_DOMAIN, key],
-    )
-    .map(|value| value.trim().to_string())
-    .filter(|value| !value.is_empty())
+fn defaults_read(uid: &str, key: &str) -> Option<String> {
+    let args = ["read", PREF_DOMAIN, key];
+    let value = if gui_uid().as_deref() == Some(uid) {
+        proc::probe("/usr/bin/defaults", &args)
+    } else if gui_uid().as_deref() == Some("0") {
+        proc::probe(
+            "launchctl",
+            &["asuser", uid, "/usr/bin/defaults", "read", PREF_DOMAIN, key],
+        )
+    } else {
+        None
+    };
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn bootout(uid: &str, label: &str) -> bool {
@@ -1376,7 +1433,8 @@ fn bootout(uid: &str, label: &str) -> bool {
         &["bootout", &format!("gui/{uid}/{label}")],
         Mode::Capture,
     )
-    .is_ok()
+    .map(|output| output.success())
+    .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1561,13 +1619,20 @@ fn write_enrol_locked(root: &Path, enrol: &Enrol) -> Result<()> {
     let path = enrol_path(root);
     let parent = path.parent().context("the enrolment file has no parent")?;
     fs::create_dir_all(parent)?;
-    let temp = parent.join(format!(".rex-enrol.{}.tmp", std::process::id()));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp = parent.join(format!(
+        ".rex-enrol.{}.{}.tmp",
+        std::process::id(),
+        stamp
+    ));
     let contents = serde_json::to_string_pretty(enrol)?;
     let write = || -> Result<()> {
         let mut handle = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&temp)
             .with_context(|| format!("could not write {}", temp.display()))?;
@@ -1575,8 +1640,10 @@ fn write_enrol_locked(root: &Path, enrol: &Enrol) -> Result<()> {
         handle.write_all(b"\n")?;
         handle.sync_all()?;
         drop(handle);
-        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
         fs::rename(&temp, &path)?;
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     };
     if let Err(error) = write() {
@@ -1891,6 +1958,10 @@ fn attempt_enrol(
                 }
                 Attempt::Retry => {
                     lock.mutate(root, |enrol| enrol.mark_healthy(now()))?;
+                    let pref_code = apply_prefs(ui)?;
+                    if pref_code != 0 {
+                        return Ok(pref_code);
+                    }
                 }
                 Attempt::Repair => {
                     lock.mutate(root, |enrol| enrol.mark_healthy(now()))?;
@@ -2020,7 +2091,7 @@ fn login(ui: &Ui, root: &Path, lock: &Lock) -> Result<u8> {
         ui.info("Rex: disabled in local/host.toml; not opening it");
         return Ok(0);
     }
-    if let Err(error) = app_version() {
+    if let Err(error) = checked_app_version() {
         ui.fail(&format!("{error:#}"));
         return Ok(1);
     }
@@ -2080,6 +2151,11 @@ fn retry(ui: &Ui, root: &Path, lock: &Lock) -> Result<u8> {
     if !HostFlags::load(root)?.rex {
         ui.info("Rex: disabled in local/host.toml; not retrying");
         return Ok(0);
+    }
+    if let Err(error) = checked_app_version() {
+        ui.fail(&format!("{error:#}"));
+        ui.note("open Rex and update it with Sparkle, or run the host switch");
+        return Ok(3);
     }
     if !app_running() {
         ui.info("Rex is not running; `--retry` never opens it");
@@ -2152,7 +2228,7 @@ fn default_repair(ui: &Ui, root: &Path, lock: &Lock, temporary: bool) -> Result<
         ui.info("Rex: disabled in local/host.toml; not repairing");
         return Ok(0);
     }
-    if let Err(error) = app_version() {
+    if let Err(error) = checked_app_version() {
         ui.fail(&format!("{error:#}"));
         ui.note("install Rex with `anix rex enable` or the host switch");
         return Ok(3);
@@ -2306,14 +2382,24 @@ fn disable(ui: &Ui) -> Result<u8> {
         remove_enrol_locked(&root)?;
         drop(lock);
     }
+    let mut unloaded = true;
     if let Some(uid) = gui_uid() {
-        bootout(&uid, LOGIN_LABEL);
-        bootout(&uid, RETRY_LABEL);
+        for label in [LOGIN_LABEL, RETRY_LABEL] {
+            let loaded = run_ok("launchctl", &["print", &format!("gui/{uid}/{label}")]);
+            if loaded {
+                unloaded &= bootout(&uid, label);
+            }
+        }
     }
     ui.info(&format!("wrote {}", host::path(&root).display()));
-    ui.ok("Rex is disabled; both LaunchAgents are unloaded and the enrolment record is gone");
+    if unloaded {
+        ui.ok("Rex is disabled; both LaunchAgents are unloaded and the enrolment record is gone");
+    } else {
+        ui.warn("Rex is disabled, but a LaunchAgent did not unload");
+        ui.note("log out and back in, or run `launchctl bootout gui/$(id -u)/<label>`");
+    }
     ui.note("the Mac app stays installed and keeps running until you quit it");
-    Ok(0)
+    Ok(if unloaded { 0 } else { 3 })
 }
 
 // ---------------------------------------------------------------------------
@@ -2585,12 +2671,12 @@ mod tests {
 
     #[test]
     fn boolean_preferences_verify_true_and_false_forms() {
-        assert!(pref_value_matches("true", Some("-bool"), "1"));
-        assert!(pref_value_matches("true", Some("-bool"), "YES"));
-        assert!(pref_value_matches("false", Some("-bool"), "0"));
-        assert!(!pref_value_matches("false", Some("-bool"), "1"));
-        assert!(pref_value_matches(HOSTNAME, None, HOSTNAME));
-        assert!(!pref_value_matches(HOSTNAME, None, "other"));
+        assert!(pref_value_matches(PREF_MEMBERS, "true", Some("-bool"), "1"));
+        assert!(pref_value_matches(PREF_MEMBERS, "true", Some("-bool"), "YES"));
+        assert!(pref_value_matches(PREF_MEMBERS, "false", Some("-bool"), "0"));
+        assert!(!pref_value_matches(PREF_MEMBERS, "false", Some("-bool"), "1"));
+        assert!(pref_value_matches(PREF_HOSTNAME, HOSTNAME, None, HOSTNAME));
+        assert!(!pref_value_matches(PREF_HOSTNAME, HOSTNAME, None, "other"));
     }
 
     #[test]
@@ -2603,6 +2689,10 @@ mod tests {
             prefs_mismatch_values(Some("1"), Some(HOSTNAME), Some("0")),
             None
         );
+        assert_eq!(
+            prefs_mismatch_values(Some("1"), Some("amac-rex-1"), Some("0")),
+            None
+        );
     }
 
     #[test]
@@ -2610,6 +2700,10 @@ mod tests {
         assert_eq!(
             expiry_state(Some("2027-01-01T00:00:00Z"), "2026-12-04T00:00:00Z"),
             Expiry::Ok
+        );
+        assert_eq!(
+            expiry_state(Some("2026-12-04T12:00:00Z"), "2026-12-04T00:00:00Z"),
+            Expiry::Today
         );
         assert_eq!(
             expiry_state(Some("2025-01-01T00:00:00Z"), "2026-12-04T00:00:00Z"),

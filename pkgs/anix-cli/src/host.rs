@@ -34,7 +34,8 @@ impl HostFlags {
                 return Err(error).with_context(|| format!("could not read {}", file.display()));
             }
         };
-        toml::from_str(&text).with_context(|| format!("could not parse {}", file.display()))
+        toml::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
+            .with_context(|| format!("could not parse {}", file.display()))
     }
 
     /// Write both keys through a sibling temp file and one rename. A crash
@@ -45,8 +46,19 @@ impl HostFlags {
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent)?;
         }
-        let existing = fs::read_to_string(&file).unwrap_or_default();
-        let contents = render(&existing, self);
+        let existing = match fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not read {}", file.display()));
+            }
+        };
+        let bom = existing.starts_with('\u{feff}');
+        let existing = existing.strip_prefix('\u{feff}').unwrap_or(&existing);
+        let mut contents = render(existing, self);
+        if bom {
+            contents.insert(0, '\u{feff}');
+        }
         let temp = temp_path(&file);
         let write = || -> Result<()> {
             let mut handle = fs::OpenOptions::new()
@@ -58,6 +70,11 @@ impl HostFlags {
             handle.sync_all()?;
             drop(handle);
             fs::rename(&temp, &file)?;
+            if let Some(parent) = file.parent() {
+                if let Ok(directory) = fs::File::open(parent) {
+                    let _ = directory.sync_all();
+                }
+            }
             Ok(())
         };
         if let Err(error) = write() {
@@ -72,36 +89,45 @@ impl HostFlags {
 /// line keeps a trailing `#`/`;` comment. Unknown keys cannot reach here:
 /// `load` rejects them before any writer runs.
 fn render(existing: &str, flags: HostFlags) -> String {
+    let ending = if existing.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out = String::new();
     let mut saw_tailscale = false;
     let mut saw_rex = false;
-    for line in existing.lines() {
-        let trimmed = line.trim_start();
-        if let Some(replaced) = replace_key_line(line, "tailscale", flags.tailscale) {
+    for line in existing.split_inclusive('\n') {
+        let raw = line.strip_suffix('\n').unwrap_or(line);
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some(replaced) = replace_key_line(raw, "tailscale", flags.tailscale) {
             out.push_str(&replaced);
-            out.push('\n');
+            out.push_str(ending);
             saw_tailscale = true;
-        } else if let Some(replaced) = replace_key_line(line, "rex", flags.rex) {
+        } else if let Some(replaced) = replace_key_line(raw, "rex", flags.rex) {
             out.push_str(&replaced);
-            out.push('\n');
+            out.push_str(ending);
             saw_rex = true;
-        } else if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            out.push_str(line);
-            out.push('\n');
+        } else {
+            // Comments, blank lines, and any line `load` accepted but this
+            // renderer does not rewrite (a quoted key, for example) survive.
+            out.push_str(raw);
+            out.push_str(ending);
         }
     }
     if !saw_tailscale {
-        out.push_str(&format!("tailscale = {}\n", flags.tailscale));
+        out.push_str(&format!("tailscale = {}{ending}", flags.tailscale));
     }
     if !saw_rex {
-        out.push_str(&format!("rex = {}\n", flags.rex));
+        out.push_str(&format!("rex = {}{ending}", flags.rex));
     }
     out
 }
 
 fn replace_key_line(line: &str, key: &str, value: bool) -> Option<String> {
     let (found, rest) = line.split_once('=')?;
-    if found.trim() != key {
+    let found = found.trim();
+    let found = found
+        .strip_prefix('"')
+        .and_then(|quoted| quoted.strip_suffix('"'))
+        .unwrap_or(found);
+    if found != key {
         return None;
     }
     let comment = rest
@@ -115,13 +141,14 @@ fn replace_key_line(line: &str, key: &str, value: bool) -> Option<String> {
 }
 
 fn temp_path(file: &Path) -> PathBuf {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
     file.with_file_name(format!(
         ".host.toml.{}.{}.tmp",
         std::process::id(),
-        n
+        stamp
     ))
 }
 
@@ -206,6 +233,21 @@ mod tests {
         assert_eq!(
             text,
             "# machine-local flags\n\ntailscale = true # Tailscale node\nrex = false\n"
+        );
+    }
+
+    #[test]
+    fn a_crlf_bom_file_keeps_its_ending() {
+        let dir = tempdir();
+        fs::write(path(&dir), "\u{feff}tailscale = false\r\n# keep\r\n").unwrap();
+        let flags = HostFlags {
+            tailscale: true,
+            rex: true,
+        };
+        flags.write(&dir).unwrap();
+        assert_eq!(
+            fs::read_to_string(path(&dir)).unwrap(),
+            "\u{feff}tailscale = true\r\n# keep\r\nrex = true\r\n"
         );
     }
 

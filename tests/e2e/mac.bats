@@ -144,16 +144,27 @@ mac() {
 }
 
 @test "a re-run preserves the Mac host flags and enrolment state" {
-  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local" "$ANIX_E2E_MAC_HOME/.nix-profile/bin"
   printf 'tailscale = false\nrex = true\n' >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
   printf '{"version":1,"hostname":"amac-rex","attempts":2}\n' \
     >"$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json"
-  run mac --yes
+  cat >"$ANIX_E2E_MAC_HOME/.nix-profile/bin/anix" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$ANIX_E2E_MAC_HOME/anix-calls.log"
+exit 0
+EOF
+  chmod +x "$ANIX_E2E_MAC_HOME/.nix-profile/bin/anix"
+  mkdir -p "$ANIX_E2E_MAC_SYSTEM/etc/ssh"
+  rm -f "$ANIX_E2E_MAC_SYSTEM/etc/ssh/ssh_host_ed25519_key" \
+    "$ANIX_E2E_MAC_SYSTEM/etc/ssh/ssh_host_ed25519_key.pub"
+  ssh-keygen -q -t ed25519 -N '' -f "$ANIX_E2E_MAC_SYSTEM/etc/ssh/ssh_host_ed25519_key"
+  run "$ANIX_CLI" mac --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "Mac host flags preserved"
   assert_contains "$output" "Mac Rex enrolment state preserved"
   [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = $'tailscale = false\nrex = true' ]
   [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json")" = '{"version":1,"hostname":"amac-rex","attempts":2}' ]
+  grep -q '^rex repair --login$' "$ANIX_E2E_MAC_HOME/anix-calls.log"
 }
 
 @test "a fresh Mac seeds both host flags" {

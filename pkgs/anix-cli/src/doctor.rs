@@ -452,7 +452,7 @@ fn key_expiry_check(expiry: Option<&str>) -> Check {
     if expiry.starts_with("0001-") {
         return Check::ok("tailscale-key", "host key does not expire");
     }
-    let today = probe::today();
+    let today = probe::today_utc();
     if expiry_date(expiry).as_deref() == Some(today.as_str()) {
         return Check::warn("tailscale-key", format!("host key expires today ({expiry})"))
             .fix("reauthenticate the host node in the admin console");
@@ -621,7 +621,7 @@ fn rex_checks(checks: &mut Vec<Check>, flags: &HostFlags) {
 
     if !flags.tailscale {
         checks.push(
-            Check::action("rex-host-tailscale", "Rex is configured but host Tailscale is off")
+            Check::warn("rex-host-tailscale", "Rex is configured but host Tailscale is off")
                 .detail("SSH and the Mac NFS mount may be unreachable over the tailnet")
                 .fix("run anix tailscale enable"),
         );

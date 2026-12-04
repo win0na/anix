@@ -70,6 +70,9 @@ fn validate_user(key: &str, value: &str) -> Result<()> {
     if value.is_empty() {
         bail!("{key} must not be empty");
     }
+    if key == "anix" && value == "rex" {
+        bail!("anix cannot be rex; the Rex service creates a system user named rex");
+    }
     if value.starts_with('-') || value == "." || value == ".." {
         bail!("{key} is not a login name: {value:?}");
     }

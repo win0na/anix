@@ -62,25 +62,34 @@ export default Plugin.define({
     }
 
     function publish(id) {
-      if (typeof id !== "string" || !id || id === "dummy") return;
-      const root = rootOf(context, id);
-      if (!root || root === lastRoot) return;
-      const now = Math.max(Date.now(), lastReported * 1000);
-      write(resumeReport({
-        pid: process.pid,
-        argv: ["opencode", "--session", root],
-        cwd: directoryOf(context, root),
-        token,
-        now,
-      }));
-      lastRoot = root;
-      lastReported = Math.floor(now / 1000);
+      try {
+        if (typeof id !== "string" || !id || id === "dummy") return;
+        const root = rootOf(context, id);
+        if (!root || root === lastRoot) return;
+        const now = Math.max(Date.now(), lastReported * 1000);
+        write(resumeReport({
+          pid: process.pid,
+          argv: ["opencode", "--session", root],
+          cwd: directoryOf(context, root),
+          token,
+          now,
+        }));
+        lastRoot = root;
+        lastReported = Math.floor(now / 1000);
+      } catch {
+        // The session/route can disappear between the timer and the lookup.
+        // Keep the TUI alive and retry on the next tick.
+      }
     }
 
     function poll() {
       if (disposed) return;
-      const id = sessionID(context);
-      if (id) publish(id);
+      try {
+        const id = sessionID(context);
+        if (id) publish(id);
+      } catch {
+        // A throwing view API must not escape the interval callback.
+      }
     }
 
     const unsubscribe = context.data.listen(({ details }) => {

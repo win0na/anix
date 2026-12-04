@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 
 import {
   TOKEN_ENV,
@@ -15,6 +16,19 @@ import {
 } from "../../home/default/opencode/rex-resume/osc.js";
 
 const TEST_TOKEN = "test-token-not-a-secret";
+
+test("the Rex token environment name is stable", () => {
+  assert.equal(TOKEN_ENV, "OSC7577_TOKEN");
+});
+
+test("the server plugin registers the shell-create hook", async () => {
+  const text = await readFile(
+    new URL("../../home/default/opencode/rex-resume/index.js", import.meta.url),
+    "utf8",
+  );
+  assert.match(text, /Plugin\.define/);
+  assert.match(text, /create\.before/);
+});
 
 test("clear is suppressed once terminal loss is signalled", () => {
   const liveness = createLiveness();

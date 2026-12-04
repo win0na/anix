@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -19,7 +20,7 @@ pub(crate) const SOCKET: &str = "/run/rex/server.sock";
 pub(crate) const SERVICE: &str = "rex.service";
 pub(crate) const DEFAULT_CONFIG: &str = "/etc/rex/init.lua";
 pub(crate) const SETTINGS_PATH: &str = "Rex → Settings → Server → Tailscale";
-const ENROL_REL: &str = "local/rex-enrol.json";
+pub(crate) const ENROL_REL: &str = "local/rex-enrol.json";
 const REX_ENV: [(&str, &str); 1] = [("REX_AUTOSTART", "0")];
 /// The system service writes its machine-local state under `/run/rex`; the
 /// CLI must point at the same directory or `hosts` reports an unreachable
@@ -107,7 +108,7 @@ pub enum ConfigCommand {
 
 #[derive(Debug, ClapArgs)]
 pub struct ConfigCheckArgs {
-    /// Config file to check. Defaults to /etc/rex/init.lua.
+    /// Config file to check. Defaults to /etc/rex/init.lua on Linux and ~/.config/rex/init.lua on macOS.
     pub path: Option<String>,
 }
 
@@ -431,7 +432,7 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
                 "configured": true,
                 "healthy": healthy(&ts),
                 "exit_code": code,
-                "status": raw,
+                "status": redact_status_json(raw),
             }))?
         );
     } else {
@@ -489,7 +490,14 @@ fn status_unreachable(ui: &Ui, message: &str) -> Result<u8> {
 }
 
 fn endpoint(ui: &Ui) -> Result<u8> {
-    if flags()?.is_some_and(|flags| !flags.rex) {
+    let flags = match flags()? {
+        Some(flags) => flags,
+        None => {
+            ui.note("no anix checkout; run anix install first");
+            return Ok(3);
+        }
+    };
+    if !flags.rex {
         ui.fail("Rex: disabled in local/host.toml");
         ui.note("run `anix rex enable` or the host install to enable it");
         return Ok(3);
@@ -510,6 +518,11 @@ fn endpoint(ui: &Ui) -> Result<u8> {
     };
     if let Ok(raw) = parse_json(&output) {
         let ts = tsnet(&raw);
+        if ts.allow_members == Some(true) {
+            ui.fail("Rex tsnet allows tailnet members; the endpoint is exposed");
+            ui.note(&format!("open {SETTINGS_PATH} and turn off Allow tailnet members"));
+            return Ok(3);
+        }
         if let (Some(url), Some("available")) =
             (ts.https_url.as_deref(), ts.https_state.as_deref())
         {
@@ -553,18 +566,28 @@ pub(crate) fn rex_peer_dns(status: &Value, suffix: &str, preferred: &str) -> Str
         .get("Peer")
         .and_then(Value::as_object)
         .and_then(|peers| {
-            peers.values().find(|node| {
-                let hostname = node.get("HostName").and_then(Value::as_str);
-                let label = node
-                    .get("DNSName")
-                    .and_then(Value::as_str)
-                    .map(|name| name.trim_end_matches('.'))
-                    .and_then(|name| name.split('.').next());
-                [hostname, label]
-                    .into_iter()
-                    .flatten()
-                    .any(|name| rex_name_matches(name, preferred))
-            })
+            peers
+                .values()
+                .filter_map(|node| {
+                    let hostname = node.get("HostName").and_then(Value::as_str);
+                    let label = node
+                        .get("DNSName")
+                        .and_then(Value::as_str)
+                        .map(|name| name.trim_end_matches('.'))
+                        .and_then(|name| name.split('.').next());
+                    let rank = [hostname, label]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|name| rex_name_rank(name, preferred))
+                        .min()?;
+                    let online = node.get("Online").and_then(Value::as_bool).unwrap_or(false);
+                    // Exact name first, then an online suffix, then an offline
+                    // suffix; among suffixes, the smallest number.
+                    let key = (if rank == 0 { 0 } else { 1 }, if online { 0 } else { 1 }, rank);
+                    Some((node, key))
+                })
+                .min_by_key(|(_, key)| *key)
+                .map(|(node, _)| node)
         });
     let Some(peer) = peer else {
         return format!("{preferred}.{suffix}");
@@ -581,13 +604,14 @@ pub(crate) fn rex_peer_dns(status: &Value, suffix: &str, preferred: &str) -> Str
         .unwrap_or_else(|| format!("{preferred}.{suffix}"))
 }
 
-fn rex_name_matches(name: &str, preferred: &str) -> bool {
+fn rex_name_rank(name: &str, preferred: &str) -> Option<u32> {
     if name.eq_ignore_ascii_case(preferred) {
-        return true;
+        return Some(0);
     }
     name.strip_prefix(preferred)
         .and_then(|rest| rest.strip_prefix('-'))
-        .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+        .filter(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+        .and_then(|suffix| suffix.parse::<u32>().ok())
 }
 
 fn host_fallback(ui: &Ui) -> Result<u8> {
@@ -623,6 +647,10 @@ fn host_fallback(ui: &Ui) -> Result<u8> {
 }
 
 fn service(ui: &Ui, action: &str, confirm: bool) -> Result<u8> {
+    if confirm && !ui.assume_yes && !std::io::stdin().is_terminal() {
+        ui.note("not changing rex.service without a terminal; pass --yes");
+        return Ok(0);
+    }
     if confirm
         && !ui.assume_yes
         && !ui.ask(
@@ -754,9 +782,42 @@ fn hosts_check(ui: &Ui) -> Result<u8> {
     };
     let entries = entries(&raw);
     if entries.is_empty() {
-        return probe_builtin(ui, &rex, route.as_ref().unwrap());
+        let Some(route) = route.as_ref() else {
+            ui.fail("no hosts and host Tailscale reports no MagicDNS suffix");
+            return Ok(3);
+        };
+        return probe_builtin(ui, &rex, route);
     }
     Ok(check_entries(ui, &raw))
+}
+
+/// Remove Tailscale key material from a status payload before it reaches
+/// `--json`. The human path prints the same error, so this is a safety net for
+/// logs and CI rather than the only redaction.
+pub(crate) fn redact_status_json(mut raw: Value) -> Value {
+    if let Some(tail) = raw.get_mut("tailscale").and_then(Value::as_object_mut) {
+        if let Some(error) = tail.get("error").and_then(Value::as_str) {
+            let safe = redact_key_tokens(error);
+            tail.insert("error".to_string(), Value::String(safe));
+        }
+    }
+    raw
+}
+
+fn redact_key_tokens(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(index) = rest.find("tskey-") {
+        out.push_str(&rest[..index]);
+        out.push_str("[redacted]");
+        let tail = &rest[index + "tskey-".len()..];
+        let end = tail
+            .find(|character: char| character.is_whitespace())
+            .unwrap_or(tail.len());
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Map a parsed `rex hosts check --json` result to the documented exit codes.
@@ -1144,7 +1205,6 @@ fn doctor(ui: &Ui) -> Result<u8> {
         ui.warn("host Tailscale: off, but Rex is configured");
         ui.note("SSH and the Mac NFS mount may be unreachable over the tailnet");
         ui.note("run `anix tailscale enable` to re-enable the host node");
-        actions = true;
     } else {
         match tailscale::status_json(ui) {
             Ok(status) if backend_running(&status) => {
@@ -1425,6 +1485,34 @@ mod tests {
         assert_eq!(
             rex_peer_dns(&json!({"Peer": {}}), "tailnet.ts.net", "anix-rex"),
             "anix-rex.tailnet.ts.net"
+        );
+    }
+
+    #[test]
+    fn the_exact_rex_peer_beats_a_suffix() {
+        let status = json!({
+            "Peer": {
+                "suffixed": {"HostName": "anix-rex-2", "DNSName": "anix-rex-2.tailnet.ts.net.", "Online": true},
+                "exact": {"HostName": "anix-rex", "DNSName": "anix-rex.tailnet.ts.net.", "Online": false}
+            }
+        });
+        assert_eq!(
+            rex_peer_dns(&status, "tailnet.ts.net", "anix-rex"),
+            "anix-rex.tailnet.ts.net"
+        );
+    }
+
+    #[test]
+    fn an_online_suffixed_rex_peer_beats_an_offline_one() {
+        let status = json!({
+            "Peer": {
+                "offline": {"HostName": "anix-rex-2", "DNSName": "anix-rex-2.tailnet.ts.net.", "Online": false},
+                "online": {"HostName": "anix-rex-1", "DNSName": "anix-rex-1.tailnet.ts.net.", "Online": true}
+            }
+        });
+        assert_eq!(
+            rex_peer_dns(&status, "tailnet.ts.net", "anix-rex"),
+            "anix-rex-1.tailnet.ts.net"
         );
     }
 

@@ -497,7 +497,7 @@ Check a Rex Lua config file
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `[path]` |  | Config file to check. Defaults to /etc/rex/init.lua |
+| `[path]` |  | Config file to check. Defaults to /etc/rex/init.lua on Linux and ~/.config/rex/init.lua on macOS |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
 
@@ -645,7 +645,7 @@ Logins accept letters, digits, dot, underscore, and dash. `projectsDir` rejects 
 | `tailscale` | `false` | Run this host's Tailscale node (`anix` or `amac`) for SSH, NFS, and Screen Sharing; on WSL, `anix tailscale enable` also installs or renames the Windows node `apc` |
 | `rex` | `false` | Run the Rex server on the built-in tsnet node (`anix-rex` or `amac-rex`; a numeric collision suffix is accepted) |
 
-A fresh install writes both as `true`. An existing checkout with no `host.toml` keeps both off until `anix tailscale enable` or `anix rex enable`. `--no-tailscale` writes both off. The file is host-local and machine-written: comments survive a rewrite, and an unknown key is rejected.
+A fresh install writes both as `true`. An existing checkout with no `host.toml` keeps both off until `anix tailscale enable` or `anix rex enable`; a Mac with a copied `local/` is existing. `--no-tailscale` writes both off. The file is host-local and machine-written: comments survive a rewrite, and an unknown key is rejected.
 
 ## Exit codes
 
@@ -678,5 +678,5 @@ The root bootstraps and the repository gate:
 | Script | Purpose |
 | --- | --- |
 | `install.sh` | Installs Nix when missing, then runs `anix install` from the public flake; options pass through |
-| `install.ps1` | Windows actions the CLI drives: enable WSL, import the pinned image, provision the user, firewall, keep-alive, tssh, interop |
+| `install.ps1` | Windows actions the CLI drives: enable WSL, import the pinned image, provision the user, firewall, keep-alive, tssh, interop, Tailscale |
 | `scripts/check.sh` | Repository gate: evaluations, lint, unit tests, reference drift |

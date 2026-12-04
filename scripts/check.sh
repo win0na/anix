@@ -110,26 +110,53 @@ flags_tree="$tmp_dir/flags-on"
 mkdir -p "$flags_tree"
 tar -C "$repo_root" \
   --exclude=./.git --exclude=./local --exclude=./.slim \
-  --exclude=./result --exclude=./result-* --exclude='./pkgs/*/target' \
+  --exclude=./result --exclude=./result-* --exclude='./pkgs/*/target' --exclude='./pkgs/*/target/*' \
   --exclude=./node_modules -cf - . | tar -xf - -C "$flags_tree" ||
   fail "could not copy the tree for the flags-on eval"
 mkdir -p "$flags_tree/local"
 printf 'tailscale = true\nrex = true\n' >"$flags_tree/local/host.toml"
+# The flags-on tree deliberately has no real secrets, but the sops module is
+# gated on this file. An empty placeholder is enough for evaluation; nothing
+# decrypts it.
+mkdir -p "$flags_tree/local/secrets"
+: >"$flags_tree/local/secrets/secrets.yaml"
 for config in nixosConfigurations.anix darwinConfigurations.amac darwinConfigurations.amac-intel; do
   echo "==> nix eval path: (flags on) $config"
   nix "${nix_flags[@]}" eval --raw \
     "path:$flags_tree#$config.config.system.build.toplevel.drvPath" >/dev/null ||
     fail "$config flags-on configuration eval failed"
 done
+[[ $(nix "${nix_flags[@]}" eval --json \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.enable") == true ]] ||
+  fail "flags-on anix does not enable services.rex"
+[[ $(nix "${nix_flags[@]}" eval --json \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.tailscale.enable") == true ]] ||
+  fail "flags-on anix does not enable services.tailscale"
+nix "${nix_flags[@]}" eval --json \
+  "path:$flags_tree#nixosConfigurations.anix.config.sops.secrets" |
+  grep -q '"tailscale-authkey"' ||
+  fail "flags-on anix does not declare sops.secrets.tailscale-authkey"
+for config in amac amac-intel; do
+  nix "${nix_flags[@]}" eval --json \
+    "path:$flags_tree#darwinConfigurations.$config.config.launchd.user.agents" |
+    grep -q '"anix-rex-login"' ||
+    fail "$config flags-on does not install the Rex login agent"
+done
+
+echo "==> host.toml key list"
+for key in tailscale rex; do
+  grep -q "\"$key\"" "$repo_root/flake.nix" ||
+    fail "flake.nix host flags do not include $key"
+  grep -q "pub $key: bool" "$repo_root/pkgs/anix-cli/src/host.rs" ||
+    fail "host.rs HostFlags do not include $key"
+done
 
 echo "==> Rex build number"
 rex_build=$(sed -n 's/.*version = ".*-\([0-9][0-9]*\)";/\1/p' "$repo_root/pkgs/rex-app/default.nix" | head -n 1)
 [[ -n $rex_build ]] || fail "could not read the pinned Rex build from pkgs/rex-app/default.nix"
-grep -q "const MIN_VERSION: u32 = $rex_build;" "$repo_root/pkgs/anix-cli/src/rex_mac.rs" ||
+grep -Eq "const MIN_VERSION: u(32|64) = $rex_build;" "$repo_root/pkgs/anix-cli/src/rex_mac.rs" ||
   fail "pkgs/rex-app is build $rex_build but MIN_VERSION does not match"
 
-echo "==> activation fragment: amac-intel"
-fragment="$tmp_dir/macports-activation.sh"
 # macOS ships bash 3.2, which rejects [[ -v ]]; run the fragment through nixpkgs
 # bash there so the check matches what the generation script targets.
 bash_syntax_check() {
@@ -139,36 +166,34 @@ bash_syntax_check() {
     nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#bash -c bash -n "$1"
   fi
 }
-printf '#!/usr/bin/env bash\n' >"$fragment"
-nix "${nix_flags[@]}" eval --raw \
-  "path:$flags_tree#darwinConfigurations.amac-intel.config.system.activationScripts.postActivation.text" >>"$fragment" ||
-  fail "could not evaluate the Intel activation fragment"
-bash_syntax_check "$fragment" || fail "syntax error in the Intel activation fragment"
-if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck -s bash "$fragment" || fail "shellcheck failed for the Intel activation fragment"
-else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#shellcheck -c \
-    shellcheck -s bash "$fragment" || fail "shellcheck failed for the Intel activation fragment"
-fi
+check_fragment() {
+  local name=$1 expr=$2 file=$3
+  printf '#!/usr/bin/env bash\n' >"$file"
+  nix "${nix_flags[@]}" eval --raw "path:$flags_tree#$expr" >>"$file" ||
+    fail "could not evaluate the $name activation fragment"
+  bash_syntax_check "$file" || fail "syntax error in the $name activation fragment"
+  if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck -s bash "$file" || fail "shellcheck failed for the $name activation fragment"
+  else
+    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#shellcheck -c \
+      shellcheck -s bash "$file" || fail "shellcheck failed for the $name activation fragment"
+  fi
+}
 
-echo "==> activation fragment: Rex app install"
-rex_fragment="$tmp_dir/rex-app-activation.sh"
-printf '#!/usr/bin/env bash\n' >"$rex_fragment"
-nix "${nix_flags[@]}" eval --raw \
-  "path:$flags_tree#darwinConfigurations.amac-intel.config.system.activationScripts.launchd.text" >>"$rex_fragment" ||
-  fail "could not evaluate the Rex app activation fragment"
-bash_syntax_check "$rex_fragment" || fail "syntax error in the Rex app activation fragment"
-if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck -s bash "$rex_fragment" || fail "shellcheck failed for the Rex app activation fragment"
-else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#shellcheck -c \
-    shellcheck -s bash "$rex_fragment" || fail "shellcheck failed for the Rex app activation fragment"
-fi
+for config in amac amac-intel; do
+  echo "==> activation fragment: $config"
+  check_fragment "$config postActivation" \
+    "darwinConfigurations.$config.config.system.activationScripts.postActivation.text" \
+    "$tmp_dir/macports-activation-$config.sh"
+  check_fragment "$config Rex app install" \
+    "darwinConfigurations.$config.config.system.activationScripts.launchd.text" \
+    "$tmp_dir/rex-app-activation-$config.sh"
+done
 
 echo "==> bash -n scripts/*"
 while IFS= read -r -d '' file; do
   bash -n "$file" || fail "syntax error in ${file#"$repo_root"/}"
-done < <(find "$repo_root/scripts" -maxdepth 2 -type f ! -name '*.ps1' -print0)
+done < <(find "$repo_root/scripts" -type f ! -name '*.ps1' -print0)
 
 echo "==> bash -n tests/e2e"
 while IFS= read -r -d '' file; do
@@ -219,6 +244,10 @@ else
     fail "PowerShell parse failed for install.ps1"
 fi
 
+echo "==> install.ps1 elevation flags"
+grep -Fq "if (\$NoTailscale) { \$forward += '-NoTailscale' }" "$repo_root/install.ps1" ||
+  fail "install.ps1 drops -NoTailscale when it elevates"
+
 echo "==> cargo test pkgs/brew-shim"
 # A host cargo without a C compiler (a NixOS profile install, for example)
 # cannot link the test binary; use the nixpkgs toolchain in that case.
@@ -259,7 +288,7 @@ docs/operate.md 95 550
 docs/editor.md 75 450
 docs/troubleshooting.md 110 660
 docs/how-it-works.md 200 1400
-docs/rex.md 165 1200
+docs/rex.md 175 1320
 EOF
 
 

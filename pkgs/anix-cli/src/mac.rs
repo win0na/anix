@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::Duration;
@@ -294,14 +294,6 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         return Ok(3);
     }
 
-    // `anix mac` swaps the tree wholesale. Stop the old agents first: a
-    // running agent holds the old lock inode while the checkout moves aside,
-    // which would let it race the new tree's repair. The switch installs and
-    // loads the new agents again.
-    let _ = remote.key_run(&[
-        "for label in anix-rex-login anix-rex-retry; do /bin/launchctl bootout \"gui/$(id -u)/$label\" 2>/dev/null || true; done",
-    ])?;
-
     // Preserve the Mac's own flags and enrolment record, and keep them out of
     // the copy so anix's flags never overwrite the Mac's. A fresh Mac gets both
     // features on; an upgrade with no flags stays off rather than silently
@@ -343,6 +335,12 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         ],
         "set -euo pipefail; rm -rf \"$HOME/.config/anix.new\"; mkdir -p \"$HOME/.config/anix.new\"; tar -xf - -C \"$HOME/.config/anix.new\"",
     )?;
+    // Stop the old agents immediately before the swap: a running agent holds
+    // the old lock inode while the checkout moves aside, which would let it
+    // race the new tree's repair. The switch installs and loads them again.
+    let _ = remote.key_run(&[
+        "for label in anix-rex-login anix-rex-retry; do /bin/launchctl bootout \"gui/$(id -u)/$label\" 2>/dev/null || true; done",
+    ])?;
     let swap = remote.key_run(&[
         "set -euo pipefail; if [ -e \"$HOME/.config/anix\" ]; then mv \"$HOME/.config/anix\" \"$HOME/.config/anix.bak.$(date +%Y%m%d%H%M%S)\"; fi; mv \"$HOME/.config/anix.new\" \"$HOME/.config/anix\"",
     ])?;
@@ -620,7 +618,7 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         if mac_flags.tailscale {
             ui.step("Bringing up host Tailscale on the Mac");
             let up = remote.key_run(&[
-                "env ANIX_TAILSCALE_NO_SWITCH=1 /run/current-system/sw/bin/anix tailscale enable",
+                "env ANIX_TAILSCALE_NO_SWITCH=1 \"$HOME/.nix-profile/bin/anix\" tailscale enable",
             ])?;
             if !up.ok() {
                 ui.warn("host Tailscale did not finish; run `anix tailscale enable` on the Mac");
@@ -629,7 +627,7 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         if mac_flags.rex {
             ui.step("Repairing Rex after the first switch");
             let repair = remote.key_run(&[
-                "/run/current-system/sw/bin/anix",
+                "\"$HOME/.nix-profile/bin/anix\"",
                 "rex",
                 "repair",
                 "--login",
@@ -1146,11 +1144,8 @@ fn secure_temp_dir() -> Result<PathBuf> {
             "anix-mac-local-{}-{attempt}",
             std::process::id()
         ));
-        match fs::create_dir(&dir) {
-            Ok(()) => {
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-                return Ok(dir);
-            }
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 return Err(error).with_context(|| format!("could not create {}", dir.display()));

@@ -28,9 +28,13 @@ let
   );
   rexAppInstall = lib.optionalString rexEnabled ''
     wanted=${rexBuild}
+    case "$wanted" in
+      '''|*[!0-9]*) echo "warning: cannot parse the Rex build from ${rexVersion}; not updating" >&2; wanted=0 ;;
+    esac
     installed=$(/usr/bin/defaults read "/Applications/Rex.app/Contents/Info.plist" CFBundleVersion 2>/dev/null || true)
     # The build is not always the last run (`2275.1` and `1.0.0-2275` both
-    # occur), so compare the largest numeric component.
+    # occur), so compare the largest numeric component. Keep this in step with
+    # parse_bundle_version in rex_mac.rs.
     installed=$(printf '%s\n' "$installed" | /usr/bin/tr -cs '0-9' '\n' | /usr/bin/sort -n | /usr/bin/tail -n 1)
     case "$installed" in
       '''|*[!0-9]*) installed=0 ;;
@@ -39,27 +43,29 @@ let
       if /usr/bin/pgrep -x Rex >/dev/null 2>&1; then
         echo "Rex is running; deferring the app update" >&2
       else
-        stage="/Applications/.Rex.app.new.$$"
-        old="/Applications/.Rex.app.old.$$"
-        trap '/bin/rm -rf "$stage"' EXIT
-        if /usr/bin/ditto "${pkgs.rex-app}/Applications/Rex.app" "$stage"; then
-          /usr/bin/touch "$stage"
-          /usr/sbin/chown -R ${lib.escapeShellArg userName} "$stage"
-          /bin/chmod -R u+w,go-w "$stage"
-          if [ -e /Applications/Rex.app ]; then
-            /bin/mv /Applications/Rex.app "$old"
-          fi
-          if /bin/mv "$stage" /Applications/Rex.app; then
-            /bin/rm -rf "$old"
-          else
-            if [ -e "$old" ]; then
-              /bin/mv "$old" /Applications/Rex.app
+        (
+          stage="/Applications/.Rex.app.new.$$"
+          old="/Applications/.Rex.app.old.$$"
+          trap '/bin/rm -rf "$stage"' EXIT
+          if /usr/bin/ditto "${pkgs.rex-app}/Applications/Rex.app" "$stage"; then
+            /usr/bin/touch "$stage"
+            /usr/sbin/chown -R ${lib.escapeShellArg userName} "$stage"
+            /bin/chmod -R u+w,go-w "$stage"
+            if [ -e /Applications/Rex.app ]; then
+              /bin/mv /Applications/Rex.app "$old"
             fi
-            echo "warning: could not replace Rex.app; the previous app was restored" >&2
+            if /bin/mv "$stage" /Applications/Rex.app; then
+              /bin/rm -rf "$old"
+            else
+              if [ -e "$old" ]; then
+                /bin/mv "$old" /Applications/Rex.app
+              fi
+              echo "warning: could not replace Rex.app; the previous app was restored" >&2
+            fi
+          else
+            echo "warning: could not stage Rex.app" >&2
           fi
-        else
-          echo "warning: could not stage Rex.app" >&2
-        fi
+        )
       fi
     fi
   '';

@@ -43,7 +43,7 @@
           # Keep the managed mode without rewriting the file: the path unit
           # watches opencode.json and a content-preserving chmod is quiet.
           # A symlink into the Nix store is read-only; leave its mode alone.
-          [ -L "$dst" ] || chmod 644 "$dst"
+          [ -L "$dst" ] || chmod 644 "$dst" 2>/dev/null || true
           return 0
         fi
         if [ -e "$dst" ]; then
@@ -53,6 +53,8 @@
           cp -p "$dst" "$backup"
           echo "anix: backed up $dst to $backup"
         fi
+        # A store symlink is read-only; install would follow it and fail.
+        if [ -L "$dst" ]; then rm -f "$dst"; fi
         install -m 644 "$src" "$dst"
       }
       mkdir -p "$HOME/.config/opencode/opencode-quota"

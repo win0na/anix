@@ -14,7 +14,7 @@ The script finds Nix on `PATH` or in the three profile locations and installs it
 
 `anix install` repeats the root and platform checks. On Ubuntu WSL it checks interop before Nix and exits 3 when interop is not elevated. A bare NixOS refuses, because only NixOS-WSL is supported.
 
-The checkout is `~/.config/anix`. `ANIX_ROOT` wins when it looks like a checkout. The install writes `local/anix.toml` atomically with mode 0600. Linux reads `cfg.anix` and macOS reads `cfg.amac`.
+The checkout is `~/.config/anix`. `ANIX_ROOT` wins when it looks like a checkout. The install writes `local/anix.toml` atomically with mode 0600. Linux reads `cfg.anix` and macOS reads `cfg.amac`. It also writes `local/host.toml` with the host flags. On WSL it checks `.wslconfig` before the switch and stops at exit 3 when `wsl --shutdown` is needed.
 
 The switch runs `nixos-rebuild switch` with its temp and build directories on the Linux filesystem. A status 4 is tolerated for WSL-only units. On a Mac it uses `amac` or `amac-intel`. The first Mac switch moves six `/etc` files aside as `.before-nix-darwin`, then runs nix-darwin 26.05's `darwin-rebuild switch`.
 
@@ -22,9 +22,9 @@ Install then offers `anix mac` unless `--no-mac`, a dry run, or no stored Mac pa
 
 ### The Windows installer
 
-`install.ps1` runs one action: `Install`, `Import`, `Firewall`, `KeepAlive`, `Tssh`, or `Interop`. It elevates through gsudo and refuses a UAC account that differs from the caller. The one-liner cannot pin a non-GitHub `-Flake`.
+`install.ps1` runs one action: `Install`, `Import`, `Firewall`, `KeepAlive`, `Tssh`, `Interop`, or `Tailscale`. It elevates through gsudo and refuses a UAC account that differs from the caller. The one-liner cannot pin a non-GitHub `-Flake`.
 
-The install enables WSL, writes `[interop]` with `appendWindowsPath=false`, downloads the pinned NixOS-WSL image and imports it under `%LOCALAPPDATA%\anix`. It provisions the login only when `-Action Install` finds it missing. `-Action Import` never provisions.
+The install enables WSL, writes `[interop]` with `appendWindowsPath=false`, downloads the pinned NixOS-WSL image and imports it under `%LOCALAPPDATA%\anix`. It provisions the login only when `-Action Install` finds it missing. `-Action Import` never provisions. With `tailscale` on, the installed CLI drives `-Action Tailscale`, which installs Tailscale if needed and names the Windows node `apc`.
 
 An existing distro is reused only at the anix destination. The install ends by running `anix install` as the distro user.
 
@@ -54,7 +54,7 @@ The Mac password goes to sops. The first switch runs from `~/anix-first-switch/f
 
 The personal age key is `~/.config/sops/age/keys.txt`, and the host-to-host builder key is `~/.ssh/mac-builder`. `ssh-to-age` turns the host's public key into a sops recipient. `anix install` ensures the personal key, the builder key, `secrets.yaml`, a recovery key, and the host recipient. It refuses the switch when `secrets.yaml` lacks the host recipient.
 
-Three values are required: `mac-builder-key`, `cachix-token`, and `mac-login-password`. The host consumes the first two, and amac consumes the last. The builder key lands at `/etc/nix/mac-builder` with mode 0400, and a missing file warns and asks for another `anix rebuild`.
+Three values are always required: `mac-builder-key`, `cachix-token`, and `mac-login-password`. The host consumes the first two, and amac consumes the last. When `tailscale` or `rex` is on, `tailscale-authkey` is required too; one reusable key serves the host node, the Rex node, and Windows. The builder key lands at `/etc/nix/mac-builder` with mode 0400, and a missing file warns and asks for another `anix rebuild`.
 
 Both hosts set `SOPS_AGE_KEY_FILE`. The flow asks before it generates a personal key. Existing secrets without that key are refused, with advice to restore it from a password manager. A generated recovery key writes its private half to `~/anix-recovery-<date>.txt`.
 
@@ -74,7 +74,7 @@ Activation links four plugins, and a failed link prints `herdr plugin link` but 
 
 sshd listens on 4597 and accepts keys only.
 
-OpenCode reads writable copies installed by activation. Headroom runs as a user service on `127.0.0.1:8787` and reaches OpenCode as an MCP server, a provider, and a plugin. Four local plugins run: `herdr-agent-state`, `rootshell-push`, `rtk`, and `dcp-fix`.
+OpenCode reads writable copies installed by activation. Headroom runs as a user service on `127.0.0.1:8787` and reaches OpenCode as an MCP server, a provider, and a plugin. Six local plugins run: `herdr-agent-state`, `rootshell-push`, `rtk`, `dcp-fix`, `rex-resume`, and `rex-status`.
 
 `BROWSER` points at the vendored `xdg-open`, which intercepts only HTTP(S) under Rootshell, Herdr, or Mosh. `rootshell-open` picks the clipboard path or an iTerm2 `OpenURL`, and `ROOTSHELL_OPEN_MODE` forces one.
 

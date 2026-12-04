@@ -219,7 +219,7 @@ fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     if let Err(error) = mac_bin().and_then(|bin| check_mac_features(ui, &bin)) {
         ui.fail(&format!("{error:#}"));
         if mac_installed() {
-            ui.note("Tailscale.app is installed but not ready; open it, then rerun `anix tailscale status`");
+            ui.note("Tailscale.app is installed but its CLI is too old or not ready; update it with the host switch, then rerun `anix tailscale status`");
         } else {
             ui.note("install Tailscale with `anix tailscale enable` and the host switch");
         }
@@ -234,9 +234,14 @@ fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         }
     };
     let summary = summarize(&status);
-    let rex = rex_url_named(&summary, "amac-rex");
+    let rex = summary.magic_dns_suffix.as_ref().map(|suffix| {
+        format!(
+            "https://{}",
+            crate::rex::rex_peer_dns(&status, suffix, "amac-rex")
+        )
+    });
     let running = summary.backend_state.as_deref() == Some("Running");
-    let identity_ok = host_named_flexible(&summary, "amac");
+    let identity_ok = host_named(&summary, "amac");
     let magic_ok = summary.magic_dns_suffix.is_some();
     let needs_login = matches!(
         summary.backend_state.as_deref(),
@@ -399,7 +404,7 @@ pub(crate) fn mac_up(ui: &Ui, root: &Path) -> Result<u8> {
     if let Ok(status) = mac_status_json(ui) {
         let summary = summarize(&status);
         if summary.backend_state.as_deref() == Some("Running")
-            && host_named_flexible(&summary, "amac")
+            && host_named(&summary, "amac")
         {
             ui.ok("host Tailscale is already running as amac");
             return Ok(0);
@@ -448,7 +453,7 @@ fn verify_mac_identity(ui: &Ui) -> Result<u8> {
     for attempt in 0..5 {
         if let Ok(status) = mac_status_json(ui) {
             let summary = summarize(&status);
-            if host_named_flexible(&summary, "amac") {
+            if host_named(&summary, "amac") {
                 match (&summary.hostname, &summary.dns_name) {
                     (Some(name), Some(dns)) => {
                         ui.ok(&format!("host Tailscale is up as {name} ({dns})"))
@@ -570,7 +575,12 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         }
     };
     let summary = summarize(&status);
-    let rex = rex_url(&summary);
+    let rex = summary.magic_dns_suffix.as_ref().map(|suffix| {
+        format!(
+            "https://{}",
+            crate::rex::rex_peer_dns(&status, suffix, "anix-rex")
+        )
+    });
     let running = summary.backend_state.as_deref() == Some("Running");
     let identity_ok = host_named(&summary, "anix");
     let magic_ok = summary.magic_dns_suffix.is_some();
@@ -660,16 +670,18 @@ fn enable(ui: &Ui) -> Result<u8> {
     let root = require_checkout()?;
     let nix = Nix::new(ui, &root, "anix");
     let secrets = Secrets::new(&nix);
-    // The key must exist before a switch can hand it to the service.
-    secrets.ensure_tailscale_key()?;
 
     if probe::is_wsl() {
-        if let Some(code) = wsl_gate(ui)? {
+        if let Some(code) = wsl_gate(ui, "`anix tailscale enable`")? {
             if !(ui.dry_run && code == 0) {
                 return Ok(code);
             }
         }
     }
+
+    // The key must exist before a switch can hand it to the service. Keep the
+    // prompt after the WSL gate: an aborted first run must not ask for a key.
+    secrets.ensure_tailscale_key()?;
 
     let mut flags = HostFlags::load(&root)?;
     flags.tailscale = true;
@@ -679,13 +691,26 @@ fn enable(ui: &Ui) -> Result<u8> {
             host::path(&root).display(),
             flags.rex
         ));
-        ui.info("would switch anix and run tailscale up with the sops key");
+        ui.info("would switch anix and enroll the host node with the sops key");
         return Ok(0);
     }
     flags.write(&root)?;
     ui.info(&format!("wrote {}", host::path(&root).display()));
 
     install::switch_anix(ui, &nix)?;
+
+    // The switch starts tailscaled-autoconnect, which may already have used
+    // the key. Running `tailscale up` again with a single-use key would fail
+    // and skip the Windows step even though the host node is healthy.
+    if let Ok(status) = status_json(ui) {
+        if status.get("BackendState").and_then(Value::as_str) == Some("Running")
+            && host_identity_ok(&status)
+        {
+            ui.ok("host Tailscale is up as anix");
+            ensure_windows_node(ui, &root)?;
+            return Ok(0);
+        }
+    }
 
     let key = secrets.tailscale_key()?;
     let bin = bin()?;
@@ -707,6 +732,7 @@ fn enable(ui: &Ui) -> Result<u8> {
     if !ran.ok() {
         ui.fail("tailscale up failed");
         ui.note("check the key, then rerun `anix tailscale enable`");
+        ensure_windows_node(ui, &root)?;
         return Ok(3);
     }
     let code = verify_host_identity(ui)?;
@@ -723,7 +749,16 @@ pub(crate) fn ensure_windows_node(ui: &Ui, root: &Path) -> Result<()> {
     let nix = Nix::new(ui, root, "anix");
     let secrets = Secrets::new(&nix);
     let keyfile = match secrets.tailscale_key() {
-        Ok(key) => Some(KeyFile::new(&key)?),
+        Ok(key) => match KeyFile::new(&key) {
+            Ok(keyfile) => Some(keyfile),
+            Err(error) => {
+                ui.warn(&format!(
+                    "could not stage the Tailscale key for Windows: {error:#}"
+                ));
+                ui.note("sign in through the Tailscale app on apc, then rerun");
+                None
+            }
+        },
         Err(_) => None,
     };
     let windows_key = keyfile.as_ref().and_then(|keyfile| {
@@ -789,7 +824,7 @@ pub(crate) fn host_identity_ok(status: &Value) -> bool {
 }
 
 pub(crate) fn host_identity_mac_ok(status: &Value) -> bool {
-    host_named_flexible(&summarize(status), "amac")
+    host_named(&summarize(status), "amac")
 }
 
 fn host_named(summary: &Summary, wanted: &str) -> bool {
@@ -821,7 +856,11 @@ fn disable(ui: &Ui) -> Result<u8> {
     if env::var_os("SSH_CONNECTION").is_some() {
         ui.warn("this looks like an SSH session; if you connected over the tailnet, disabling can lock you out");
     }
-    ui.warn("the Mac NFS mount and host SSH use the anix node; unmount or switch routes first");
+    if env::consts::OS == "macos" {
+        ui.warn("this Mac's SSH and NFS routes use the amac node; keep a local session or disconnect first");
+    } else {
+        ui.warn("the Mac NFS mount and host SSH use the anix node; unmount or switch routes first");
+    }
     ui.note("Rex is unchanged and stays reachable through its own tsnet node.");
 
     if ui.dry_run {
@@ -851,6 +890,9 @@ fn key(ui: &Ui) -> Result<u8> {
     Ok(0)
 }
 
+/// The host Tailscale binary, for existence checks and the Linux/WSL path.
+/// macOS callers that run it must use `mac_status_json`/`mac_bin`, which carry
+/// the app CLI's environment.
 pub(crate) fn bin() -> Result<String> {
     if env::consts::OS == "macos" {
         return Ok(mac_bin()?.program);
@@ -955,10 +997,12 @@ fn first_label(dns_name: &str) -> Option<&str> {
     name.split('.').next().filter(|label| !label.is_empty())
 }
 
+#[cfg(test)]
 fn rex_url(summary: &Summary) -> Option<String> {
     rex_url_named(summary, "anix-rex")
 }
 
+#[cfg(test)]
 fn rex_url_named(summary: &Summary, host: &str) -> Option<String> {
     summary
         .magic_dns_suffix
@@ -969,12 +1013,9 @@ fn rex_url_named(summary: &Summary, host: &str) -> Option<String> {
 /// Host nodes use their exact shared name. Only the Rex tsnet node accepts a
 /// numeric collision suffix (`amac-rex-1`), because two Macs may run Rex while
 /// only one is expected to own the host node.
-fn host_named_flexible(summary: &Summary, wanted: &str) -> bool {
-    host_named(summary, wanted)
-}
-
 /// The current temp key's paths, for the signal handler. `unlink` and `rmdir`
-/// are async-signal-safe, so Ctrl-C and SIGTERM do not strand the key.
+/// are async-signal-safe, so Ctrl-C, a terminal close, and SIGTERM do not
+/// strand the key.
 static KEY_DIR: AtomicPtr<c_char> = AtomicPtr::new(ptr::null_mut());
 static KEY_FILE: AtomicPtr<c_char> = AtomicPtr::new(ptr::null_mut());
 static KEY_HOOK: AtomicBool = AtomicBool::new(false);
@@ -1000,6 +1041,7 @@ fn install_key_cleanup() {
     unsafe {
         libc::signal(libc::SIGINT, cleanup_key as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, cleanup_key as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGHUP, cleanup_key as *const () as libc::sighandler_t);
     }
 }
 
@@ -1086,7 +1128,7 @@ impl Drop for KeyFile {
 /// Inspect `.wslconfig` before the switch. Returns `Some(code)` when the
 /// caller must stop: the file needs a change and the user has to run
 /// `wsl --shutdown`, or a dry run only reported it.
-pub(crate) fn wsl_gate(ui: &Ui) -> Result<Option<u8>> {
+pub(crate) fn wsl_gate(ui: &Ui, rerun: &str) -> Result<Option<u8>> {
     if let Err(error) = migrate::ensure_windows_tools(ui) {
         if ui.dry_run {
             ui.note("would check Windows tools and %USERPROFILE%\\.wslconfig");
@@ -1116,10 +1158,12 @@ pub(crate) fn wsl_gate(ui: &Ui) -> Result<Option<u8>> {
         "{} needs NAT networking and DNS tunneling for Tailscale:",
         path.display()
     ));
-    if text
-        .lines()
-        .any(|line| line.to_ascii_lowercase().contains("networkingmode=mirrored"))
-    {
+    if text.lines().any(|line| {
+        key_value(line).is_some_and(|(key, value)| {
+            key.eq_ignore_ascii_case("networkingMode")
+                && value_token(value).eq_ignore_ascii_case("mirrored")
+        })
+    }) {
         ui.note("mirrored networking is replaced with nat so Tailscale can reach the host");
     }
     for line in diff_lines(&text, &merged).lines() {
@@ -1141,26 +1185,54 @@ pub(crate) fn wsl_gate(ui: &Ui) -> Result<Option<u8>> {
     }
     write_atomic(&path, &merged)?;
     ui.ok(&format!("wrote {}", path.display()));
-    ui.note("run `wsl --shutdown` from Windows, start the distro again, then rerun `anix tailscale enable`");
+    ui.note(&format!(
+        "run `wsl --shutdown` from Windows, start the distro again, then rerun {rerun}"
+    ));
     Ok(Some(3))
 }
 
 fn backup_path(path: &Path) -> PathBuf {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
+        .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    path.with_file_name(format!(".wslconfig.anix-backup-{stamp}"))
+    path.with_file_name(format!(
+        ".wslconfig.anix-backup-{}-{stamp}",
+        std::process::id()
+    ))
 }
 
 fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     let dir = path.parent().context("the config file has no parent")?;
-    let temp = dir.join(format!(".wslconfig.anix-{}", std::process::id()));
-    if let Err(error) = fs::write(&temp, contents) {
-        let _ = fs::remove_file(&temp);
-        return Err(error).with_context(|| format!("could not write {}", temp.display()));
-    }
-    if let Err(error) = fs::rename(&temp, path) {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp = dir.join(format!(
+        ".wslconfig.anix-{}-{stamp}",
+        std::process::id()
+    ));
+    let permissions = fs::metadata(path).ok().map(|metadata| metadata.permissions());
+    let write = || -> Result<()> {
+        let mut handle = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+            .with_context(|| format!("could not write {}", temp.display()))?;
+        handle.write_all(contents.as_bytes())?;
+        if let Some(permissions) = permissions {
+            fs::set_permissions(&temp, permissions)?;
+        }
+        handle.sync_all()?;
+        drop(handle);
+        fs::rename(&temp, path)?;
+        if let Ok(directory) = fs::File::open(dir) {
+            let _ = directory.sync_all();
+        }
+        Ok(())
+    };
+    if let Err(error) = write() {
         let _ = fs::remove_file(&temp);
         return Err(error).with_context(|| format!("could not write {}", path.display()));
     }
@@ -1195,19 +1267,22 @@ fn merge_wslconfig(text: &str) -> (String, bool) {
 
     let mut networking = None;
     for index in header + 1..section_end(&lines, header) {
-        if let Some((key, value)) = key_value(&lines[index].text) {
+        if let Some((key, _)) = key_value(&lines[index].text) {
             if key.eq_ignore_ascii_case("networkingMode") {
                 networking = Some(index);
-                if !value_token(value).eq_ignore_ascii_case("nat") {
-                    lines[index].text = replace_value(&lines[index].text, "nat");
-                    changed = true;
-                }
-                break;
             }
         }
     }
     let networking = match networking {
-        Some(index) => index,
+        Some(index) => {
+            if key_value(&lines[index].text)
+                .is_some_and(|(_, value)| !value_token(value).eq_ignore_ascii_case("nat"))
+            {
+                lines[index].text = replace_value(&lines[index].text, "nat");
+                changed = true;
+            }
+            index
+        }
         None => {
             insert_after(&mut lines, header, "networkingMode=nat", newline);
             changed = true;
@@ -1217,17 +1292,21 @@ fn merge_wslconfig(text: &str) -> (String, bool) {
 
     let mut dns = None;
     // `dnsTunneling` may appear before `networkingMode`; scan the whole
-    // [wsl2] section so a second key is never added.
+    // [wsl2] section so a second key is never added. WSL uses the last
+    // duplicate key, so edit the last occurrence.
     for index in header + 1..section_end(&lines, header) {
-        if let Some((key, value)) = key_value(&lines[index].text) {
+        if let Some((key, _)) = key_value(&lines[index].text) {
             if key.eq_ignore_ascii_case("dnsTunneling") {
                 dns = Some(index);
-                if !value_token(value).eq_ignore_ascii_case("true") {
-                    lines[index].text = replace_value(&lines[index].text, "true");
-                    changed = true;
-                }
-                break;
             }
+        }
+    }
+    if let Some(index) = dns {
+        if key_value(&lines[index].text)
+            .is_some_and(|(_, value)| !value_token(value).eq_ignore_ascii_case("true"))
+        {
+            lines[index].text = replace_value(&lines[index].text, "true");
+            changed = true;
         }
     }
     if dns.is_none() {
@@ -1520,6 +1599,17 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_keys_edit_the_last_occurrence() {
+        let old = "[wsl2]\nnetworkingMode=nat\ndnsTunneling=true\nnetworkingMode=bridged # last\n dnsTunneling = false\n";
+        let (text, changed) = merge_wslconfig(old);
+        assert!(changed);
+        assert!(text.contains("networkingMode=bridged") == false, "{text}");
+        assert!(text.contains("networkingMode=nat"), "{text}");
+        assert!(text.contains(" dnsTunneling = true"), "{text}");
+        assert!(!text.contains("dnsTunneling = false"), "{text}");
+    }
+
+    #[test]
     fn missing_dns_tunneling_is_added() {
         let old = "[wsl2]\nnetworkingMode=nat\n";
         let (text, changed) = merge_wslconfig(old);
@@ -1709,18 +1799,18 @@ mod tests {
             dns_name: Some("amac.tailnet.ts.net.".to_string()),
             ..Summary::default()
         };
-        assert!(host_named_flexible(&exact, "amac"));
+        assert!(host_named(&exact, "amac"));
         let suffixed = Summary {
             hostname: Some("amac-1".to_string()),
             dns_name: Some("amac-1.tailnet.ts.net.".to_string()),
             ..Summary::default()
         };
-        assert!(!host_named_flexible(&suffixed, "amac"));
+        assert!(!host_named(&suffixed, "amac"));
         let wrong = Summary {
             hostname: Some("anix".to_string()),
             ..Summary::default()
         };
-        assert!(!host_named_flexible(&wrong, "amac"));
+        assert!(!host_named(&wrong, "amac"));
         // Linux keeps the strict `anix` check: `anix-1` is not `anix`.
         let linux_suffixed = Summary {
             hostname: Some("anix-1".to_string()),

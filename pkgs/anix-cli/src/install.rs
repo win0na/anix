@@ -132,7 +132,7 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     // before `write_config`, so a stopped first run stays fresh and does not
     // leave a checkout that claims both features are on.
     if probe::is_wsl() && flags.tailscale {
-        if let Some(code) = crate::tailscale::wsl_gate(ui)? {
+        if let Some(code) = crate::tailscale::wsl_gate(ui, "`anix install`")? {
             if !(ui.dry_run && code == 0) {
                 return Ok(code);
             }
@@ -668,10 +668,11 @@ fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
     }
     if mac_flags.rex {
         ui.step("repairing Rex after the first switch");
-        let ran = ui.run(
-            "/run/current-system/sw/bin/anix",
-            &["rex", "repair", "--login"],
-        )?;
+        // anix-cli is a Home Manager package on macOS, not a system package.
+        // The running binary is the same CLI, so use its path instead of the
+        // Linux system profile.
+        let exe = env::current_exe().context("could not find the running anix binary")?;
+        let ran = ui.run(&exe.display().to_string(), &["rex", "repair", "--login"])?;
         if !ran.ok() {
             ui.warn("Rex repair did not finish; the login LaunchAgent will retry");
         }
