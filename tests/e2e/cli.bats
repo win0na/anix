@@ -70,6 +70,20 @@ seed_wslconfig() {
   [[ ! -e local/secrets/secrets.yaml ]]
 }
 
+@test "a fresh install --yes stores a staged Tailscale key" {
+  rm -rf local
+  seed_wslconfig
+  keyfile=$BATS_TEST_TMPDIR/tailscale.key
+  printf 'tskey-e2e-test-key\n' >"$keyfile"
+  ANIX_TAILSCALE_KEY_FILE=$keyfile run "$ANIX_CLI" install --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -f local/secrets/secrets.yaml ]
+  grep -q '^tailscale = true$' local/host.toml
+  value=$(SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" \
+    sops decrypt --extract '["tailscale-authkey"]' local/secrets/secrets.yaml)
+  [ "$value" = "tskey-e2e-test-key" ]
+}
+
 @test "a fresh install --yes --no-tailscale completes" {
   rm -rf local
   run "$ANIX_CLI" install --yes --no-tailscale
@@ -88,6 +102,36 @@ seed_wslconfig() {
   log="$ANIX_E2E_WIN_ROOT/Users/e2e/AppData/Local/Temp/anix/anix-install.log"
   assert_file "$log"
   grep -q 'Tailscale auth-key-file=' "$log"
+  grep -q 'prefix=tskey-' "$log"
+  ! grep -q 'missing=1' "$log"
+}
+
+@test "tailscale enable checks a missing stored key before the switch" {
+  seed_wslconfig
+  e2e_set_secret '["tailscale-authkey"]' ""
+  run "$ANIX_CLI" tailscale enable --yes
+  [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "tailscale-authkey is missing"
+  [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]]
+  [[ ! -e local/host.toml ]] || grep -q '^tailscale = false$' local/host.toml
+}
+
+@test "tailscale status reports a needs-login node as an action" {
+  printf 'tailscale = true\nrex = false\n' >local/host.toml
+  export ANIX_E2E_TAILSCALE=needs-login
+  run "$ANIX_CLI" tailscale status
+  [ "$status" -eq 3 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "NeedsLogin"
+  assert_contains "$output" "anix tailscale enable"
+}
+
+@test "tailscale status rejects a DNS-collided host name" {
+  printf 'tailscale = true\nrex = false\n' >local/host.toml
+  export ANIX_E2E_TAILSCALE=collision
+  run "$ANIX_CLI" tailscale status
+  [ "$status" -eq 3 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "expected anix"
+  assert_contains "$output" "anix-1.tailnet.ts.net"
 }
 
 @test "rex endpoint asks the human to enable Rex" {

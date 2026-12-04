@@ -107,6 +107,7 @@ export function createStatusReporter(options) {
   const emitted = new Map();
   const timers = new Set();
   let rootState;
+  let rootRecord;
   let disposed = false;
 
   function setTimer(callback, ms) {
@@ -151,8 +152,17 @@ export function createStatusReporter(options) {
     emit({ state: "clear", id: recordID(id) });
   }
 
-  function clearRoot(id) {
+  function clearRoot(id, reason = "focus") {
     if (rootState === undefined || rootState === "idle") return;
+    // An event from another family must not erase the summary this record
+    // owns. Deletion is narrower still: a child can be deleted while its
+    // finished root is still visible, and the terminal should keep showing
+    // that result until the whole root goes away.
+    if (reason !== "focus" && rootRecord !== undefined) {
+      const current = rootOf(id) ?? id;
+      if (current !== rootRecord) return;
+      if (reason === "deleted" && isVisibleRoot(rootRecord)) return;
+    }
     // Native writes a root working record even for a single busy session
     // (program-status.ts root()). Do not overwrite it with our idle; the
     // native idle transition will replace it when the run ends.
@@ -251,6 +261,7 @@ export function createStatusReporter(options) {
     if (rootTitle) summary.title = rootTitle;
     if (message) summary.message = message;
     rootState = entry.state;
+    rootRecord = root;
     emit(summary);
   }
 
@@ -328,6 +339,8 @@ export function createStatusReporter(options) {
       case "session.execution.started":
         cancelPending(id);
         clearRecord(id);
+        // A new run makes the previous root summary stale regardless of which
+        // tab it came from; native owns the working state now.
         if (visible) clearRoot(id);
         return;
       case "session.execution.succeeded":
@@ -340,7 +353,7 @@ export function createStatusReporter(options) {
         // Interruption is not a terminal result; clear and let native idle win.
         cancelPending(id);
         clearRecord(id);
-        if (visible) clearRoot(id);
+        if (visible) clearRoot(id, "interrupted");
         return;
       case "session.deleted":
         // Cleanup must still run after the last tab closes. clearRoot re-checks
@@ -348,7 +361,7 @@ export function createStatusReporter(options) {
         // session must not leave its root done/error record behind.
         cancelPending(id);
         clearRecord(id);
-        clearRoot(id);
+        clearRoot(id, "deleted");
         return;
       default:
         return;

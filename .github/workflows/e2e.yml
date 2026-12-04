@@ -45,7 +45,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $path = Join-Path $env:USERPROFILE '.wslconfig'
-          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB') | Set-Content -LiteralPath $path -Encoding ascii
+          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB', 'networkingMode=nat', 'dnsTunneling=true') | Set-Content -LiteralPath $path -Encoding ascii
           wsl --shutdown
           if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
       - name: Put WSL data on the large drive
@@ -151,7 +151,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $path = Join-Path $env:USERPROFILE '.wslconfig'
-          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB') | Set-Content -LiteralPath $path -Encoding ascii
+          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB', 'networkingMode=nat', 'dnsTunneling=true') | Set-Content -LiteralPath $path -Encoding ascii
           wsl --shutdown
           if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
       - name: Put WSL data on the large drive
@@ -296,7 +296,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $path = Join-Path $env:USERPROFILE '.wslconfig'
-          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB') | Set-Content -LiteralPath $path -Encoding ascii
+          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB', 'networkingMode=nat', 'dnsTunneling=true') | Set-Content -LiteralPath $path -Encoding ascii
           wsl --shutdown
           if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
       - name: Put WSL data on the large drive
@@ -395,7 +395,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $path = Join-Path $env:USERPROFILE '.wslconfig'
-          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB') | Set-Content -LiteralPath $path -Encoding ascii
+          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB', 'networkingMode=nat', 'dnsTunneling=true') | Set-Content -LiteralPath $path -Encoding ascii
           wsl --shutdown
           if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
       - name: Put WSL data on the large drive
@@ -512,7 +512,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $path = Join-Path $env:USERPROFILE '.wslconfig'
-          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB') | Set-Content -LiteralPath $path -Encoding ascii
+          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB', 'networkingMode=nat', 'dnsTunneling=true') | Set-Content -LiteralPath $path -Encoding ascii
           wsl --shutdown
           if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
       - name: Put WSL data on the large drive

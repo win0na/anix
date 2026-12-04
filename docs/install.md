@@ -14,12 +14,11 @@ A WSL1 distro stops the installer, so run `wsl --set-version <distro> 2` from Wi
    ```sh
    bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")
    ```
-   The `anix install` prompts appear.
+   The prompts appear.
 2. Answer its prompts.
-3. Wait for the switch. The host is ready when `anix doctor` exits 0.
+3. Wait for the switch. The host is ready when `anix doctor` exits 0; a fresh host can exit 3 until both nodes enroll.
 
-On WSL, if the run updates `.wslconfig`, it exits 3. Run `wsl --shutdown` from
-Windows, start the distro again, and rerun.
+On WSL, a `.wslconfig` change exits 3: run `wsl --shutdown`, restart the distro, and rerun.
 
 ## NixOS-WSL
 
@@ -27,9 +26,11 @@ Windows, start the distro again, and rerun.
    ```sh
    bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")
    ```
-   The `anix install` prompts appear.
+   The prompts appear.
 2. Answer its prompts.
-3. Wait for the switch. The host is ready when `anix doctor` exits 0; a fresh host can exit 3 until the Tailscale and Rex nodes enroll. Follow the action lines.
+3. Wait for the switch. The host is ready when `anix doctor` exits 0; a fresh host can exit 3 until both nodes enroll. Follow the action lines.
+
+On WSL, a `.wslconfig` change exits 3: run `wsl --shutdown`, restart, and rerun.
 
 ## macOS
 
@@ -41,7 +42,7 @@ Copy `~/.config/sops/age/keys.txt`, `local/`, and `~/.ssh/mac-builder` with its 
    ```
    If Command Line Tools are missing, the run starts their installer and exits. Finish it and run the command again.
 2. Answer its prompts.
-3. Wait for the switch. The host is ready when `anix doctor` exits 0; a fresh host can exit 3 until the Tailscale and Rex nodes enroll. Follow the action lines.
+3. Wait for the switch. The host is ready when `anix doctor` exits 0; a fresh host can exit 3 until both nodes enroll. Follow the action lines.
 
 ## Windows
 

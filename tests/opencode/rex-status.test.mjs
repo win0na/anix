@@ -251,6 +251,23 @@ test("deleting a session after it leaves the view clears its root record", () =>
   ]);
 });
 
+test("deleting an unrelated session keeps another root's done record", () => {
+  const sessions = [
+    { id: "ses_done", title: "Finished" },
+    { id: "ses_other", title: "Other" },
+  ];
+  const { clock, events, reporter } = harness({ sessions });
+
+  reporter.handle({ type: "session.execution.succeeded", data: { sessionID: "ses_done" } });
+  clock.advance(250);
+  const before = events.length;
+
+  sessions.splice(1, 1);
+  reporter.handle({ type: "session.deleted", data: { sessionID: "ses_other" } });
+
+  assert.deepEqual(events.slice(before), []);
+});
+
 test("focus clears the per-session record and restores root idle", () => {
   const sessions = [{ id: "ses_abc", title: "Fix tests" }];
   const { clock, events, reporter } = harness({ sessions });

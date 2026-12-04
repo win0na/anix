@@ -1,6 +1,6 @@
 # Reference
 
-Every command, flag, config key, path, and exit code in one place. `anix help --markdown` generates the command section; `scripts/check.sh` fails when this file drifts from it.
+Every command, flag, config key, path, and exit code in one place. `anix help --markdown` generates the command section; `scripts/check.sh` fails when that block drifts. The config-key and exit-code tables are hand-maintained.
 
 ## Command reference
 
@@ -397,7 +397,7 @@ Operate the Rex server
 | `anix rex doctor` | Check Rex, tsnet, groups, and host Tailscale |
 | `anix rex repair` | Verify builtin tsnet and report the next step |
 | `anix rex enable` | Enable Rex in local/host.toml and switch |
-| `anix rex disable` | Disable Rex in local/host.toml only |
+| `anix rex disable` | Disable Rex, remove the enrolment record, and unload the macOS agents |
 
 ### `anix rex status`
 
@@ -542,7 +542,7 @@ Enable Rex in local/host.toml and switch
 
 ### `anix rex disable`
 
-Disable Rex in local/host.toml only
+Disable Rex, remove the enrolment record, and unload the macOS agents
 
 | Argument | Default | What it does |
 | --- | --- | --- |

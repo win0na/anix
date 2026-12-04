@@ -94,7 +94,13 @@ case "$action" in
   Firewall|KeepAlive|Tssh|Interop) log "$action $distro $user" ;;
   Tailscale)
     if [[ -n $auth_key_file ]]; then
-      log "Tailscale auth-key-file=$auth_key_file"
+      if [[ -f $auth_key_file ]]; then
+        bytes=$(wc -c <"$auth_key_file")
+        prefix=$(head -c 6 "$auth_key_file")
+        log "Tailscale auth-key-file=$auth_key_file bytes=$bytes prefix=$prefix"
+      else
+        log "Tailscale auth-key-file=$auth_key_file missing=1"
+      fi
     else
       log "Tailscale no key"
     fi

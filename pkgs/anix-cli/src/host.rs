@@ -50,6 +50,9 @@ impl HostFlags {
     /// and blank lines survive; the two flag lines are the machine's.
     pub fn write(self, root: &Path) -> Result<()> {
         let file = path(root);
+        // A dotfile manager may link host.toml. Write through the link instead
+        // of replacing it with a regular file and leaving the target stale.
+        let file = write_target(&file);
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -64,7 +67,8 @@ impl HostFlags {
         // That keeps a malformed multi-line string from being edited line by
         // line and leaving a corrupt file behind.
         if !existing.trim().is_empty() {
-            Self::parse(&existing)?;
+            Self::parse(&existing)
+                .with_context(|| format!("could not parse {}", file.display()))?;
         }
         let bom = existing.starts_with('\u{feff}');
         let existing = existing.strip_prefix('\u{feff}').unwrap_or(&existing);
@@ -72,6 +76,10 @@ impl HostFlags {
         if bom {
             contents.insert(0, '\u{feff}');
         }
+        // Re-parse what will be written. This catches a renderer mistake such
+        // as a duplicate key before the rename, not after the next reload.
+        Self::parse(contents.strip_prefix('\u{feff}').unwrap_or(&contents))
+            .with_context(|| format!("refusing to write an invalid {}", file.display()))?;
         let permissions = fs::metadata(&file).ok().map(|metadata| metadata.permissions());
         let temp = temp_path(&file);
         let write = || -> Result<()> {
@@ -102,6 +110,24 @@ impl HostFlags {
     }
 }
 
+/// Follow one symlink so the read, temp file, and rename all touch the target.
+fn write_target(file: &Path) -> PathBuf {
+    let Ok(metadata) = fs::symlink_metadata(file) else {
+        return file.to_path_buf();
+    };
+    if !metadata.file_type().is_symlink() {
+        return file.to_path_buf();
+    }
+    let Ok(link) = fs::read_link(file) else {
+        return file.to_path_buf();
+    };
+    if link.is_absolute() {
+        link
+    } else {
+        file.parent().unwrap_or_else(|| Path::new(".")).join(link)
+    }
+}
+
 /// Rewrite the two known keys and leave comments/blank lines in place. A key
 /// line keeps a trailing `#`/`;` comment. Unknown keys cannot reach here:
 /// `load` rejects them before any writer runs.
@@ -123,7 +149,7 @@ fn render(existing: &str, flags: HostFlags) -> String {
             saw_rex = true;
         } else {
             // Comments, blank lines, and any line `load` accepted but this
-            // renderer does not rewrite (a quoted key, for example) survive.
+            // renderer does not rewrite survive.
             out.push_str(raw);
             out.push_str(ending);
         }
@@ -143,6 +169,11 @@ fn replace_key_line(line: &str, key: &str, value: bool) -> Option<String> {
     let found = found
         .strip_prefix('"')
         .and_then(|quoted| quoted.strip_suffix('"'))
+        .or_else(|| {
+            found
+                .strip_prefix('\'')
+                .and_then(|quoted| quoted.strip_suffix('\''))
+        })
         .unwrap_or(found);
     if found != key {
         return None;
@@ -319,6 +350,54 @@ mod tests {
             HostFlags {
                 tailscale: true,
                 rex: false
+            }
+        );
+    }
+
+    #[test]
+    fn single_quoted_keys_are_replaced_not_duplicated() {
+        let dir = tempdir();
+        fs::write(path(&dir), "'tailscale' = false\n'rex' = false\n").unwrap();
+        HostFlags {
+            tailscale: true,
+            rex: true,
+        }
+        .write(&dir)
+        .unwrap();
+        assert_eq!(
+            HostFlags::load(&dir).unwrap(),
+            HostFlags {
+                tailscale: true,
+                rex: true
+            }
+        );
+        let text = fs::read_to_string(path(&dir)).unwrap();
+        assert_eq!(text.matches("tailscale").count(), 1, "{text}");
+        assert_eq!(text.matches("rex").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_symlinked_file_is_written_through() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir();
+        let target = dir.join("dotfiles-host.toml");
+        fs::write(&target, "tailscale = false\nrex = false\n").unwrap();
+        symlink(&target, path(&dir)).unwrap();
+        HostFlags {
+            tailscale: true,
+            rex: true,
+        }
+        .write(&dir)
+        .unwrap();
+        assert!(fs::symlink_metadata(path(&dir))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            HostFlags::parse(&fs::read_to_string(&target).unwrap()).unwrap(),
+            HostFlags {
+                tailscale: true,
+                rex: true
             }
         );
     }

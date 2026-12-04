@@ -187,7 +187,7 @@ EOF
   mkdir -p "$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin"
   cat >"$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin/anix" <<'EOF'
 #!/bin/sh
-printf '%s\n' "$*" >>"$ANIX_E2E_MAC_HOME/anix-calls.log"
+printf 'no-switch=%s %s\n' "${ANIX_TAILSCALE_NO_SWITCH:-}" "$*" >>"$ANIX_E2E_MAC_HOME/anix-calls.log"
 exit 0
 EOF
   chmod +x "$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin/anix"
@@ -195,8 +195,17 @@ EOF
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   grep -q '^tailscale = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
   grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
-  grep -q '^tailscale enable$' "$ANIX_E2E_MAC_HOME/anix-calls.log"
-  grep -q '^rex repair --login$' "$ANIX_E2E_MAC_HOME/anix-calls.log"
+  grep -q '^no-switch=1 tailscale enable$' "$ANIX_E2E_MAC_HOME/anix-calls.log"
+  grep -q '^no-switch= rex repair --login$' "$ANIX_E2E_MAC_HOME/anix-calls.log"
+}
+
+@test "a stuck Rex agent stops the checkout swap" {
+  export ANIX_E2E_LAUNCHCTL_STUCK=1
+  run mac --yes
+  [ "$status" -ne 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "could not stop the Rex LaunchAgents"
+  [[ ! -e "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]] ||
+    [[ $(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml") == $'tailscale = false\nrex = false' ]]
 }
 
 @test "fdesetup leaving FileVault on stops before the long wait" {

@@ -4,4 +4,12 @@ set -u
 state=${ANIX_E2E_MAC_SYSTEM:?}/anix-e2e
 mkdir -p "$state"
 printf '%s\n' "$*" >>"$state/launchctl.log"
-exit 0
+# The Rex agents are not loaded by default. A test can keep them stuck loaded
+# to exercise the pre-swap abort.
+case "${1:-}" in
+  print)
+    [[ ${ANIX_E2E_LAUNCHCTL_STUCK:-0} == 1 ]] && exit 0
+    exit 1
+    ;;
+  *) exit 0 ;;
+esac

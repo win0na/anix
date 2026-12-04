@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 /// How a child process talks to the terminal.
 ///
@@ -119,6 +119,73 @@ pub fn run_capture_stdin(
     let output = child
         .wait_with_output()
         .with_context(|| format!("could not wait for {program}"))?;
+    Ok(Output {
+        status: output.status,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+/// Run a command with `input` on stdin, collect its output, and kill it after
+/// `timeout`. Used for an app helper that can otherwise hang a LaunchAgent.
+pub fn run_capture_stdin_timeout(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    input: &[u8],
+    timeout: std::time::Duration,
+) -> Result<Output> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let mut command = Command::new(program);
+    command.args(args);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("could not run {program}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A child that exits early closes the pipe; its status and output are
+        // the useful result, so an EPIPE here is not a separate error.
+        let _ = stdin.write_all(input);
+    }
+    let finished = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let pid = child.id();
+    let watchdog = {
+        let finished = Arc::clone(&finished);
+        let timed_out = Arc::clone(&timed_out);
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + timeout;
+            while std::time::Instant::now() < deadline {
+                if finished.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if !finished.load(Ordering::SeqCst) {
+                timed_out.store(true, Ordering::SeqCst);
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGKILL);
+                }
+            }
+        })
+    };
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("could not wait for {program}"))?;
+    finished.store(true, Ordering::SeqCst);
+    let _ = watchdog.join();
+    if timed_out.load(Ordering::SeqCst) {
+        bail!("{program} timed out after {} seconds", timeout.as_secs());
+    }
     Ok(Output {
         status: output.status,
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

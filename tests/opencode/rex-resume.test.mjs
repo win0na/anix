@@ -29,6 +29,19 @@ test("the server plugin registers the shell-create hook", async () => {
   );
   assert.match(text, /Plugin\.define/);
   assert.match(text, /create\.before/);
+  // The hook callback must return the mutated input; a bare call would let a
+  // host that replaces rather than mutates keep the token.
+  assert.match(text, /return stripShellHook\(input\)/);
+});
+
+test("the resume report is strictly newer than the previous one", async () => {
+  const text = await readFile(
+    new URL("../../home/default/opencode/rex-resume/tui.js", import.meta.url),
+    "utf8",
+  );
+  const publish = text.slice(text.indexOf("function publish"), text.indexOf("function poll"));
+  assert.match(publish, /\(lastReported \+ 1\) \* 1000/);
+  assert.doesNotMatch(publish, /lastReported \* 1000/);
 });
 
 test("the shell-create hook strips the token from the child environment", () => {

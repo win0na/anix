@@ -124,9 +124,9 @@ Server → Tailscale** or **Tailscale** in the menu bar. The CLI reports
 ## OpenCode
 
 Anix installs the first-party OpenCode modules with the home configuration.
-`rex-resume` lets OpenCode resume inside Rex, and `rex-status` reports only the
-done and error states. OpenCode's native working and blocked states remain the
-source of truth. No extra setup is needed.
+`rex-resume` lets OpenCode resume inside Rex, and `rex-status` reports done and
+error, plus clearing its own records. OpenCode's native working and blocked
+states remain the source of truth. No extra setup is needed.
 
 ## Limits
 
@@ -141,8 +141,9 @@ alone. `anix tailscale disable` leaves the Rex tsnet node alone. Rex still
 works with host Tailscale off, but `anix rex doctor` warns because SSH, NFS,
 and the host fallback need it.
 
-The Mac retry agent stops after three attempts. `anix rex enable` starts a
-fresh budget, and a successful login resets it. If Rex is running when
+The Mac retry agent makes three attempts a day, then one synthetic retry after
+24 hours. `anix rex enable` starts a fresh budget, and a successful login resets
+it. The login agent keeps `rex=true` preferences enabled. If Rex is running when
 activation finds a newer pinned build, the app update waits; quit Rex and run
 `anix rebuild`.
 

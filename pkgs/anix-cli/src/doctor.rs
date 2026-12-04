@@ -401,14 +401,24 @@ fn tailscale_checks(checks: &mut Vec<Check>) {
         if tailscale::host_identity_ok(&status) {
             checks.push(Check::ok("tailscale-node", "host node is running as anix"));
         } else {
-            let name = status
-                .get("Self")
-                .and_then(|own| own.get("HostName"))
+            let own = status.get("Self");
+            let hostname = own
+                .and_then(|node| node.get("HostName"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unknown");
+            let label = own
+                .and_then(|node| node.get("DNSName"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .and_then(|name| name.trim_end_matches('.').split('.').next())
+                .unwrap_or(hostname);
             checks.push(
-                Check::action("tailscale-node", format!("host node is {name}, expected anix"))
-                    .fix("rename the node in the tailnet admin console, then rerun anix tailscale enable"),
+                Check::action(
+                    "tailscale-node",
+                    format!("host node is {label} (HostName {hostname}), expected anix"),
+                )
+                .fix("rename the node in the tailnet admin console, then rerun anix tailscale enable"),
             );
         }
     } else {
@@ -461,11 +471,15 @@ fn key_expiry_check_at(expiry: Option<&str>, now: &str) -> Check {
     if expiry.starts_with("0001-") {
         return Check::ok("tailscale-key", "host key does not expire");
     }
-    if now.is_empty() {
+    let Some(expiry_seconds) = probe::parse_rfc3339(expiry) else {
+        return Check::warn("tailscale-key", format!("host key expiry is not a valid timestamp ({expiry})"))
+            .fix("check the host node's key expiry in the admin console");
+    };
+    let Some(now_seconds) = probe::parse_rfc3339(now) else {
         return Check::warn("tailscale-key", "cannot determine today's date")
             .fix("check the host node's key expiry in the admin console");
-    }
-    if expiry <= now {
+    };
+    if expiry_seconds < now_seconds {
         return Check::action("tailscale-key", format!("host key expired ({expiry})"))
             .fix("reauthenticate the host node in the admin console");
     }
@@ -497,6 +511,8 @@ fn has_peer(status: &serde_json::Value, wanted: &str) -> bool {
                 let dns = node
                     .get("DNSName")
                     .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
                     .and_then(|name| name.trim_end_matches('.').split('.').next());
                 match dns {
                     Some(label) => label.eq_ignore_ascii_case(wanted),
@@ -932,7 +948,11 @@ mod tests {
         );
         assert_eq!(
             key_expiry_check_at(Some("not-a-date"), now).status,
-            Status::Ok
+            Status::Warn
+        );
+        assert_eq!(
+            key_expiry_check_at(Some("2026-12-04T18:00:00.5Z"), now).status,
+            Status::Action
         );
         assert_eq!(
             key_expiry_check_at(Some("2026-12-04T18:00:00Z"), "").status,

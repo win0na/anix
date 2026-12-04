@@ -62,7 +62,7 @@ pub enum Command {
     Repair(RepairArgs),
     /// Enable Rex in local/host.toml and switch.
     Enable,
-    /// Disable Rex in local/host.toml only.
+    /// Disable Rex, remove the enrolment record, and unload the macOS agents.
     Disable,
 }
 
@@ -462,6 +462,14 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
                 None => "not reported",
             }
         ));
+        if let Some(error) = ts
+            .error
+            .as_deref()
+            .map(redact_key_tokens)
+            .filter(|error| !error.trim().is_empty())
+        {
+            ui.info(&format!("tsnet error: {error}"));
+        }
         if let Some(auth) = &ts.auth_url {
             ui.info(&format!("auth URL: {auth}"));
         }
@@ -575,11 +583,14 @@ pub(crate) fn rex_peer_dns(status: &Value, suffix: &str, preferred: &str) -> Str
                         .and_then(Value::as_str)
                         .map(|name| name.trim_end_matches('.'))
                         .and_then(|name| name.split('.').next());
-                    let rank = [hostname, label]
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|name| rex_name_rank(name, preferred))
-                        .min()?;
+                    // The DNS label is the identity that can collide
+                    // (`HostName = amac-rex`, `DNSName = amac-rex-1`). Rank
+                    // on it when present so a suffixed DNS name never ties
+                    // the exact peer; fall back to HostName only without DNS.
+                    let name = label
+                        .filter(|name| !name.trim().is_empty())
+                        .or(hostname.filter(|name| !name.trim().is_empty()))?;
+                    let rank = rex_name_rank(name, preferred)?;
                     let online = node.get("Online").and_then(Value::as_bool).unwrap_or(false);
                     // Exact name first, then an online suffix, then an offline
                     // suffix; among suffixes, the smallest number.
@@ -1093,7 +1104,11 @@ fn doctor(ui: &Ui) -> Result<u8> {
             return Ok(3);
         }
     };
-    if flags.is_some_and(|flags| !flags.rex) {
+    let Some(flags) = flags else {
+        ui.info("no anix checkout; nothing to check");
+        return Ok(0);
+    };
+    if !flags.rex {
         ui.info("Rex: disabled in local/host.toml; nothing to check");
         return Ok(0);
     }
@@ -1179,6 +1194,14 @@ fn doctor(ui: &Ui) -> Result<u8> {
             if let Some(state) = &ts.state {
                 ui.info(&format!("tsnet state: {state}"));
             }
+            if let Some(error) = ts
+                .error
+                .as_deref()
+                .map(redact_key_tokens)
+                .filter(|error| !error.trim().is_empty())
+            {
+                ui.info(&format!("tsnet error: {error}"));
+            }
             if let Some(auth) = &ts.auth_url {
                 ui.info(&format!("auth URL: {auth}"));
             }
@@ -1204,7 +1227,6 @@ fn doctor(ui: &Ui) -> Result<u8> {
         }
     }
 
-    let flags = flags.unwrap_or_default();
     if !flags.tailscale {
         ui.warn("host Tailscale: off, but Rex is configured");
         ui.note("SSH and the Mac NFS mount may be unreachable over the tailnet");
@@ -1342,7 +1364,8 @@ fn temporary_repair(ui: &Ui, rex: &Rex, skill_failed: bool) -> Result<u8> {
     ui.warn("--temporary runs `rex server tailscale on`; it is not persisted");
     let ran = rex.run_temporary(&["server", "tailscale", "on"])?;
     if !ran.ok() {
-        bail!("temporary tsnet enable failed");
+        ui.fail("temporary tsnet enable failed");
+        return Ok(3);
     }
     ui.note("verify with `anix rex status`; run `anix rebuild` to persist the config");
     Ok(if skill_failed { 1 } else { 0 })
@@ -1488,6 +1511,28 @@ mod tests {
         );
         assert_eq!(
             rex_peer_dns(&json!({"Peer": {}}), "tailnet.ts.net", "anix-rex"),
+            "anix-rex.tailnet.ts.net"
+        );
+    }
+
+    #[test]
+    fn a_dns_collision_ranks_like_a_suffixed_name_even_when_hostname_is_exact() {
+        let status = json!({
+            "Peer": {
+                "collided": {
+                    "HostName": "anix-rex",
+                    "DNSName": "anix-rex-1.tailnet.ts.net.",
+                    "Online": true
+                },
+                "exact": {
+                    "HostName": "anix-rex",
+                    "DNSName": "anix-rex.tailnet.ts.net.",
+                    "Online": true
+                }
+            }
+        });
+        assert_eq!(
+            rex_peer_dns(&status, "tailnet.ts.net", "anix-rex"),
             "anix-rex.tailnet.ts.net"
         );
     }

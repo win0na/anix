@@ -318,7 +318,7 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     // agent can write an attempt after a snapshot, and it holds the old lock
     // inode while the checkout moves aside. The switch loads them again.
     let stopped = remote.key_run(&[
-        "for label in anix-rex-login anix-rex-retry; do /bin/launchctl bootout \"gui/$(id -u)/$label\" 2>/dev/null || true; done",
+        "for label in anix-rex-login anix-rex-retry; do launchctl bootout \"gui/$(id -u)/$label\" >/dev/null 2>&1 || true; done; for label in anix-rex-login anix-rex-retry; do if launchctl print \"gui/$(id -u)/$label\" >/dev/null 2>&1; then echo \"could not stop $label\" >&2; exit 1; fi; done",
     ])?;
     if !stopped.ok() {
         bail!("could not stop the Rex LaunchAgents before replacing the checkout");
@@ -345,24 +345,29 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         ui.note("run `anix tailscale key` on anix to enable headless enrolment");
     }
 
+    let seeded_host = if !checkout_existed {
+        Some("tailscale = true\nrex = true\n".to_string())
+    } else {
+        None
+    };
+    // Put the preserved files into the new checkout before the swap. If the
+    // copy or the swap fails, the old checkout still has its flags and
+    // enrolment record; a successful swap must never depend on a second SSH
+    // transfer.
+    restore_mac_local(
+        ui,
+        &remote,
+        old_host.or(seeded_host).as_deref(),
+        old_enrol.as_deref(),
+        "$HOME/.config/anix.new",
+    )?;
+
     let swap = remote.key_run(&[
         "set -euo pipefail; if [ -e \"$HOME/.config/anix\" ]; then mv \"$HOME/.config/anix\" \"$HOME/.config/anix.bak.$(date +%Y%m%d%H%M%S)\"; fi; mv \"$HOME/.config/anix.new\" \"$HOME/.config/anix\"",
     ])?;
     if !swap.ok() {
         bail!("could not move the new checkout into place on the Mac");
     }
-
-    let seeded_host = if !checkout_existed {
-        Some("tailscale = true\nrex = true\n".to_string())
-    } else {
-        None
-    };
-    restore_mac_local(
-        ui,
-        &remote,
-        old_host.or(seeded_host).as_deref(),
-        old_enrol.as_deref(),
-    )?;
 
     ui.step("Generating the Mac host key");
     if !remote.sudo(&password, "set -eu\nsudo ssh-keygen -A\n")?.ok() {
@@ -571,6 +576,8 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         return Ok(3);
     }
 
+    record_host_key(ui, &remote, &root, &config.mac_host)?;
+
     if options.no_first_switch {
         ui.ok("Mac prepared and host key added; first switch skipped");
         return Ok(0);
@@ -638,7 +645,6 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
                 ui.warn("Rex repair did not finish; the login LaunchAgent will retry");
             }
         }
-        record_host_key(ui, &remote, &root, &config.mac_host)?;
         ui.step("Installing the Herdr plugins");
         let command = remote_anix(&config.amac, "\"$cli\" herdr plugins");
         let ran = remote.key_run(&[command.as_str()])?;
@@ -1121,7 +1127,7 @@ fn remote_target(host: &str, user: &str) -> String {
 
 fn read_mac_local(ui: &Ui, remote: &Remote, name: &str) -> Result<Option<String>> {
     let command = format!(
-        "if [ -f \"$HOME/.config/anix/local/{name}\" ]; then cat \"$HOME/.config/anix/local/{name}\"; fi"
+        "if [ -e \"$HOME/.config/anix/local/{name}\" ]; then printf '1\\n'; cat \"$HOME/.config/anix/local/{name}\"; else printf '0\\n'; fi"
     );
     let output = remote.key_capture(&[command.as_str()])?;
     if !output.success() {
@@ -1130,21 +1136,21 @@ fn read_mac_local(ui: &Ui, remote: &Remote, name: &str) -> Result<Option<String>
             output.stderr.trim()
         );
     }
-    if output.stdout.is_empty() {
-        Ok(None)
-    } else {
-        ui.info(&format!("preserving the Mac's local/{name}"));
-        Ok(Some(output.stdout))
+    // Distinguish an absent file from a present empty one; an empty
+    // host.toml is a valid "both off" document and must survive the swap.
+    if let Some(rest) = output.stdout.strip_prefix("0\n") {
+        debug_assert!(rest.is_empty());
+        return Ok(None);
     }
+    let text = output.stdout.strip_prefix("1\n").unwrap_or(&output.stdout);
+    ui.info(&format!("preserving the Mac's local/{name}"));
+    Ok(Some(text.to_string()))
 }
 
 fn secure_temp_dir() -> Result<PathBuf> {
     use std::io::ErrorKind;
-    for attempt in 0..100 {
-        let dir = env::temp_dir().join(format!(
-            "anix-mac-local-{}-{attempt}",
-            std::process::id()
-        ));
+    for _ in 0..100 {
+        let dir = env::temp_dir().join(format!("anix-mac-local-{}", crate::ssh::suffix()));
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => return Ok(dir),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
@@ -1162,14 +1168,17 @@ fn secure_temp_dir() -> Result<PathBuf> {
 fn remote_anix(user: &str, command: &str) -> String {
     // The e2e fake Mac runs on the Linux host, where the real
     // /etc/profiles/per-user path exists. Let the fixture move that prefix so
-    // the test exercises the preferred path instead of the fallback.
+    // the test exercises the preferred path instead of the fallback. Both
+    // variables are set only by the e2e runner.
     let prefix = if std::env::var_os("ANIX_E2E_SOURCE").is_some() {
         std::env::var("ANIX_E2E_PROFILE_ROOT").unwrap_or_default()
     } else {
         String::new()
     };
     format!(
-        "cli={prefix}/etc/profiles/per-user/{user}/bin/anix; [ -x \"$cli\" ] || cli=\"$HOME/.nix-profile/bin/anix\"; [ -x \"$cli\" ] || cli=$(command -v anix || true); [ -n \"$cli\" ] || {{ echo 'anix CLI not found on the Mac; run anix install' >&2; exit 3; }}; {command}"
+        "cli={}/etc/profiles/per-user/{}/bin/anix; [ -x \"$cli\" ] || cli=\"$HOME/.nix-profile/bin/anix\"; [ -x \"$cli\" ] || cli=$(command -v anix || true); [ -n \"$cli\" ] || {{ echo 'anix CLI not found on the Mac; run anix install' >&2; exit 3; }}; {command}",
+        crate::ssh::shell_word(&prefix),
+        crate::ssh::shell_word(user)
     )
 }
 
@@ -1178,6 +1187,7 @@ fn restore_mac_local(
     remote: &Remote,
     host: Option<&str>,
     enrol: Option<&str>,
+    checkout: &str,
 ) -> Result<()> {
     let mut members = Vec::new();
     let mut files = Vec::new();
@@ -1210,8 +1220,10 @@ fn restore_mac_local(
         let _ = fs::remove_dir_all(&dir);
         return Err(error);
     }
-    let command = "set -e; mkdir -p \"$HOME/.config/anix/local\"; tar -xf - -C \"$HOME/.config/anix/local\"; [ ! -f \"$HOME/.config/anix/local/host.toml\" ] || chmod 0644 \"$HOME/.config/anix/local/host.toml\"; [ ! -f \"$HOME/.config/anix/local/rex-enrol.json\" ] || chmod 0600 \"$HOME/.config/anix/local/rex-enrol.json\"";
-    let copied = remote.copy(&dir, &members, command);
+    let command = format!(
+        "set -e; mkdir -p \"{checkout}/local\"; tar -xf - -C \"{checkout}/local\"; [ ! -f \"{checkout}/local/host.toml\" ] || chmod 0600 \"{checkout}/local/host.toml\"; [ ! -f \"{checkout}/local/rex-enrol.json\" ] || chmod 0600 \"{checkout}/local/rex-enrol.json\""
+    );
+    let copied = remote.copy(&dir, &members, &command);
     let _ = fs::remove_dir_all(&dir);
     copied.with_context(|| "could not restore the Mac's local flags")?;
     if host.is_some() {

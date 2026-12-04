@@ -16,7 +16,7 @@ export default Plugin.define({
   id: "rex-resume.server",
   async setup(context) {
     await context.shell.hook("create.before", (input) => {
-      stripShellHook(input);
+      return stripShellHook(input);
     });
   },
 });

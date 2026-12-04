@@ -33,7 +33,7 @@ static ASKPASS_PASSWORD: AtomicPtr<c_char> = AtomicPtr::new(ptr::null_mut());
 static ASKPASS_HELPER: AtomicPtr<c_char> = AtomicPtr::new(ptr::null_mut());
 static ASKPASS_HOOK: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn cleanup_askpass(_signal: c_int) {
+extern "C" fn cleanup_askpass(signal: c_int) {
     unsafe {
         let password = ASKPASS_PASSWORD.load(Ordering::SeqCst);
         if !password.is_null() {
@@ -47,6 +47,10 @@ extern "C" fn cleanup_askpass(_signal: c_int) {
         if !dir.is_null() {
             libc::rmdir(dir);
         }
+        // The handler is installed process-wide and is never removed. Return
+        // normally and every later Ctrl-C during the Mac waits would be
+        // swallowed. Exit as the shell convention requires.
+        libc::_exit(128 + signal);
     }
 }
 
@@ -87,7 +91,7 @@ fn clear(slot: &AtomicPtr<c_char>, pointer: *mut c_char) {
     }
 }
 
-fn suffix() -> String {
+pub(crate) fn suffix() -> String {
     use std::io::Read as _;
     if let Ok(mut file) = fs::File::open("/dev/urandom") {
         let mut bytes = [0u8; 16];
@@ -478,7 +482,7 @@ fn write_phase_input(
     Ok(())
 }
 
-fn shell_word(value: &str) -> String {
+pub(crate) fn shell_word(value: &str) -> String {
     if value
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))

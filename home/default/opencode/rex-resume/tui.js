@@ -66,7 +66,8 @@ export default Plugin.define({
         if (typeof id !== "string" || !id || id === "dummy") return;
         const root = rootOf(context, id);
         if (!root || root === lastRoot) return;
-        const now = Math.max(Date.now(), lastReported * 1000);
+        // Strictly newer than the previous report, as clear() already is.
+        const now = Math.max(Date.now(), (lastReported + 1) * 1000);
         write(resumeReport({
           pid: process.pid,
           argv: ["opencode", "--session", root],

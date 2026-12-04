@@ -542,13 +542,14 @@ function Get-TailscaleStatus([string]$Exe) {
 }
 function Test-TailscaleApc($Status) {
   if (-not $Status -or -not $Status.Self) { return $false }
-  if ([string]$Status.Self.HostName -ieq 'apc') { return $true }
+  # The DNS label gains a collision suffix; HostName can stay exact. Prefer
+  # the DNS identity and use HostName only when MagicDNS has no name yet.
   $dns = [string]$Status.Self.DNSName
-  if ($dns) {
+  if (-not [string]::IsNullOrWhiteSpace($dns)) {
     $label = $dns.TrimEnd('.').Split('.')[0]
-    if ($label -ieq 'apc') { return $true }
+    return ($label -ieq 'apc')
   }
-  return $false
+  return ([string]$Status.Self.HostName -ieq 'apc')
 }
 function Set-Tailscale {
   $exe = Install-TailscaleExe
@@ -579,9 +580,16 @@ function Set-Tailscale {
       # Create the target before copying so the ACL is restricted before any
       # key byte reaches %TEMP%. Copy-Item -Force keeps the existing ACL.
       $stream = [IO.File]::Create($temp); $stream.Close()
-      & icacls.exe $temp /inheritance:r /grant:r "$($env:USERNAME):(R)" /grant:r '*S-1-5-18:(R)' | Out-Null
+      # Use the current SID, not a bare profile name: UAC can elevate as a
+      # different admin, and Entra accounts do not resolve as local users.
+      $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+      & icacls.exe $temp /inheritance:r /grant:r "*$($userSid):(R)" /grant:r '*S-1-5-18:(R)' | Out-Null
       if ($LASTEXITCODE -ne 0) { throw 'could not restrict the temporary Tailscale key ACL' }
       Copy-Item -LiteralPath $AuthKeyFile -Destination $temp -Force
+      # Copy-Item can replace the target and inherit the directory ACL; apply
+      # the restriction again after the bytes are present.
+      & icacls.exe $temp /inheritance:r /grant:r "*$($userSid):(R)" /grant:r '*S-1-5-18:(R)' | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw 'could not restrict the temporary Tailscale key ACL' }
     }
     if (-not $status -or -not $status.Self -or $status.BackendState -ne 'Running') {
       if (-not $temp) {
@@ -1033,7 +1041,21 @@ function Invoke-Install {
     if ($LASTEXITCODE -ne 0) { $runAs = $anixUser }
   }
   Say "running anix install as $runAs"
-  $install = @('-d', $Distro, '-u', $runAs, '--', '/run/current-system/sw/bin/env', "ANIX_FLAKE=$Flake",
+  $installEnv = @("ANIX_FLAKE=$Flake")
+  if ($AuthKeyFile) {
+    if (-not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
+      Fail "-AuthKeyFile $AuthKeyFile does not exist"
+    }
+    # wslpath needs an absolute Windows path. The key itself never appears in
+    # the command line.
+    $resolvedKey = (Resolve-Path -LiteralPath $AuthKeyFile).ProviderPath
+    $wslKey = (& wsl.exe -d $Distro -- wslpath -u $resolvedKey 2>$null | Select-Object -First 1)
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslKey)) {
+      Fail "could not convert -AuthKeyFile $AuthKeyFile to a WSL path"
+    }
+    $installEnv += "ANIX_TAILSCALE_KEY_FILE=$(([string]$wslKey).Trim())"
+  }
+  $install = @('-d', $Distro, '-u', $runAs, '--', '/run/current-system/sw/bin/env') + $installEnv + @(
     '/run/current-system/sw/bin/nix',
     '--extra-experimental-features', 'nix-command flakes', 'run',
     "$Flake#anix", '--', 'install')
@@ -1071,6 +1093,10 @@ function Invoke-Install {
   if ($code -eq 3) {
     if ($installText -match 'wsl --shutdown') {
       Say 'WSL networking changed; run wsl --shutdown from Windows, then rerun this installer.'
+    } elseif ([string]::IsNullOrEmpty($installText)) {
+      # Interactive mode inherits stdio, so the reason is above rather than in
+      # $installText. Keep the .wslconfig checkpoint discoverable.
+      Say 'anix install needs a human step. If the message above mentions wsl --shutdown, run that from Windows first, then rerun this installer.'
     } else {
       Say 'anix install needs a human step; read the message above, then rerun this installer.'
     }

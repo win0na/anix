@@ -44,6 +44,80 @@ pub fn now_utc() -> String {
     probe("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"]).unwrap_or_default()
 }
 
+/// Parse an RFC 3339 timestamp to Unix seconds. Fractional seconds and a
+/// numeric offset are accepted. Returns `None` for a malformed value instead
+/// of letting a string comparison call it expired.
+pub(crate) fn parse_rfc3339(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    if bytes.len() < 20
+        || bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || !matches!(bytes.get(10), Some(b'T' | b't'))
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    fn number(bytes: &[u8], start: usize, len: usize) -> Option<i64> {
+        let slice = bytes.get(start..start + len)?;
+        if !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse().ok()
+    }
+    let year = number(bytes, 0, 4)?;
+    let month = number(bytes, 5, 2)?;
+    let day = number(bytes, 8, 2)?;
+    let hour = number(bytes, 11, 2)?;
+    let minute = number(bytes, 14, 2)?;
+    let second = number(bytes, 17, 2)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut index = 19;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == start {
+            return None;
+        }
+    }
+    let offset = match bytes.get(index) {
+        Some(b'Z' | b'z') if index + 1 == bytes.len() => 0,
+        Some(sign @ (b'+' | b'-')) => {
+            let hours = number(bytes, index + 1, 2)?;
+            if bytes.get(index + 3) != Some(&b':') {
+                return None;
+            }
+            let minutes = number(bytes, index + 4, 2)?;
+            if hours > 23 || minutes > 59 || index + 6 != bytes.len() {
+                return None;
+            }
+            let value = hours * 3600 + minutes * 60;
+            if *sign == b'+' { value } else { -value }
+        }
+        _ => return None,
+    };
+    // Howard Hinnant's civil-date conversion, with 1970-01-01 as day zero.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let shifted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
 /// The Nix system for this machine, such as `x86_64-linux` or `aarch64-darwin`.
 pub fn system() -> String {
     format!(
@@ -185,6 +259,23 @@ mod tests {
         let system = system();
         let (arch, os) = system.split_once('-').unwrap();
         assert!(!arch.is_empty() && !os.is_empty());
+    }
+
+    #[test]
+    fn rfc3339_parses_offsets_and_fractions() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339("2026-12-04T12:00:00Z"), Some(1_796_385_600));
+        assert_eq!(
+            parse_rfc3339("2026-12-04T14:00:00+02:00"),
+            parse_rfc3339("2026-12-04T12:00:00Z")
+        );
+        assert_eq!(
+            parse_rfc3339("2026-12-04T12:00:00.5Z"),
+            parse_rfc3339("2026-12-04T12:00:00Z")
+        );
+        assert_eq!(parse_rfc3339("not-a-date"), None);
+        assert_eq!(parse_rfc3339("2026-13-04T12:00:00Z"), None);
+        assert_eq!(parse_rfc3339("2026-12-04T12:00:00"), None);
     }
 
     #[test]

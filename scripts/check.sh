@@ -94,8 +94,12 @@ done
 for config in amac amac-intel; do
   agents=$(nix "${nix_flags[@]}" eval --json \
     ".#darwinConfigurations.$config.config.launchd.user.agents")
-  [[ $agents != *anix-rex-* ]] ||
+  [[ $agents != *'"anix-rex-login":'* && $agents != *'"anix-rex-retry":'* ]] ||
     fail "$config flags-off installs a Rex LaunchAgent"
+  [[ $(nix "${nix_flags[@]}" eval --json \
+    --apply 'users: builtins.all (u: !users.${u}.programs.rex.enable) (builtins.attrNames users)' \
+    ".#darwinConfigurations.$config.config.home-manager.users") == true ]] ||
+    fail "$config flags-off enables programs.rex"
 done
 
 # The git flake cannot see local/, so the checks above never parse the sops
@@ -155,6 +159,26 @@ done
 [[ $(nix "${nix_flags[@]}" eval --raw \
   "path:$flags_tree#nixosConfigurations.anix.config.services.rex.user") != "root" ]] ||
   fail "flags-on anix runs Rex as root"
+[[ $(nix "${nix_flags[@]}" eval --raw \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.socketMode") == "0660" ]] ||
+  fail "flags-on anix does not use socket mode 0660"
+[[ $(nix "${nix_flags[@]}" eval --raw \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.group") == "rex" ]] ||
+  fail "flags-on anix does not use the rex group"
+[[ $(nix "${nix_flags[@]}" eval --json \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.allowAnonymous") == false ]] ||
+  fail "flags-on anix allows anonymous Rex clients"
+[[ $(nix "${nix_flags[@]}" eval --json \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.tailnetAllowIdentified") == false ]] ||
+  fail "flags-on anix allows identified tailnet clients"
+[[ $(nix "${nix_flags[@]}" eval --json \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.tailscale.allowTailnetMembers") == false ]] ||
+  fail "flags-on anix allows tailnet members into Rex"
+nix "${nix_flags[@]}" eval --json \
+  "path:$flags_tree#nixosConfigurations.anix.config.services.tailscale.extraUpFlags" >"$tmp_dir/upflags.json" ||
+  fail "could not evaluate the host Tailscale up flags"
+grep -q -- '--hostname=anix' "$tmp_dir/upflags.json" ||
+  fail "flags-on anix does not name the host node anix"
 nix "${nix_flags[@]}" eval --json \
   "path:$flags_tree#nixosConfigurations.anix.config.sops.secrets" >"$tmp_dir/sops.json" ||
   fail "could not evaluate the flags-on sops secrets"
@@ -244,6 +268,11 @@ for key in services.rex.tailscale.authKeyFile services.tailscale.authKeyFile; do
     "path:$flags_tree#nixosConfigurations.anix.config.$key") == null ]] ||
     fail "anix $key is set without a secrets file"
 done
+for service in services.rex.enable services.tailscale.enable; do
+  [[ $(nix "${nix_flags[@]}" eval --json \
+    "path:$flags_tree#nixosConfigurations.anix.config.$service") == true ]] ||
+    fail "anix $service is off without a secrets file"
+done
 
 echo "==> bash -n scripts/*"
 while IFS= read -r -d '' file; do
@@ -286,6 +315,8 @@ else
 fi
 
 echo "==> pwsh parse install.ps1"
+# Only PowerShell 7 is available here. Reject the common 7-only AST nodes and
+# the null-coalescing operators below; this is a heuristic, not a 5.1 runtime.
 if command -v pwsh >/dev/null 2>&1; then
   pwsh_bin=pwsh
 else
@@ -301,11 +332,25 @@ else
     fail "PowerShell parse failed for install.ps1"
 fi
 
+# PowerShell 7's null-coalescing operators parse as ordinary binary or
+# assignment nodes, so the AST filter above does not catch them.
+if grep -Fq '??' "$repo_root/install.ps1"; then
+  fail "install.ps1 uses PowerShell 7-only ?? or ??= syntax"
+fi
+
 echo "==> install.ps1 elevation flags"
 grep -Fq "if (\$NoTailscale) { \$forward += '-NoTailscale' }" "$repo_root/install.ps1" ||
   fail "install.ps1 drops -NoTailscale when it elevates"
 grep -Fq "if (\$AuthKeyFile) { \$forward += @('-AuthKeyFile', \$AuthKeyFile) }" "$repo_root/install.ps1" ||
   fail "install.ps1 drops -AuthKeyFile when it elevates"
+grep -Fq "if (\$Yes) { \$forward += '-Yes' }" "$repo_root/install.ps1" ||
+  fail "install.ps1 drops -Yes when it elevates"
+grep -Fq "if (\$Migrate) { \$forward += '-Migrate' }" "$repo_root/install.ps1" ||
+  fail "install.ps1 drops -Migrate when it elevates"
+grep -Fq "if (\$NoMac) { \$forward += '-NoMac' }" "$repo_root/install.ps1" ||
+  fail "install.ps1 drops -NoMac when it elevates"
+grep -Fq 'ANIX_TAILSCALE_KEY_FILE=' "$repo_root/install.ps1" ||
+  fail "install.ps1 does not pass -AuthKeyFile into the WSL install"
 
 echo "==> cargo test pkgs/brew-shim"
 # A host cargo without a C compiler (a NixOS profile install, for example)

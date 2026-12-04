@@ -47,6 +47,10 @@ const REQUIRED_KEYS: [&str; 3] = ["mac-builder-key", "cachix-token", "mac-login-
 /// login.
 pub const TAILSCALE_AUTHKEY: &str = "tailscale-authkey";
 
+/// A key staged by `install.ps1 -AuthKeyFile`. The Windows wrapper converts the
+/// path to its WSL form and passes it through `wsl.exe env`.
+pub const TAILSCALE_KEY_FILE_ENV: &str = "ANIX_TAILSCALE_KEY_FILE";
+
 /// Key and secret handling for one checkout.
 pub struct Secrets<'a> {
     pub nix: &'a Nix<'a>,
@@ -429,6 +433,84 @@ impl<'a> Secrets<'a> {
         self.ui().ask_secret(label)
     }
 
+    /// A key supplied through `install.ps1 -AuthKeyFile` or the environment.
+    /// The value is read from a file, never from argv.
+    fn key_from_env(&self) -> Result<Option<String>> {
+        let Some(path) = env::var_os(TAILSCALE_KEY_FILE_ENV) else {
+            return Ok(None);
+        };
+        let path = PathBuf::from(path);
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("cannot read {TAILSCALE_KEY_FILE_ENV} file {}", path.display()))?;
+        Ok(Some(valid_tailscale_key(&text)?.to_string()))
+    }
+
+    /// Create a new encrypted secrets file. Used by the interactive install and
+    /// by `anix tailscale key` after a fresh unattended install left no file.
+    fn write_new_secrets(
+        &self,
+        cachix: &str,
+        macpass: &str,
+        tailscale: Option<&str>,
+    ) -> Result<()> {
+        let file = self.file();
+        let builder = builder_key()?;
+        let builder_text = fs::read_to_string(&builder)
+            .with_context(|| format!("cannot read {}", builder.display()))?;
+        let mut yaml = format!(
+            "mac-builder-key: |\n{}cachix-token: {}\nmac-login-password: {}\n",
+            indent(&builder_text),
+            yaml_quote(cachix),
+            yaml_quote(macpass)
+        );
+        if let Some(key) = tailscale {
+            yaml.push_str(&format!(
+                "{TAILSCALE_AUTHKEY}: {}\n",
+                yaml_quote(key)
+            ));
+        }
+
+        let personal = personal_key()?;
+        let public = self.age_pub(&personal)?;
+        let parent = file.parent().context("no parent for the secrets file")?;
+        fs::create_dir_all(parent)?;
+        // The document goes to sops on stdin. No plaintext copy is written into
+        // the checkout, so `nix shell --inputs-from path:<repo>` cannot copy it
+        // into the world-readable store, and no temp file survives an error.
+        let target = file.display().to_string();
+        let output = self.sops_stdin(
+            &[
+                "encrypt",
+                "--age",
+                &public,
+                "--input-type",
+                "yaml",
+                "--output-type",
+                "yaml",
+                "--filename-override",
+                target.as_str(),
+            ],
+            yaml.as_bytes(),
+        )?;
+        if !output.success() {
+            bail!(
+                "sops encrypt failed; no secrets were written: {}",
+                exit_reason(&output)
+            );
+        }
+        let enc = parent.join("secrets.yaml.enc");
+        write_text(&enc, &output.stdout)?;
+        fs::rename(&enc, &file)?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+        self.ui()
+            .info(&format!("wrote {}; it is gitignored", file.display()));
+        self.ui().info(
+            "back it up: grep AGE-SECRET-KEY ~/.config/sops/age/keys.txt | anix apw secret set anix-sops-age-key --value-stdin",
+        );
+        self.check_keys_requiring(self.tailscale_key_required()?)?;
+        Ok(())
+    }
+
     pub fn ensure_secrets(&self, mac_side: bool) -> Result<()> {
         let file = self.file();
         let exists = file.metadata().map(|m| m.len() > 0).unwrap_or(false);
@@ -445,16 +527,17 @@ impl<'a> Secrets<'a> {
                 self.ui().info("would create the encrypted secrets file");
                 return Ok(());
             }
-            if self.ui().assume_yes && require_tailscale_key {
+            let env_key = self.key_from_env()?;
+            if self.ui().assume_yes && require_tailscale_key && env_key.is_none() {
                 // An unattended fresh install has no way to enter the key.
                 // Continue without sops: the module leaves both nodes in
-                // needs_login, and a later interactive install can add the
-                // key and run the switch.
+                // needs_login, and a later `anix tailscale key` can create the
+                // file and add the key.
                 self.ui().warn(
                     "tailscale-authkey is missing; the install continues without sops",
                 );
                 self.ui().note(
-                    "the host and Rex nodes start in needs_login; rerun `anix install` without --yes to store the key",
+                    "the host and Rex nodes start in needs_login; rerun `anix install` without --yes or run `anix tailscale key` to store the key",
                 );
                 return Ok(());
             }
@@ -467,67 +550,27 @@ impl<'a> Secrets<'a> {
                 return Ok(());
             }
 
-            let builder = builder_key()?;
-            let builder_text = fs::read_to_string(&builder)
-                .with_context(|| format!("cannot read {}", builder.display()))?;
             let cachix = self.ask_secret_or_empty("Cachix token (blank to skip):")?;
             let macpass = self.ask_secret_or_empty("Mac login password (blank to skip):")?;
             let tailscale = if require_tailscale_key {
-                self.ask_secret_or_empty("Tailscale auth key (required; blank stops the install):")?
+                match env_key {
+                    Some(key) => Some(key),
+                    None => {
+                        let key = self.ask_secret_or_empty(
+                            "Tailscale auth key (required; blank stops the install):",
+                        )?;
+                        if key.trim().is_empty() {
+                            bail!(
+                                "tailscale-authkey is required while host Tailscale or Rex is enabled"
+                            );
+                        }
+                        Some(valid_tailscale_key(&key)?.to_string())
+                    }
+                }
             } else {
-                String::new()
+                None
             };
-            let mut yaml = format!(
-                "mac-builder-key: |\n{}cachix-token: {}\nmac-login-password: {}\n",
-                indent(&builder_text),
-                yaml_quote(&cachix),
-                yaml_quote(&macpass)
-            );
-            if require_tailscale_key {
-                yaml.push_str(&format!(
-                    "{TAILSCALE_AUTHKEY}: {}\n",
-                    yaml_quote(&tailscale)
-                ));
-            }
-
-            let personal = personal_key()?;
-            let public = self.age_pub(&personal)?;
-            let parent = file.parent().context("no parent for the secrets file")?;
-            fs::create_dir_all(parent)?;
-            // The document goes to sops on stdin. No plaintext copy is written into
-            // the checkout, so `nix shell --inputs-from path:<repo>` cannot copy it
-            // into the world-readable store, and no temp file survives an error.
-            let target = file.display().to_string();
-            let output = self.sops_stdin(
-                &[
-                    "encrypt",
-                    "--age",
-                    &public,
-                    "--input-type",
-                    "yaml",
-                    "--output-type",
-                    "yaml",
-                    "--filename-override",
-                    target.as_str(),
-                ],
-                yaml.as_bytes(),
-            )?;
-            if !output.success() {
-                bail!(
-                    "sops encrypt failed; no secrets were written: {}",
-                    exit_reason(&output)
-                );
-            }
-            let enc = parent.join("secrets.yaml.enc");
-            write_text(&enc, &output.stdout)?;
-            fs::rename(&enc, &file)?;
-            fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
-            self.ui()
-                .info(&format!("wrote {}; it is gitignored", file.display()));
-            self.ui().info(
-                "back it up: grep AGE-SECRET-KEY ~/.config/sops/age/keys.txt | anix apw secret set anix-sops-age-key --value-stdin",
-            );
-            self.check_keys_requiring(require_tailscale_key)?;
+            self.write_new_secrets(&cachix, &macpass, tailscale.as_deref())?;
             return Ok(());
         }
 
@@ -591,9 +634,22 @@ impl<'a> Secrets<'a> {
         if require_tailscale_key {
             let current = self.get(TAILSCALE_AUTHKEY).unwrap_or_default();
             if is_empty_secret(&current) {
-                let key = self.ask_secret_or_empty("Tailscale auth key (required; blank stops the install):")?;
-                self.set_value(TAILSCALE_AUTHKEY, key.trim())?;
-                if key.trim().is_empty() {
+                let key = match self.key_from_env()? {
+                    Some(key) => Some(key),
+                    None => {
+                        let raw = self.ask_secret_or_empty(
+                            "Tailscale auth key (required; blank stops the install):",
+                        )?;
+                        if raw.trim().is_empty() {
+                            None
+                        } else {
+                            Some(valid_tailscale_key(&raw)?.to_string())
+                        }
+                    }
+                };
+                if let Some(key) = key {
+                    self.set_value(TAILSCALE_AUTHKEY, &key)?;
+                } else {
                     self.ui().warn(
                         "tailscale-authkey is empty; the install stops until you run `anix tailscale key`",
                     );
@@ -626,20 +682,24 @@ impl<'a> Secrets<'a> {
             self.ui().info("tailscale-authkey: present");
             return Ok(());
         }
-        if !self.file().exists() {
-            bail!(
-                "{} is missing; run anix install first",
-                self.file().display()
-            );
-        }
-        if self.ui().assume_yes {
+        let env_key = self.key_from_env()?;
+        if env_key.is_none() && self.ui().assume_yes {
             bail!(
                 "tailscale-authkey is missing; rerun `anix tailscale key` without --yes to enter it"
             );
         }
-        let key = self.ui().ask_secret("Tailscale auth key: ")?;
-        let key = valid_tailscale_key(&key)?;
-        self.set_value(TAILSCALE_AUTHKEY, key)?;
+        let key = match env_key {
+            Some(key) => key,
+            None => {
+                let raw = self.ui().ask_secret("Tailscale auth key: ")?;
+                valid_tailscale_key(&raw)?.to_string()
+            }
+        };
+        if self.file().exists() {
+            self.set_value(TAILSCALE_AUTHKEY, &key)?;
+        } else {
+            self.write_new_secrets("", "", Some(&key))?;
+        }
         self.ui().info("tailscale-authkey: stored");
         Ok(())
     }
@@ -651,18 +711,22 @@ impl<'a> Secrets<'a> {
             self.ui().info("would prompt for a Tailscale auth key and store it");
             return Ok(());
         }
-        if !self.file().exists() {
-            bail!(
-                "{} is missing; run anix install first",
-                self.file().display()
-            );
-        }
         if self.ui().assume_yes {
             bail!("storing a Tailscale key needs a prompt; rerun without --yes");
         }
-        let key = self.ui().ask_secret("Tailscale auth key: ")?;
-        let key = valid_tailscale_key(&key)?;
-        self.set_value(TAILSCALE_AUTHKEY, key)?;
+        let env_key = self.key_from_env()?;
+        let key = match env_key {
+            Some(key) => key,
+            None => {
+                let raw = self.ui().ask_secret("Tailscale auth key: ")?;
+                valid_tailscale_key(&raw)?.to_string()
+            }
+        };
+        if self.file().exists() {
+            self.set_value(TAILSCALE_AUTHKEY, &key)?;
+        } else {
+            self.write_new_secrets("", "", Some(&key))?;
+        }
         Ok(())
     }
 
@@ -681,7 +745,7 @@ impl<'a> Secrets<'a> {
         Ok(value.trim().to_string())
     }
 
-    fn tailscale_key_present(&self) -> bool {
+    pub(crate) fn tailscale_key_present(&self) -> bool {
         self.has(TAILSCALE_AUTHKEY) && !is_empty_secret(&self.get(TAILSCALE_AUTHKEY).unwrap_or_default())
     }
 

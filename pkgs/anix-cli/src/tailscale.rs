@@ -679,6 +679,22 @@ fn enable(ui: &Ui) -> Result<u8> {
         }
     }
 
+    // sops-nix declares `tailscale-authkey` as soon as the flag is written, so
+    // a secrets file that exists without the key would fail the switch before
+    // the post-switch prompt. Check first. An already-running node does not
+    // need the key unless the file exists and the next switch would declare
+    // the missing secret.
+    let already_up = status_json(ui).ok().is_some_and(|status| {
+        status
+            .get("BackendState")
+            .and_then(Value::as_str)
+            .is_some_and(|state| state == "Running")
+            && host_identity_ok(&status)
+    });
+    if !already_up || (secrets.file().exists() && !secrets.tailscale_key_present()) {
+        secrets.ensure_tailscale_key()?;
+    }
+
     let mut flags = HostFlags::load(&root)?;
     flags.tailscale = true;
     if ui.dry_run {
@@ -994,13 +1010,15 @@ fn summarize(status: &Value) -> Summary {
 fn windows_node(node: &Value) -> Option<WindowsNode> {
     let hostname = string(node, "HostName");
     let dns_name = string(node, "DNSName");
-    let named = hostname
-        .as_deref()
-        .is_some_and(|name| name.eq_ignore_ascii_case("apc"))
-        || dns_name
+    // The DNS label is the identity that gains a collision suffix. Accept the
+    // HostName only when no DNS name exists; otherwise `apc-1` must not pass
+    // as `apc`.
+    let named = match dns_name.as_deref().and_then(first_label) {
+        Some(label) => label.eq_ignore_ascii_case("apc"),
+        None => hostname
             .as_deref()
-            .and_then(first_label)
-            .is_some_and(|label| label.eq_ignore_ascii_case("apc"));
+            .is_some_and(|name| name.eq_ignore_ascii_case("apc")),
+    };
     if !named {
         return None;
     }

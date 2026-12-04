@@ -8,13 +8,13 @@
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::thread::sleep;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -480,8 +480,10 @@ pub(crate) fn identity_ok(dns_name: Option<&str>, wanted: &str) -> bool {
     if label.eq_ignore_ascii_case(wanted) {
         return true;
     }
+    let label = label.to_ascii_lowercase();
+    let wanted = wanted.to_ascii_lowercase();
     label
-        .strip_prefix(wanted)
+        .strip_prefix(&wanted)
         .and_then(|rest| rest.strip_prefix('-'))
         .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
 }
@@ -498,7 +500,9 @@ fn host_exact(name: Option<&str>, wanted: &str) -> bool {
 /// The tailnet identity is the DNS label when one exists; `HostName` alone
 /// can stay exact while the DNS name gains a collision suffix.
 fn host_identity(hostname: Option<&str>, dns_name: Option<&str>, wanted: &str) -> bool {
-    match dns_name {
+    // Tailscale emits `"DNSName": ""` while MagicDNS is off or not yet
+    // assigned. An empty string is not a name; fall back to HostName.
+    match dns_name.filter(|dns| !dns.trim().is_empty()) {
         Some(dns) => host_exact(Some(dns), wanted),
         None => host_exact(hostname, wanted),
     }
@@ -858,8 +862,14 @@ fn stop(ui: &Ui, confirm: bool) -> Result<u8> {
         ui.info("Rex is not running; nothing to stop");
         return Ok(0);
     }
-    if confirm && !ui.assume_yes && !ui.ask("Quit Rex? Running Rex sessions end.", false)? {
-        return Ok(0);
+    if confirm && !ui.assume_yes {
+        if !std::io::stdin().is_terminal() {
+            ui.warn("not a terminal; pass --yes to quit Rex");
+            return Ok(3);
+        }
+        if !ui.ask("Quit Rex? Running Rex sessions end.", false)? {
+            return Ok(0);
+        }
     }
     if !quit_app(ui)? {
         ui.fail("Rex did not quit");
@@ -878,8 +888,14 @@ fn restart(ui: &Ui) -> Result<u8> {
     if !app_running() {
         return start(ui);
     }
-    if !ui.assume_yes && !ui.ask("Restart Rex? Running Rex sessions end.", false)? {
-        return Ok(0);
+    if !ui.assume_yes {
+        if !std::io::stdin().is_terminal() {
+            ui.warn("not a terminal; pass --yes to restart Rex");
+            return Ok(3);
+        }
+        if !ui.ask("Restart Rex? Running Rex sessions end.", false)? {
+            return Ok(0);
+        }
     }
     if !quit_app(ui)? {
         ui.fail("Rex did not quit");
@@ -1176,8 +1192,14 @@ fn host_tailscale_checks(ui: &Ui, actions: &mut bool) {
             dns.unwrap_or("no DNS name")
         ));
     } else {
+        let label = dns
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .and_then(|name| name.trim_end_matches('.').split('.').next())
+            .or(hostname)
+            .unwrap_or("unknown");
         ui.warn(&format!(
-            "host node: {} (expected amac)",
+            "host node: {label} (HostName {}); expected amac",
             hostname.unwrap_or("unknown")
         ));
         *actions = true;
@@ -1207,6 +1229,10 @@ fn host_tailscale_checks(ui: &Ui, actions: &mut bool) {
         }
         Expiry::Ok => ui.ok("host node key: not expired"),
         Expiry::Unknown => ui.info("host node key expiry: not locally available"),
+        Expiry::Invalid => {
+            ui.warn("host node key expiry: not a valid timestamp");
+            *actions = true;
+        }
     }
     if has_peer(&status, "apc") {
         ui.ok("Windows node: apc");
@@ -1237,10 +1263,11 @@ pub(crate) enum Expiry {
     Today,
     Ok,
     Unknown,
+    Invalid,
 }
 
-/// `KeyExpiry` is RFC 3339 UTC. `now` is produced by `date -u`, so a plain
-/// lexicographic comparison is enough for the `YYYY-...Z` form.
+/// `KeyExpiry` is RFC 3339 UTC. Compare parsed instants so a fractional
+/// second or a numeric offset cannot sort before an earlier-looking string.
 pub(crate) fn expiry_state(expiry: Option<&str>, now: &str) -> Expiry {
     let Some(expiry) = expiry.map(str::trim).filter(|text| !text.is_empty()) else {
         return Expiry::Unknown;
@@ -1248,12 +1275,14 @@ pub(crate) fn expiry_state(expiry: Option<&str>, now: &str) -> Expiry {
     if expiry.starts_with("0001-01-01") {
         return Expiry::Ok;
     }
-    if now.is_empty() {
+    let Some(expiry_seconds) = crate::probe::parse_rfc3339(expiry) else {
+        return Expiry::Invalid;
+    };
+    let Some(now_seconds) = crate::probe::parse_rfc3339(now) else {
         return Expiry::Unknown;
-    }
-    // Compare the full timestamp first: a key that expired this morning is
-    // expired, not merely "today".
-    if expiry <= now {
+    };
+    // A key expiring later in the same second is today, not expired.
+    if expiry_seconds < now_seconds {
         return Expiry::Expired;
     }
     if expiry.get(..10) == now.get(..10) {
@@ -1295,7 +1324,9 @@ pub(crate) fn prefs_mismatch_values(
     if enabled.is_some_and(truthy) && hostname.is_none() {
         wrong.push(format!("{PREF_HOSTNAME} is not set"));
     }
-    if enabled.is_some() && members.is_none() {
+    // Member policy only matters while tsnet is enabled. A user who turned
+    // tsnet off deliberately should not see a member mismatch.
+    if enabled.is_some_and(truthy) && members.is_none() {
         wrong.push(format!("{PREF_MEMBERS} is not set"));
     }
     if hostname.is_some_and(|value| !identity_ok(Some(value), HOSTNAME)) {
@@ -1369,6 +1400,13 @@ fn apply_prefs_values(ui: &Ui, include_enabled: bool) -> Result<u8> {
         wanted.push((PREF_ENABLED, "true", Some("-bool")));
     }
     for (key, value, kind) in &wanted {
+        // Keep an effective collision name (`amac-rex-1`) instead of rewriting
+        // it to `amac-rex` on every login. `pref_value_matches` accepts both.
+        if *key == PREF_HOSTNAME
+            && pref(key).is_some_and(|actual| identity_ok(Some(&actual), HOSTNAME))
+        {
+            continue;
+        }
         if !defaults_write(&uid, key, value, *kind) {
             ui.note(&format!(
                 "could not write {PREF_DOMAIN} {key} through the GUI session"
@@ -1595,12 +1633,26 @@ impl Lock {
             .mode(0o600)
             .open(&path)
             .with_context(|| format!("could not open {}", path.display()))?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("could not lock {}", path.display()));
+        // A hung login/retry child must not block every future agent forever.
+        // Try for a bounded minute, then report the lock holder's path.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Self { file });
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(error).with_context(|| format!("could not lock {}", path.display()));
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "timed out waiting for the Rex enrolment lock {}; another login or retry is still running",
+                    path.display()
+                );
+            }
+            sleep(Duration::from_millis(250));
         }
-        Ok(Self { file })
     }
 }
 
@@ -1967,7 +2019,21 @@ fn attempt_enrol(
     ];
     let input = format!("{}\n", key.trim());
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let output = proc::run_capture_stdin(&program, &refs, &REX_ENV, input.as_bytes())?;
+    let output = match proc::run_capture_stdin_timeout(
+        &program,
+        &refs,
+        &REX_ENV,
+        input.as_bytes(),
+        Duration::from_secs(90),
+    ) {
+        Ok(output) => output,
+        Err(error) => {
+            lock.mutate(root, |enrol| enrol.finish_failure())?;
+            ui.fail(&format!("Rex enrolment did not finish: {error:#}"));
+            ui.note("quit and reopen Rex, then run `anix rex repair`");
+            return Ok(3);
+        }
+    };
     // Never echo the child's output blindly: it is normally safe, but the key
     // went in on stdin and must not come back through a log.
     let combined = format!(
@@ -2074,7 +2140,7 @@ fn retry_note(ui: &Ui, retry_left: bool) {
     if retry_left {
         ui.note("the retry LaunchAgent will try again");
     } else {
-        ui.note("retry budget exhausted (3 attempts); run `anix rex repair --login` after fixing");
+        ui.note("retry budget exhausted (3 attempts); run `anix rex repair` after fixing");
     }
 }
 
@@ -2323,7 +2389,7 @@ fn default_repair(ui: &Ui, root: &Path, lock: &Lock, temporary: bool) -> Result<
             return temporary_repair(ui);
         }
         // Hostname/member policy only; enabled waits for a healthy node.
-        let pref_code = apply_pre_enrol_prefs(ui)?;
+        apply_pre_enrol_prefs(ui)?;
         let code = attempt_enrol(ui, root, lock, &ts, Attempt::Repair)?;
         if code == 1 {
             ui.note("interactive repair made one attempt");
@@ -2331,7 +2397,9 @@ fn default_repair(ui: &Ui, root: &Path, lock: &Lock, temporary: bool) -> Result<
             return Ok(3);
         }
         if code == 0 {
-            return Ok(pref_code);
+            // attempt_enrol applied the full preference set on success; the
+            // pre-enrol result (no GUI, partial write) is stale.
+            return Ok(0);
         }
         return Ok(code);
     }
@@ -2440,12 +2508,20 @@ fn disable(ui: &Ui) -> Result<u8> {
         drop(lock);
     }
     let mut unloaded = true;
-    if let Some(uid) = gui_uid() {
-        for label in [LOGIN_LABEL, RETRY_LABEL] {
-            let loaded = run_ok("launchctl", &["print", &format!("gui/{uid}/{label}")]);
-            if loaded {
-                unloaded &= bootout(&uid, label);
+    match gui_uid() {
+        Some(uid) => {
+            for label in [LOGIN_LABEL, RETRY_LABEL] {
+                let loaded = run_ok("launchctl", &["print", &format!("gui/{uid}/{label}")]);
+                if loaded {
+                    unloaded &= bootout(&uid, label);
+                }
             }
+        }
+        None => {
+            // No GUI domain means the agents cannot be inspected or unloaded
+            // here. Do not claim they are gone.
+            unloaded = false;
+            ui.warn("could not inspect the GUI session; the Rex LaunchAgents may still be loaded");
         }
     }
     ui.info(&format!("wrote {}", host::path(&root).display()));
@@ -2755,7 +2831,12 @@ mod tests {
     #[test]
     fn the_preference_mismatch_rules_are_explicit() {
         assert_eq!(prefs_mismatch_values(None, None, None), None);
-        assert!(prefs_mismatch_values(Some("0"), None, None).is_some());
+        // A deliberately disabled tsnet needs the enabled flag fixed, but the
+        // member policy is irrelevant while it is off.
+        assert_eq!(
+            prefs_mismatch_values(Some("0"), None, None).as_deref(),
+            Some("rex.server.tailnet-enabled is not true")
+        );
         assert!(prefs_mismatch_values(Some("1"), Some("other"), None).is_some());
         assert!(prefs_mismatch_values(Some("1"), Some(HOSTNAME), Some("1")).is_some());
         assert_eq!(
@@ -2766,6 +2847,14 @@ mod tests {
             prefs_mismatch_values(Some("1"), Some("amac-rex-1"), Some("0")),
             None
         );
+    }
+
+    #[test]
+    fn an_empty_dns_name_falls_back_to_hostname() {
+        assert!(host_identity(Some("amac"), Some(""), "amac"));
+        assert!(host_identity(Some("amac"), None, "amac"));
+        assert!(!host_identity(Some("amac"), Some("amac-1.tailnet.ts.net."), "amac"));
+        assert!(identity_ok(Some("AMAC-REX-1"), "amac-rex"));
     }
 
     #[test]
@@ -2789,6 +2878,26 @@ mod tests {
         assert_eq!(expiry_state(Some("0001-01-01T00:00:00Z"), ""), Expiry::Ok);
         assert_eq!(expiry_state(None, "2026-12-04T00:00:00Z"), Expiry::Unknown);
         assert_eq!(expiry_state(Some("2027-01-01T00:00:00Z"), ""), Expiry::Unknown);
+        assert_eq!(
+            expiry_state(Some("not-a-date"), "2026-12-04T00:00:00Z"),
+            Expiry::Invalid
+        );
+        // A fraction later in the same second must not sort before the whole
+        // second and look expired.
+        assert_eq!(
+            expiry_state(
+                Some("2026-12-04T12:00:00.5Z"),
+                "2026-12-04T12:00:00Z"
+            ),
+            Expiry::Today
+        );
+        assert_eq!(
+            expiry_state(
+                Some("2026-12-04T14:00:00+02:00"),
+                "2026-12-04T12:00:00Z"
+            ),
+            Expiry::Today
+        );
     }
 
     #[test]

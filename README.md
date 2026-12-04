@@ -24,8 +24,10 @@ The scripts' internal steps are in [How it works](docs/how-it-works.md).
 
 `anix install` asks for the Linux user, the macOS short name, the Mac SSH
 host, the project root, and the time zone. It writes `local/anix.toml`,
-`local/.sops.yaml`, `local/secrets/secrets.yaml`, and `local/mac-builder.pub`,
-all gitignored.
+`local/.sops.yaml`, `local/secrets/secrets.yaml`, `local/host.toml`, and
+`local/mac-builder.pub`, all gitignored. A fresh `--yes` install without a
+Tailscale key writes no secrets file; run `anix tailscale key` or an interactive
+install to add it.
 
 Back up `~/.config/sops/age/keys.txt`. Without it secrets do not decrypt.
 
