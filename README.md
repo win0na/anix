@@ -53,7 +53,7 @@ migrate.
 
 ## Docs
 
-[Install](docs/install.md) · [Migration](docs/migration.md) · [How it works](docs/how-it-works.md) · [Reference](docs/reference.md) · [Operate](docs/operate.md) · [Troubleshooting](docs/troubleshooting.md) · [Editor](docs/editor.md)
+[Install](docs/install.md) · [Migration](docs/migration.md) · [How it works](docs/how-it-works.md) · [Rex](docs/rex.md) · [Reference](docs/reference.md) · [Operate](docs/operate.md) · [Troubleshooting](docs/troubleshooting.md) · [Editor](docs/editor.md)
 
 ## License
 

@@ -37,7 +37,7 @@ pub enum Command {
     Enable,
     /// Disable host Tailscale in local/host.toml only.
     Disable,
-    /// Set or rotate the sops tailscale-authkey.
+    /// Set or rotate the sops tailscale-authkey (macOS is read-only).
     Key,
 }
 

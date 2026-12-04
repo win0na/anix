@@ -1,6 +1,6 @@
 # How it works
 
-The task pages say what you run and what you see. This page holds the behavior behind them. Flags, paths, and exit codes are in [Reference](reference.md).
+The task pages say what you run and what you see. This page holds the behavior behind them. Flags, paths, and exit codes are in [Reference](reference.md). Rex's service, app, and OpenCode hooks are in [Rex](rex.md).
 
 ## Install and first switch
 

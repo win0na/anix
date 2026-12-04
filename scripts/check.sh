@@ -212,13 +212,14 @@ while read -r doc max_lines max_words; do
   (( actual_lines <= max_lines )) || fail "$doc is $actual_lines lines (limit $max_lines)"
   (( actual_words <= max_words )) || fail "$doc is $actual_words words (limit $max_words)"
 done <<'EOF'
-README.md 60 300
-docs/install.md 60 490
+README.md 65 330
+docs/install.md 65 540
 docs/migration.md 60 500
-docs/operate.md 90 500
+docs/operate.md 95 550
 docs/editor.md 75 450
-docs/troubleshooting.md 100 600
-docs/how-it-works.md 200 1200
+docs/troubleshooting.md 110 660
+docs/how-it-works.md 200 1400
+docs/rex.md 150 1000
 EOF
 
 

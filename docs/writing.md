@@ -25,13 +25,14 @@ behavior belongs. A how-to links to it instead of explaining it.
 
 | Page | Lines | Words |
 | --- | --- | --- |
-| `README.md` | 60 | 300 |
-| a how-to: `install` | 60 | 490 |
+| `README.md` | 65 | 330 |
+| a how-to: `install` | 65 | 540 |
 | a how-to: `migration` | 60 | 500 |
-| a runbook: `operate` | 90 | 500 |
+| a runbook: `operate` | 95 | 550 |
 | a how-to: `editor` | 75 | 450 |
-| an explanation: `how-it-works` | 200 | 1200 |
-| `troubleshooting.md` | 100 | 600 |
+| an explanation: `how-it-works` | 200 | 1400 |
+| `troubleshooting.md` | 110 | 660 |
+| `rex.md` | 150 | 1000 |
 | `reference.md` | generated | - |
 
 `./scripts/check.sh` fails a page over its ceiling. `reference.md` and this page

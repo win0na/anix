@@ -2,7 +2,8 @@
 
 Each entry names the error, its cause, and the fix. Exit codes are in
 [Reference](reference.md). For the mechanism behind a fix, read
-[How it works](how-it-works.md).
+[How it works](how-it-works.md). Rex login and endpoint errors are in
+[Rex](rex.md).
 
 ## `nix is not on PATH`
 

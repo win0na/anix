@@ -336,7 +336,7 @@ Report or change host Tailscale
 | `anix tailscale status` | Report the host node, MagicDNS, builtin Rex path, and Windows node |
 | `anix tailscale enable` | Enable host Tailscale and apply the switch |
 | `anix tailscale disable` | Disable host Tailscale in local/host.toml only |
-| `anix tailscale key` | Set or rotate the sops tailscale-authkey |
+| `anix tailscale key` | Set or rotate the sops tailscale-authkey (macOS is read-only) |
 
 ### `anix tailscale status`
 
@@ -368,7 +368,7 @@ Disable host Tailscale in local/host.toml only
 
 ### `anix tailscale key`
 
-Set or rotate the sops tailscale-authkey
+Set or rotate the sops tailscale-authkey (macOS is read-only)
 
 | Argument | Default | What it does |
 | --- | --- | --- |
@@ -388,14 +388,14 @@ Operate the Rex server
 | --- | --- |
 | `anix rex status` | Report Rex and the builtin tsnet state |
 | `anix rex endpoint` | Print the builtin endpoint and GUI Add Remote Host values |
-| `anix rex start` | Start rex.service |
-| `anix rex stop` | Stop rex.service |
-| `anix rex restart` | Restart rex.service |
-| `anix rex logs` | Read the Rex service journal |
+| `anix rex start` | Start the Rex server |
+| `anix rex stop` | Stop the Rex server |
+| `anix rex restart` | Restart the Rex server |
+| `anix rex logs` | Read the Rex server log |
 | `anix rex hosts` | Print the Rex CLI host list, or check it |
 | `anix rex config` | Check or reload the Rex server config |
 | `anix rex doctor` | Check Rex, tsnet, groups, and host Tailscale |
-| `anix rex repair` | Verify builtin tsnet and report the switch that applies config |
+| `anix rex repair` | Verify builtin tsnet and report the next step |
 | `anix rex enable` | Enable Rex in local/host.toml and switch |
 | `anix rex disable` | Disable Rex in local/host.toml only |
 
@@ -420,7 +420,7 @@ Print the builtin endpoint and GUI Add Remote Host values
 
 ### `anix rex start`
 
-Start rex.service
+Start the Rex server
 
 | Argument | Default | What it does |
 | --- | --- | --- |
@@ -429,7 +429,7 @@ Start rex.service
 
 ### `anix rex stop`
 
-Stop rex.service
+Stop the Rex server
 
 | Argument | Default | What it does |
 | --- | --- | --- |
@@ -438,7 +438,7 @@ Stop rex.service
 
 ### `anix rex restart`
 
-Restart rex.service
+Restart the Rex server
 
 | Argument | Default | What it does |
 | --- | --- | --- |
@@ -447,7 +447,7 @@ Restart rex.service
 
 ### `anix rex logs`
 
-Read the Rex service journal
+Read the Rex server log
 
 | Argument | Default | What it does |
 | --- | --- | --- |
@@ -521,7 +521,7 @@ Check Rex, tsnet, groups, and host Tailscale
 
 ### `anix rex repair`
 
-Verify builtin tsnet and report the switch that applies config
+Verify builtin tsnet and report the next step
 
 | Argument | Default | What it does |
 | --- | --- | --- |
@@ -624,7 +624,6 @@ Build and install an iOS app on the Mac
 | `--configuration <CONFIGURATION>` | `Release` |  |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
-
 <!-- cli:end -->
 
 ## Configuration

@@ -2,7 +2,8 @@
 
 Run these commands from the checkout at `~/.config/anix`. Flags and exit codes
 are in [Reference](reference.md). The behavior behind each command is in
-[How it works](how-it-works.md).
+[How it works](how-it-works.md). Rex endpoints and host Tailscale are in
+[Rex](rex.md).
 
 ## Rebuild
 

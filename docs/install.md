@@ -2,7 +2,7 @@
 
 These steps install anix on Ubuntu WSL, NixOS-WSL, macOS, or Windows. It needs Windows 11 with WSL2, Ubuntu 24.04 on WSL2, NixOS-WSL, or macOS 15, admin rights on Windows, and 5 GB of disk, plus twice the Ubuntu size to migrate. Run every command as your user, never as root.
 
-What the installers do internally is in [How it works](how-it-works.md), and the flags and paths are in [Reference](reference.md). A fork can set `ANIX_REPO_URL`, `ANIX_REPO_REF`, or `ANIX_FLAKE`. `USER` below is the Linux user you chose. `anix install` asks for the Linux user, macOS short name, Mac SSH host, project root, and time zone.
+What the installers do internally is in [How it works](how-it-works.md), and the flags and paths are in [Reference](reference.md). Rex and host Tailscale are in [Rex](rex.md). A fork can set `ANIX_REPO_URL`, `ANIX_REPO_REF`, or `ANIX_FLAKE`. `USER` below is the Linux user you chose. `anix install` asks for the Linux user, macOS short name, Mac SSH host, project root, and time zone.
 
 ## Ubuntu WSL
 

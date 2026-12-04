@@ -34,13 +34,13 @@ pub enum Command {
     Status(StatusArgs),
     /// Print the builtin endpoint and GUI Add Remote Host values.
     Endpoint,
-    /// Start rex.service.
+    /// Start the Rex server.
     Start,
-    /// Stop rex.service.
+    /// Stop the Rex server.
     Stop,
-    /// Restart rex.service.
+    /// Restart the Rex server.
     Restart,
-    /// Read the Rex service journal.
+    /// Read the Rex server log.
     Logs(LogsArgs),
     /// Print the Rex CLI host list, or check it.
     Hosts(HostsArgs),
@@ -48,7 +48,7 @@ pub enum Command {
     Config(ConfigArgs),
     /// Check Rex, tsnet, groups, and host Tailscale.
     Doctor,
-    /// Verify builtin tsnet and report the switch that applies config.
+    /// Verify builtin tsnet and report the next step.
     Repair(RepairArgs),
     /// Enable Rex in local/host.toml and switch.
     Enable,
