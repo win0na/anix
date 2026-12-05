@@ -907,12 +907,16 @@ pub(crate) fn ensure_windows_node(ui: &Ui, root: &Path) -> Result<bool> {
         Ok(true) => Ok(true),
         Ok(false) => {
             ui.warn("Windows Tailscale setup did not finish");
-            ui.note("sign in through the Tailscale menu on apc, then rerun `anix tailscale enable`");
+            ui.note(
+                "sign in on apc, or rename the machine in the Tailscale admin console, then rerun `anix tailscale enable`",
+            );
             Ok(false)
         }
         Err(error) => {
             ui.warn(&format!("Windows Tailscale setup failed: {error:#}"));
-            ui.note("sign in through the Tailscale menu on apc, then rerun `anix tailscale enable`");
+            ui.note(
+                "sign in on apc, or rename the machine in the Tailscale admin console, then rerun `anix tailscale enable`",
+            );
             Ok(false)
         }
     }

@@ -705,7 +705,7 @@ function Set-Tailscale {
         Say 'Tailscale is up as apc'; return $true
       }
     }
-    Write-Warning 'Tailscale did not report the node name apc; sign in through the menu and rerun anix tailscale enable'
+    Write-Warning 'Tailscale did not report the node name apc; rename the machine in the Tailscale admin console (Machines, Edit machine name), then rerun anix tailscale enable'
     return $false
   } catch {
     Write-Warning "Tailscale setup failed: $($_.Exception.Message)"

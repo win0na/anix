@@ -34,7 +34,7 @@ and repairs tsnet. On WSL it may exit 3 for the same `.wslconfig` shutdown
 checkpoint as `anix tailscale enable`. Run `anix tailscale enable` when the
 host node is still off; it writes `tailscale = true`, switches, and enrolls
 the node. On WSL it also installs Tailscale when missing, signs in, and renames
-the Windows node `apc`; if it cannot, it prints how to sign in.
+the Windows node `apc`; otherwise it prints how to sign in or rename it in the console.
 
 `anix install --no-tailscale` leaves both features off. It also skips the Mac
 preparation, because a Mac without the host node cannot mount the NFS share.
