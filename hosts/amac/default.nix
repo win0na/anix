@@ -34,12 +34,18 @@ let
     installed=$(/usr/bin/defaults read "/Applications/Rex.app/Contents/Info.plist" CFBundleVersion 2>/dev/null || true)
     # The build is not always the last run (`2275.1` and `1.0.0-2275` both
     # occur), so compare the largest numeric component below one million. A
-    # date-based version such as `20261204.2275` must not mask the build.
+    # date-based version such as `20261204.2275` must not mask the build. A
+    # date with only a tiny suffix (`1.0.0-20261204`) carries no build at all,
+    # so when a date is present, a maximum below 1000 means "no build".
     # Keep this in step with parse_bundle_version in rex_mac.rs.
+    installed_text=$installed
     installed=$(printf '%s\n' "$installed" | /usr/bin/tr -cs '0-9' '\n' | /usr/bin/grep -E '^[0-9]{1,6}$' | /usr/bin/sort -n | /usr/bin/tail -n 1)
     case "$installed" in
       '''|*[!0-9]*) installed=0 ;;
     esac
+    if [ "$installed" -lt 1000 ] && printf '%s\n' "$installed_text" | /usr/bin/tr -cs '0-9' '\n' | /usr/bin/grep -Eq '^[0-9]{7,}$'; then
+      installed=0
+    fi
     if [ "$installed" -lt "$wanted" ]; then
       if /usr/bin/pgrep -x Rex >/dev/null 2>&1; then
         echo "Rex is running; deferring the app update" >&2

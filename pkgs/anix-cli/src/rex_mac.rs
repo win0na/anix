@@ -266,25 +266,21 @@ pub(crate) fn parse_bundle_version(text: &str) -> Option<u32> {
         .filter(|part| !part.is_empty())
         .filter_map(|part| part.parse::<u32>().ok())
         .collect();
-    let Some(date_index) = parts.iter().position(|part| *part >= 1_000_000) else {
-        return parts.into_iter().max();
-    };
-    // A component after the date is the Sparkle build (`20261204.2275`).
-    if let Some(build) = parts[date_index + 1..]
+    let build = parts
         .iter()
         .filter(|part| **part < 1_000_000)
         .max()
-    {
-        return Some(*build);
+        .copied();
+    // A date can sit before or after the build (`20261204.2275` and
+    // `2275.20261204.1` both occur), so take the largest build-sized
+    // component wherever it appears. Once a date is present, a small suffix
+    // is a version prefix, not a build: `1.0.0-20261204` has none.
+    match build {
+        Some(build) if !(parts.iter().any(|part| *part >= 1_000_000) && build < 1_000) => {
+            Some(build)
+        }
+        _ => None,
     }
-    // Before the date, only a small version prefix is not a build
-    // (`1.0.0-20261204` has none); a build-sized component still is
-    // (`2275.20261204`).
-    parts[..date_index]
-        .iter()
-        .filter(|part| **part >= 1_000)
-        .max()
-        .copied()
 }
 
 fn app_version() -> Result<u32> {
@@ -3131,6 +3127,8 @@ mod tests {
         assert_eq!(parse_bundle_version("1.0.0.2275"), Some(2275));
         assert_eq!(parse_bundle_version("20261204.2275"), Some(2275));
         assert_eq!(parse_bundle_version("2275.20261204"), Some(2275));
+        assert_eq!(parse_bundle_version("2275.20261204.1"), Some(2275));
+        assert_eq!(parse_bundle_version("2275.20261204.0"), Some(2275));
         assert_eq!(parse_bundle_version("1.0.0-20261204"), None);
         assert_eq!(parse_bundle_version("20261204"), None);
         assert_eq!(parse_bundle_version(""), None);

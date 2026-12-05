@@ -388,7 +388,7 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     // copy or the swap fails, the old checkout still has its flags and
     // enrolment record; a successful swap must never depend on a second SSH
     // transfer.
-    let host_seeded = seeded_host.is_some();
+    let host_seeded = old_host.is_none() && seeded_host.is_some();
     let host_text = old_host.or(seeded_host);
     restore_mac_local(
         ui,
