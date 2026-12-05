@@ -15,6 +15,11 @@ iPadOS client. The Rootshell and Herdr wiring is in [How it works](how-it-works.
 If a plugin link failed at activation, run `herdr plugin link` and try the key
 again.
 
+## OpenCode
+
+When OpenCode runs in a Herdr pane, Herdr shows its session and whether it is
+working, blocked, or idle. No setup is needed.
+
 ## Rootshell control mode
 
 Create these profiles in Rootshell by hand:
