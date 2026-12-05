@@ -1112,14 +1112,14 @@ fn ensure_windows_authorized_keys(ui: &Ui) -> Result<()> {
     };
     let path = PathBuf::from(home).join(".ssh/authorized_keys");
 
-    // wslpath and powershell live in the Windows directories, which the NixOS
-    // PATH may not carry; extending it is what makes the profile resolvable.
+    // powershell lives in a Windows directory, which the NixOS PATH may not
+    // carry; extending it is what makes the profile resolvable.
     if crate::migrate::ensure_windows_tools(ui).is_err() {
         ui.note("could not resolve the Windows profile; skipping SSH key merge");
         return Ok(());
     }
     let profile = crate::migrate::powershell(ui, "$env:USERPROFILE")
-        .and_then(|windows| crate::migrate::wslpath_u(ui, &windows))
+        .and_then(|windows| crate::migrate::to_unix_path(&windows))
         .map(PathBuf::from);
     let profile = match profile {
         Ok(profile) => profile,

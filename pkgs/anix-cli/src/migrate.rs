@@ -359,25 +359,116 @@ pub(crate) fn powershell(ui: &Ui, script: &str) -> Result<String> {
     Ok(output.stdout.replace("\r", "").trim().to_string())
 }
 
-pub(crate) fn wslpath_u(ui: &Ui, windows: &str) -> Result<String> {
-    let output = ui.capture("wslpath", &["-u", windows])?;
-    if !output.success() {
-        bail!("wslpath could not convert {windows}");
+/// The Windows path for a Linux path, for a Windows process to open.
+///
+/// `wslpath` ships with Ubuntu's WSL image but not NixOS-WSL. Fall back to the
+/// Plan 9 share Windows exposes for a running distro, which preserves file
+/// bytes and permissions.
+pub(crate) fn to_windows_path(path: &Path) -> Result<String> {
+    let unix = path.display().to_string();
+    if let Some(converted) = proc::probe("wslpath", &["-w", &unix]) {
+        return Ok(converted);
     }
-    Ok(output.stdout.trim().to_string())
+    unix_to_windows(&unix, &distro_name())
+        .with_context(|| format!("could not convert {unix} to a Windows path"))
+}
+
+/// The Linux path for a Windows path. `wslpath` is preferred when present; the
+/// fallback covers NixOS-WSL, which carries no WSL utilities.
+pub(crate) fn to_unix_path(windows: &str) -> Result<String> {
+    if let Some(converted) = proc::probe("wslpath", &["-u", windows]) {
+        return Ok(converted);
+    }
+    windows_to_unix(windows, &distro_name())
+        .with_context(|| format!("could not convert {windows} to a Linux path"))
+}
+
+/// The name WSL registered for this distro. A systemd service may start
+/// without `WSL_DISTRO_NAME`; the imported image uses [`DISTRO`].
+fn distro_name() -> String {
+    env::var("WSL_DISTRO_NAME")
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| DISTRO.to_string())
+}
+
+fn unix_to_windows(unix: &str, distro: &str) -> Option<String> {
+    unix.starts_with('/')
+        .then(|| format!("\\\\wsl.localhost\\{distro}{}", unix.replace('/', "\\")))
+}
+
+fn windows_to_unix(windows: &str, distro: &str) -> Option<String> {
+    windows_to_unix_with(windows, distro, drive_mount)
+}
+
+/// `mount` maps a drive letter to this distro's automount point; it is injected
+/// so the parser is testable without a Windows host.
+fn windows_to_unix_with(
+    windows: &str,
+    distro: &str,
+    mount: impl Fn(char) -> Option<PathBuf>,
+) -> Option<String> {
+    let mut path = windows.trim().replace('/', "\\");
+    if let Some(rest) = path.strip_prefix("\\\\?\\") {
+        path = rest.to_string();
+    }
+    if let Some(rest) = path
+        .strip_prefix("\\\\wsl.localhost\\")
+        .or_else(|| path.strip_prefix("\\\\wsl$\\"))
+    {
+        let (name, rest) = rest.split_once('\\').unwrap_or((rest, ""));
+        if !name.eq_ignore_ascii_case(distro) {
+            return None;
+        }
+        return Some(format!("/{}", rest.replace('\\', "/")));
+    }
+    let drive = path.chars().next()?;
+    if !drive.is_ascii_alphabetic() || path.as_bytes().get(1) != Some(&b':') {
+        return None;
+    }
+    let root = mount(drive)?;
+    let rest = path[2..].trim_start_matches('\\');
+    Some(if rest.is_empty() {
+        root.display().to_string()
+    } else {
+        root.join(rest.replace('\\', "/")).display().to_string()
+    })
+}
+
+/// The mount point WSL uses for a Windows drive: `/proc/mounts` carries a
+/// custom `[automount] root`, and `/mnt/<letter>` is the default.
+fn drive_mount(letter: char) -> Option<PathBuf> {
+    let prefix = format!("{}:", letter.to_ascii_uppercase());
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+        for line in mounts.lines() {
+            let mut fields = line.split_whitespace();
+            let (Some(source), Some(target)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            if source
+                .get(..2)
+                .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+            {
+                return Some(PathBuf::from(target));
+            }
+        }
+    }
+    let fallback = PathBuf::from("/mnt").join(letter.to_ascii_lowercase().to_string());
+    fallback.is_dir().then_some(fallback)
 }
 
 /// A path is already usable when it starts at the root; only a Windows path
-/// needs `wslpath`, which turns `/mnt/c/...` into a drive path and back.
+/// needs conversion, which turns `/mnt/c/...` into a drive path and back.
 fn is_posix_path(path: &str) -> bool {
     path.starts_with('/')
 }
 
-fn unix_path(ui: &Ui, path: &str) -> Result<PathBuf> {
+fn unix_path(path: &str) -> Result<PathBuf> {
     if is_posix_path(path) {
         return Ok(PathBuf::from(path));
     }
-    Ok(PathBuf::from(wslpath_u(ui, path)?))
+    Ok(PathBuf::from(to_unix_path(path)?))
 }
 
 fn wsl(ui: &Ui, args: &[&str]) -> Result<Ran> {
@@ -551,7 +642,7 @@ fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets) -> Result<PathBuf> {
     let profile = powershell(ui, "$env:USERPROFILE")?;
     let default = format!("{profile}\\anix-ubuntu-backup.tar.age");
     let windows = ui.ask_text("Ubuntu backup path", &default)?;
-    let unix = unix_path(ui, &windows)?;
+    let unix = unix_path(&windows)?;
     let age_present = unix.metadata().map(|m| m.len() > 0).unwrap_or(false);
     // A running distro cannot export itself, and every WSL build refuses that
     // from inside; install.ps1 -Migrate terminates the distro and exports it
@@ -582,7 +673,7 @@ fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets) -> Result<PathBuf> {
              wsl --export <distro> <tar>` and set ANIX_BACKUP_TAR to that tar"
         ),
     };
-    let tar_unix = unix_path(ui, &tar_win)?;
+    let tar_unix = unix_path(&tar_win)?;
     if !tar_unix.metadata().map(|m| m.len() > 0).unwrap_or(false) {
         bail!("ANIX_BACKUP_TAR {tar_win} is missing or empty; export Ubuntu from Windows first");
     }
@@ -1186,6 +1277,59 @@ mod tests {
         assert!(is_posix_path("/tmp/backup.tar"));
         assert!(!is_posix_path("C:\\Users\\winona\\backup.tar.age"));
         assert!(!is_posix_path("\\\\wsl$\\Ubuntu\\home"));
+    }
+
+    #[test]
+    fn a_linux_path_becomes_a_distro_unc_path() {
+        assert_eq!(
+            unix_to_windows("/home/winona/.config/anix/install.ps1", "NixOS").as_deref(),
+            Some(r"\\wsl.localhost\NixOS\home\winona\.config\anix\install.ps1")
+        );
+        assert_eq!(
+            unix_to_windows("/", "NixOS").as_deref(),
+            Some(r"\\wsl.localhost\NixOS\")
+        );
+        assert_eq!(unix_to_windows("relative/install.ps1", "NixOS"), None);
+    }
+
+    #[test]
+    fn a_windows_drive_becomes_its_automount_path() {
+        let mount = |drive: char| (drive == 'C').then(|| PathBuf::from("/mnt/c"));
+        for windows in [
+            r"C:\Users\Winona\.wslconfig",
+            r"C:/Users/Winona/.wslconfig",
+            r"\\?\C:\Users\Winona\.wslconfig",
+        ] {
+            assert_eq!(
+                windows_to_unix_with(windows, "NixOS", mount).as_deref(),
+                Some("/mnt/c/Users/Winona/.wslconfig"),
+                "{windows}"
+            );
+        }
+        // A drive this distro does not mount is not a path it can read.
+        assert_eq!(
+            windows_to_unix_with(r"Z:\Users\Winona", "NixOS", mount),
+            None
+        );
+    }
+
+    #[test]
+    fn a_distro_unc_path_comes_back_to_its_linux_path() {
+        let mount = |_drive: char| None;
+        for windows in [
+            r"\\wsl.localhost\NixOS\home\winona",
+            r"\\wsl$\NixOS\home\winona",
+        ] {
+            assert_eq!(
+                windows_to_unix_with(windows, "NixOS", mount).as_deref(),
+                Some("/home/winona"),
+                "{windows}"
+            );
+        }
+        assert_eq!(
+            windows_to_unix_with(r"\\wsl.localhost\Ubuntu\home\winona", "NixOS", mount),
+            None
+        );
     }
 
     #[test]

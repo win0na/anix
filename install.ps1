@@ -8,8 +8,9 @@ param(
   [switch]$NoMac,
   [switch]$NoTailscale,
   # Key path for the Tailscale action or the WSL install. The action reads it
-  # and stages a %TEMP% copy; Invoke-Install converts it with wslpath. The key
-  # itself is never argv.
+  # and stages a %TEMP% copy; Invoke-Install converts it with wslpath, or maps
+  # a drive to /mnt/<letter> on NixOS-WSL, which has no wslpath. The key itself
+  # is never argv.
   [string]$AuthKeyFile = '',
   [string]$Distro = 'NixOS',
   [string]$Destination = "$env:LOCALAPPDATA\anix\$Distro",
@@ -1165,6 +1166,13 @@ function Invoke-Install {
     $resolvedKey = (Resolve-Path -LiteralPath $AuthKeyFile).ProviderPath
     $wslKey = (& wsl.exe -d $Distro -- wslpath -u $resolvedKey 2>$null | Select-Object -First 1)
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslKey)) {
+      # NixOS-WSL does not ship wslpath. The distro's default automount exposes
+      # a drive at /mnt/<lowercase letter>, which is where wslpath would put it.
+      if ($resolvedKey -match '^([A-Za-z]):[\\/](.*)$') {
+        $wslKey = '/mnt/' + $matches[1].ToLowerInvariant() + '/' + ($matches[2] -replace '\\', '/')
+      }
+    }
+    if ([string]::IsNullOrWhiteSpace($wslKey)) {
       Fail "could not convert -AuthKeyFile $AuthKeyFile to a WSL path"
     }
     $installEnv += "ANIX_TAILSCALE_KEY_FILE=$(([string]$wslKey).Trim())"

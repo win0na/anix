@@ -893,12 +893,9 @@ pub(crate) fn ensure_windows_node(ui: &Ui, root: &Path) -> Result<bool> {
         },
         Err(_) => None,
     };
-    let windows_key = keyfile.as_ref().and_then(|keyfile| {
-        crate::proc::probe(
-            "wslpath",
-            &["-w", &keyfile.path().display().to_string()],
-        )
-    });
+    let windows_key = keyfile
+        .as_ref()
+        .and_then(|keyfile| crate::migrate::to_windows_path(keyfile.path()).ok());
     let pairs: Vec<(&str, &str)> = windows_key
         .as_deref()
         .map(|path| vec![("AuthKeyFile", path)])
@@ -1492,7 +1489,7 @@ pub(crate) fn wsl_gate(ui: &Ui, rerun: &str) -> Result<Option<u8>> {
         return Ok(Some(3));
     }
     let profile = migrate::powershell(ui, "$env:USERPROFILE")?;
-    let unix = migrate::wslpath_u(ui, &profile)?;
+    let unix = migrate::to_unix_path(&profile)?;
     let path = resolve_config_link(&PathBuf::from(unix).join(".wslconfig"));
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,

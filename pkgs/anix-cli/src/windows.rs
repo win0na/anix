@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 
 use crate::migrate;
 use crate::proc::{self, Mode};
@@ -28,11 +28,8 @@ pub fn stage(ui: &Ui, root: &Path) -> Result<String> {
         bail!("install.sh is missing from the checkout");
     }
     migrate::ensure_windows_tools(ui)?;
-    let windows_source = crate::proc::probe("wslpath", &["-w", &source.display().to_string()])
-        .ok_or_else(|| anyhow!("wslpath could not convert {}", source.display()))?;
-    let windows_shell =
-        crate::proc::probe("wslpath", &["-w", &shell_source.display().to_string()])
-            .ok_or_else(|| anyhow!("wslpath could not convert {}", shell_source.display()))?;
+    let windows_source = migrate::to_windows_path(&source)?;
+    let windows_shell = migrate::to_windows_path(&shell_source)?;
     let local = migrate::powershell(ui, "$env:LOCALAPPDATA")?;
     let script = format!(
         "$d = Join-Path $env:LOCALAPPDATA 'anix'; New-Item -ItemType Directory -Force -Path $d | Out-Null; Copy-Item -LiteralPath {} -Destination (Join-Path $d 'install.ps1') -Force; Copy-Item -LiteralPath {} -Destination (Join-Path $d 'install.sh') -Force",
