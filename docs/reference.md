@@ -679,4 +679,4 @@ The root bootstraps and the repository gate:
 | --- | --- |
 | `install.sh` | Installs Nix when missing, then runs `anix install` from the public flake; options pass through |
 | `install.ps1` | Windows actions the CLI drives: enable WSL, import the pinned image, provision the user, firewall, keep-alive, tssh, interop, Tailscale. Accepts `-NoTailscale` and `-AuthKeyFile PATH` |
-| `scripts/check.sh` | Repository gate: evaluations, lint, unit tests, reference drift |
+| `scripts/check.sh` | Repository gate: evaluations, lint, unit tests, reference drift; `--fast` runs unit tests only |

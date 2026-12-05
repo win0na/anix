@@ -1,0 +1,87 @@
+# Folded values for scripts/check.sh.
+#
+# One `nix eval` per tree evaluates all three configurations, so the gate does
+# not spawn a process per value. The caller passes the flake ref of the tree:
+# `import ./check-values.nix { root = "git+file:///abs/tree"; }`.
+#
+# Attributes that legitimately disappear when a flag is off (the Rex
+# environment, the sops module, service options) use `or null` so a missing
+# value is visible instead of an evaluation error.
+{ root }:
+let
+  flake = builtins.getFlake root;
+
+  homeManager =
+    config:
+    let
+      users = config.home-manager.users;
+      names = builtins.attrNames users;
+    in
+    {
+      count = builtins.length names;
+      allRex = builtins.length names > 0 && builtins.all (name: users.${name}.programs.rex.enable) names;
+      anyRex = builtins.any (name: users.${name}.programs.rex.enable) names;
+    };
+
+  sopsNames =
+    config:
+    let
+      secrets = config.sops.secrets or null;
+    in
+    if secrets == null then null else builtins.attrNames secrets;
+
+  sopsModes =
+    config:
+    let
+      secrets = config.sops.secrets or null;
+    in
+    if secrets == null then null else builtins.mapAttrs (_: secret: secret.mode or null) secrets;
+
+  darwin = config: {
+    agents = builtins.attrNames config.launchd.user.agents;
+    # nix-homebrew normalises each cask to an attrset; the checks only care
+    # about the cask name.
+    casks = map (cask: if builtins.isString cask then cask else cask.name or "") config.homebrew.casks;
+    hm = homeManager config;
+    launchd = config.system.activationScripts.launchd.text;
+    postActivation = config.system.activationScripts.postActivation.text;
+    sopsNames = sopsNames config;
+  };
+
+  anix = flake.nixosConfigurations.anix.config;
+  rex = anix.services.rex;
+  tailscale = anix.services.tailscale;
+in
+{
+  anix = {
+    rex = {
+      enable = rex.enable;
+      socketPath = rex.socketPath or null;
+      socketMode = rex.socketMode or null;
+      user = rex.user or null;
+      group = rex.group or null;
+      rexConfig = rex.environment.REX_CONFIG or null;
+      allowAnonymous = rex.allowAnonymous or null;
+      tailnetAllowIdentified = rex.tailnetAllowIdentified or null;
+      tailscale = {
+        authKeyFile = rex.tailscale.authKeyFile or null;
+        hostname = rex.tailscale.hostname or null;
+        allowTailnetMembers = rex.tailscale.allowTailnetMembers or null;
+      };
+    };
+    tailscale = {
+      enable = tailscale.enable;
+      authKeyFile = tailscale.authKeyFile or null;
+      extraUpFlags = tailscale.extraUpFlags or [ ];
+    };
+    wsl.generateResolvConf = anix.wsl.wslConf.network.generateResolvConf or null;
+    resolvedDns = anix.services.resolved.settings.Resolve.DNS or null;
+    sops = {
+      names = sopsNames anix;
+      modes = sopsModes anix;
+    };
+  };
+
+  amac = darwin flake.darwinConfigurations.amac.config;
+  amacIntel = darwin flake.darwinConfigurations."amac-intel".config;
+}

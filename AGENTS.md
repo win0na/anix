@@ -4,16 +4,26 @@ Read [README.md](README.md) for what anix is and [docs/](docs/) for how to
 use it. This file covers changing the repository. Docs follow
 [docs/writing.md](docs/writing.md).
 
-## Check before you commit
+## Checks
 
-`./scripts/check.sh` is the gate. It evaluates `anix`, `amac`, and
+`./scripts/check.sh` is the full gate. It evaluates `anix`, `amac`, and
 `amac-intel`, checks the shell and PowerShell scripts, diffs the generated
-command block in `docs/reference.md`, and runs the Rust, node, and typo checks.
+command block in `docs/reference.md`, enforces the docs budgets, and runs the
+Rust, node, typo, and `apw` self-test checks. It parses every
+`tests/e2e/*.bats` file with `bats --count`, but does not run them.
+
+`./scripts/check.sh --fast` is the iteration gate: only the brew-shim and
+anix-cli Rust tests and both Node suites. It skips the system evaluations, the
+docs drift and budget checks, shell and PowerShell lint, typos, the `apw`
+self-test, and all e2e tests. Use it while editing; run the full gate before
+the final commit.
 
 - One crate: `cargo test --manifest-path pkgs/anix-cli/Cargo.toml`
-- End to end: `./tests/e2e/run.sh tests/e2e/*.bats`
+- End to end, separately from `check.sh`: the focused pair with
+  `./tests/e2e/run.sh tests/e2e/cli.bats tests/e2e/mac.bats`, or the whole
+  suite with `./tests/e2e/run.sh tests/e2e/*.bats`
 - Enable the hook once: `git config core.hooksPath .githooks` (it runs the
-  same script before a push)
+  full script before a push)
 
 ## Nix traps
 
@@ -45,8 +55,11 @@ configurations. Platform support and versions are in [README.md](README.md).
 fix(install): export the Ubuntu distro, not the target
 ```
 
-One concern per commit. No formatter or clippy gate is configured, so keep a
-repo-wide `cargo fmt` or other drive-by formatting out of a focused change.
+During a multi-round audit, do not commit after each round. Keep every fix in
+the working tree and make the final signed commit(s) only at the end of all
+work, after the full gate passes. One concern per commit. No formatter or
+clippy gate is configured, so keep a repo-wide `cargo fmt` or other drive-by
+formatting out of a focused change.
 
 Commits are signed. Set `commit.gpgsign` and `user.signingkey` for your Git
 identity, and keep the public key on the GitHub account. Keep the private key

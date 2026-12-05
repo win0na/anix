@@ -3,15 +3,16 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/check.sh
+Usage: scripts/check.sh [--fast]
 
 Validate the repository without installing anything:
   - evaluate the anix and both amac system derivations
-  - when local/anix.toml exists, evaluate anix through path: and require the
-    sops module whenever local/secrets/secrets.yaml exists
-  - run bash -n on every file in scripts/
+  - when local/anix.toml exists, evaluate anix from a copy that includes
+    local/ and require the sops module whenever local/secrets/secrets.yaml
+    exists
+  - run bash -n on the shell files in scripts/ (skipping .nix and .ps1)
   - run bash -n on the E2E helper and stubs
-  - run shellcheck on every scripts/ file from PATH or nixpkgs
+  - run shellcheck on the shell files in scripts/ from PATH or nixpkgs
   - run bash -n and shellcheck on install.sh
   - parse install.ps1 with pwsh
   - run the brew-shim Rust tests
@@ -19,17 +20,30 @@ Validate the repository without installing anything:
   - compare docs/reference.md with `anix help --markdown`
   - run the opencode-dcp-fix Node tests
   - run the OpenCode Rex plugin tests in tests/opencode
-  - syntax-check and shellcheck the Intel activation fragment
+  - syntax-check and shellcheck the Darwin activation fragments
   - run the apw adapter self-test through the CLI
   - run typos over the repository when typos is on PATH
+  - parse every tests/e2e/*.bats file with bats --count
+
+  The full gate does not run the e2e suite. Run it separately with
+  `./tests/e2e/run.sh tests/e2e/*.bats`, or just the CLI and Mac files with
+  `./tests/e2e/run.sh tests/e2e/cli.bats tests/e2e/mac.bats`.
 
 Options:
-  -h, --help  Show this help and exit.
+  --fast       Run only the brew-shim and anix-cli cargo tests and both Node
+               suites. Skips the system evaluations, the docs drift and budget
+               checks, shell and PowerShell lint, typos, the apw self-test, and
+               all e2e tests.
+  -h, --help   Show this help and exit.
 EOF
 }
 
+fast=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --fast)
+      fast=1
+      ;;
     -h|--help)
       usage
       exit 0
@@ -40,6 +54,7 @@ while [[ $# -gt 0 ]]; do
       exit 2
       ;;
   esac
+  shift
 done
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -74,39 +89,253 @@ trap 'rm -rf "$tmp_dir"' EXIT
 
 nix_flags=(--extra-experimental-features "nix-command flakes")
 
-echo "==> nix eval .#nixosConfigurations.anix"
-nix "${nix_flags[@]}" eval --raw ".#nixosConfigurations.anix.config.system.build.toplevel.drvPath" >/dev/null ||
-  fail "anix configuration eval failed"
+if (( fast )); then
+  echo "==> fast: cargo test pkgs/brew-shim"
+  cargo_cli test --quiet --manifest-path "$repo_root/pkgs/brew-shim/Cargo.toml" ||
+    fail "brew-shim tests failed"
+  echo "==> fast: cargo test pkgs/anix-cli"
+  cargo_cli test --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" ||
+    fail "anix-cli tests failed"
 
-for config in amac amac-intel; do
-  echo "==> nix eval .#darwinConfigurations.$config"
-  nix "${nix_flags[@]}" eval --raw ".#darwinConfigurations.$config.config.system.build.toplevel.drvPath" >/dev/null ||
-    fail "$config configuration eval failed"
+  echo "==> fast: node tests"
+  if command -v node >/dev/null 2>&1; then
+    node --test "$repo_root"/pkgs/opencode-dcp-fix/test/*.test.mjs ||
+      fail "opencode-dcp-fix tests failed"
+    node --test "$repo_root"/tests/opencode/*.test.mjs ||
+      fail "OpenCode Rex tests failed"
+  else
+    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#nodejs -c \
+      bash -c 'node --test "$1"/pkgs/opencode-dcp-fix/test/*.test.mjs && node --test "$1"/tests/opencode/*.test.mjs' _ "$repo_root" ||
+      fail "node tests failed"
+  fi
+
+  echo "check: fast ok"
+  exit 0
+fi
+
+# Every evaluation below runs against a tiny git-backed copy of the tree.
+# The git flake cannot see local/, and `path:` re-hashes the whole repository
+# on every call and bypasses the eval cache. The copies hold only the tracked
+# set, then commit with fixed dates, so repeated runs of the same content
+# get the same flake fingerprint and warm both the eval cache and the dry-run
+# cache.
+echo "==> nix: tree copies"
+trees="$tmp_dir/trees"
+mkdir -p "$trees"
+
+make_tree() {
+  local name=$1
+  local dest="$trees/$name"
+  mkdir -p "$dest" || return 1
+  # Mirror a real git flake: copy only the tracked set, so ignored and
+  # untracked files cannot leak into the evaluation. A tracked file deleted
+  # from the worktree is omitted, matching what the git flake evaluates.
+  # Fall back to the full tree when repo_root is not a git work tree.
+  if git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git -C "$repo_root" ls-files -z --cached |
+      while IFS= read -r -d '' p; do
+        if [[ -e "$repo_root/$p" || -L "$repo_root/$p" ]]; then
+          printf '%s\0' "$p"
+        fi
+      done |
+      tar -C "$repo_root" --null -T - -cf - |
+      tar -xf - -C "$dest" || return 1
+  else
+    tar -C "$repo_root" \
+      --exclude=./.git --exclude=./local --exclude=./.slim \
+      --exclude=./result --exclude='./result-*' \
+      --exclude='./pkgs/*/target' --exclude='./pkgs/*/target/*' \
+      --exclude=./node_modules -cf - . | tar -xf - -C "$dest" || return 1
+  fi
+}
+
+commit_tree() {
+  local tree=$1
+  git -C "$tree" init -q || return 1
+  git -C "$tree" add -A -f || return 1
+  GIT_AUTHOR_DATE='@0 +0000' GIT_COMMITTER_DATE='@0 +0000' \
+    git -C "$tree" -c user.name=check -c user.email=check@invalid \
+      -c commit.gpgsign=false commit -q -m check || return 1
+}
+
+# Quote a value for the generated Nix call files.
+nix_string() {
+  local value=$1
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  value=${value//'${'/'\${'}
+  printf '%s' "$value"
+}
+
+write_values_file() {
+  local name=$1
+  printf 'import "%s" { root = "git+file://%s"; }\n' \
+    "$(nix_string "$repo_root/scripts/check-values.nix")" \
+    "$(nix_string "$trees/$name")" >"$tmp_dir/values-$name.nix"
+}
+
+has_local=0
+if [[ -e "$repo_root/local/anix.toml" ]]; then
+  has_local=1
+fi
+
+if git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  # An intent-to-add entry has the empty blob; a plain commit would omit it.
+  blob=$(git -C "$repo_root" ls-files -s -- scripts/check-values.nix | awk '{print $2}')
+  [[ -n $blob && $blob != e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 ]] ||
+    fail "scripts/check-values.nix is not staged; run git add"
+fi
+
+trees_needed=(off on ts rex no-secrets)
+if (( has_local )); then
+  trees_needed+=(local)
+fi
+for name in "${trees_needed[@]}"; do
+  make_tree "$name" || fail "could not copy the tree for the nix checks"
 done
+
+if (( has_local )); then
+  mkdir -p "$trees/local/local"
+  cp -a "$repo_root/local/." "$trees/local/local/" ||
+    fail "could not copy local/ into the local tree"
+fi
+
+write_host_flags() {
+  local name=$1 tailscale=$2 rex=$3
+  mkdir -p "$trees/$name/local"
+  printf 'tailscale = %s\nrex = %s\n' "$tailscale" "$rex" >"$trees/$name/local/host.toml"
+}
+
+placeholder_secrets() {
+  local name=$1
+  mkdir -p "$trees/$name/local/secrets"
+  # The placeholder must not be zero bytes: the runtime treats a zero-byte
+  # file as an interrupted write and removes it, so an empty fixture would
+  # test a shape production never keeps.
+  printf '# flags-on evaluation placeholder; never decrypted\n' \
+    >"$trees/$name/local/secrets/secrets.yaml"
+}
+
+# The flags-on tree is the fresh-install path: both host flags on.
+write_host_flags on true true
+placeholder_secrets on
+# Each feature must follow its own flag, not just the both-on/both-off pair.
+write_host_flags ts true false
+placeholder_secrets ts
+write_host_flags rex false true
+placeholder_secrets rex
+# The no-key flags-on path is the needs_login fallback.
+write_host_flags no-secrets true true
+
+for name in "${trees_needed[@]}"; do
+  commit_tree "$trees/$name" || fail "could not commit the $name tree"
+  write_values_file "$name"
+done
+
+echo "==> nix: values and configurations (parallel)"
+if command -v jq >/dev/null 2>&1; then
+  jq_cli() { jq "$@"; }
+else
+  jq_cli() {
+    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#jq -c jq "$@"
+  }
+fi
+
+job_names=()
+job_pids=()
+job_msgs=()
+job_errs=()
+start_job() {
+  local name=$1 message=$2
+  shift 2
+  job_names+=("$name")
+  job_msgs+=("$message")
+  job_errs+=("$tmp_dir/job-$name.err")
+  "$@" >"$tmp_dir/job-$name.out" 2>"$tmp_dir/job-$name.err" &
+  job_pids+=("$!")
+}
+
+eval_values() {
+  local name=$1
+  nix "${nix_flags[@]}" eval --json --option eval-cache false \
+    --file "$tmp_dir/values-$name.nix" >"$tmp_dir/values-$name.json"
+}
+
+dry_build() {
+  local tree=$1 config=$2
+  nix "${nix_flags[@]}" build --dry-run --no-link \
+    "git+file://$trees/$tree#$config.config.system.build.toplevel"
+}
+
+for name in "${trees_needed[@]}"; do
+  start_job "values-$name" "could not evaluate the $name values" eval_values "$name"
+done
+
+start_job build-off-anix "anix configuration eval failed" \
+  dry_build off nixosConfigurations.anix
+start_job build-off-amac "amac configuration eval failed" \
+  dry_build off darwinConfigurations.amac
+start_job build-off-amac-intel "amac-intel configuration eval failed" \
+  dry_build off darwinConfigurations.amac-intel
+if (( has_local )); then
+  start_job build-local-anix "anix configuration eval failed through the local tree" \
+    dry_build local nixosConfigurations.anix
+fi
+start_job build-on-anix "nixosConfigurations.anix flags-on configuration eval failed" \
+  dry_build on nixosConfigurations.anix
+for config in amac amac-intel; do
+  start_job "build-on-$config" "$config flags-on configuration eval failed" \
+    dry_build on "darwinConfigurations.$config"
+done
+start_job build-no-secrets-anix "anix flags-on eval without secrets failed" \
+  dry_build no-secrets nixosConfigurations.anix
+for config in amac amac-intel; do
+  start_job "build-no-secrets-$config" "$config flags-on eval without secrets failed" \
+    dry_build no-secrets "darwinConfigurations.$config"
+done
+
+failed=0
+for i in "${!job_names[@]}"; do
+  if ! wait "${job_pids[$i]}"; then
+    failed=1
+    echo "check: ${job_msgs[$i]}" >&2
+    if [[ -s ${job_errs[$i]} ]]; then
+      sed 's/^/    /' "${job_errs[$i]}" >&2 || true
+    fi
+  fi
+done
+(( failed == 0 )) || exit 1
+
+values_off="$tmp_dir/values-off.json"
+values_on="$tmp_dir/values-on.json"
+mac_configs=(amac amac-intel)
+mac_keys=(amac amacIntel)
+
 # The absent host.toml must genuinely disable both features; an eval alone
 # would also pass if the flags were hard-coded on.
-[[ $(nix "${nix_flags[@]}" eval --json \
-  ".#nixosConfigurations.anix.config.services.rex.enable") == false ]] ||
+echo "==> nix eval (flags off)"
+[[ $(jq_cli -r '.anix.rex.enable' "$values_off") == false ]] ||
   fail "flags-off anix enables services.rex"
-[[ $(nix "${nix_flags[@]}" eval --json \
-  ".#nixosConfigurations.anix.config.services.tailscale.enable") == false ]] ||
+[[ $(jq_cli -r '.anix.tailscale.enable' "$values_off") == false ]] ||
   fail "flags-off anix enables services.tailscale"
-for config in amac amac-intel; do
-  agents=$(nix "${nix_flags[@]}" eval --json \
-    ".#darwinConfigurations.$config.config.launchd.user.agents")
-  [[ $agents != *'"anix-rex-login":'* && $agents != *'"anix-rex-retry":'* ]] ||
+for i in "${!mac_configs[@]}"; do
+  config=${mac_configs[$i]}
+  key=${mac_keys[$i]}
+  jq_cli -e --arg k "$key" \
+    '.[$k].agents | index("anix-rex-login") == null and index("anix-rex-retry") == null' \
+    "$values_off" >/dev/null ||
     fail "$config flags-off installs a Rex LaunchAgent"
-  [[ $(nix "${nix_flags[@]}" eval --json \
-    --apply 'users: builtins.length (builtins.attrNames users) > 0 && builtins.all (u: !users.${u}.programs.rex.enable) (builtins.attrNames users)' \
-    ".#darwinConfigurations.$config.config.home-manager.users") == true ]] ||
+  jq_cli -e --arg k "$key" \
+    '.[$k].hm.count > 0 and (.[$k].hm.anyRex | not)' "$values_off" >/dev/null ||
     fail "$config flags-off enables programs.rex"
-  launchd=$(nix "${nix_flags[@]}" eval --raw \
-    ".#darwinConfigurations.$config.config.system.activationScripts.launchd.text")
-  [[ $launchd != *'Applications/Rex.app'* ]] ||
+  jq_cli -e --arg k "$key" \
+    '.[$k].launchd | contains("Applications/Rex.app") | not' "$values_off" >/dev/null ||
     fail "$config flags-off activates the Rex app"
-  post=$(nix "${nix_flags[@]}" eval --raw \
-    ".#darwinConfigurations.$config.config.system.activationScripts.postActivation.text")
-  printf '#!/usr/bin/env bash\n%s\n' "$post" >"$tmp_dir/post-off-$config.sh"
+  {
+    printf '#!/usr/bin/env bash\n'
+    jq_cli -er --arg k "$key" '.[$k].postActivation' "$values_off"
+  } >"$tmp_dir/post-off-$config.sh" ||
+    fail "could not evaluate the $config flags-off postActivation"
   grep -Eq '/bin/rm -f .*anix-rex-login\.plist' "$tmp_dir/post-off-$config.sh" ||
     fail "$config flags-off does not remove the login plist"
   grep -Eq '^[[:space:]]*"/Users/.*anix-rex-retry\.plist"' \
@@ -117,175 +346,125 @@ for config in amac amac-intel; do
 done
 
 # The git flake cannot see local/, so the checks above never parse the sops
-# module or the local users. Evaluate the same tree through path: when a local
-# config exists; CI has no local/ and skips this.
-if [[ -e local/anix.toml ]]; then
-  echo "==> nix eval path: (local config)"
-  nix "${nix_flags[@]}" eval --raw \
-    "path:$repo_root#nixosConfigurations.anix.config.system.build.toplevel.drvPath" >/dev/null ||
-    fail "anix configuration eval failed through path:"
-  if [[ -e local/secrets/secrets.yaml ]]; then
-    nix "${nix_flags[@]}" eval --json \
-      "path:$repo_root#nixosConfigurations.anix.config.sops.secrets" >/dev/null ||
+# module or the local users. The local tree copies local/ as-is; CI has no
+# local/ and skips this.
+if (( has_local )); then
+  echo "==> nix eval (local config)"
+  values_local="$tmp_dir/values-local.json"
+  if [[ -e "$repo_root/local/secrets/secrets.yaml" ]]; then
+    jq_cli -e '.anix.sops.names != null' "$values_local" >/dev/null ||
       fail "the secrets file exists but the sops module is not imported"
-    nix "${nix_flags[@]}" eval --json \
-      "path:$repo_root#darwinConfigurations.amac.config.sops.secrets" >/dev/null ||
+    jq_cli -e '.amac.sopsNames != null' "$values_local" >/dev/null ||
       fail "the secrets file exists but amac does not import the sops module"
   fi
 fi
 
-# The git flake cannot see `local/`, so every eval above runs with both host
-# flags off and never forces `mkIf rexEnabled`/`tailscaleEnabled`. Evaluate a
-# copy with both on; this is the fresh-install path.
-echo "==> nix eval with host flags on"
-flags_tree="$tmp_dir/flags-on"
-mkdir -p "$flags_tree"
-tar -C "$repo_root" \
-  --exclude=./.git --exclude=./local --exclude=./.slim \
-  --exclude=./result --exclude=./result-* --exclude='./pkgs/*/target' --exclude='./pkgs/*/target/*' \
-  --exclude=./node_modules -cf - . | tar -xf - -C "$flags_tree" ||
-  fail "could not copy the tree for the flags-on eval"
-mkdir -p "$flags_tree/local"
-printf 'tailscale = true\nrex = true\n' >"$flags_tree/local/host.toml"
-# The flags-on tree deliberately has no real secrets, but the sops module is
-# gated on this file. The placeholder must not be zero bytes: the runtime
-# treats a zero-byte file as an interrupted write and removes it, so an empty
-# fixture would test a shape production never keeps.
-mkdir -p "$flags_tree/local/secrets"
-printf '# flags-on evaluation placeholder; never decrypted\n' \
-  >"$flags_tree/local/secrets/secrets.yaml"
-for config in nixosConfigurations.anix darwinConfigurations.amac darwinConfigurations.amac-intel; do
-  echo "==> nix eval path: (flags on) $config"
-  nix "${nix_flags[@]}" eval --raw \
-    "path:$flags_tree#$config.config.system.build.toplevel.drvPath" >/dev/null ||
-    fail "$config flags-on configuration eval failed"
-done
-[[ $(nix "${nix_flags[@]}" eval --json \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.enable") == true ]] ||
+echo "==> nix eval (flags on)"
+[[ $(jq_cli -r '.anix.rex.enable' "$values_on") == true ]] ||
   fail "flags-on anix does not enable services.rex"
-[[ $(nix "${nix_flags[@]}" eval --json \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.tailscale.enable") == true ]] ||
+[[ $(jq_cli -r '.anix.tailscale.enable' "$values_on") == true ]] ||
   fail "flags-on anix does not enable services.tailscale"
-[[ $(nix "${nix_flags[@]}" eval --raw \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.socketPath") == "/run/rex/server.sock" ]] ||
+[[ $(jq_cli -r '.anix.rex.socketPath' "$values_on") == "/run/rex/server.sock" ]] ||
   fail "flags-on anix does not use /run/rex/server.sock"
-[[ $(nix "${nix_flags[@]}" eval --raw \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.tailscale.hostname") == "anix-rex" ]] ||
+[[ $(jq_cli -r '.anix.rex.tailscale.hostname' "$values_on") == "anix-rex" ]] ||
   fail "flags-on anix does not name the Rex node anix-rex"
-[[ $(nix "${nix_flags[@]}" eval --raw \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.user") != "root" ]] ||
+[[ $(jq_cli -r '.anix.rex.user' "$values_on") != "root" ]] ||
   fail "flags-on anix runs Rex as root"
-[[ $(nix "${nix_flags[@]}" eval --raw \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.socketMode") == "0660" ]] ||
+[[ $(jq_cli -r '.anix.rex.socketMode' "$values_on") == "0660" ]] ||
   fail "flags-on anix does not use socket mode 0660"
-[[ $(nix "${nix_flags[@]}" eval --raw \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.group") == "rex" ]] ||
+[[ $(jq_cli -r '.anix.rex.group' "$values_on") == "rex" ]] ||
   fail "flags-on anix does not use the rex group"
-[[ $(nix "${nix_flags[@]}" eval --raw \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.environment.REX_CONFIG") == "/etc/rex/init.lua" ]] ||
+[[ $(jq_cli -r '.anix.rex.rexConfig' "$values_on") == "/etc/rex/init.lua" ]] ||
   fail "flags-on anix does not point Rex at /etc/rex/init.lua"
-[[ $(nix "${nix_flags[@]}" eval --json \
-  "path:$flags_tree#nixosConfigurations.anix.config.wsl.wslConf.network.generateResolvConf") == false ]] ||
+[[ $(jq_cli -r '.anix.wsl.generateResolvConf' "$values_on") == false ]] ||
   fail "flags-on anix does not hand resolv.conf to tailscaled"
-nix "${nix_flags[@]}" eval --json \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.resolved.settings.Resolve.DNS" >"$tmp_dir/dns.json" ||
+jq_cli -r '.anix.resolvedDns[]' "$values_on" >"$tmp_dir/dns.json" ||
   fail "could not evaluate the flags-on resolved DNS"
 grep -q '10.255.255.254' "$tmp_dir/dns.json" ||
   fail "flags-on anix does not use the WSL DNS-tunnelling gateway"
 grep -Eq '^const HOSTNAME: &str = "amac-rex";$' "$repo_root/pkgs/anix-cli/src/rex_mac.rs" ||
   fail "rex_mac HOSTNAME is not amac-rex"
-[[ $(nix "${nix_flags[@]}" eval --json \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.allowAnonymous") == false ]] ||
+[[ $(jq_cli -r '.anix.rex.allowAnonymous' "$values_on") == false ]] ||
   fail "flags-on anix allows anonymous Rex clients"
-[[ $(nix "${nix_flags[@]}" eval --json \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.tailnetAllowIdentified") == false ]] ||
+[[ $(jq_cli -r '.anix.rex.tailnetAllowIdentified' "$values_on") == false ]] ||
   fail "flags-on anix allows identified tailnet clients"
-[[ $(nix "${nix_flags[@]}" eval --json \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.tailscale.allowTailnetMembers") == false ]] ||
+[[ $(jq_cli -r '.anix.rex.tailscale.allowTailnetMembers' "$values_on") == false ]] ||
   fail "flags-on anix allows tailnet members into Rex"
-nix "${nix_flags[@]}" eval --json \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.tailscale.extraUpFlags" >"$tmp_dir/upflags.json" ||
+jq_cli -r '.anix.tailscale.extraUpFlags[]' "$values_on" >"$tmp_dir/upflags.json" ||
   fail "could not evaluate the host Tailscale up flags"
 grep -q -- '--hostname=anix' "$tmp_dir/upflags.json" ||
   fail "flags-on anix does not name the host node anix"
-nix "${nix_flags[@]}" eval --json \
-  "path:$flags_tree#nixosConfigurations.anix.config.sops.secrets" >"$tmp_dir/sops.json" ||
+jq_cli -e '.anix.sops.names != null' "$values_on" >/dev/null ||
   fail "could not evaluate the flags-on sops secrets"
-grep -q '"tailscale-authkey"' "$tmp_dir/sops.json" ||
+jq_cli -e '.anix.sops.names | index("tailscale-authkey") != null' "$values_on" >/dev/null ||
   fail "flags-on anix does not declare sops.secrets.tailscale-authkey"
-[[ $(nix "${nix_flags[@]}" eval --raw \
-  "path:$flags_tree#nixosConfigurations.anix.config.sops.secrets.tailscale-authkey.mode") == "0400" ]] ||
+[[ $(jq_cli -r '.anix.sops.modes["tailscale-authkey"]' "$values_on") == "0400" ]] ||
   fail "flags-on anix does not set tailscale-authkey mode 0400"
 for key in services.rex.tailscale.authKeyFile services.tailscale.authKeyFile; do
-  nix "${nix_flags[@]}" eval --json \
-    "path:$flags_tree#nixosConfigurations.anix.config.$key" >"$tmp_dir/authkey.json" ||
+  case $key in
+    services.rex.tailscale.authKeyFile) query='.anix.rex.tailscale.authKeyFile' ;;
+    services.tailscale.authKeyFile) query='.anix.tailscale.authKeyFile' ;;
+  esac
+  value=$(jq_cli -er "$query" "$values_on") ||
     fail "could not evaluate anix $key"
-  grep -q 'tailscale-authkey' "$tmp_dir/authkey.json" ||
+  grep -q 'tailscale-authkey' <<<"$value" ||
     fail "flags-on anix $key does not use the sops key"
 done
-for config in amac amac-intel; do
-  [[ $(nix "${nix_flags[@]}" eval --json \
-    --apply 'users: builtins.length (builtins.attrNames users) > 0 && builtins.all (u: users.${u}.programs.rex.enable) (builtins.attrNames users)' \
-    "path:$flags_tree#darwinConfigurations.$config.config.home-manager.users") == true ]] ||
+for i in "${!mac_configs[@]}"; do
+  config=${mac_configs[$i]}
+  key=${mac_keys[$i]}
+  [[ $(jq_cli -r --arg k "$key" '.[$k].hm.allRex' "$values_on") == true ]] ||
     fail "$config flags-on does not enable programs.rex"
-  nix "${nix_flags[@]}" eval --json \
-    "path:$flags_tree#darwinConfigurations.$config.config.launchd.user.agents" >"$tmp_dir/agents-$config.json" ||
-    fail "could not evaluate $config LaunchAgents"
   for label in anix-rex-login anix-rex-retry; do
-    grep -q "\"$label\"" "$tmp_dir/agents-$config.json" ||
+    jq_cli -e --arg k "$key" --arg label "$label" \
+      '.[$k].agents | index($label) != null' "$values_on" >/dev/null ||
       fail "$config flags-on does not install the Rex $label agent"
   done
-  nix "${nix_flags[@]}" eval --json \
-    "path:$flags_tree#darwinConfigurations.$config.config.homebrew.casks" >"$tmp_dir/casks-$config.json" ||
-    fail "could not evaluate $config Homebrew casks"
-  grep -q '"tailscale-app"' "$tmp_dir/casks-$config.json" ||
+  jq_cli -e --arg k "$key" '.[$k].casks | index("tailscale-app") != null' \
+    "$values_on" >/dev/null ||
     fail "$config flags-on does not install the tailscale-app cask"
 done
 
 # Each feature must follow its own flag, not just the both-on/both-off pair.
-printf 'tailscale = true\nrex = false\n' >"$flags_tree/local/host.toml"
-[[ $(nix "${nix_flags[@]}" eval --json \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.tailscale.enable") == true ]] ||
+values_ts="$tmp_dir/values-ts.json"
+echo "==> nix eval (tailscale on, rex off)"
+[[ $(jq_cli -r '.anix.tailscale.enable' "$values_ts") == true ]] ||
   fail "tailscale=true, rex=false does not enable host Tailscale"
-[[ $(nix "${nix_flags[@]}" eval --json \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.enable") == false ]] ||
+[[ $(jq_cli -r '.anix.rex.enable' "$values_ts") == false ]] ||
   fail "tailscale=true, rex=false enables Rex"
-for config in amac amac-intel; do
-  agents=$(nix "${nix_flags[@]}" eval --json \
-    "path:$flags_tree#darwinConfigurations.$config.config.launchd.user.agents")
-  [[ $agents != *'"anix-rex-login":'* && $agents != *'"anix-rex-retry":'* ]] ||
+for i in "${!mac_configs[@]}"; do
+  config=${mac_configs[$i]}
+  key=${mac_keys[$i]}
+  jq_cli -e --arg k "$key" \
+    '.[$k].agents | index("anix-rex-login") == null and index("anix-rex-retry") == null' \
+    "$values_ts" >/dev/null ||
     fail "$config tailscale=true, rex=false installs a Rex LaunchAgent"
-  casks=$(nix "${nix_flags[@]}" eval --json \
-    "path:$flags_tree#darwinConfigurations.$config.config.homebrew.casks")
-  [[ $casks == *'"tailscale-app"'* ]] ||
+  jq_cli -e --arg k "$key" '.[$k].casks | index("tailscale-app") != null' \
+    "$values_ts" >/dev/null ||
     fail "$config tailscale=true, rex=false omits the Tailscale cask"
-  [[ $(nix "${nix_flags[@]}" eval --json \
-    --apply 'users: builtins.length (builtins.attrNames users) > 0 && builtins.all (u: !users.${u}.programs.rex.enable) (builtins.attrNames users)' \
-    "path:$flags_tree#darwinConfigurations.$config.config.home-manager.users") == true ]] ||
+  jq_cli -e --arg k "$key" \
+    '.[$k].hm.count > 0 and (.[$k].hm.anyRex | not)' "$values_ts" >/dev/null ||
     fail "$config tailscale=true, rex=false enables programs.rex"
 done
-printf 'tailscale = false\nrex = true\n' >"$flags_tree/local/host.toml"
-[[ $(nix "${nix_flags[@]}" eval --json \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.tailscale.enable") == false ]] ||
+values_rex="$tmp_dir/values-rex.json"
+echo "==> nix eval (tailscale off, rex on)"
+[[ $(jq_cli -r '.anix.tailscale.enable' "$values_rex") == false ]] ||
   fail "tailscale=false, rex=true enables host Tailscale"
-[[ $(nix "${nix_flags[@]}" eval --json \
-  "path:$flags_tree#nixosConfigurations.anix.config.services.rex.enable") == true ]] ||
+[[ $(jq_cli -r '.anix.rex.enable' "$values_rex") == true ]] ||
   fail "tailscale=false, rex=true does not enable Rex"
-for config in amac amac-intel; do
-  agents=$(nix "${nix_flags[@]}" eval --json \
-    "path:$flags_tree#darwinConfigurations.$config.config.launchd.user.agents")
-  [[ $agents == *'"anix-rex-login":'* && $agents == *'"anix-rex-retry":'* ]] ||
+for i in "${!mac_configs[@]}"; do
+  config=${mac_configs[$i]}
+  key=${mac_keys[$i]}
+  jq_cli -e --arg k "$key" \
+    '.[$k].agents | index("anix-rex-login") != null and index("anix-rex-retry") != null' \
+    "$values_rex" >/dev/null ||
     fail "$config tailscale=false, rex=true omits a Rex LaunchAgent"
-  casks=$(nix "${nix_flags[@]}" eval --json \
-    "path:$flags_tree#darwinConfigurations.$config.config.homebrew.casks")
-  [[ $casks != *'"tailscale-app"'* ]] ||
+  jq_cli -e --arg k "$key" '.[$k].casks | index("tailscale-app") == null' \
+    "$values_rex" >/dev/null ||
     fail "$config tailscale=false, rex=true installs the Tailscale cask"
-  [[ $(nix "${nix_flags[@]}" eval --json \
-    --apply 'users: builtins.length (builtins.attrNames users) > 0 && builtins.all (u: users.${u}.programs.rex.enable) (builtins.attrNames users)' \
-    "path:$flags_tree#darwinConfigurations.$config.config.home-manager.users") == true ]] ||
+  jq_cli -e --arg k "$key" '.[$k].hm.allRex' "$values_rex" >/dev/null ||
     fail "$config tailscale=false, rex=true disables programs.rex"
 done
-printf 'tailscale = true\nrex = true\n' >"$flags_tree/local/host.toml"
 
 echo "==> host.toml key list"
 allowed=$(sed -n '/allowed = \[/,/\];/p' "$repo_root/flake.nix")
@@ -311,9 +490,9 @@ bash_syntax_check() {
   bash -n "$1"
 }
 check_fragment() {
-  local name=$1 expr=$2 file=$3
+  local name=$1 values=$2 key=$3 field=$4 file=$5
   printf '#!/usr/bin/env bash\n' >"$file"
-  nix "${nix_flags[@]}" eval --raw "path:$flags_tree#$expr" >>"$file" ||
+  jq_cli -er --arg k "$key" ".[\$k].$field" "$values" >>"$file" ||
     fail "could not evaluate the $name activation fragment"
   bash_syntax_check "$file" || fail "syntax error in the $name activation fragment"
   if command -v shellcheck >/dev/null 2>&1; then
@@ -328,22 +507,30 @@ check_fragment() {
 # succeeds on a free lock; a second unconditional mkdir would exit before the
 # stage path and leave every activation without an app. Run through the real
 # ditto/chown/chmod/restore/mv path and require the installed Info.plist, so an
-# early `exit 0` after the lock cannot pass either.
+# early `exit 0` after the lock cannot pass either. With an `installed` version,
+# also assert whether the version rule updates (`yes`) or leaves the app alone
+# (`no`), so the "keep in step" comment is tested rather than trusted.
 check_rex_lock() {
   local config=$1 fragment=$2 dir=$3
+  local installed=${4-} update=${5-yes}
   local apps="$dir/rex-apps-$config" probe="$dir/rex-lock-$config.sh"
   local log="$dir/rex-lock-$config.log"
   rm -rf "$apps"
   mkdir -p "$apps"
   {
     printf '#!/usr/bin/env bash\nset -eu\napps=%q\n' "$apps"
-    # Stubs for the macOS tools the block calls. `defaults` reports no
-    # installed version, `pgrep` says Rex is not running, and `ditto` stages a
-    # bundle with the Info.plist the activation later expects.
-    printf '%s\n' 'defaults() { return 1; }'
+    # Stubs for the macOS tools the block calls. `defaults` reports the
+    # requested installed version (or nothing), `pgrep` says Rex is not
+    # running, and `ditto` records that it ran and stages a bundle with the
+    # Info.plist the activation later expects.
+    if [[ -n $installed ]]; then
+      printf 'defaults() { printf "%%s\\n" %q; }\n' "$installed"
+    else
+      printf '%s\n' 'defaults() { return 1; }'
+    fi
     printf '%s\n' 'pgrep() { return 1; }'
     printf '%s\n' 'chown() { :; }'
-    printf '%s\n' 'ditto() { mkdir -p "$2/Contents"; echo stub >"$2/Contents/Info.plist"; }'
+    printf '%s\n' 'ditto() { if [ ! -d "$lock" ]; then echo "ditto ran without the staging lock" >&2; return 1; fi; mkdir -p "$2/Contents"; echo stub >"$2/Contents/Info.plist"; touch "$apps/ditto-ran"; }'
     sed -n '/^wanted=/,$p' "$fragment" |
       sed 's#/Applications#$apps#g;
            s#/usr/bin/defaults#defaults#g; s#/usr/bin/pgrep#pgrep#g;
@@ -353,7 +540,12 @@ check_rex_lock() {
            s#/usr/bin/find#find#g; s#/usr/bin/grep#grep#g;
            s#/usr/bin/tr#tr#g; s#/usr/bin/sort#sort#g; s#/usr/bin/tail#tail#g;
            s#/bin/chmod#chmod#g; s#/bin/mv#mv#g; s#/bin/rm#rm#g'
-    printf '%s\n' '[[ -f "$apps/Rex.app/Contents/Info.plist" ]] || { echo "Rex.app was not installed" >&2; exit 1; }'
+    if [[ $update == yes ]]; then
+      printf '%s\n' '[[ -f "$apps/ditto-ran" ]] || { echo "Rex.app was not staged" >&2; exit 1; }'
+      printf '%s\n' '[[ -f "$apps/Rex.app/Contents/Info.plist" ]] || { echo "Rex.app was not installed" >&2; exit 1; }'
+    else
+      printf '%s\n' '[[ ! -e "$apps/ditto-ran" ]] || { echo "Rex.app was staged although it is up to date" >&2; exit 1; }'
+    fi
     printf '%s\n' '[[ ! -e "$apps/.Rex.app.lock" ]] || { echo "the Rex.app staging lock was left behind" >&2; exit 1; }'
     printf 'echo reached >"%s"\n' "$apps/reached"
   } >"$probe"
@@ -363,20 +555,25 @@ check_rex_lock() {
     fail "$config Rex lock probe failed: $(tail -n 3 "$log")"
   [[ -f "$apps/reached" ]] ||
     fail "$config Rex app activation exits before acquiring the staging lock"
-  [[ -f "$apps/Rex.app/Contents/Info.plist" ]] ||
-    fail "$config Rex app activation did not install Rex.app"
+  if [[ $update == yes ]]; then
+    [[ -f "$apps/Rex.app/Contents/Info.plist" ]] ||
+      fail "$config Rex app activation did not install Rex.app"
+  else
+    [[ ! -e "$apps/ditto-ran" ]] ||
+      fail "$config Rex app activation updated an up-to-date app"
+  fi
   [[ ! -e "$apps/.Rex.app.lock" ]] ||
     fail "$config Rex app activation left the staging lock behind"
   rm -rf "$apps"
 }
 
-for config in amac amac-intel; do
+for i in "${!mac_configs[@]}"; do
+  config=${mac_configs[$i]}
+  key=${mac_keys[$i]}
   echo "==> activation fragment: $config"
-  check_fragment "$config postActivation" \
-    "darwinConfigurations.$config.config.system.activationScripts.postActivation.text" \
+  check_fragment "$config postActivation" "$values_on" "$key" postActivation \
     "$tmp_dir/macports-activation-$config.sh"
-  check_fragment "$config Rex app install" \
-    "darwinConfigurations.$config.config.system.activationScripts.launchd.text" \
+  check_fragment "$config Rex app install" "$values_on" "$key" launchd \
     "$tmp_dir/rex-app-activation-$config.sh"
   rex_fragment="$tmp_dir/rex-app-activation-$config.sh"
   grep -q 'Applications/Rex.app' "$rex_fragment" ||
@@ -391,39 +588,51 @@ for config in amac amac-intel; do
     fail "$config Rex app install fragment does not sort the version numerically"
   grep -Fq 'tail -n 1' "$rex_fragment" ||
     fail "$config Rex app install fragment does not take the largest version component"
+  grep -Fq 'installed_text=$installed' "$rex_fragment" ||
+    fail "$config Rex app install fragment does not keep the raw version for the date check"
+  grep -Fq "grep -Eq '^[0-9]{7,}\$'" "$rex_fragment" ||
+    fail "$config Rex app install fragment does not detect a date-sized version component"
+  grep -Fq '[ "$installed" -lt 1000 ]' "$rex_fragment" ||
+    fail "$config Rex app install fragment does not treat a date-sized version without a build as uninstalled"
   check_rex_lock "$config" "$rex_fragment" "$tmp_dir"
+  # A date-sized component must not hide the build, and a date plus a tiny
+  # suffix means no build: the first two keep the app, the third updates it.
+  check_rex_lock "$config" "$rex_fragment" "$tmp_dir" "2275.20261204.1" no
+  check_rex_lock "$config" "$rex_fragment" "$tmp_dir" "2275.20261204.0" no
+  check_rex_lock "$config" "$rex_fragment" "$tmp_dir" "1.0.0-20261204" yes
 done
 
 # The no-key flags-on path is the needs_login fallback: sops is absent, so
 # neither service may point at a nonexistent sops credential.
-rm -f "$flags_tree/local/secrets/secrets.yaml"
-nix "${nix_flags[@]}" eval --raw \
-  "path:$flags_tree#nixosConfigurations.anix.config.system.build.toplevel.drvPath" >/dev/null ||
-  fail "anix flags-on eval without secrets failed"
+values_no_secrets="$tmp_dir/values-no-secrets.json"
+echo "==> nix eval (flags on, no secrets)"
 for key in services.rex.tailscale.authKeyFile services.tailscale.authKeyFile; do
-  [[ $(nix "${nix_flags[@]}" eval --json \
-    "path:$flags_tree#nixosConfigurations.anix.config.$key") == null ]] ||
+  case $key in
+    services.rex.tailscale.authKeyFile) query='.anix.rex.tailscale.authKeyFile' ;;
+    services.tailscale.authKeyFile) query='.anix.tailscale.authKeyFile' ;;
+  esac
+  [[ $(jq_cli -r "$query" "$values_no_secrets") == null ]] ||
     fail "anix $key is set without a secrets file"
 done
 for service in services.rex.enable services.tailscale.enable; do
-  [[ $(nix "${nix_flags[@]}" eval --json \
-    "path:$flags_tree#nixosConfigurations.anix.config.$service") == true ]] ||
+  case $service in
+    services.rex.enable) query='.anix.rex.enable' ;;
+    services.tailscale.enable) query='.anix.tailscale.enable' ;;
+  esac
+  [[ $(jq_cli -r "$query" "$values_no_secrets") == true ]] ||
     fail "anix $service is off without a secrets file"
 done
-for config in amac amac-intel; do
-  nix "${nix_flags[@]}" eval --raw \
-    "path:$flags_tree#darwinConfigurations.$config.config.system.build.toplevel.drvPath" >/dev/null ||
-    fail "$config flags-on eval without secrets failed"
-  [[ $(nix "${nix_flags[@]}" eval --json --apply \
-    'users: builtins.length (builtins.attrNames users) > 0 && builtins.all (u: users.${u}.programs.rex.enable) (builtins.attrNames users)' \
-    "path:$flags_tree#darwinConfigurations.$config.config.home-manager.users") == true ]] ||
+for i in "${!mac_configs[@]}"; do
+  config=${mac_configs[$i]}
+  key=${mac_keys[$i]}
+  jq_cli -e --arg k "$key" '.[$k].hm.allRex' "$values_no_secrets" >/dev/null ||
     fail "$config flags-on disables programs.rex without a secrets file"
 done
 
 echo "==> bash -n scripts/*"
 while IFS= read -r -d '' file; do
   bash -n "$file" || fail "syntax error in ${file#"$repo_root"/}"
-done < <(find "$repo_root/scripts" -type f ! -name '*.ps1' -print0)
+done < <(find "$repo_root/scripts" -type f ! -name '*.ps1' ! -name '*.nix' -print0)
 
 echo "==> bash -n tests/e2e"
 while IFS= read -r -d '' file; do
@@ -463,7 +672,7 @@ while IFS= read -r -d '' file; do
     nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#shellcheck -c shellcheck "$file" ||
       fail "shellcheck failed for ${file#"$repo_root"/}"
   fi
-done < <(find "$repo_root/scripts" -maxdepth 2 -type f ! -name '*.ps1' -print0)
+done < <(find "$repo_root/scripts" -maxdepth 2 -type f ! -name '*.ps1' ! -name '*.nix' -print0)
 
 echo "==> bash -n install.sh"
 bash -n "$repo_root/install.sh" || fail "syntax error in install.sh"
