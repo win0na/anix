@@ -780,6 +780,18 @@ docs/rex.md 182 1400
 EOF
 
 
+echo "==> OpenCode plugin layout"
+opencode_nix="$repo_root/home/default/opencode/default.nix"
+for rel in \
+  rex-status/core.js rex-status/tui.js \
+  rex-resume/index.js rex-resume/osc.js rex-resume/tui.js \
+  herdr-opencode/tui.js; do
+  grep -Fq "install_config \${./$rel}" "$opencode_nix" ||
+    fail "OpenCode plugin $rel is not installed as a real file"
+  ! grep -Fq "\"opencode/$rel\".source" "$opencode_nix" ||
+    fail "OpenCode plugin $rel is a per-file store symlink; relative imports break"
+done
+
 echo "==> node --test pkgs/opencode-dcp-fix"
 if command -v node >/dev/null 2>&1; then
   node --test "$repo_root"/pkgs/opencode-dcp-fix/test/*.test.mjs || fail "opencode-dcp-fix tests failed"
