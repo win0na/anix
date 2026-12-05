@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::PathBuf;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -65,6 +65,15 @@ fn is_executable_busy(error: &anyhow::Error) -> bool {
         .any(|error| error.kind() == io::ErrorKind::ExecutableFileBusy)
 }
 
+/// Spawn a prepared command, retrying the transient `ETXTBSY` race. The
+/// `Mode::Log` arms call `retry_executable_busy` directly because they
+/// recreate their stdio handles on each attempt, so the shared invariant is
+/// the retry policy, not one wrapper around every spawn. Only the spawn is
+/// repeated, never the child's work.
+fn spawn_with_retry(program: &str, command: &mut Command) -> Result<Child> {
+    retry_executable_busy(|| command.spawn().with_context(|| format!("could not run {program}")))
+}
+
 pub fn run_with(program: &str, args: &[&str], mode: Mode, env: &[(&str, &str)]) -> Result<Output> {
     let mut command = Command::new(program);
     command.args(args);
@@ -74,11 +83,9 @@ pub fn run_with(program: &str, args: &[&str], mode: Mode, env: &[(&str, &str)]) 
 
     match mode {
         Mode::Inherit => {
-            let status = retry_executable_busy(|| {
-                command
-                    .status()
-                    .with_context(|| format!("could not run {program}"))
-            })?;
+            let status = spawn_with_retry(program, &mut command)?
+                .wait()
+                .with_context(|| format!("could not wait for {program}"))?;
             Ok(Output {
                 status,
                 stdout: String::new(),
@@ -86,11 +93,15 @@ pub fn run_with(program: &str, args: &[&str], mode: Mode, env: &[(&str, &str)]) 
             })
         }
         Mode::Capture => {
-            let output = retry_executable_busy(|| {
-                command
-                    .output()
-                    .with_context(|| format!("could not run {program}"))
-            })?;
+            // `Command::output` nulls stdin; do the same before spawning so
+            // the captured child cannot read the parent's terminal.
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let output = spawn_with_retry(program, &mut command)?
+                .wait_with_output()
+                .with_context(|| format!("could not wait for {program}"))?;
             Ok(Output {
                 status: output.status,
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -104,8 +115,8 @@ pub fn run_with(program: &str, args: &[&str], mode: Mode, env: &[(&str, &str)]) 
             }
             // Recreate the log handles on each attempt: `Stdio::from` consumes
             // them, so a retry needs its own file. The failed exec wrote
-            // nothing, so truncating again is safe.
-            let status = retry_executable_busy(|| {
+            // nothing, so truncating again is safe. Only the spawn is retried.
+            let mut child = retry_executable_busy(|| {
                 let file = File::create(&path)
                     .with_context(|| format!("could not write {}", path.display()))?;
                 let errors = file
@@ -115,9 +126,12 @@ pub fn run_with(program: &str, args: &[&str], mode: Mode, env: &[(&str, &str)]) 
                     .stdin(Stdio::null())
                     .stdout(Stdio::from(file))
                     .stderr(Stdio::from(errors))
-                    .status()
+                    .spawn()
                     .with_context(|| format!("could not run {program}"))
             })?;
+            let status = child
+                .wait()
+                .with_context(|| format!("could not wait for {program}"))?;
             Ok(Output {
                 status,
                 stdout: String::new(),
@@ -145,9 +159,7 @@ pub fn run_capture_stdin(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("could not run {program}"))?;
+    let mut child = spawn_with_retry(program, &mut command)?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(input)
@@ -190,9 +202,7 @@ pub fn run_capture_stdin_timeout(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("could not run {program}"))?;
+    let mut child = spawn_with_retry(program, &mut command)?;
     let pid = child.id();
     // Write stdin on its own thread. A child that never reads must not block
     // the parent before the timeout and reader threads exist.
@@ -310,9 +320,7 @@ pub fn run_with_stdin(
         command.env(key, value);
     }
     command.stdin(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("could not run {program}"))?;
+    let mut child = spawn_with_retry(program, &mut command)?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(input)
@@ -353,14 +361,14 @@ pub fn run_in(
 ) -> Result<Output> {
     let mut command = Command::new(program);
     command.args(args).current_dir(cwd);
+    for (key, value) in env {
+        command.env(key, value);
+    }
     match mode {
         Mode::Inherit => {
-            for (key, value) in env {
-                command.env(key, value);
-            }
-            let status = command
-                .status()
-                .with_context(|| format!("could not run {program}"))?;
+            let status = spawn_with_retry(program, &mut command)?
+                .wait()
+                .with_context(|| format!("could not wait for {program}"))?;
             Ok(Output {
                 status,
                 stdout: String::new(),
@@ -368,12 +376,13 @@ pub fn run_in(
             })
         }
         Mode::Capture => {
-            for (key, value) in env {
-                command.env(key, value);
-            }
-            let output = command
-                .output()
-                .with_context(|| format!("could not run {program}"))?;
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let output = spawn_with_retry(program, &mut command)?
+                .wait_with_output()
+                .with_context(|| format!("could not wait for {program}"))?;
             Ok(Output {
                 status: output.status,
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -381,20 +390,24 @@ pub fn run_in(
             })
         }
         Mode::Log(path) => {
-            for (key, value) in env {
-                command.env(key, value);
-            }
-            let file = File::create(&path)
-                .with_context(|| format!("could not write {}", path.display()))?;
-            let errors = file
-                .try_clone()
-                .with_context(|| format!("could not write {}", path.display()))?;
-            let status = command
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(file))
-                .stderr(Stdio::from(errors))
-                .status()
-                .with_context(|| format!("could not run {program}"))?;
+            // As in `run_with`: fresh handles per attempt, retry only the
+            // spawn.
+            let mut child = retry_executable_busy(|| {
+                let file = File::create(&path)
+                    .with_context(|| format!("could not write {}", path.display()))?;
+                let errors = file
+                    .try_clone()
+                    .with_context(|| format!("could not write {}", path.display()))?;
+                command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(file))
+                    .stderr(Stdio::from(errors))
+                    .spawn()
+                    .with_context(|| format!("could not run {program}"))
+            })?;
+            let status = child
+                .wait()
+                .with_context(|| format!("could not wait for {program}"))?;
             Ok(Output {
                 status,
                 stdout: String::new(),
@@ -505,5 +518,21 @@ mod tests {
             Some(io::ErrorKind::NotFound)
         );
         assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn a_wrapped_executable_busy_error_is_retried() {
+        let mut attempts = 0;
+        let value = retry_executable_busy(|| -> Result<u8> {
+            attempts += 1;
+            if attempts < 3 {
+                Err(io::Error::from_raw_os_error(libc::ETXTBSY)).context("could not run x")
+            } else {
+                Ok(7)
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 7);
+        assert_eq!(attempts, 3);
     }
 }
