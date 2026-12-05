@@ -816,7 +816,6 @@ fn enable(ui: &Ui) -> Result<u8> {
     // key again; a single-use key makes the second `up` fail.
     if wait_host_running(ui, 10) {
         ui.ok("host Tailscale is up as anix");
-        ensure_windows_node(ui, &root)?;
         return Ok(0);
     }
 
@@ -846,24 +845,38 @@ fn enable(ui: &Ui) -> Result<u8> {
         // named node.
         if wait_host_running(ui, 2) {
             ui.ok("host Tailscale is up as anix");
-            ensure_windows_node(ui, &root)?;
             return Ok(0);
         }
         ui.fail("tailscale up failed");
         ui.note("check the key, then rerun `anix tailscale enable`");
-        ensure_windows_node(ui, &root)?;
         return Ok(3);
     }
     let code = verify_host_identity(ui)?;
-    ensure_windows_node(ui, &root)?;
     Ok(code)
+}
+
+/// Rename the Windows node to `apc` before the Linux switch. The Linux node
+/// cannot claim `anix` while Windows still owns it, and the switch may drop
+/// the SSH session before any post-switch step runs, so the rename must be
+/// already done. No-op outside WSL or with the flag off. The bool is true only
+/// when the Windows action reported success, so the caller can skip a second
+/// elevated action after the switch.
+pub(crate) fn prepare_host_switch(ui: &Ui, root: &Path) -> Result<bool> {
+    if ui.dry_run || !probe::is_wsl() {
+        return Ok(false);
+    }
+    if !HostFlags::load(root)?.tailscale {
+        return Ok(false);
+    }
+    ensure_windows_node(ui, root)
 }
 
 /// Install or rename the Windows host node `apc`. Warn-only: the Linux node
 /// and Rex do not depend on it, and a Windows GUI login is a valid fallback.
-pub(crate) fn ensure_windows_node(ui: &Ui, root: &Path) -> Result<()> {
+/// The bool is true only when the Windows action reported success.
+pub(crate) fn ensure_windows_node(ui: &Ui, root: &Path) -> Result<bool> {
     if ui.dry_run || !probe::is_wsl() {
-        return Ok(());
+        return Ok(false);
     }
     let nix = Nix::new(ui, root, "anix");
     let secrets = Secrets::new(&nix);
@@ -891,18 +904,135 @@ pub(crate) fn ensure_windows_node(ui: &Ui, root: &Path) -> Result<()> {
         .map(|path| vec![("AuthKeyFile", path)])
         .unwrap_or_default();
     match crate::windows::action(ui, root, "Tailscale", &pairs) {
-        Ok(true) => Ok(()),
+        Ok(true) => Ok(true),
         Ok(false) => {
             ui.warn("Windows Tailscale setup did not finish");
             ui.note("sign in through the Tailscale menu on apc, then rerun `anix tailscale enable`");
-            Ok(())
+            Ok(false)
         }
         Err(error) => {
             ui.warn(&format!("Windows Tailscale setup failed: {error:#}"));
             ui.note("sign in through the Tailscale menu on apc, then rerun `anix tailscale enable`");
-            Ok(())
+            Ok(false)
         }
     }
+}
+
+/// After a successful switch, make sure a Running host node owns the exact DNS
+/// label `anix`. A collision suffix from an old Windows node needs one `set`
+/// to clear; a transitional `Starting`/`NoState` node is polled briefly first,
+/// and a node that never reaches Running is skipped because the next login
+/// names it. Warn-only: the switch already applied, so nothing here can make
+/// the command exit nonzero.
+pub(crate) fn repair_host_name(ui: &Ui, root: &Path) {
+    if ui.dry_run || !probe::is_wsl() {
+        return;
+    }
+    let flags = match HostFlags::load(root) {
+        Ok(flags) => flags,
+        Err(error) => {
+            ui.warn(&format!(
+                "could not read {} after the switch: {error:#}",
+                host::path(root).display()
+            ));
+            return;
+        }
+    };
+    if !flags.tailscale {
+        return;
+    }
+    let mut status = match status_json(ui) {
+        Ok(status) => status,
+        Err(error) => {
+            ui.warn(&format!(
+                "could not read the host Tailscale node after the switch: {error:#}"
+            ));
+            return;
+        }
+    };
+    let mut action = host_name_repair(&status);
+    // A switch can leave the daemon in `Starting`/`NoState` for a moment, but
+    // an old collided `anix-1` may already be registered. Poll the transition
+    // for up to ~5s before deciding; a node still starting afterwards is
+    // treated like any other not-running node.
+    for _ in 0..4 {
+        if action != HostNameRepair::Wait {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        match status_json(ui) {
+            Ok(next) => {
+                status = next;
+                action = host_name_repair(&status);
+            }
+            Err(error) => {
+                ui.warn(&format!(
+                    "could not read the host Tailscale node after the switch: {error:#}"
+                ));
+                return;
+            }
+        }
+    }
+    match action {
+        HostNameRepair::Named => return,
+        HostNameRepair::Wait | HostNameRepair::Skipped => {
+            let summary = summarize(&status);
+            ui.note(&format!(
+                "host Tailscale is not running ({}); skipped the anix name repair",
+                summary.backend_state.as_deref().unwrap_or("unknown")
+            ));
+            return;
+        }
+        HostNameRepair::Rename => {}
+    }
+    let bin = match bin() {
+        Ok(bin) => bin,
+        Err(error) => {
+            ui.warn(&format!(
+                "could not rename the host Tailscale node: {error:#}"
+            ));
+            return;
+        }
+    };
+    let before = host_label(&summarize(&status));
+    let ran = match ui.run(
+        &bin,
+        &[
+            "set",
+            "--hostname=anix",
+            "--accept-dns=true",
+            "--accept-routes=false",
+        ],
+    ) {
+        Ok(ran) => ran,
+        Err(error) => {
+            ui.warn(&format!(
+                "could not run tailscale set to rename {before} to anix: {error:#}"
+            ));
+            return;
+        }
+    };
+    if !ran.ok() {
+        ui.warn(&format!("tailscale set failed while renaming {before} to anix"));
+    }
+    for attempt in 0..5 {
+        if let Ok(status) = status_json(ui) {
+            // A daemon that drops during the poll must not be reported up just
+            // because its HostName still says `anix`.
+            if running_as(&summarize(&status), "anix") {
+                ui.ok("host Tailscale is up as anix");
+                return;
+            }
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    let observed = status_json(ui)
+        .map(|status| host_label(&summarize(&status)))
+        .unwrap_or(before);
+    ui.warn(&format!("host Tailscale is still {observed}, not anix"));
+    ui.note("rename the node in the tailnet admin console, then rerun anix tailscale enable");
 }
 
 fn running_as(summary: &Summary, wanted: &str) -> bool {
@@ -991,6 +1121,34 @@ fn host_label(summary: &Summary) -> String {
     }
 }
 
+/// What the post-switch name repair should do with one status. Pure, for tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostNameRepair {
+    /// Running, but the DNS label is not exactly `anix`.
+    Rename,
+    /// Running under the wanted name; nothing to do.
+    Named,
+    /// Transitional backend state (`Starting`/`NoState`); poll before deciding.
+    Wait,
+    /// Not Running and not transitional; the next login owns the name.
+    Skipped,
+}
+
+fn host_name_repair(status: &Value) -> HostNameRepair {
+    let summary = summarize(status);
+    match summary.backend_state.as_deref() {
+        Some("Running") => {
+            if host_named(&summary, "anix") {
+                HostNameRepair::Named
+            } else {
+                HostNameRepair::Rename
+            }
+        }
+        Some("Starting") | Some("NoState") => HostNameRepair::Wait,
+        _ => HostNameRepair::Skipped,
+    }
+}
+
 fn disable(ui: &Ui) -> Result<u8> {
     let root = require_checkout()?;
     let mut flags = HostFlags::load(&root)?;
@@ -1041,14 +1199,10 @@ fn key(ui: &Ui) -> Result<u8> {
     if flags.tailscale || flags.rex {
         // A key stored after a no-key `--yes` install is not wired into the
         // running system until a switch. Apply it now so the documented
-        // recovery actually enrolls the nodes.
+        // recovery actually enrolls the nodes; the switch also renames the
+        // Windows node and repairs the host name.
         ui.info("applying tailscale-authkey with a host switch");
         install::switch_anix(ui, &nix)?;
-        // The no-key install left `apc` signed out. The same reusable key
-        // serves Windows, so finish that enrollment on the recovery path.
-        if flags.tailscale {
-            ensure_windows_node(ui, &root)?;
-        }
         ui.ok("stored tailscale-authkey and applied the switch");
     } else {
         ui.ok("stored tailscale-authkey; host Tailscale and Rex are off");
@@ -1997,6 +2151,44 @@ mod tests {
             ..Summary::default()
         };
         assert!(!host_named(&wrong, "anix"));
+    }
+
+    #[test]
+    fn a_running_collided_node_is_renamed() {
+        let json: Value = serde_json::from_str(
+            r#"{"BackendState": "Running", "Self": {"HostName": "anix", "DNSName": "anix-1.tailnet.ts.net."}}"#,
+        )
+        .unwrap();
+        assert_eq!(host_name_repair(&json), HostNameRepair::Rename);
+    }
+
+    #[test]
+    fn a_running_node_named_anix_needs_no_repair() {
+        let json: Value = serde_json::from_str(
+            r#"{"BackendState": "Running", "Self": {"HostName": "anix", "DNSName": "anix.tailnet.ts.net."}}"#,
+        )
+        .unwrap();
+        assert_eq!(host_name_repair(&json), HostNameRepair::Named);
+    }
+
+    #[test]
+    fn a_node_that_is_not_running_skips_the_repair() {
+        let json: Value =
+            serde_json::from_str(r#"{"BackendState": "NeedsLogin", "Self": {"HostName": "anix"}}"#)
+                .unwrap();
+        assert_eq!(host_name_repair(&json), HostNameRepair::Skipped);
+    }
+
+    #[test]
+    fn a_transitional_node_waits_before_the_repair() {
+        for state in ["Starting", "NoState"] {
+            let json = json!({"BackendState": state, "Self": {"HostName": "anix"}});
+            assert_eq!(
+                host_name_repair(&json),
+                HostNameRepair::Wait,
+                "{state} must be polled, not skipped"
+            );
+        }
     }
 
     #[test]

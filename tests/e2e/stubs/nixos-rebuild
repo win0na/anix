@@ -15,6 +15,12 @@ if [[ ${ANIX_E2E_REQUIRE_HOST_RECIPIENT:-0} == 1 ]]; then
     exit 1
   }
 fi
+if [[ ${ANIX_E2E_REQUIRE_WINDOWS_BEFORE_SWITCH:-0} == 1 ]]; then
+  [[ -f ${ANIX_E2E_WIN_ROOT:?}/windows-action.ok ]] || {
+    echo 'the Windows node was not renamed before the switch' >&2
+    exit 1
+  }
+fi
 mkdir -p "$sys/etc/nix"
 if [[ -s $HOME/.ssh/mac-builder ]]; then
   cp "$HOME/.ssh/mac-builder" "$sys/etc/nix/mac-builder"

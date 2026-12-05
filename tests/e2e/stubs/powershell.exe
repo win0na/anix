@@ -93,6 +93,25 @@ case "$action" in
     ;;
   Firewall|KeepAlive|Tssh|Interop) log "$action $distro $user" ;;
   Tailscale)
+    if [[ -n ${ANIX_E2E_WIN_ROOT:-} ]]; then
+      attempts=$ANIX_E2E_WIN_ROOT/windows-action.attempts
+      count=0
+      [[ -f $attempts ]] && count=$(cat "$attempts")
+      count=$((count + 1))
+      printf '%s\n' "$count" >"$attempts"
+      post=0
+      [[ -f ${ANIX_E2E_SYSTEM:-}/switch.ok ]] && post=1
+      log "Tailscale attempt=$count post=$post"
+      # Fail the first elevated Tailscale pass on request, so a test proves
+      # the post-switch retry runs before the Linux rename.
+      if [[ ${ANIX_E2E_WINDOWS_FAIL_FIRST:-0} == 1 && $count -eq 1 ]]; then
+        echo 'stub: the first Windows Tailscale action failed' >&2
+        exit 1
+      fi
+      # The nixos-rebuild stub can require this before the switch, proving the
+      # Windows node is renamed before the Linux node claims the same name.
+      : >"$ANIX_E2E_WIN_ROOT/windows-action.ok"
+    fi
     if [[ -n $auth_key_file ]]; then
       if [[ -f $auth_key_file ]]; then
         bytes=$(wc -c <"$auth_key_file")

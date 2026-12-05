@@ -196,11 +196,13 @@ seed_wslconfig() {
   [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]]
 }
 
-@test "tailscale enable sends the key to the Windows action" {
+@test "tailscale enable renames Windows before the switch and sends the key" {
   seed_wslconfig
+  export ANIX_E2E_REQUIRE_WINDOWS_BEFORE_SWITCH=1
   run "$ANIX_CLI" tailscale enable --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "host Tailscale is up as anix"
+  assert_file "$ANIX_E2E_WIN_ROOT/windows-action.ok"
   log="$ANIX_E2E_WIN_ROOT/Users/e2e/AppData/Local/Temp/anix/anix-install.log"
   assert_file "$log"
   grep -q 'Tailscale auth-key-file=' "$log"
@@ -267,6 +269,69 @@ seed_wslconfig() {
   run "$ANIX_CLI" doctor --json
   [ "$status" -eq 1 ]
   echo "$output" | grep -q 'invalid'
+}
+
+@test "rebuild renames Windows before the Linux switch" {
+  seed_wslconfig
+  printf 'tailscale = true\nrex = false\n' >local/host.toml
+  export ANIX_E2E_REQUIRE_WINDOWS_BEFORE_SWITCH=1
+  run "$ANIX_CLI" rebuild
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_file "$ANIX_E2E_WIN_ROOT/windows-action.ok"
+  attempts=$ANIX_E2E_WIN_ROOT/windows-action.attempts
+  assert_file "$attempts"
+  [ "$(cat "$attempts")" = "1" ]
+  assert_file "$ANIX_E2E_SYSTEM/switch.ok"
+  log="$ANIX_E2E_WIN_ROOT/Users/e2e/AppData/Local/Temp/anix/anix-install.log"
+  assert_file "$log"
+  [ "$(grep -c 'Tailscale attempt=1 post=0' "$log")" = "1" ]
+}
+
+@test "rebuild retries a failed Windows action after the switch" {
+  seed_wslconfig
+  printf 'tailscale = true\nrex = false\n' >local/host.toml
+  export ANIX_E2E_WINDOWS_FAIL_FIRST=1
+  run "$ANIX_CLI" rebuild
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  attempts=$ANIX_E2E_WIN_ROOT/windows-action.attempts
+  assert_file "$attempts"
+  [ "$(cat "$attempts")" = "2" ]
+  assert_file "$ANIX_E2E_WIN_ROOT/windows-action.ok"
+  assert_file "$ANIX_E2E_SYSTEM/switch.ok"
+  log="$ANIX_E2E_WIN_ROOT/Users/e2e/AppData/Local/Temp/anix/anix-install.log"
+  grep -q 'Tailscale attempt=1 post=0' "$log"
+  grep -q 'Tailscale attempt=2 post=1' "$log"
+}
+
+@test "rebuild repairs a collided host name after the switch" {
+  seed_wslconfig
+  printf 'tailscale = true\nrex = false\n' >local/host.toml
+  export ANIX_E2E_TAILSCALE=collision
+  export ANIX_E2E_TAILSCALE_STATE=$fx/tailscale.state
+  run "$ANIX_CLI" rebuild
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_file "$fx/tailscale.state.set"
+  grep -qxF -- 'set --hostname=anix --accept-dns=true --accept-routes=false' \
+    "$fx/tailscale.state.set"
+  assert_contains "$output" "host Tailscale is up as anix"
+}
+
+@test "rebuild polls a starting host node before the repair" {
+  seed_wslconfig
+  printf 'tailscale = true\nrex = false\n' >local/host.toml
+  export ANIX_E2E_TAILSCALE=starting
+  export ANIX_E2E_TAILSCALE_STATE=$fx/tailscale.state
+  export ANIX_E2E_TAILSCALE_COUNTER=$fx/tailscale.starting
+  run "$ANIX_CLI" rebuild
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  # The first status is Starting; the repair must poll once more and see the
+  # collision, otherwise it would skip the rename the old bug missed.
+  assert_file "$ANIX_E2E_TAILSCALE_COUNTER"
+  [ "$(cat "$ANIX_E2E_TAILSCALE_COUNTER")" = "2" ]
+  assert_file "$fx/tailscale.state.set"
+  grep -qxF -- 'set --hostname=anix --accept-dns=true --accept-routes=false' \
+    "$fx/tailscale.state.set"
+  assert_contains "$output" "host Tailscale is up as anix"
 }
 
 @test "rebuild --dry-run --update prints the update and the switch" {

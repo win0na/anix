@@ -4,6 +4,11 @@ set -u
 state=${ANIX_E2E_TAILSCALE_STATE:-}
 mode=${ANIX_E2E_TAILSCALE:-running}
 if [[ -n $state && -f $state ]]; then mode=running; fi
+# Record `set`'s argv next to the up state so a test can prove the rename.
+setlog=${ANIX_E2E_TAILSCALE_SET_LOG:-${state:+$state.set}}
+# A `starting` node reports Starting once, then the collision a repair must
+# clear; the counter file makes that transition stable across invocations.
+counter=${ANIX_E2E_TAILSCALE_COUNTER:-${state:+$state.starting}}
 case "${1:-}" in
   status)
     if [[ " $* " != *" --json "* ]]; then
@@ -21,6 +26,22 @@ JSON
 {"BackendState":"Running","MagicDNSSuffix":"tailnet.ts.net","Self":{"HostName":"anix","DNSName":"anix-1.tailnet.ts.net"},"Peer":{}}
 JSON
         ;;
+      starting)
+        count=1
+        if [[ -n $counter && -f $counter ]]; then
+          count=$(( $(cat "$counter") + 1 ))
+        fi
+        if [[ -n $counter ]]; then printf '%s\n' "$count" >"$counter"; fi
+        if (( count == 1 )); then
+          cat <<'JSON'
+{"BackendState":"Starting","MagicDNSSuffix":"","Self":{"HostName":"anix","DNSName":""},"Peer":{}}
+JSON
+        else
+          cat <<'JSON'
+{"BackendState":"Running","MagicDNSSuffix":"tailnet.ts.net","Self":{"HostName":"anix","DNSName":"anix-1.tailnet.ts.net"},"Peer":{}}
+JSON
+        fi
+        ;;
       *)
         cat <<'JSON'
 {"BackendState":"Running","MagicDNSSuffix":"tailnet.ts.net","Self":{"HostName":"anix","DNSName":"anix.tailnet.ts.net"},"Peer":{}}
@@ -29,10 +50,17 @@ JSON
     esac
     ;;
   up|set)
+    if [[ $1 == set && -n $setlog ]]; then
+      printf '%s\n' "$*" >>"$setlog"
+    fi
     if [[ -n $state && ${ANIX_E2E_TAILSCALE_UP_STATE:-} == running ]]; then
       : >"$state"
     fi
     if [[ ${ANIX_E2E_TAILSCALE_UP_FAIL:-0} == 1 ]]; then exit 1; fi
+    if [[ $1 == set && ($mode == collision || $mode == starting) && -n $state ]]; then
+      # A successful rename clears the collided label for the next status.
+      : >"$state"
+    fi
     exit 0 ;;
   *) exit 0 ;;
 esac

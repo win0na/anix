@@ -77,6 +77,9 @@ pub fn rebuild(
                 let secrets = crate::secrets::Secrets::new(&nix);
                 crate::install::ensure_host_recipient(ui, &secrets)?;
             }
+            // A rebuild is also a switch: rename Windows first, then repair
+            // the Linux node's DNS label afterwards.
+            let windows_named = crate::tailscale::prepare_host_switch(ui, root)?;
             let flake = format!("{}#anix", nix.flake());
             // `/tmp` is a tmpfs and a from-source build fills it, which
             // shows up as SIGBUS or EIO. `/var/lib/anix-build` and
@@ -107,7 +110,25 @@ pub fn rebuild(
                     "/var/lib/anix-build",
                 ],
             )?;
-            Ok(if ran.ok() { 0 } else { 1 })
+            if ran.ok() {
+                // The switch already applied, so the post-switch steps only
+                // warn. Retry a failed pre-switch Windows pass before the
+                // Linux rename so it can release `anix`; a successful pass
+                // needs no second elevated action.
+                if !windows_named
+                    && crate::host::HostFlags::load(root)
+                        .unwrap_or_default()
+                        .tailscale
+                {
+                    let _ = crate::tailscale::ensure_windows_node(ui, root);
+                }
+                crate::tailscale::repair_host_name(ui, root);
+                Ok(0)
+            } else {
+                // A status 4 (applied with failed units) or a real failure
+                // returns 1 and deliberately skips the post-switch hooks.
+                Ok(1)
+            }
         }
         "amac" => {
             if env::consts::OS == "macos" {

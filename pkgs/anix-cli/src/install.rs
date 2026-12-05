@@ -505,9 +505,6 @@ fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config, no_mac: bool) -> Re
 
     switch_anix(ui, nix)?;
     let distro = env::var("WSL_DISTRO_NAME").unwrap_or_else(|_| "NixOS".into());
-    if crate::host::HostFlags::load(nix.root)?.tailscale {
-        crate::tailscale::ensure_windows_node(ui, nix.root)?;
-    }
     crate::windows::ensure_extras(ui, nix.root, &cfg.anix, &distro);
     // The tunnel is optional and `code` may not be installed; the rest of the
     // install must not fail with it.
@@ -1427,6 +1424,9 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
         ));
         return Ok(());
     }
+    // The Linux node can only claim `anix` once Windows has released it, and
+    // the switch can drop an SSH session before any post-switch step runs.
+    let windows_named = crate::tailscale::prepare_host_switch(ui, nix.root)?;
     ui.step("switching anix");
     let flake = format!("{}#anix", nix.flake());
     // `/tmp` is a tmpfs and a from-source build fills it, which shows up
@@ -1459,7 +1459,7 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
         ],
     )?;
     match ran.code() {
-        Some(0) => Ok(()),
+        Some(0) => {}
         Some(4) => {
             // Applied, but units failed. Only the WSL image tolerates the
             // units its kernel cannot run; elsewhere a failure is a failure.
@@ -1500,11 +1500,19 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
                 }
             ));
             ui.warn("if nfs-server is listed, the WSL kernel has not loaded nfsd");
-            Ok(())
         }
         Some(code) => bail!("the anix switch failed (status {code})"),
         None => bail!("the anix switch was killed"),
     }
+    // The switch already applied, so every post-switch step only warns. A
+    // failed pre-switch Windows pass gets one retry here, before the Linux
+    // node tries to claim `anix`; a successful pass needs no second elevated
+    // action.
+    if !windows_named && HostFlags::load(nix.root).unwrap_or_default().tailscale {
+        let _ = crate::tailscale::ensure_windows_node(ui, nix.root);
+    }
+    crate::tailscale::repair_host_name(ui, nix.root);
+    Ok(())
 }
 
 fn mac_cli_candidates(prefix: &str, user: &str, home: Option<&Path>) -> Vec<PathBuf> {
