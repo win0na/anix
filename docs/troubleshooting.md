@@ -32,6 +32,12 @@ Run `wsl --shutdown`, then start the distro again. `appendWindowsPath=false` is
 deliberate. `anix interop --fix` prints this block and exits 1. The error
 `off; powershell.exe did not run` takes the same fix.
 
+## `Tailscale did not report the node name apc`
+
+The Windows node is not signed in, or the admin console has a pinned machine
+name. Sign in on `apc`, or in **Machines** choose **Edit machine name** and set
+`apc`. Then rerun `anix tailscale enable`.
+
 ## Install is still running
 
 `anix install` runs its first switch in tmux `anix-install` and writes

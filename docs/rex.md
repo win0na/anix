@@ -22,7 +22,7 @@ tailscale = true
 rex = true
 ```
 
-Run one command on the host that will serve Rex:
+Run this on the Rex host:
 
 ```sh
 anix rex enable
@@ -59,9 +59,9 @@ the host Tailscale node for the MagicDNS suffix, but the probe goes through
 Rex. The built-in endpoint is `https://anix-rex.<tailnet>.ts.net`. The CLI
 prints the exact URL; use that.
 
-A host switch that changes the Rex unit restarts `rex.service` and ends its
-sessions. Change the config without a restart when the server is already
-running:
+A host switch that changes the Rex unit restarts `rex.service`. Programs with
+a trusted resume record, such as OpenCode, reopen in their block; other sessions
+end. Change the config without a restart when the server is running:
 
 ```sh
 anix rex config check
@@ -125,11 +125,10 @@ Server → Tailscale** or **Tailscale** in the menu bar. The CLI reports
 
 ## OpenCode
 
-The home configuration installs the first-party OpenCode modules.
-`rex-resume` lets OpenCode resume inside Rex, and `rex-status` reports done and
-error, plus clearing its own records. OpenCode's native working and blocked
+`rex-resume` brings an OpenCode session back after a Rex restart, and
+`rex-status` reports done and error. OpenCode's native working and blocked
 states remain the source of truth. `opencode.json` and `cli.json` register
-them; no extra setup is needed.
+both, so no setup is needed.
 
 ## Limits
 

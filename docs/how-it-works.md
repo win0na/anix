@@ -76,6 +76,11 @@ sshd listens on 4597 and accepts keys only.
 
 OpenCode reads writable copies installed by activation. Headroom runs as a user service on `127.0.0.1:8787` and reaches OpenCode as an MCP server, a provider, and a plugin. Local plugins include `herdr-opencode`, `oc-title-strip`, `dcp-fix`, `rex-resume`, and `rex-status`.
 
+Rex records a program's restart command through OSC 7577; the plugin strips the
+token from shell children. `rex-status` adds done and error through OSC 7501,
+while OpenCode reports working and blocked. A restart relaunches only a trusted,
+chosen record.
+
 `BROWSER` points at the vendored `xdg-open`, which intercepts only HTTP(S) under Rootshell, Herdr, or Mosh. `rootshell-open` picks the clipboard path or an iTerm2 `OpenURL`, and `ROOTSHELL_OPEN_MODE` forces one.
 
 ## Services, apw, doctor
