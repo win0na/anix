@@ -45,7 +45,10 @@ setup() {
   fi
   # A fresh no-key install has no local/ at all; the outer install writes the
   # config and both flags, and prepare deliberately leaves sops absent.
+  # WSL networking is already prepared so the .wslconfig gate does not stop
+  # this test before the migration.
   rm -rf local
+  seed_wslconfig
   "$ANIX_E2E_STUBS/wsl.exe" --export Ubuntu - >"$fx/ubuntu.tar"
   run env ANIX_BACKUP_TAR="$fx/ubuntu.tar" ./install.sh --migrate --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }

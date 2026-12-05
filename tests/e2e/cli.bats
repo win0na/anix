@@ -105,12 +105,6 @@ setup() {
   assert_contains "$output" "host Tailscale: disabled in local/host.toml"
 }
 
-seed_wslconfig() {
-  mkdir -p "$ANIX_E2E_WIN_ROOT/Users/e2e"
-  printf '[wsl2]\nnetworkingMode=nat\ndnsTunneling=true\n' \
-    >"$ANIX_E2E_WIN_ROOT/Users/e2e/.wslconfig"
-}
-
 @test "a fresh install --yes completes without a Tailscale key" {
   rm -rf local
   seed_wslconfig

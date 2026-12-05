@@ -129,6 +129,14 @@ e2e_distro_home() {
   printf '%s\n' "$ANIX_E2E_WSL_ROOT/distros/$1/home/$E2E_USER"
 }
 
+# A prepared Windows .wslconfig so install paths that gate on WSL networking
+# can proceed. Tests that exercise the gate remove this file first.
+seed_wslconfig() {
+  mkdir -p "$ANIX_E2E_WIN_ROOT/Users/e2e"
+  printf '[wsl2]\nnetworkingMode=nat\ndnsTunneling=true\n' \
+    >"$ANIX_E2E_WIN_ROOT/Users/e2e/.wslconfig"
+}
+
 assert_file() { [[ -e $1 ]] || { echo "missing file: $1" >&2; return 1; }; }
 
 assert_nonempty() { [[ -s $1 ]] || { echo "empty file: $1" >&2; return 1; }; }
