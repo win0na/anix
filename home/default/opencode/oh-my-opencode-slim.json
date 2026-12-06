@@ -39,22 +39,14 @@
             "fff"
           ]
         },
-        "librarian": {
-          "model": "opencode/deepseek-v4.1-flash-free",
-          "variant": "low",
-          "skills": [],
-          "mcps": [
-            "context7",
-            "gh_grep",
-            "fff"
-          ]
-        },
         "explorer": {
           "model": "opencode/deepseek-v4.1-flash-free",
           "variant": "low",
           "skills": [],
           "mcps": [
-            "fff"
+            "context7",
+            "fff",
+            "gh_grep"
           ]
         },
         "designer": {
@@ -108,17 +100,9 @@
           "variant": "low",
           "skills": [],
           "mcps": [
-            "fff"
-          ]
-        },
-        "librarian": {
-          "model": "opencode-go/glm-5.3-flash",
-          "variant": "high",
-          "skills": [],
-          "mcps": [
             "context7",
-            "gh_grep",
-            "fff"
+            "fff",
+            "gh_grep"
           ]
         },
         "designer": {
@@ -180,17 +164,9 @@
           "variant": "low",
           "skills": [],
           "mcps": [
-            "fff"
-          ]
-        },
-        "librarian": {
-          "model": "orcarouter/deepseek/deepseek-v4.1-flash-free",
-          "variant": "high",
-          "skills": [],
-          "mcps": [
             "context7",
-            "gh_grep",
-            "fff"
+            "fff",
+            "gh_grep"
           ]
         },
         "designer": {
@@ -252,17 +228,9 @@
           "variant": "low",
           "skills": [],
           "mcps": [
-            "fff"
-          ]
-        },
-        "librarian": {
-          "model": "opencode/deepseek-v4.1-flash-free",
-          "variant": "high",
-          "skills": [],
-          "mcps": [
             "context7",
-            "gh_grep",
-            "fff"
+            "fff",
+            "gh_grep"
           ]
         },
         "designer": {
@@ -319,22 +287,14 @@
             "fff"
           ]
         },
-        "librarian": {
-          "model": "anthropic/claude-sonnet-5-5",
-          "variant": "medium",
-          "skills": [],
-          "mcps": [
-            "context7",
-            "gh_grep",
-            "fff"
-          ]
-        },
         "explorer": {
           "model": "anthropic/claude-haiku-5-5",
           "variant": "low",
           "skills": [],
           "mcps": [
-            "fff"
+            "context7",
+            "fff",
+            "gh_grep"
           ]
         },
         "designer": {
@@ -395,17 +355,9 @@
         "variant": "low",
         "skills": [],
         "mcps": [
-          "fff"
-        ]
-      },
-      "librarian": {
-        "model": "opencode-go/deepseek-v4.1-flash",
-        "variant": "low",
-        "skills": [],
-        "mcps": [
           "context7",
-          "gh_grep",
-          "fff"
+          "fff",
+          "gh_grep"
         ]
       },
       "designer": {

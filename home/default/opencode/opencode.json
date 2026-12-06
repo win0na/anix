@@ -44,6 +44,14 @@
           "--open-web-dashboard",
           "False"
         ]
+      },
+      "context7": {
+        "type": "remote",
+        "url": "https://mcp.context7.com/mcp"
+      },
+      "gh_grep": {
+        "type": "remote",
+        "url": "https://mcp.grep.app"
       }
     }
   },
