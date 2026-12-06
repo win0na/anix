@@ -52,5 +52,13 @@
     '';
   };
 
+  # gh writes the path to its own store binary into .gitconfig. A gh update
+  # leaves that helper stale, so refresh it on activation. Login state lives
+  # in ~/.config/gh and is not touched.
+  home.activation.ghAuthSetupGit = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    export PATH=${lib.makeBinPath [ pkgs.git ]}:$PATH
+    run ${pkgs.gh}/bin/gh auth setup-git || true
+  '';
+
   # TODO: shared packages, aliases, prompt.
 }
