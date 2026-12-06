@@ -19,7 +19,7 @@ again.
 
 When OpenCode runs in a Herdr pane, Herdr shows its session and working,
 blocked, or idle state. OMO Slim opens a mini viewer pane per subagent in
-Herdr or Rex, except explorer and librarian; the scrollbar hides in a tall terminal.
+Herdr or Rex, except explorer and librarian; the scrollbar hides in a narrow or portrait terminal.
 
 ## Rootshell control mode
 

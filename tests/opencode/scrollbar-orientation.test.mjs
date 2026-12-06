@@ -3,21 +3,23 @@ import assert from "node:assert/strict";
 
 import {
   createScrollbarSync,
-  isPortrait,
+  isVerticalTerminal,
 } from "../../home/default/opencode/scrollbar-orientation/core.js";
 
-test("portrait means columns are fewer than rows", () => {
-  assert.equal(isPortrait(40, 80), true);
-  assert.equal(isPortrait(80, 40), false);
-  assert.equal(isPortrait(80, 80), false);
-  assert.equal(isPortrait(0, 80), false);
-  assert.equal(isPortrait(undefined, 80), false);
+test("vertical means narrow or portrait", () => {
+  assert.equal(isVerticalTerminal(54, 51), true);
+  assert.equal(isVerticalTerminal(40, 80), true);
+  assert.equal(isVerticalTerminal(79, 50), true);
+  assert.equal(isVerticalTerminal(80, 50), false);
+  assert.equal(isVerticalTerminal(120, 40), false);
+  assert.equal(isVerticalTerminal(0, 80), false);
+  assert.equal(isVerticalTerminal(undefined, 80), false);
 });
 
-test("hides the scrollbar once when starting portrait", () => {
+test("hides the scrollbar once when starting vertical", () => {
   let calls = 0;
   const cleanup = createScrollbarSync({
-    readSize: () => [40, 80],
+    readSize: () => [54, 51],
     dispatch: () => calls++,
     subscribe: () => () => {},
   });
@@ -25,7 +27,7 @@ test("hides the scrollbar once when starting portrait", () => {
   cleanup();
 });
 
-test("does not toggle when starting landscape", () => {
+test("does not toggle when starting wide", () => {
   let calls = 0;
   createScrollbarSync({
     readSize: () => [120, 40],
@@ -52,11 +54,11 @@ test("toggles only when the orientation changes", () => {
   });
   assert.equal(calls, 0);
 
-  size = [40, 80];
+  size = [54, 51];
   resize();
   assert.equal(calls, 1);
 
-  size = [40, 80];
+  size = [54, 51];
   resize();
   assert.equal(calls, 1);
 
@@ -77,9 +79,9 @@ test("does not mark the scrollbar hidden when dispatch fails", () => {
   let resize;
   let reads = 0;
   const sizes = [
-    [40, 80],
-    [80, 40],
-    [40, 80],
+    [54, 51],
+    [120, 40],
+    [54, 51],
   ];
   createScrollbarSync({
     readSize: () => sizes[Math.min(reads++, sizes.length - 1)],
