@@ -75,12 +75,18 @@
       # relative import no longer points at the sibling file.
       mkdir -p "$HOME/.config/opencode/rex-status" \
         "$HOME/.config/opencode/rex-resume" \
+        "$HOME/.config/opencode/rex-session-env" \
+        "$HOME/.config/opencode/scrollbar-orientation" \
         "$HOME/.config/opencode/herdr-opencode"
       install_config ${./rex-status/core.js} "$HOME/.config/opencode/rex-status/core.js"
       install_config ${./rex-status/tui.js} "$HOME/.config/opencode/rex-status/tui.js"
       install_config ${./rex-resume/index.js} "$HOME/.config/opencode/rex-resume/index.js"
       install_config ${./rex-resume/osc.js} "$HOME/.config/opencode/rex-resume/osc.js"
       install_config ${./rex-resume/tui.js} "$HOME/.config/opencode/rex-resume/tui.js"
+      install_config ${./rex-session-env/core.js} "$HOME/.config/opencode/rex-session-env/core.js"
+      install_config ${./rex-session-env/index.js} "$HOME/.config/opencode/rex-session-env/index.js"
+      install_config ${./scrollbar-orientation/core.js} "$HOME/.config/opencode/scrollbar-orientation/core.js"
+      install_config ${./scrollbar-orientation/tui.js} "$HOME/.config/opencode/scrollbar-orientation/tui.js"
       install_config ${./herdr-opencode/tui.js} "$HOME/.config/opencode/herdr-opencode/tui.js"
       find "$HOME/.config/opencode/logs/dcp" -type f -mtime +7 -delete 2>/dev/null || true
       find "$HOME/.config/opencode/logs/dcp" -type d -empty -delete 2>/dev/null || true

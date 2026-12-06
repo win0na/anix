@@ -1,5 +1,17 @@
 {
   "$schema": "https://unpkg.com/oh-my-opencode-slim@latest/oh-my-opencode-slim.schema.json",
+  "multiplexer": {
+    "type": "auto",
+    "layout": "main-vertical",
+    "main_pane_size": 60,
+    "viewer": "mini",
+    "equalize_panes": true,
+    "agents": [
+      "*",
+      "!explorer",
+      "!librarian"
+    ]
+  },
   "preset": "go-flash-claude",
   "presets": {
     "deepseek-v4.1-flash-free": {
@@ -368,7 +380,7 @@
       },
       "oracle": {
         "model": "opencode-go/deepseek-v4.1-flash",
-        "variant": "high",
+        "variant": "max",
         "skills": [
           "simplify",
           "ghostwriter",
@@ -388,7 +400,7 @@
       },
       "librarian": {
         "model": "opencode-go/deepseek-v4.1-flash",
-        "variant": "high",
+        "variant": "low",
         "skills": [],
         "mcps": [
           "context7",
@@ -406,7 +418,7 @@
       },
       "fixer": {
         "model": "opencode-go/deepseek-v4.1-flash",
-        "variant": "high",
+        "variant": "max",
         "skills": [
           "ghostwriter",
           "avoid-ai-writing"

@@ -785,6 +785,8 @@ opencode_nix="$repo_root/home/default/opencode/default.nix"
 for rel in \
   rex-status/core.js rex-status/tui.js \
   rex-resume/index.js rex-resume/osc.js rex-resume/tui.js \
+  rex-session-env/core.js rex-session-env/index.js \
+  scrollbar-orientation/core.js scrollbar-orientation/tui.js \
   herdr-opencode/tui.js; do
   grep -Fq "install_config \${./$rel}" "$opencode_nix" ||
     fail "OpenCode plugin $rel is not installed as a real file"

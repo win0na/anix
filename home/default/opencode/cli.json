@@ -5,15 +5,17 @@
     "mode": "dark"
   },
   "plugins": [
+    "./rex-session-env",
     "oh-my-opencode-slim@latest",
     "./herdr-opencode",
     "./oc-title-strip",
-    "./rex-status"
+    "./rex-status",
+    "./scrollbar-orientation"
   ],
   "session": {
     "scrollbar": true,
     "markdown": "rendered",
-    "thinking": "show",
+    "thinking": "hide",
     "verbosity": "low",
     "sidebar": "auto",
     "grouping": "auto",
@@ -24,7 +26,7 @@
   },
   "animations": true,
   "tabs": {
-    "mode": "auto",
+    "mode": "off",
     "layout": "horizontal"
   }
 }
