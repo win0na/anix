@@ -1,8 +1,8 @@
 {
   "$schema": "https://opencode.ai/v2/cli.json",
   "theme": {
-    "name": "catppuccin-mocha",
-    "mode": "dark"
+    "name": "system",
+    "mode": "system"
   },
   "plugins": [
     "./rex-session-env",
