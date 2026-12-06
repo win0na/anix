@@ -65,9 +65,28 @@
         fi
         install -m 644 "$src" "$dst"
       }
+      # `session.scrollbar` is a persisted toggle, not a managed default.
+      # Keep the live value when installing cli.json so a switch does not
+      # turn the scrollbar back on in a running TUI.
+      install_cli_config() {
+        local src=$1 dst=$2 scrollbar current
+        if [ -e "$dst" ] && [ ! -L "$dst" ]; then
+          scrollbar=$(${pkgs.jq}/bin/jq -r 'if .session.scrollbar == null then empty else .session.scrollbar end' "$dst" 2>/dev/null || true)
+        fi
+        install_config "$src" "$dst"
+        if [ -n "$scrollbar" ] && [ "$scrollbar" != "null" ]; then
+          current=$(${pkgs.jq}/bin/jq -r 'if .session.scrollbar == null then empty else .session.scrollbar end' "$dst" 2>/dev/null || true)
+          if [ "$current" != "$scrollbar" ]; then
+            ${pkgs.jq}/bin/jq --argjson scrollbar "$scrollbar" \
+              '.session.scrollbar = $scrollbar' "$dst" >"$dst.tmp.$$"
+            mv "$dst.tmp.$$" "$dst"
+            chmod 644 "$dst"
+          fi
+        fi
+      }
       mkdir -p "$HOME/.config/opencode/opencode-quota"
       install_config ${./opencode.json} "$HOME/.config/opencode/opencode.json"
-      install_config ${./cli.json} "$HOME/.config/opencode/cli.json"
+      install_cli_config ${./cli.json} "$HOME/.config/opencode/cli.json"
       install_config ${./oh-my-opencode-slim.json} "$HOME/.config/opencode/oh-my-opencode-slim.json"
       install_config ${./opencode-quota/settings.jsonc} "$HOME/.config/opencode/opencode-quota/settings.jsonc"
       # Multi-file plugins must be real files in their final directory. A
