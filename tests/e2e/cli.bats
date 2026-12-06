@@ -33,6 +33,9 @@ setup() {
 }
 
 @test "install --dry-run plans a recovery key when the host recipient cannot be read" {
+  if [[ ! -e /etc/NIXOS ]]; then
+    skip "the recovery-key plan is on the NixOS install path"
+  fi
   rm -f local/.sops.yaml
   export ANIX_HOST_KEY_PUB=$BATS_TEST_TMPDIR/missing-host.pub
   run "$ANIX_CLI" install --dry-run --yes
