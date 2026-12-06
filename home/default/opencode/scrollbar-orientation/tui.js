@@ -16,6 +16,16 @@ function configText() {
   }
 }
 
+function hasScrollbarCommand(context) {
+  try {
+    return context.keymap
+      .commands()
+      .some((command) => command.id === "session.toggle.scrollbar");
+  } catch {
+    return false;
+  }
+}
+
 // cli.json keeps the persisted setting. This plugin hides the scrollbar in a
 // narrow or portrait terminal and restores it when the terminal becomes wide.
 export default Plugin.define({
@@ -28,6 +38,9 @@ export default Plugin.define({
     return createScrollbarSync({
       readSize,
       initialHidden: !scrollbarVisibleFromConfig(configText()),
+      // The session command is registered after the first tick. Dispatching
+      // during setup silently does nothing, so wait until it appears.
+      canDispatch: () => hasScrollbarCommand(context),
       dispatch: () => context.keymap.dispatch("session.toggle.scrollbar"),
       subscribe: (callback) => {
         process.stdout.on("resize", callback);

@@ -113,6 +113,7 @@ test("toggles only when the orientation changes", () => {
 test("does not mark the scrollbar hidden when dispatch fails", () => {
   let calls = 0;
   let resize;
+  let retry;
   let reads = 0;
   const sizes = [
     [54, 51],
@@ -125,14 +126,81 @@ test("does not mark the scrollbar hidden when dispatch fails", () => {
       calls++;
       throw new Error("command unavailable");
     },
+    schedule: (callback) => {
+      retry = () => {
+        retry = undefined;
+        callback();
+      };
+      return 1;
+    },
+    cancel: () => {
+      retry = undefined;
+    },
     subscribe: (callback) => {
       resize = callback;
       return () => {};
     },
   });
   assert.equal(calls, 1);
+  assert.equal(typeof retry, "function");
   resize();
   assert.equal(calls, 1);
   resize();
   assert.equal(calls, 2);
+});
+
+test("waits for the scrollbar command before dispatching", () => {
+  let ready = false;
+  let calls = 0;
+  let retry;
+  const cleanup = createScrollbarSync({
+    readSize: () => [54, 51],
+    dispatch: () => calls++,
+    canDispatch: () => ready,
+    schedule: (callback) => {
+      retry = () => {
+        retry = undefined;
+        callback();
+      };
+      return 1;
+    },
+    cancel: () => {
+      retry = undefined;
+    },
+    subscribe: () => () => {},
+  });
+  assert.equal(calls, 0);
+  assert.equal(typeof retry, "function");
+
+  ready = true;
+  retry();
+  assert.equal(calls, 1);
+  assert.equal(retry, undefined);
+  cleanup();
+});
+
+test("keeps retrying when the command is still unavailable", () => {
+  let calls = 0;
+  let retry;
+  createScrollbarSync({
+    readSize: () => [54, 51],
+    dispatch: () => calls++,
+    canDispatch: () => false,
+    schedule: (callback) => {
+      retry = () => {
+        retry = undefined;
+        callback();
+      };
+      return 1;
+    },
+    cancel: () => {
+      retry = undefined;
+    },
+    subscribe: () => () => {},
+  });
+  assert.equal(calls, 0);
+  const first = retry;
+  first();
+  assert.equal(calls, 0);
+  assert.equal(typeof retry, "function");
 });

@@ -28,24 +28,62 @@ export function createScrollbarSync({
   dispatch,
   subscribe = () => () => {},
   initialHidden = false,
+  canDispatch = () => true,
+  retryMs = 100,
+  schedule = setTimeout,
+  cancel = clearTimeout,
 }) {
   let hidden = initialHidden;
-  const toggle = () => {
-    try {
-      dispatch();
-      return true;
-    } catch {
-      return false;
+  let retry;
+  let disposed = false;
+
+  const clearRetry = () => {
+    if (retry !== undefined) {
+      cancel(retry);
+      retry = undefined;
     }
   };
 
-  const initial = isVerticalTerminal(...readSize());
-  if (initial !== hidden && toggle()) hidden = initial;
+  const retryLater = () => {
+    if (retry !== undefined) return;
+    retry = schedule(() => {
+      retry = undefined;
+      sync();
+    }, retryMs);
+  };
 
-  const unsubscribe = subscribe(() => {
+  const sync = () => {
+    if (disposed) return;
     const vertical = isVerticalTerminal(...readSize());
-    if (vertical !== hidden && toggle()) hidden = vertical;
-  });
+    if (vertical === hidden) {
+      clearRetry();
+      return;
+    }
+    let ready = false;
+    try {
+      ready = canDispatch();
+    } catch {
+      ready = false;
+    }
+    if (!ready) {
+      retryLater();
+      return;
+    }
+    clearRetry();
+    try {
+      dispatch();
+      hidden = vertical;
+    } catch {
+      // The command may not be registered yet; try again.
+      retryLater();
+    }
+  };
 
-  return () => unsubscribe();
+  sync();
+  const unsubscribe = subscribe(sync);
+  return () => {
+    disposed = true;
+    clearRetry();
+    unsubscribe();
+  };
 }
