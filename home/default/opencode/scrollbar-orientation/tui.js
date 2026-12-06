@@ -1,8 +1,23 @@
-import { Plugin } from "@opencode/plugin/tui";
-import { createScrollbarSync } from "./core.js";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
-// cli.json keeps session.scrollbar true. This plugin hides it in a narrow or
-// portrait terminal and restores it when the terminal becomes wide.
+import { Plugin } from "@opencode/plugin/tui";
+import { createScrollbarSync, scrollbarVisibleFromConfig } from "./core.js";
+
+function configText() {
+  const base =
+    process.env.XDG_CONFIG_HOME ||
+    join(process.env.HOME || homedir(), ".config");
+  try {
+    return readFileSync(join(base, "opencode/cli.json"), "utf8");
+  } catch {
+    return "";
+  }
+}
+
+// cli.json keeps the persisted setting. This plugin hides the scrollbar in a
+// narrow or portrait terminal and restores it when the terminal becomes wide.
 export default Plugin.define({
   id: "scrollbar-orientation",
   setup(context) {
@@ -12,6 +27,7 @@ export default Plugin.define({
     ];
     return createScrollbarSync({
       readSize,
+      initialHidden: !scrollbarVisibleFromConfig(configText()),
       dispatch: () => context.keymap.dispatch("session.toggle.scrollbar"),
       subscribe: (callback) => {
         process.stdout.on("resize", callback);

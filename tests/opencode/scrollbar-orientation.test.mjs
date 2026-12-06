@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   createScrollbarSync,
   isVerticalTerminal,
+  scrollbarVisibleFromConfig,
 } from "../../home/default/opencode/scrollbar-orientation/core.js";
 
 test("vertical means narrow or portrait", () => {
@@ -14,6 +15,19 @@ test("vertical means narrow or portrait", () => {
   assert.equal(isVerticalTerminal(120, 40), false);
   assert.equal(isVerticalTerminal(0, 80), false);
   assert.equal(isVerticalTerminal(undefined, 80), false);
+});
+
+test("reads the persisted scrollbar setting", () => {
+  assert.equal(
+    scrollbarVisibleFromConfig('{"session":{"scrollbar":true}}'),
+    true,
+  );
+  assert.equal(
+    scrollbarVisibleFromConfig('{"session":{"scrollbar":false}}'),
+    false,
+  );
+  assert.equal(scrollbarVisibleFromConfig("{}"), true);
+  assert.equal(scrollbarVisibleFromConfig("not json"), true);
 });
 
 test("hides the scrollbar once when starting vertical", () => {
@@ -27,7 +41,29 @@ test("hides the scrollbar once when starting vertical", () => {
   cleanup();
 });
 
-test("does not toggle when starting wide", () => {
+test("leaves a hidden scrollbar hidden when starting vertical", () => {
+  let calls = 0;
+  createScrollbarSync({
+    readSize: () => [54, 51],
+    dispatch: () => calls++,
+    initialHidden: true,
+    subscribe: () => () => {},
+  });
+  assert.equal(calls, 0);
+});
+
+test("shows a hidden scrollbar when starting wide", () => {
+  let calls = 0;
+  createScrollbarSync({
+    readSize: () => [120, 40],
+    dispatch: () => calls++,
+    initialHidden: true,
+    subscribe: () => () => {},
+  });
+  assert.equal(calls, 1);
+});
+
+test("does not toggle when starting wide and visible", () => {
   let calls = 0;
   createScrollbarSync({
     readSize: () => [120, 40],

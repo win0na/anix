@@ -1,6 +1,6 @@
 // Hide the OpenCode transcript scrollbar in a narrow or portrait terminal.
-// `session.scrollbar` is a boolean in cli.json, so this plugin toggles it with
-// the built-in `session.toggle.scrollbar` command when the orientation changes.
+// `session.scrollbar` is persisted in cli.json, so read it before deciding
+// whether the built-in `session.toggle.scrollbar` command needs to run.
 
 const NARROW_COLUMNS = 80;
 
@@ -14,12 +14,22 @@ export function isVerticalTerminal(columns, rows) {
   );
 }
 
+export function scrollbarVisibleFromConfig(text) {
+  try {
+    const config = JSON.parse(text);
+    return config?.session?.scrollbar !== false;
+  } catch {
+    return true;
+  }
+}
+
 export function createScrollbarSync({
   readSize,
   dispatch,
   subscribe = () => () => {},
+  initialHidden = false,
 }) {
-  let hidden = false;
+  let hidden = initialHidden;
   const toggle = () => {
     try {
       dispatch();
@@ -30,7 +40,7 @@ export function createScrollbarSync({
   };
 
   const initial = isVerticalTerminal(...readSize());
-  if (initial && toggle()) hidden = true;
+  if (initial !== hidden && toggle()) hidden = initial;
 
   const unsubscribe = subscribe(() => {
     const vertical = isVerticalTerminal(...readSize());
