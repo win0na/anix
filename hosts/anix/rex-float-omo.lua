@@ -1,4 +1,5 @@
--- Float OMO slim subagent panes in Rex and give them human labels.
+-- Float OMO slim subagent panes in Rex, minimize them into the bottom strip,
+-- and give them human labels.
 --
 -- OMO's Rex backend creates panes with an `omosc:<pid>:<session>` label.  The
 -- label is OMO's sweep marker on multiplexers that support it; Rex does not
@@ -170,13 +171,33 @@ local function float_block(session_id, block_id)
   })
   if not ok then
     log("float " .. block_id .. ": " .. tostring(result))
-    return false
+    return nil
   end
   if not result then
     log("float " .. block_id .. ": " .. tostring(err))
-    return false
+    return nil
   end
-  return true
+  return result.layer_id
+end
+
+-- A minimized floating layer collapses into the window's bottom strip instead
+-- of covering the layout. Minimize only when this daemon floats a pane: a
+-- layer that is already floating came from the person or a previous run, and
+-- they may have expanded it on purpose.
+local function minimize_layer(session_id, layer_id)
+  if not layer_id then
+    return
+  end
+  local ok, result, err = pcall(rex.call, "session.set_layer_state", {
+    session_id = session_id,
+    layer_id = layer_id,
+    state = "minimized",
+  })
+  if not ok then
+    log("minimize " .. layer_id .. ": " .. tostring(result))
+  elseif not result then
+    log("minimize " .. layer_id .. ": " .. tostring(err))
+  end
 end
 
 local function agent_missing(agent)
@@ -253,8 +274,11 @@ local function adopt(session_id, block_id, original, floating)
   local tracked = state[block_id]
   if tracked then
     if not floating and not tracked.floating then
-      if float_block(tracked.session_id, block_id) then
+      local layer = float_block(tracked.session_id, block_id)
+      if layer then
         tracked.floating = true
+        tracked.layer_id = layer
+        minimize_layer(tracked.session_id, layer)
       end
     end
     -- Keep retrying at scan cadence; the marker stays until an agent is
@@ -274,8 +298,11 @@ local function adopt(session_id, block_id, original, floating)
   state[block_id] = tracked
 
   if not floating then
-    if float_block(session_id, block_id) then
+    local layer = float_block(session_id, block_id)
+    if layer then
       tracked.floating = true
+      tracked.layer_id = layer
+      minimize_layer(session_id, layer)
     end
   end
 
