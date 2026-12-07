@@ -86,14 +86,28 @@ local function terminal_title(session_id, block_id)
 end
 
 local function adopt(session_id, block_id, original, floating)
-  if state[block_id] then
-    return
-  end
   if type(original) ~= "string" or not original:match("^omosc:") then
     return
   end
   local child = original:match("^omosc:%d+:(%S+)$")
   if not child then
+    return
+  end
+
+  local tracked = state[block_id]
+  if tracked then
+    if not floating and not tracked.floating then
+      local ok, err = pcall(rex.call, "session.float_block", {
+        session_id = session_id,
+        block_id = block_id,
+        bounds = BOUNDS,
+      })
+      if ok then
+        tracked.floating = true
+      else
+        log("float " .. block_id .. ": " .. tostring(err))
+      end
+    end
     return
   end
 
@@ -110,6 +124,7 @@ local function adopt(session_id, block_id, original, floating)
     child = child,
     agent = agent,
     original = original,
+    floating = floating,
   }
 
   if not floating then
@@ -118,12 +133,16 @@ local function adopt(session_id, block_id, original, floating)
       block_id = block_id,
       bounds = BOUNDS,
     })
-    if not ok then
+    if ok then
+      state[block_id].floating = true
+    else
       log("float " .. block_id .. ": " .. tostring(err))
     end
   end
 
-  set_label(session_id, block_id, make_label(agent, title))
+  local label = make_label(agent, title)
+  set_label(session_id, block_id, label)
+  log("adopted " .. block_id .. " as " .. tostring(label))
 end
 
 local function block_created(ctx, ev)
@@ -186,11 +205,19 @@ local function guarded(name, fn)
   end
 end
 
-local ok, err = pcall(scan)
-if not ok then
-  log("scan: " .. tostring(err))
+local function scan_again()
+  local ok, err = pcall(scan)
+  if not ok then
+    log("scan: " .. tostring(err))
+  end
 end
 
 rex.on("block_created", guarded("block_created", block_created))
 rex.on("terminal.title_changed", guarded("title_changed", title_changed))
 rex.on("block_closed", guarded("block_closed", block_closed))
+
+-- The first scan must run inside the event loop; calling session APIs at the
+-- top level can silently return nothing before the script is connected.  The
+-- periodic scan also adopts panes whose label arrives after block_created.
+rex.after(0.1, scan_again)
+rex.every(5, scan_again)
