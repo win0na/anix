@@ -101,11 +101,14 @@ in
   systemd.user.services.rex-float-omo = lib.mkIf rexEnabled {
     description = "Float and label OMO slim panes in Rex";
     wantedBy = [ "default.target" ];
-    unitConfig.StartLimitIntervalSec = 0;
+    # A permanent Lua/config error must not restart forever: five starts in
+    # five minutes, then systemd leaves the unit failed until the next login.
+    startLimitBurst = 5;
+    startLimitIntervalSec = 300;
     serviceConfig = {
       ExecStart = "${config.services.rex.package}/bin/rex do --all --autostart=false /etc/rex/float-omo.lua";
       Environment = [ "REX_SERVER=/run/rex/server.sock" ];
-      Restart = "always";
+      Restart = "on-failure";
       RestartSec = 2;
     };
   };

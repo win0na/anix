@@ -6,9 +6,15 @@
 -- original marker in `state` is enough for cleanup.  The visible label becomes
 -- `<agent> | <session title>`, and title changes keep it current.
 --
+-- A pane keeps its marker until a real agent is known, so a failed session API
+-- never leaves a permanent `agent | ...` label.  Retries are throttled to one
+-- per scan interval.
+--
 -- Run with: rex do --all /etc/rex/float-omo.lua
 
 local BOUNDS = { 0.6801245027141826, 0.051070549481129324, 0.30796722082409145, 0.9489294505188707 }
+local LABEL_LIMIT = 120 -- bytes; Rex rejects labels over 128 characters
+local AGENT_RETRY_SECONDS = 5
 local state = {}
 local agents = {}
 
@@ -54,26 +60,71 @@ local function session_info(child)
   return cached, title
 end
 
-local function make_label(agent, title)
-  if agent and agent ~= "" and title and title ~= "" then
-    return agent .. " | " .. title
-  elseif title and title ~= "" then
-    return title
-  elseif agent and agent ~= "" then
-    return agent
+-- Rex rejects labels with control characters, so replace them with spaces and
+-- collapse the result before building one.
+local function clean_part(value)
+  if type(value) ~= "string" then
+    return ""
   end
-  return nil
+  value = value:gsub("%c", " ")
+  value = value:gsub("%s+", " ")
+  return (value:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- Cut at a UTF-8 boundary so a byte cap cannot corrupt a multi-byte title.
+local function truncate_utf8(value, limit)
+  if #value <= limit then
+    return value
+  end
+  local cut = limit
+  while cut > 0 do
+    local next_byte = value:byte(cut + 1)
+    if not next_byte or next_byte < 0x80 or next_byte > 0xBF then
+      break
+    end
+    cut = cut - 1
+  end
+  return (value:sub(1, cut):gsub("%s+$", ""))
+end
+
+local function make_label(agent, title)
+  agent = clean_part(agent)
+  title = clean_part(title)
+  local label
+  if agent ~= "" and title ~= "" then
+    label = agent .. " | " .. title
+  elseif title ~= "" then
+    label = title
+  elseif agent ~= "" then
+    label = agent
+  else
+    return nil
+  end
+  label = truncate_utf8(label, LABEL_LIMIT)
+  if label == "" then
+    return nil
+  end
+  return label
 end
 
 local function set_label(session_id, block_id, label)
   if not label or label == "" then
-    return
+    return false
   end
-  rex.call("session.set_block_label", {
+  local ok, result, err = pcall(rex.call, "session.set_block_label", {
     session_id = session_id,
     block_id = block_id,
     label = label,
   })
+  if not ok then
+    log("label " .. block_id .. ": " .. tostring(result))
+    return false
+  end
+  if not result then
+    log("label " .. block_id .. ": " .. tostring(err))
+    return false
+  end
+  return true
 end
 
 local function terminal_title(session_id, block_id)
@@ -83,6 +134,66 @@ local function terminal_title(session_id, block_id)
     method = "title",
   })
   return result and strip_oc(result.title) or ""
+end
+
+local function float_block(session_id, block_id)
+  local ok, result, err = pcall(rex.call, "session.float_block", {
+    session_id = session_id,
+    block_id = block_id,
+    bounds = BOUNDS,
+  })
+  if not ok then
+    log("float " .. block_id .. ": " .. tostring(result))
+    return false
+  end
+  if not result then
+    log("float " .. block_id .. ": " .. tostring(err))
+    return false
+  end
+  return true
+end
+
+local function agent_missing(agent)
+  -- Never store a placeholder: nil means the real agent is still unknown.
+  return agent == nil or agent == ""
+end
+
+local function label_tracked(block_id, tracked, title)
+  if agent_missing(tracked.agent) then
+    return false
+  end
+  if title and title ~= "" then
+    tracked.title = title
+  end
+  local label = make_label(tracked.agent, tracked.title)
+  if not label then
+    return false
+  end
+  return set_label(tracked.session_id, block_id, label)
+end
+
+local function ensure_agent(tracked)
+  if not agent_missing(tracked.agent) then
+    return tracked.agent
+  end
+
+  -- One lookup per scan interval, whether the trigger was a title event or
+  -- the periodic scan, so a permanently failing API cannot spin.
+  local now = os.time()
+  if tracked.agent_retry_at and now < tracked.agent_retry_at then
+    return nil
+  end
+  tracked.agent_retry_at = now + AGENT_RETRY_SECONDS
+
+  local agent, title = session_info(tracked.child)
+  if title and title ~= "" and (not tracked.title or tracked.title == "") then
+    tracked.title = title
+  end
+  if agent_missing(agent) then
+    return nil
+  end
+  tracked.agent = agent
+  return agent
 end
 
 local function adopt(session_id, block_id, original, floating)
@@ -97,16 +208,14 @@ local function adopt(session_id, block_id, original, floating)
   local tracked = state[block_id]
   if tracked then
     if not floating and not tracked.floating then
-      local ok, err = pcall(rex.call, "session.float_block", {
-        session_id = session_id,
-        block_id = block_id,
-        bounds = BOUNDS,
-      })
-      if ok then
+      if float_block(tracked.session_id, block_id) then
         tracked.floating = true
-      else
-        log("float " .. block_id .. ": " .. tostring(err))
       end
+    end
+    -- Keep retrying at scan cadence; the marker stays until an agent is
+    -- known, so this branch runs again on the next scan.
+    if ensure_agent(tracked) then
+      label_tracked(block_id, tracked)
     end
     return
   end
@@ -115,34 +224,38 @@ local function adopt(session_id, block_id, original, floating)
   if not title or title == "" then
     title = terminal_title(session_id, block_id)
   end
-  if not agent then
-    agent = "agent"
-  end
 
-  state[block_id] = {
+  tracked = {
     session_id = session_id,
     child = child,
-    agent = agent,
     original = original,
     floating = floating,
+    agent = agent ~= nil and agent ~= "" and agent or nil,
+    title = title ~= "" and title or nil,
   }
+  if agent_missing(tracked.agent) then
+    -- The first lookup already failed; wait one interval before retrying.
+    tracked.agent_retry_at = os.time() + AGENT_RETRY_SECONDS
+  end
+  state[block_id] = tracked
 
   if not floating then
-    local ok, err = pcall(rex.call, "session.float_block", {
-      session_id = session_id,
-      block_id = block_id,
-      bounds = BOUNDS,
-    })
-    if ok then
-      state[block_id].floating = true
-    else
-      log("float " .. block_id .. ": " .. tostring(err))
+    if float_block(session_id, block_id) then
+      tracked.floating = true
     end
   end
 
-  local label = make_label(agent, title)
-  set_label(session_id, block_id, label)
-  log("adopted " .. block_id .. " as " .. tostring(label))
+  if agent_missing(tracked.agent) then
+    log("adopted " .. block_id .. " waiting for agent")
+    return
+  end
+
+  local label = make_label(tracked.agent, tracked.title)
+  if set_label(session_id, block_id, label) then
+    log("adopted " .. block_id .. " as " .. label)
+  else
+    log("adopted " .. block_id .. " label pending")
+  end
 end
 
 local function block_created(ctx, ev)
@@ -169,9 +282,14 @@ local function title_changed(ctx, ev)
     return
   end
   local title = strip_oc(ev.title)
-  if title ~= "" then
-    set_label(tracked.session_id, block_id, make_label(tracked.agent, title))
+  if title == "" then
+    return
   end
+  tracked.title = title
+  if not ensure_agent(tracked) then
+    return
+  end
+  label_tracked(block_id, tracked, title)
 end
 
 local function block_closed(ctx, ev)
