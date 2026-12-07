@@ -194,8 +194,7 @@ impl<'a> Secrets<'a> {
             }
 
             if self.ui().dry_run {
-                self.ui()
-                    .detail(&format!("would generate {}", key.display()));
+                self.ui().would(&format!("generate {}", key.display()));
             } else {
                 let parent = key.parent().context("no parent for the age key")?;
                 fs::create_dir_all(parent)?;
@@ -355,7 +354,7 @@ impl<'a> Secrets<'a> {
             }
             if self.ui().dry_run {
                 self.ui()
-                    .detail("would create local/.sops.yaml from .sops.yaml.example");
+                    .would("create local/.sops.yaml from .sops.yaml.example");
                 return Ok(());
             }
             if let Some(parent) = path.parent() {
@@ -400,7 +399,7 @@ impl<'a> Secrets<'a> {
         }
         if self.ui().dry_run {
             self.ui()
-                .detail("would update the personal recipient in local/.sops.yaml");
+                .would("update the personal recipient in local/.sops.yaml");
             return Ok(());
         }
         if !self
@@ -459,7 +458,7 @@ impl<'a> Secrets<'a> {
 
     pub fn set_value(&self, key: &str, value: &str) -> Result<()> {
         if self.ui().dry_run {
-            self.ui().detail(&format!("would set {key}"));
+            self.ui().would(&format!("set {key}"));
             return Ok(());
         }
         let encoded = serde_json::to_vec(&value)?;
@@ -598,7 +597,7 @@ impl<'a> Secrets<'a> {
                 bail!("{} is missing; run the anix install first", file.display());
             }
             if self.ui().dry_run {
-                self.ui().detail("would create the encrypted secrets file");
+                self.ui().would("create the encrypted secrets file");
                 return Ok(());
             }
             let env_key = self.key_from_env()?;
@@ -649,7 +648,7 @@ impl<'a> Secrets<'a> {
         }
 
         if self.ui().dry_run {
-            self.ui().detail("would verify the encrypted secrets file");
+            self.ui().would("verify the encrypted secrets file");
             return Ok(());
         }
 
@@ -755,7 +754,7 @@ impl<'a> Secrets<'a> {
     /// is the prompt `anix install` and `anix tailscale enable` share.
     pub fn ensure_tailscale_key(&self) -> Result<()> {
         if self.ui().dry_run {
-            self.ui().detail("would check the Tailscale auth key");
+            self.ui().would("check the Tailscale auth key");
             return Ok(());
         }
         if self.tailscale_key_present() {
@@ -789,7 +788,7 @@ impl<'a> Secrets<'a> {
     /// working: only a new enrollment reads the value.
     pub fn set_tailscale_key(&self) -> Result<()> {
         if self.ui().dry_run {
-            self.ui().detail("would prompt for a Tailscale auth key and store it");
+            self.ui().would("prompt for a Tailscale auth key and store it");
             return Ok(());
         }
         if self.ui().assume_yes {
@@ -939,7 +938,7 @@ impl<'a> Secrets<'a> {
         // install. Only the anchor check above is free.
         if self.ui().dry_run {
             self.ui()
-                .detail("would generate an offline recovery key and add the recipient");
+                .would("generate an offline recovery key and add the recipient");
             return Ok(());
         }
         let recipients = encrypted_age_recipients(&self.file());
@@ -1011,7 +1010,7 @@ impl<'a> Secrets<'a> {
     pub fn add_recipient(&self, name: &str, recipient: &str) -> Result<()> {
         if self.ui().dry_run {
             self.ui()
-                .detail(&format!("would add the {name} recipient and update keys"));
+                .would(&format!("add the {name} recipient and update keys"));
             return Ok(());
         }
         let path = self.config();

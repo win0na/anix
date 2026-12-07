@@ -264,7 +264,7 @@ fn restart_script(distro: &str) -> String {
 /// explains the one-time cache and automates the restart after it.
 fn fix_elevation(ui: &Ui) -> Result<()> {
     if ui.dry_run {
-        ui.detail("would cache one Windows elevation and restart the distro under gsudo");
+        ui.would("cache one Windows elevation and restart the distro under gsudo");
         ui.hint("  gsudo cache on");
         ui.hint(&format!("  gsudo wsl -d {}", distro()));
         return Ok(());

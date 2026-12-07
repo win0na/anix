@@ -23,8 +23,8 @@ fn push(ui: &Ui) -> Result<u8> {
     let secrets = Secrets::new(&nix);
     let mut token = String::new();
     if ui.dry_run {
-        ui.detail(&format!(
-            "would read cachix-token from {} or prompt for it",
+        ui.would(&format!(
+            "read cachix-token from {} or prompt for it",
             secrets.file().display()
         ));
     } else {
@@ -49,7 +49,7 @@ fn push(ui: &Ui) -> Result<u8> {
     let attr = format!("{}#packages.{system}.anix", nix.flake());
 
     if ui.dry_run {
-        ui.detail(&format!("would build {attr} and push it to {cache}"));
+        ui.would(&format!("build {attr} and push it to {cache}"));
         ui.summary(&format!("would push packages.{system}.anix to {cache}"));
         return Ok(0);
     }

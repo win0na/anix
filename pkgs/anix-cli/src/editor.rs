@@ -193,8 +193,8 @@ fn ide(ui: &Ui, pane: Option<&str>) -> Result<u8> {
             "--no-focus".to_string(),
         ];
         if ui.dry_run {
-            ui.info(&format!("would prepare {}", tmpdir.display()));
-            ui.info(&format!("would run: {}", ui.command(&herdr, &split_args)));
+            ui.would(&format!("prepare {}", tmpdir.display()));
+            ui.would(&format!("run: {}", ui.command(&herdr, &split_args)));
         } else {
             fs::create_dir_all(&tmpdir)?;
             fs::set_permissions(&tmpdir, fs::Permissions::from_mode(0o700))?;
@@ -387,8 +387,8 @@ fn handoff(ui: &Ui, args: HandoffArgs) -> Result<u8> {
     }
 
     if ui.dry_run {
-        ui.info(&format!(
-            "would open {}:{}:{} on {user}@{host}",
+        ui.would(&format!(
+            "open {}:{}:{} on {user}@{host}",
             resolved.display(),
             line,
             col

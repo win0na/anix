@@ -47,9 +47,9 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
     let Some(root) = crate::checkout::ensure(ui)? else {
         let cfg = config_for(&name);
         ui.note(&describe(&cfg));
-        ui.note(&format!("would write {}", config::CONFIG_RELATIVE));
-        ui.note(
-            "would run install -d -m 700 /var/lib/anix-tmp && install -d -m 755 /var/lib/anix-build && TMPDIR=/var/lib/anix-tmp nixos-rebuild boot --flake path:<checkout>#anix --option build-dir /var/lib/anix-build",
+        ui.would(&format!("write {}", config::CONFIG_RELATIVE));
+        ui.would(
+            "run install -d -m 700 /var/lib/anix-tmp && install -d -m 755 /var/lib/anix-build && TMPDIR=/var/lib/anix-tmp nixos-rebuild boot --flake path:<checkout>#anix --option build-dir /var/lib/anix-build",
         );
         return Ok(0);
     };
@@ -61,17 +61,17 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
     if ui.dry_run {
         ui.note(&describe(&cfg));
         match source {
-            ConfigSource::Existing => ui.note(&format!(
-                "would keep {}",
+            ConfigSource::Existing => ui.would(&format!(
+                "keep {}",
                 root.join(config::CONFIG_RELATIVE).display()
             )),
-            ConfigSource::New => ui.note(&format!(
-                "would write {}",
+            ConfigSource::New => ui.would(&format!(
+                "write {}",
                 root.join(config::CONFIG_RELATIVE).display()
             )),
         }
-        ui.note(&format!(
-            "would run install -d -m 700 /var/lib/anix-tmp && install -d -m 755 /var/lib/anix-build && TMPDIR=/var/lib/anix-tmp nixos-rebuild boot --flake path:{}#anix --option build-dir /var/lib/anix-build",
+        ui.would(&format!(
+            "run install -d -m 700 /var/lib/anix-tmp && install -d -m 755 /var/lib/anix-build && TMPDIR=/var/lib/anix-tmp nixos-rebuild boot --flake path:{}#anix --option build-dir /var/lib/anix-build",
             root.display()
         ));
         return Ok(0);

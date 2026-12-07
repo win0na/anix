@@ -50,7 +50,7 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     if os == "linux" && !is_nixos() && crate::probe::is_wsl() {
         if !crate::probe::is_wsl2() {
             if ui.dry_run {
-                ui.note("would require WSL2 with systemd");
+                ui.would("require WSL2 with systemd");
             } else {
                 let distro = env::var("WSL_DISTRO_NAME")
                     .unwrap_or_else(|_| "<distro>".to_string());
@@ -61,7 +61,7 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
             }
         } else if !crate::probe::systemd() && env::var_os("ANIX_E2E_SOURCE").is_none() {
             if ui.dry_run {
-                ui.note("would require WSL2 with systemd");
+                ui.would("require WSL2 with systemd");
             } else {
                 ui.fail("systemd is not running in this WSL2 distro");
                 ui.hint(
@@ -247,8 +247,8 @@ fn host_flags(
 fn write_host_flags(ui: &Ui, root: &Path, flags: HostFlags) -> Result<()> {
     let path = host::path(root);
     if ui.dry_run {
-        ui.detail(&format!(
-            "would write {}: tailscale = {}, rex = {}",
+        ui.would(&format!(
+            "write {}: tailscale = {}, rex = {}",
             path.display(),
             flags.tailscale,
             flags.rex
@@ -406,7 +406,7 @@ fn confirm_time_zone(ui: &Ui, cfg: &mut Config, time_zone_set: bool) -> Result<(
     }
     if ui.dry_run {
         cfg.time_zone = unattended_time_zone(&detected, &cfg.time_zone, time_zone_set);
-        ui.note(&format!("would confirm time zone {}", cfg.time_zone));
+        ui.would(&format!("confirm time zone {}", cfg.time_zone));
         return Ok(());
     }
 
@@ -450,7 +450,7 @@ pub(crate) fn write_config(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
         return Ok(());
     }
     if ui.dry_run {
-        ui.detail(&format!("would write {}\n{contents}", path.display()));
+        ui.would(&format!("write {}\n{contents}", path.display()));
         return Ok(());
     }
     if let Some(parent) = path.parent() {
@@ -639,7 +639,7 @@ fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
     // A dry run must not need the checkout's keys or the tools, which is the
     // state a fresh Mac is in when the plan is inspected.
     if ui.dry_run {
-        ui.detail("would check the command line tools, prepare keys and secrets, and switch amac");
+        ui.would("check the command line tools, prepare keys and secrets, and switch amac");
         ui.summary("would install amac");
         return Ok(0);
     }
@@ -776,7 +776,7 @@ fn ensure_host_public(ui: &Ui, key: &Path, public: &Path) -> Result<()> {
         return Ok(());
     }
     if ui.dry_run {
-        ui.detail(&format!("would derive {}", public.display()));
+        ui.would(&format!("derive {}", public.display()));
         return Ok(());
     }
     let ran = ui.run("sudo", &["sh", "-c", DERIVE_HOST_PUBLIC])?;
@@ -800,7 +800,7 @@ fn ensure_host_key(ui: &Ui) -> Result<()> {
         return Ok(());
     }
     if ui.dry_run {
-        ui.detail(&format!("would generate {}", key.display()));
+        ui.would(&format!("generate {}", key.display()));
         return Ok(());
     }
     let ran = ui.run(
@@ -1037,7 +1037,7 @@ fn ensure_mac_host_key(ui: &Ui) -> Result<()> {
         return Ok(());
     }
     if ui.dry_run {
-        ui.detail("would generate /etc/ssh/ssh_host_ed25519_key");
+        ui.would("generate /etc/ssh/ssh_host_ed25519_key");
         return Ok(());
     }
     ui.run("sudo", &["ssh-keygen", "-A"])?;
@@ -1064,8 +1064,8 @@ fn ensure_authorized_keys(ui: &Ui) -> Result<()> {
     };
     let path = PathBuf::from(home).join(".ssh/authorized_keys");
     if ui.dry_run {
-        ui.detail(&format!(
-            "would offer to add public keys to {}",
+        ui.would(&format!(
+            "offer to add public keys to {}",
             path.display()
         ));
         return Ok(());
@@ -1371,7 +1371,7 @@ fn ensure_clt(ui: &Ui) -> Result<()> {
         return Ok(());
     }
     if ui.dry_run {
-        ui.detail("would install the Xcode command line tools");
+        ui.would("install the Xcode command line tools");
         return Ok(());
     }
     if !ui.ask("Install the Xcode command line tools now?", true)? {
@@ -1425,8 +1425,8 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
     let secrets = Secrets::new(nix);
     ensure_host_recipient(ui, &secrets)?;
     if ui.dry_run {
-        ui.detail(&format!(
-            "would run sudo nixos-rebuild switch --flake {}#anix",
+        ui.would(&format!(
+            "run sudo nixos-rebuild switch --flake {}#anix",
             nix.flake()
         ));
         return Ok(());
@@ -1451,7 +1451,8 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
     if !made.ok() {
         bail!("could not create /var/lib/anix-build for the Nix build directory");
     }
-    let ran = ui.run(
+    let log = crate::commands::state_log("install.log");
+    let ran = ui.run_log(
         "sudo",
         &[
             "env",
@@ -1464,6 +1465,7 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
             "build-dir",
             "/var/lib/anix-build",
         ],
+        &log,
     )?;
     match ran.code() {
         Some(0) => {}
@@ -1494,6 +1496,7 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
                 } else {
                     bad.join(" ")
                 };
+                crate::commands::tail_failed(ui, &log);
                 bail!(
                     "the switch applied, but these units failed: {list}; fix them and rerun anix rebuild"
                 );
@@ -1508,8 +1511,14 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
             ));
             ui.warn("if nfs-server is listed, the WSL kernel has not loaded nfsd");
         }
-        Some(code) => bail!("the anix switch failed (status {code})"),
-        None => bail!("the anix switch was killed"),
+        Some(code) => {
+            crate::commands::tail_failed(ui, &log);
+            bail!("the anix switch failed (status {code})");
+        }
+        None => {
+            crate::commands::tail_failed(ui, &log);
+            bail!("the anix switch was killed");
+        }
     }
     // The switch already applied, so every post-switch step only warns. A
     // failed pre-switch Windows pass gets one retry here, before the Linux
@@ -1560,7 +1569,7 @@ fn mac_cli_after_switch() -> Option<PathBuf> {
 
 pub(crate) fn switch_mac(ui: &Ui, nix: &Nix) -> Result<()> {
     if ui.dry_run {
-        ui.detail("would run the first or normal darwin-rebuild switch");
+        ui.would("run the first or normal darwin-rebuild switch");
         return Ok(());
     }
     ensure_mac_recipient(ui, nix)?;

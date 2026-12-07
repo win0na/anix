@@ -14,7 +14,8 @@ setup() {
 
 @test "commands outside the JSON contract reject --json" {
   e2e_run_json "$ANIX_CLI" projects --json
-  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  # Rejecting a flag is a usage error, the same status clap uses for one.
+  [ "$status" -eq 2 ] || { echo "$output"; return 1; }
   jq -e '.ok == false' <<<"$output" >/dev/null
   jq -e '.error | contains("--json is only supported")' <<<"$output" >/dev/null
 }
@@ -298,6 +299,19 @@ setup() {
     <<<"$output" >/dev/null
 }
 
+@test "rebuild --json fails clearly instead of prompting for a recipient" {
+  # The encrypted file lacks the host recipient, and .sops.yaml names a
+  # different one, so the normal path would ask whether to replace it. A JSON
+  # caller must get an error envelope instead of a default or a hang.
+  sed -i '/^keys:$/a\  anix: \&anix age1wrongwrongwrongwrongwrongwrongwrongwrongwrongwrongwrong' \
+    local/.sops.yaml
+  e2e_run_json "$ANIX_CLI" rebuild --json
+  [ "$status" -eq 1 ] || { echo "$output"; echo "$stderr" >&2; return 1; }
+  jq -e '.ok == false' <<<"$output" >/dev/null
+  jq -e '.error | contains("--json cannot prompt")' <<<"$output" >/dev/null
+  [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]]
+}
+
 @test "rebuild renames Windows before the Linux switch" {
   seed_wslconfig
   printf 'tailscale = true\nrex = false\n' >local/host.toml
@@ -487,10 +501,53 @@ setup() {
   fi
 }
 
-@test "-q suppresses the informational status line" {
+@test "-q keeps status results instead of hiding them" {
+  # A disabled host is still a status result. Quiet trims narration, not what
+  # the command was asked to report, so -q and -qq match the full run.
+  e2e_run_split "$ANIX_CLI" tailscale status
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  plain=$output
+  assert_contains "$plain" "host Tailscale: disabled in local/host.toml"
+
   e2e_run_split "$ANIX_CLI" tailscale status -q
   [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
-  [ -z "$output" ]
+  [ "$output" = "$plain" ] || { echo "tailscale status -q changed the result"; return 1; }
+
+  e2e_run_split "$ANIX_CLI" tailscale status -qq
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  [ "$output" = "$plain" ] || { echo "tailscale status -qq changed the result"; return 1; }
+}
+
+@test "-q keeps a healthy status table" {
+  printf 'tailscale = true\nrex = false\n' >local/host.toml
+  e2e_run_split "$ANIX_CLI" tailscale status
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  plain=$output
+  assert_contains "$plain" "anix.tailnet.ts.net"
+
+  e2e_run_split "$ANIX_CLI" tailscale status -q
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  [ "$output" = "$plain" ] || { echo "tailscale status -q changed the table"; return 1; }
+}
+
+@test "doctor -q still prints the report" {
+  e2e_run_split "$ANIX_CLI" doctor -q
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$output" "anix doctor"
+  assert_contains "$output" "check"
+}
+
+@test "-q keeps a healthy and a disabled rex result" {
+  e2e_run_split "$ANIX_CLI" rex status -q
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$output" "Rex: disabled in local/host.toml"
+
+  printf 'tailscale = true\nrex = true\n' >local/host.toml
+  export ANIX_REX_BIN=$ANIX_E2E_STUBS/rex
+  e2e_run_split "$ANIX_CLI" rex status -q
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$output" "healthy"
+  assert_contains "$output" "anix-rex.tailnet.ts.net"
 }
 
 @test "NO_COLOR overrides CLICOLOR_FORCE" {
@@ -503,4 +560,38 @@ setup() {
   e2e_run_split "$ANIX_CLI" doctor
   [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
   [[ $output != *$'\033['* ]] || { echo "NO_COLOR did not beat CLICOLOR_FORCE"; return 1; }
+}
+
+@test "--color=always styles a pipe and --color=never does not" {
+  e2e_run_split "$ANIX_CLI" doctor --color=always
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  [[ $output == *$'\033['* ]] || {
+    echo "--color=always printed no escapes off a tty"
+    return 1
+  }
+
+  e2e_run_split "$ANIX_CLI" doctor --color=never
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  [[ $output != *$'\033['* ]] || {
+    echo "--color=never printed escapes"
+    return 1
+  }
+}
+
+@test "rebuild --dry-run -q keeps the plan" {
+  export XDG_STATE_HOME=$BATS_TEST_TMPDIR/state
+  e2e_run_split "$ANIX_CLI" rebuild --dry-run -q
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
+  assert_contains "$stderr" "would run"
+  assert_contains "$stderr" "nixos-rebuild switch"
+}
+
+@test "install --dry-run -q keeps the plan" {
+  rm -rf local
+  e2e_run_split "$ANIX_CLI" install --dry-run --yes -q
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
+  assert_contains "$stderr" "would write"
+  assert_contains "$stderr" "tailscale = true, rex = true"
 }

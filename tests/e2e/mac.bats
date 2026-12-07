@@ -251,6 +251,67 @@ EOF
   grep -q 'internal json' "$log"
 }
 
+@test "rebuild amac streams the switch before it finishes and keeps --json stdout clean" {
+  export ANIX_E2E_DARWIN_REBUILD_PROGRESS=1
+  export ANIX_E2E_DARWIN_REBUILD_SLEEP=2
+  out=$BATS_TEST_TMPDIR/rebuild.out
+  err=$BATS_TEST_TMPDIR/rebuild.err
+  "$ANIX_CLI" rebuild amac --json >"$out" 2>"$err" &
+  pid=$!
+  seen=0
+  for _ in $(seq 1 100); do
+    if grep -q 'the e2e darwin switch: starting' "$err" 2>/dev/null; then
+      seen=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ $seen != 1 ]]; then
+    echo "no switch progress appeared" >&2
+    sed -n '1,120p' "$err" >&2
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    return 1
+  fi
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "the switch finished before progress could be read" >&2
+    wait "$pid" 2>/dev/null || true
+    return 1
+  fi
+  wait "$pid" || { echo "rebuild failed" >&2; cat "$err" >&2; return 1; }
+  grep -q 'the e2e darwin switch: done' "$err"
+  jq -s -e 'length == 1 and (.[0] | type) == "object" and .[0].ok == true' <"$out" >/dev/null || {
+    echo "stdout is not exactly one JSON object:" >&2
+    cat "$out" >&2
+    return 1
+  }
+}
+
+@test "ios failure diagnostics go to stderr, not stdout" {
+  export ANIX_SRC_ROOT=$fx/ios-src
+  export XDG_STATE_HOME=$BATS_TEST_TMPDIR/ios-state
+  export ANIX_E2E_XCODEBUILD_FAIL=1
+  mkdir -p "$fx/ios-src/proj-one/App.xcodeproj"
+  e2e_run_split "$ANIX_CLI" ios --build-only proj-one App
+  [ "$status" -eq 1 ] || { echo "$stderr"; return 1; }
+  assert_contains "$stderr" "error: the e2e xcodebuild failed"
+  assert_contains "$stderr" "full log:"
+  [[ $output != *"error: the e2e xcodebuild failed"* ]] || { echo "$output"; return 1; }
+  [[ $output != *"full log:"* ]] || { echo "$output"; return 1; }
+  assert_file "$XDG_STATE_HOME/anix/ios.log"
+  grep -q 'error: the e2e xcodebuild failed' "$XDG_STATE_HOME/anix/ios.log"
+}
+
+@test "ios build success stays on stdout" {
+  export ANIX_SRC_ROOT=$fx/ios-src
+  export XDG_STATE_HOME=$BATS_TEST_TMPDIR/ios-state
+  mkdir -p "$fx/ios-src/proj-one/App.xcodeproj"
+  e2e_run_split "$ANIX_CLI" ios --build-only proj-one App
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  assert_contains "$output" "built "
+  [[ $stderr != *"built "* ]] || { echo "$stderr"; return 1; }
+}
+
 @test "an existing Mac checkout without host.toml keeps both flags off" {
   # The exclusion matters here: an existing Mac with no host.toml must not
   # inherit the source checkout's true/true file.

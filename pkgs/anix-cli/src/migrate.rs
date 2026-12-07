@@ -93,7 +93,7 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
     if ui.dry_run {
         // The plan must print even where interop is broken; the tools are only
         // needed by the real run.
-        ui.note("would check the Windows tools");
+        ui.would("check the Windows tools");
     } else {
         ensure_windows_tools(ui)?;
     }
@@ -172,11 +172,11 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
             "keys and secrets are not checked in a dry run; run without --dry-run to prepare them",
         );
         if mode == Flow::Migrate {
-            ui.note(
-                "would export Ubuntu, import the image, transfer the checkout, and run anix install",
+            ui.would(
+                "export Ubuntu, import the image, transfer the checkout, and run anix install",
             );
         } else {
-            ui.note("would import the image, transfer the checkout and keys, and run anix install");
+            ui.would("import the image, transfer the checkout and keys, and run anix install");
         }
         return Ok(0);
     }

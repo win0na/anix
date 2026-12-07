@@ -412,6 +412,10 @@ pub fn run_in(
             })
         }
         Mode::Log(path) => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("could not create {}", parent.display()))?;
+            }
             // As in `run_with`: fresh handles per attempt, retry only the
             // spawn.
             let mut child = retry_executable_busy(|| {
@@ -508,6 +512,25 @@ mod tests {
         let log = dir.join("build.log");
         let output = run("sh", &["-c", "exit 7"], Mode::Log(log)).unwrap();
         assert_eq!(output.status.code(), Some(7));
+    }
+
+    #[test]
+    fn run_in_log_creates_the_parent_directory() {
+        let dir = tempdir();
+        let cwd = dir.join("cwd");
+        fs::create_dir_all(&cwd).unwrap();
+        let log = dir.join("nested/run-in.log");
+        let output = run_in(
+            "sh",
+            &["-c", "echo here"],
+            Mode::Log(log.clone()),
+            &[],
+            &cwd,
+        )
+        .unwrap();
+        assert!(output.success());
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(text.contains("here"), "{text:?}");
     }
 
     #[test]

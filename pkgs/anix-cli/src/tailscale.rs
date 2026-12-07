@@ -228,7 +228,7 @@ fn mac_status(ui: &Ui) -> Result<u8> {
             });
             println!("{}", serde_json::to_string_pretty(&payload)?);
         } else {
-            ui.info("host Tailscale: disabled in local/host.toml");
+            ui.result("host Tailscale: disabled in local/host.toml");
             if flags.rex {
                 ui.hint("Rex is enabled and keeps its own tsnet node.");
             }
@@ -421,15 +421,15 @@ fn mac_enable(ui: &Ui) -> Result<u8> {
     // only the node-up half.
     let no_switch = env::var_os("ANIX_TAILSCALE_NO_SWITCH").is_some();
     if ui.dry_run {
-        ui.detail(&format!(
-            "would write {}: tailscale = true, rex = {}",
+        ui.would(&format!(
+            "write {}: tailscale = true, rex = {}",
             host::path(&root).display(),
             flags.rex
         ));
         if !no_switch {
-            ui.detail("would switch the host");
+            ui.would("switch the host");
         }
-        ui.detail("would open Tailscale if needed, then run `tailscale up --auth-key=file:… --hostname=amac`");
+        ui.would("open Tailscale if needed, then run `tailscale up --auth-key=file:… --hostname=amac`");
         return Ok(0);
     }
     flags.write(&root)?;
@@ -542,7 +542,7 @@ fn mac_key(ui: &Ui) -> Result<u8> {
     let nix = Nix::new(ui, &root, "amac");
     let secrets = Secrets::new(&nix);
     if ui.dry_run {
-        ui.detail("would read tailscale-authkey; macOS sops is read-only");
+        ui.would("read tailscale-authkey; macOS sops is read-only");
         return Ok(0);
     }
     match secrets.tailscale_key() {
@@ -629,7 +629,7 @@ fn status(ui: &Ui) -> Result<u8> {
             });
             println!("{}", serde_json::to_string_pretty(&payload)?);
         } else {
-            ui.info("host Tailscale: disabled in local/host.toml");
+            ui.result("host Tailscale: disabled in local/host.toml");
             if flags.rex {
                 ui.hint("Rex is enabled and keeps its own tsnet node.");
             }
@@ -833,12 +833,12 @@ fn enable(ui: &Ui) -> Result<u8> {
     let mut flags = HostFlags::load(&root)?;
     flags.tailscale = true;
     if ui.dry_run {
-        ui.detail(&format!(
-            "would write {}: tailscale = true, rex = {}",
+        ui.would(&format!(
+            "write {}: tailscale = true, rex = {}",
             host::path(&root).display(),
             flags.rex
         ));
-        ui.detail("would switch anix and enroll the host node with the sops key");
+        ui.would("switch anix and enroll the host node with the sops key");
         return Ok(0);
     }
     flags.write(&root)?;
@@ -1201,8 +1201,8 @@ fn disable(ui: &Ui) -> Result<u8> {
     ui.hint("Rex is unchanged and stays reachable through its own tsnet node.");
 
     if ui.dry_run {
-        ui.detail(&format!(
-            "would write {}: tailscale = false, rex = {}",
+        ui.would(&format!(
+            "write {}: tailscale = false, rex = {}",
             host::path(&root).display(),
             flags.rex
         ));
@@ -1219,7 +1219,7 @@ fn key(ui: &Ui) -> Result<u8> {
     let nix = Nix::new(ui, &root, "anix");
     let secrets = Secrets::new(&nix);
     if ui.dry_run {
-        ui.detail("would prompt for a Tailscale auth key and store it as tailscale-authkey");
+        ui.would("prompt for a Tailscale auth key and store it as tailscale-authkey");
         return Ok(0);
     }
     let flags = HostFlags::load(&root)?;
@@ -1516,7 +1516,7 @@ impl Drop for KeyFile {
 pub(crate) fn wsl_gate(ui: &Ui, rerun: &str) -> Result<Option<u8>> {
     if let Err(error) = migrate::ensure_windows_tools(ui) {
         if ui.dry_run {
-            ui.hint("would check Windows tools and %USERPROFILE%\\.wslconfig");
+            ui.would("check Windows tools and %USERPROFILE%\\.wslconfig");
             return Ok(Some(0));
         }
         ui.fail(&format!("cannot check .wslconfig: {error:#}"));

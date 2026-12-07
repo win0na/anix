@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use std::path::PathBuf;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 
 mod apw;
@@ -44,6 +44,14 @@ fn main() -> ExitCode {
         Err(error) => return parse_error(error, raw_json),
     };
     let json = cli.json;
+    // `--json` is global so every subcommand spells it the same, but only the
+    // commands that produce a document accept it. This is a usage error, so it
+    // exits 2 like clap's own unknown-flag error, and still prints the JSON
+    // envelope the caller asked for.
+    if json && !json_supported(&cli.command) {
+        print_json_error(JSON_UNSUPPORTED);
+        return ExitCode::from(2);
+    }
     match run(cli) {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
@@ -86,6 +94,9 @@ fn json_supported(command: &Command) -> bool {
     }
 }
 
+const JSON_UNSUPPORTED: &str = "--json is only supported by doctor, tailscale status, rex status, and rebuild; \
+     other commands reject it";
+
 /// The error envelope a `--json` caller sees when the command cannot produce
 /// its normal payload. The struct keeps `ok` before `error` on the wire.
 #[derive(serde::Serialize)]
@@ -108,13 +119,6 @@ fn print_json_error(message: &str) {
 
 fn run(cli: Cli) -> Result<u8> {
     let ui = Ui::with_settings(cli.dry_run, cli.yes, Settings::from_cli(&cli));
-
-    if cli.json && !json_supported(&cli.command) {
-        bail!(
-            "--json is only supported by doctor, tailscale status, rex status, and rebuild; \
-             other commands reject it"
-        );
-    }
 
     match cli.command {
         Command::Version => {

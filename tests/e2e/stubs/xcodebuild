@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Record enough of xcodebuild for `anix ios` to reach the build and settings
+# steps without Xcode. The e2e fixture only needs the failure branch.
+set -u
+case " $* " in
+  *" -showBuildSettings "*)
+    printf '    TARGET_BUILD_DIR = %s\n' "${ANIX_E2E_IOS_BUILD_DIR:-/tmp/anix-ios-build}"
+    printf '    FULL_PRODUCT_NAME = %s\n' "${ANIX_E2E_IOS_PRODUCT:-App.app}"
+    exit 0
+    ;;
+esac
+if [[ ${ANIX_E2E_XCODEBUILD_FAIL:-0} == 1 ]]; then
+  echo 'error: the e2e xcodebuild failed'
+  exit 1
+fi
+exit 0

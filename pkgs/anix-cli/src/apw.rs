@@ -360,7 +360,7 @@ fn secret_set(ui: &Ui, name: &str, value_stdin: bool, url: Option<&str>) -> Resu
         }
     };
     if ui.dry_run {
-        ui.info(&format!("would save {name}"));
+        ui.would(&format!("save {name}"));
         return Ok(OK);
     }
 
@@ -415,7 +415,7 @@ fn secret_delete(ui: &Ui, name: &str) -> Result<u8> {
         return Ok(code);
     }
     if ui.dry_run {
-        ui.info(&format!("would delete {name}"));
+        ui.would(&format!("delete {name}"));
         return Ok(OK);
     }
     let Some(program) = require(ui) else {

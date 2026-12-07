@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::ExitStatus;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use comfy_table::{
     presets::{ASCII_FULL, UTF8_FULL},
     Cell, ContentArrangement, Table,
@@ -203,10 +203,13 @@ impl Ui {
             json,
             quiet: settings.quiet,
             verbose: settings.verbose,
-            progress: settings.progress
-                && !json
-                && settings.quiet == 0
-                && io::stderr().is_terminal(),
+            progress: progress_allowed(
+                settings.progress,
+                json,
+                settings.quiet,
+                is_dumb_terminal(),
+                io::stderr().is_terminal(),
+            ),
             color_out: !json && color_enabled(settings.color, io::stdout().is_terminal()),
             color_err: !json && color_enabled(settings.color, io::stderr().is_terminal()),
             glyphs: Glyphs {
@@ -252,13 +255,34 @@ impl Ui {
         self.phase(message);
     }
 
-    /// A result line. It stays on stdout so a status command can be piped;
-    /// `-q` removes it, and `--json` keeps stdout for the payload.
+    /// A narration or confirmation line on stdout, for callers that keep
+    /// status text on stdout. `-q` removes it, and `--json` keeps stdout for
+    /// the payload. Results that must survive `-q` use `result`.
     pub fn info(&self, message: &str) {
         if self.json || self.quiet > 0 {
             return;
         }
         println!("    {message}");
+    }
+
+    /// A status result on stdout. `--json` still keeps stdout for the payload,
+    /// but `-q` and `-qq` keep this line: quiet trims narration, not what the
+    /// command was asked to report.
+    pub fn result(&self, message: &str) {
+        if self.json {
+            return;
+        }
+        println!("{message}");
+    }
+
+    /// A dry-run plan line. It is the result of a dry run, so `-q` keeps it;
+    /// `--json` and a real run suppress it. The caller passes the action, not
+    /// the word "would".
+    pub fn would(&self, message: &str) {
+        if self.json || !self.dry_run {
+            return;
+        }
+        self.emit_plan(message);
     }
 
     /// A narration line under a phase. It goes to stderr, so stdout remains
@@ -350,7 +374,10 @@ impl Ui {
         if self.json {
             return;
         }
-        println!("{}", render_table(headers, rows, self.glyphs.unicode));
+        println!(
+            "{}",
+            render_table(headers, rows, self.glyphs.unicode, self.color_out)
+        );
     }
 
     /// A two-column field/value result with no header row.
@@ -358,7 +385,10 @@ impl Ui {
         if self.json {
             return;
         }
-        println!("{}", render_key_values(rows, self.glyphs.unicode));
+        println!(
+            "{}",
+            render_key_values(rows, self.glyphs.unicode, self.color_out)
+        );
     }
 
     /// Print a command the way a shell would show it.
@@ -377,7 +407,7 @@ impl Ui {
     pub fn run<S: AsRef<str>>(&self, program: &str, args: &[S]) -> Result<Ran> {
         let line = self.command(program, args);
         if self.dry_run {
-            self.plan(&format!("run {line}"));
+            self.would(&format!("run {line}"));
             return Ok(Ran::Skipped);
         }
         if self.verbose > 0 {
@@ -401,7 +431,7 @@ impl Ui {
     ) -> Result<Ran> {
         let line = self.command(program, args);
         if self.dry_run {
-            self.plan(&format!("run {line}"));
+            self.would(&format!("run {line}"));
             return Ok(Ran::Skipped);
         }
         if self.verbose > 0 {
@@ -425,7 +455,7 @@ impl Ui {
     ) -> Result<Ran> {
         let line = self.command(program, args);
         if self.dry_run {
-            self.plan(&format!("run {line}"));
+            self.would(&format!("run {line}"));
             return Ok(Ran::Skipped);
         }
         if self.verbose > 0 {
@@ -436,6 +466,33 @@ impl Ui {
         let output = proc::run(program, &refs, Mode::Log(log.to_path_buf()));
         spinner.finish_and_clear();
         let output = output?;
+        if !output.status.success() && self.verbose == 0 {
+            self.echo(&line);
+        }
+        Ok(Ran::Status(output.status))
+    }
+
+    /// Run a command whose stdout is narration, never the result: the child's
+    /// stdout always lands on the parent's stderr, in a normal run as well as
+    /// with `--json`. The commands lane uses it for the remote rebuild, whose
+    /// remote script narrates on stdout; stdout stays free for the result or
+    /// the JSON document.
+    pub fn run_narration<S: AsRef<str>>(
+        &self,
+        program: &str,
+        args: &[S],
+        env: &[(&str, &str)],
+    ) -> Result<Ran> {
+        let line = self.command(program, args);
+        if self.dry_run {
+            self.would(&format!("run {line}"));
+            return Ok(Ran::Skipped);
+        }
+        if self.verbose > 0 {
+            self.echo(&line);
+        }
+        let refs: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
+        let output = proc::run_with(program, &refs, self.narration_mode(), env)?;
         if !output.status.success() && self.verbose == 0 {
             self.echo(&line);
         }
@@ -490,14 +547,29 @@ impl Ui {
     }
 
     /// Whether a question can be asked at all. A dry run must never block a
-    /// bare host on a prompt, and `--yes` answers everything with the default.
+    /// bare host on a prompt, `--yes` answers everything with the default, and
+    /// `--json` must keep stdout to one document instead of blocking a script.
     fn may_prompt(&self) -> bool {
-        !self.dry_run && !self.assume_yes
+        !self.dry_run && !self.assume_yes && !self.json
+    }
+
+    /// A question is a hard error under `--json` unless `--yes` already
+    /// answered it. Falling back to the default would change files without
+    /// consent; waiting would hang a caller that asked for a machine document.
+    fn check_prompt_allowed(&self, question: &str) -> Result<()> {
+        if self.json && !self.assume_yes {
+            bail!(
+                "{question} needs an answer, and --json cannot prompt; \
+                 rerun without --json, or pass --yes"
+            );
+        }
+        Ok(())
     }
 
     /// Ask a yes/no question. Defaults apply under `--yes`, `--dry-run`, and
     /// off a tty.
     pub fn ask(&self, question: &str, default: bool) -> Result<bool> {
+        self.check_prompt_allowed(question)?;
         if !self.may_prompt() || !io::stdin().is_terminal() {
             return Ok(default);
         }
@@ -517,6 +589,7 @@ impl Ui {
 
     /// Ask for a line, with a default. Printing the value is the caller's job.
     pub fn ask_text(&self, label: &str, default: &str) -> Result<String> {
+        self.check_prompt_allowed(label)?;
         if !self.may_prompt() || !io::stdin().is_terminal() {
             return Ok(default.to_string());
         }
@@ -534,6 +607,7 @@ impl Ui {
 
     /// Ask for a line with no default. Empty input means the caller finishes.
     pub fn ask_line(&self, label: &str) -> Result<String> {
+        self.check_prompt_allowed(label)?;
         if self.assume_yes || !io::stdin().is_terminal() {
             return Ok(String::new());
         }
@@ -550,6 +624,7 @@ impl Ui {
         if options.is_empty() {
             return Ok(default);
         }
+        self.check_prompt_allowed(label)?;
         if self.assume_yes || !io::stdin().is_terminal() {
             return Ok(default.min(options.len() - 1));
         }
@@ -586,8 +661,15 @@ impl Ui {
     }
 
     /// Ask for a value without echoing it. A pipe is read as a line, so tests
-    /// and scripted runs can feed the secret.
+    /// and scripted runs can feed the secret. `--json` always refuses: a
+    /// secret has no safe default, even with `--yes`.
     pub fn ask_secret(&self, label: &str) -> Result<String> {
+        if self.json {
+            bail!(
+                "{label} needs an answer, and --json cannot prompt; \
+                 rerun without --json"
+            );
+        }
         if !io::stdin().is_terminal() {
             let mut line = String::new();
             io::stdin().lock().read_line(&mut line)?;
@@ -609,12 +691,30 @@ impl Ui {
         }
     }
 
-    fn plan(&self, message: &str) {
-        eprintln!("  would {message}");
+    /// The mode for a command whose stdout is narration: always stderr.
+    fn narration_mode(&self) -> Mode {
+        Mode::InheritStdoutToStderr
+    }
+
+    fn emit_plan(&self, message: &str) {
+        let mut lines = message.lines();
+        if let Some(first) = lines.next() {
+            eprintln!("  would {first}");
+        }
+        for line in lines {
+            eprintln!("    {line}");
+        }
     }
 
     fn echo(&self, line: &str) {
-        eprintln!("  {} {line}", self.paint_err("$", Style::new().dim()));
+        let marker = self.paint_err("$", Style::new().dim());
+        let mut lines = line.lines();
+        if let Some(first) = lines.next() {
+            eprintln!("  {marker} {first}");
+        }
+        for rest in lines {
+            eprintln!("    {rest}");
+        }
     }
 
     fn paint_out(&self, text: &str, style: Style) -> String {
@@ -637,7 +737,7 @@ impl Ui {
     ) -> Result<Ran> {
         let line = self.command(program, args);
         if self.dry_run {
-            self.plan(&format!("run {line}"));
+            self.would(&format!("run {line}"));
             return Ok(Ran::Skipped);
         }
         if self.verbose > 0 {
@@ -667,16 +767,29 @@ pub fn quote(value: &str) -> String {
 }
 
 /// The last `count` lines of a reader, holding only those lines in memory.
-fn last_lines<R: BufRead>(reader: R, count: usize) -> Vec<String> {
+/// A line that is not valid UTF-8 is read lossily instead of ending the tail.
+fn last_lines<R: BufRead>(mut reader: R, count: usize) -> Vec<String> {
     if count == 0 {
         return Vec::new();
     }
     let mut lines = VecDeque::with_capacity(count.min(1024));
-    for line in reader.lines().map_while(std::result::Result::ok) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+        }
         if lines.len() == count {
             lines.pop_front();
         }
-        lines.push_back(line);
+        lines.push_back(String::from_utf8_lossy(&buf).into_owned());
     }
     lines.into()
 }
@@ -709,11 +822,19 @@ pub(crate) fn table_width() -> u16 {
 }
 
 /// Render a table with the same shape every reporting command uses.
-pub fn render_table(headers: &[&str], rows: &[Vec<String>], unicode: bool) -> String {
+pub fn render_table(
+    headers: &[&str],
+    rows: &[Vec<String>],
+    unicode: bool,
+    color: bool,
+) -> String {
     let mut table = Table::new();
     table
         .load_style(preset(unicode))
         .set_content_arrangement(ContentArrangement::Dynamic);
+    if color {
+        table.enforce_styling();
+    }
     table.set_width(table_width());
     table.set_header(headers.iter().map(|header| Cell::new(header)));
     for row in rows {
@@ -723,11 +844,14 @@ pub fn render_table(headers: &[&str], rows: &[Vec<String>], unicode: bool) -> St
 }
 
 /// A field/value table with no header row.
-pub fn render_key_values(rows: &[(&str, String)], unicode: bool) -> String {
+pub fn render_key_values(rows: &[(&str, String)], unicode: bool, color: bool) -> String {
     let mut table = Table::new();
     table
         .load_style(preset(unicode))
         .set_content_arrangement(ContentArrangement::Dynamic);
+    if color {
+        table.enforce_styling();
+    }
     table.set_width(table_width());
     for (key, value) in rows {
         table.add_row(vec![Cell::new(key), Cell::new(value)]);
@@ -745,11 +869,19 @@ pub fn preset(unicode: bool) -> comfy_table::TableStyle {
 }
 
 fn paint(text: &str, style: Style, color: bool) -> String {
-    if color {
-        style.apply_to(text).to_string()
-    } else {
-        text.to_string()
-    }
+    // `force_styling` overrides console's own stdout/stderr tty detection,
+    // which ignores `--color=always` and the per-stream color decision.
+    style.force_styling(color).apply_to(text).to_string()
+}
+
+/// Spinners and rom need every gate: `--no-progress` off, no JSON, no quiet,
+/// a real terminal, and a `TERM` that can draw. `TERM=dumb` must not tick.
+fn progress_allowed(progress: bool, json: bool, quiet: u8, dumb: bool, terminal: bool) -> bool {
+    progress && !json && quiet == 0 && !dumb && terminal
+}
+
+fn is_dumb_terminal() -> bool {
+    std::env::var("TERM").is_ok_and(|term| term == "dumb")
 }
 
 /// `--color` first, then `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR`, and the
@@ -770,7 +902,7 @@ fn color_enabled(choice: ColorWhen, is_tty: bool) -> bool {
             if std::env::var("CLICOLOR").is_ok_and(|value| value == "0") {
                 return false;
             }
-            if std::env::var("TERM").is_ok_and(|term| term == "dumb") {
+            if is_dumb_terminal() {
                 return false;
             }
             is_tty
@@ -782,12 +914,18 @@ fn unicode_supported() -> bool {
     if !io::stdout().is_terminal() {
         return false;
     }
-    if std::env::var("TERM").is_ok_and(|term| term == "dumb") {
+    if is_dumb_terminal() {
         return false;
     }
+    // An empty variable is unset for locale purposes: an empty LC_ALL must not
+    // hide a UTF-8 LANG.
     let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
         .iter()
-        .find_map(|key| std::env::var(key).ok())
+        .find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
         .unwrap_or_default()
         .to_ascii_lowercase();
     locale.contains("utf-8") || locale.contains("utf8")
@@ -828,6 +966,56 @@ mod tests {
     }
 
     #[test]
+    fn json_refuses_to_prompt_instead_of_defaulting() {
+        let settings = Settings {
+            json: true,
+            ..Settings::default()
+        };
+        let ui = Ui::with_settings(false, false, settings);
+        assert!(!ui.may_prompt());
+        for error in [
+            ui.ask("Generate the key?", true).unwrap_err(),
+            ui.ask_text("Tunnel host", "none").unwrap_err(),
+            ui.ask_line("Public key").unwrap_err(),
+            ui.ask_choice("Time zone", &["UTC", "Europe/Paris"], 0)
+                .unwrap_err(),
+            ui.ask_secret("Tailscale auth key:").unwrap_err(),
+        ] {
+            let text = error.to_string();
+            assert!(
+                text.contains("--json cannot prompt"),
+                "unclear JSON prompt error: {text}"
+            );
+        }
+        // `--yes` already answered the question, so a JSON run keeps the
+        // explicit default instead of failing.
+        let yes = Ui::with_settings(false, true, settings);
+        assert!(yes.ask("Generate the key?", true).unwrap());
+        assert_eq!(yes.ask_text("Tunnel host", "none").unwrap(), "none");
+        assert!(yes.ask_secret("Tailscale auth key:").is_err());
+    }
+
+    #[test]
+    fn narration_always_keeps_child_stdout_off_stdout() {
+        for ui in [
+            Ui::new(false, true),
+            Ui::with_settings(
+                false,
+                true,
+                Settings {
+                    json: true,
+                    ..Settings::default()
+                },
+            ),
+        ] {
+            assert!(matches!(
+                ui.narration_mode(),
+                Mode::InheritStdoutToStderr
+            ));
+        }
+    }
+
+    #[test]
     fn a_choice_defaults_under_yes() {
         let ui = Ui::new(false, true);
         let options = ["UTC", "Europe/Paris", "Asia/Tokyo"];
@@ -864,6 +1052,7 @@ mod tests {
             &["check", "status"],
             &[vec!["platform".to_string(), "ok".to_string()]],
             true,
+            false,
         );
         assert!(table.contains("check"));
         assert!(table.contains("status"));
@@ -879,6 +1068,7 @@ mod tests {
                 ("MagicDNS", "anix-rex.tailnet.ts.net".to_string()),
             ],
             true,
+            false,
         );
         assert!(table.contains("Rex"));
         assert!(table.contains("healthy"));
@@ -892,13 +1082,25 @@ mod tests {
             &["check", "status"],
             &[vec!["platform".to_string(), "ok".to_string()]],
             false,
+            false,
         );
         assert!(
             table.chars().all(|c| c.is_ascii()),
             "non-ASCII border under unicode=false:\n{table}"
         );
-        let fields = render_key_values(&[("Rex", "healthy".to_string())], false);
+        let fields = render_key_values(&[("Rex", "healthy".to_string())], false, false);
         assert!(fields.chars().all(|c| c.is_ascii()), "{fields}");
+    }
+
+    #[test]
+    fn an_uncolored_table_has_no_escapes() {
+        let table = render_table(
+            &["check"],
+            &[vec!["ok".to_string()]],
+            true,
+            false,
+        );
+        assert!(!table.contains('\u{1b}'), "{table}");
     }
 
     #[test]
@@ -916,6 +1118,25 @@ mod tests {
             last_lines(std::io::Cursor::new("only\n"), 5),
             ["only".to_string()]
         );
+    }
+
+    #[test]
+    fn tail_does_not_stop_at_an_invalid_utf8_line() {
+        let input: &[u8] = b"before\n\xff broken\nafter\n";
+        assert_eq!(
+            last_lines(std::io::Cursor::new(input), 3),
+            ["before".to_string(), "\u{fffd} broken".to_string(), "after".to_string()]
+        );
+    }
+
+    #[test]
+    fn progress_needs_every_gate_and_a_dumb_terminal_stops_it() {
+        assert!(progress_allowed(true, false, 0, false, true));
+        assert!(!progress_allowed(false, false, 0, false, true));
+        assert!(!progress_allowed(true, true, 0, false, true));
+        assert!(!progress_allowed(true, false, 1, false, true));
+        assert!(!progress_allowed(true, false, 0, true, true));
+        assert!(!progress_allowed(true, false, 0, false, false));
     }
 
     #[test]

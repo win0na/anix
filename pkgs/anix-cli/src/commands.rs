@@ -166,11 +166,11 @@ pub fn rebuild(
                 if update {
                     update_lock(ui, root)?;
                 }
-                ui.detail(&format!(
-                    "would check the architecture of {} and sync the checkout",
+                ui.would(&format!(
+                    "check the architecture of {} and sync the checkout",
                     cfg.mac_host
                 ));
-                ui.detail("would run sudo darwin-rebuild switch on the Mac");
+                ui.would("run sudo darwin-rebuild switch on the Mac");
                 rebuild_json(ui, "amac", true, true, "would rebuild amac");
                 ui.summary("would rebuild amac");
                 return Ok(0);
@@ -226,12 +226,28 @@ pub fn rebuild(
                 && std::io::stdout().is_terminal()
                 && nix::on_path("rom");
             let script = remote_rebuild_script(&attr, use_rom, ui.json);
-            let ran = ui.run("ssh", &["-t", cfg.mac_host.as_str(), &script])?;
+            // The fallback streams the remote switch through `tee` onto the
+            // remote pty. `run_narration` points that pty at stderr, so a
+            // `--json` run keeps stdout for its one document and a quiet run
+            // still shows the build. Without rom, a spinner marks the wait
+            // when a terminal can draw one; off a terminal the streamed log is
+            // the progress.
+            ui.step(&format!("switching {}", cfg.mac_host));
+            let spinner = (!use_rom).then(|| ui.spinner(format!("rebuilding {}", cfg.mac_host)));
+            let result = ui.run_narration(
+                "ssh",
+                &["-t", cfg.mac_host.as_str(), script.as_str()],
+                &[],
+            );
+            if let Some(spinner) = spinner {
+                spinner.finish_and_clear();
+            }
+            let ran = result?;
             if !ran.ok() {
                 ui.fail(&format!("rebuild of {} failed", cfg.mac_host));
-                // `ssh -t` puts the remote pty on this stdout, so the JSON
-                // run cannot let the remote script tail its log; name the
-                // log here on stderr instead.
+                // The remote script skips its tail under `--json` so only the
+                // JSON document can reach stdout; name the remote log here on
+                // stderr instead.
                 if ui.json {
                     ui.hint(&format!(
                         "full log on {}: {}",
@@ -268,15 +284,17 @@ pub fn rebuild(
 const REMOTE_REBUILD_LOG_HINT: &str =
     "$HOME/.local/state/anix/rebuild.log (or $XDG_STATE_HOME/anix/rebuild.log)";
 
-/// The script `ssh -t` runs on the Mac. `--json` suppresses its failure tail:
-/// `ssh -t` merges the remote stdout and stderr onto the caller's stdout, so
-/// the local caller names the log instead. `printenv` keeps the nested
-/// `${...}` expression out of the command line the caller echoes on failure.
+/// The script `ssh -t` runs on the Mac. `--json` suppresses its failure tail
+/// so no second document can reach the caller; the local caller names the log
+/// on stderr instead. Every other output of this script is narration and
+/// lands on the caller's stderr through `Ui::run_narration`. `printenv` keeps
+/// the nested `${...}` expression out of the command line the caller echoes on
+/// failure.
 fn remote_rebuild_script(attr: &str, use_rom: bool, json: bool) -> String {
     let failure_tail = if json {
         ""
     } else {
-        "if [ $status -ne 0 ]; then tail -n 30 \"$log\"; echo \"full log: $log\"; fi\n"
+        "if [ $status -ne 0 ]; then tail -n 30 \"$log\" >&2; echo \"full log: $log\" >&2; fi\n"
     };
     format!(
         "set -o pipefail\n\
@@ -290,7 +308,7 @@ fn remote_rebuild_script(attr: &str, use_rom: bool, json: bool) -> String {
            sudo darwin-rebuild switch --flake \"$flake\" --log-format internal-json -v 2>&1 | tee \"$log.raw\" | rom | tee \"$log\"\n\
            status=$?\n\
          else\n\
-           sudo darwin-rebuild switch --flake \"$flake\" >\"$log\" 2>&1\n\
+           sudo darwin-rebuild switch --flake \"$flake\" 2>&1 | tee \"$log\"\n\
            status=$?\n\
          fi\n\
          {failure_tail}exit $status",
@@ -321,7 +339,7 @@ fn update_lock(ui: &Ui, root: &Path) -> Result<()> {
     let checkout = root.display().to_string();
     let args = ["flake", "update", "--flake", checkout.as_str()];
     if ui.dry_run {
-        ui.detail(&format!("would run {}", ui.command("nix", &args)));
+        ui.would(&format!("run {}", ui.command("nix", &args)));
         return Ok(());
     }
     let ran = ui.run("nix", &args)?;
@@ -554,8 +572,8 @@ pub fn mount_src(ui: &Ui, cfg: &Config) -> Result<u8> {
     // probe, `create_dir_all`, and the 60-second `nc` poll. The plan can be
     // inspected anywhere; the real mount still requires macOS.
     if ui.dry_run {
-        ui.detail(&format!("would check that {host}:2049 is reachable"));
-        ui.detail(&format!("would mount {host}:/ at {}", mount.display()));
+        ui.would(&format!("check that {host}:2049 is reachable"));
+        ui.would(&format!("mount {host}:/ at {}", mount.display()));
         return Ok(0);
     }
 
@@ -651,7 +669,7 @@ pub fn projects(ui: &Ui, cfg: &Config, names: &[String], dry_run: bool) -> Resul
     }
 
     if dry_run {
-        ui.detail(&format!("would create {}", root.display()));
+        ui.would(&format!("create {}", root.display()));
     } else {
         fs::create_dir_all(&root)?;
     }
@@ -673,8 +691,8 @@ pub fn projects(ui: &Ui, cfg: &Config, names: &[String], dry_run: bool) -> Resul
         }
         if new.exists() && !old.exists() {
             if dry_run {
-                ui.detail(&format!(
-                    "would link {} -> {}",
+                ui.would(&format!(
+                    "link {} -> {}",
                     old.display(),
                     new.display()
                 ));
@@ -683,8 +701,8 @@ pub fn projects(ui: &Ui, cfg: &Config, names: &[String], dry_run: bool) -> Resul
             }
         } else if old.exists() && !new.exists() {
             if dry_run {
-                ui.detail(&format!(
-                    "would move {} to {} and link",
+                ui.would(&format!(
+                    "move {} to {} and link",
                     old.display(),
                     new.display()
                 ));
@@ -758,8 +776,8 @@ trap 'rm -rf "$derived"' EXIT
 common=("${{target_args[@]}}" -scheme "$scheme" -configuration "$configuration" -destination "generic/platform=iOS" -derivedDataPath "$derived")
 xcodebuild "${{common[@]}}" -allowProvisioningUpdates -quiet build >"$log" 2>&1 || {{
   status=$?
-  tail -n 30 "$log"
-  echo "full log: $log"
+  tail -n 30 "$log" >&2
+  echo "full log: $log" >&2
   exit $status
 }}
 settings="$(xcodebuild "${{common[@]}}" -showBuildSettings 2>>"$log")"
@@ -833,6 +851,20 @@ mod tests {
         let script = remote_rebuild_script("amac", false, false);
         assert!(script.contains("tail -n 30 \"$log\""), "{script}");
         assert!(script.contains("echo \"full log: $log\""), "{script}");
+    }
+
+    #[test]
+    fn the_remote_rebuild_streams_the_fallback_while_logging_it() {
+        let script = remote_rebuild_script("amac", false, false);
+        assert!(script.contains("set -o pipefail"), "{script}");
+        assert!(
+            script.contains("sudo darwin-rebuild switch --flake \"$flake\" 2>&1 | tee \"$log\""),
+            "{script}"
+        );
+        assert!(!script.contains(">\"$log\" 2>&1"), "{script}");
+        assert!(script.contains("tail -n 30 \"$log\" >&2"), "{script}");
+        assert!(script.contains("echo \"full log: $log\" >&2"), "{script}");
+        assert!(script.contains("exit $status"), "{script}");
     }
 
     #[test]

@@ -967,7 +967,7 @@ fn record_host_key(ui: &Ui, remote: &Remote, root: &Path, host: &str) -> Result<
     // needs it; an empty fetch never replaces a value that is already there.
     if !encoded.is_empty() {
         if ui.dry_run {
-            ui.detail(&format!("would write {}", b64_file.display()));
+            ui.would(&format!("write {}", b64_file.display()));
         } else {
             write_host_key(&b64_file, &encoded)?;
         }

@@ -69,7 +69,7 @@ pub fn run(ui: &Ui, args: InstallArgs) -> Result<u8> {
                 return Ok(0);
             }
             if ui.dry_run {
-                ui.info(&format!("would fetch {} and build apw", REV));
+                ui.would(&format!("fetch {} and build apw", REV));
                 return Ok(0);
             }
             prepare_checkout(ui, &checkout)?;
@@ -87,12 +87,12 @@ pub fn run(ui: &Ui, args: InstallArgs) -> Result<u8> {
     }
 
     if ui.dry_run {
-        ui.info(&format!(
-            "would build apw from {want} and install it at {}",
+        ui.would(&format!(
+            "build apw from {want} and install it at {}",
             target.display()
         ));
-        ui.info(&format!(
-            "would root its runtime libraries under {}",
+        ui.would(&format!(
+            "root its runtime libraries under {}",
             home.join(".local/lib/apw/deps").display()
         ));
         return Ok(0);

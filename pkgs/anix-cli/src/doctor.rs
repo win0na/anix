@@ -843,11 +843,9 @@ fn print_human(report: &Report, ui: &Ui) {
     let color = ui.color_stdout();
     let unicode = ui.unicode();
     let paint = |text: &str, style: console::Style| {
-        if color {
-            style.apply_to(text).to_string()
-        } else {
-            text.to_string()
-        }
+        // Force the decision so `--color=always` survives a pipe and
+        // `--color=never` never emits escapes, whatever console detects.
+        style.force_styling(color).apply_to(text).to_string()
     };
     let facts = report.facts;
     let mut place = facts.system.clone();
@@ -872,6 +870,9 @@ fn print_human(report: &Report, ui: &Ui) {
     table
         .load_style(preset(unicode))
         .set_content_arrangement(ContentArrangement::Dynamic);
+    if color {
+        table.enforce_styling();
+    }
     table.set_width(crate::ui::table_width());
     table.set_header(vec!["", "check", "result"]);
     for check in report.checks {

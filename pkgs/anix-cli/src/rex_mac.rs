@@ -436,7 +436,7 @@ fn status(ui: &Ui) -> Result<u8> {
                 }))?
             );
         } else {
-            ui.info("Rex: disabled in local/host.toml");
+            ui.result("Rex: disabled in local/host.toml");
         }
         return Ok(0);
     }
@@ -842,7 +842,7 @@ fn probe_builtin(ui: &Ui, program: &str, route: &Value) -> Result<u8> {
         return Ok(3);
     };
     if ui.dry_run {
-        ui.detail("would probe the builtin Rex endpoint with `whoami`");
+        ui.would("probe the builtin Rex endpoint with `whoami`");
         return Ok(0);
     }
     let name = crate::rex::rex_peer_dns(route, suffix, HOSTNAME);
@@ -907,7 +907,7 @@ fn wait_for_quit(attempts: u32) -> bool {
 /// to `pkill` when AppleScript cannot reach the app.
 fn quit_app(ui: &Ui) -> Result<bool> {
     if ui.dry_run {
-        ui.detail("would quit Rex");
+        ui.would("quit Rex");
         return Ok(true);
     }
     if !app_running() {
@@ -923,7 +923,7 @@ fn quit_app(ui: &Ui) -> Result<bool> {
 
 fn start(ui: &Ui) -> Result<u8> {
     if ui.dry_run {
-        ui.detail("would open Rex and wait for its app server");
+        ui.would("open Rex and wait for its app server");
         return Ok(0);
     }
     if local_status(ui).is_ok() {
@@ -956,7 +956,7 @@ fn start(ui: &Ui) -> Result<u8> {
 
 fn stop(ui: &Ui, confirm: bool) -> Result<u8> {
     if ui.dry_run {
-        ui.detail("would quit Rex; the app owns the server");
+        ui.would("quit Rex; the app owns the server");
         return Ok(0);
     }
     if !app_running() {
@@ -983,7 +983,7 @@ fn stop(ui: &Ui, confirm: bool) -> Result<u8> {
 
 fn restart(ui: &Ui) -> Result<u8> {
     if ui.dry_run {
-        ui.detail("would quit Rex, wait for exit, then open it again");
+        ui.would("quit Rex, wait for exit, then open it again");
         return Ok(0);
     }
     if !app_running() {
@@ -1100,7 +1100,7 @@ fn doctor(ui: &Ui) -> Result<u8> {
         }
     };
     if !flags.rex {
-        ui.info("Rex: disabled in local/host.toml; nothing to check");
+        ui.result("Rex: disabled in local/host.toml; nothing to check");
         return Ok(0);
     }
     let root = match checkout_root() {
@@ -2276,22 +2276,22 @@ fn repair(ui: &Ui, options: &crate::rex::RepairArgs) -> Result<u8> {
             }
         };
         if !flags.rex {
-            ui.detail("Rex: disabled in local/host.toml; nothing to repair");
+            ui.result("Rex: disabled in local/host.toml; nothing to repair");
             return Ok(0);
         }
         let root = require_checkout()?;
-        ui.detail(&format!(
-            "would check {} and apply the tailnet preferences only after a healthy node",
+        ui.would(&format!(
+            "check {} and apply the tailnet preferences only after a healthy node",
             host::path(&root).display()
         ));
         if options.temporary {
-            ui.detail("would run a temporary `rex server tailscale on` if disabled");
+            ui.would("run a temporary `rex server tailscale on` if disabled");
         }
         if options.login {
-            ui.detail("would record session_started and enroll once if disabled");
+            ui.would("record session_started and enroll once if disabled");
         }
         if options.retry {
-            ui.detail("would act only on a pending failure or retry_due");
+            ui.would("act only on a pending failure or retry_due");
         }
         return Ok(0);
     }
@@ -2305,7 +2305,7 @@ fn repair(ui: &Ui, options: &crate::rex::RepairArgs) -> Result<u8> {
         }
     };
     if !flags.rex {
-        ui.info("Rex: disabled in local/host.toml; nothing to repair");
+        ui.result("Rex: disabled in local/host.toml; nothing to repair");
         return Ok(0);
     }
     if options.retry {
@@ -2319,7 +2319,7 @@ fn repair(ui: &Ui, options: &crate::rex::RepairArgs) -> Result<u8> {
 
 fn login(ui: &Ui, root: &Path, lock: &Lock) -> Result<u8> {
     if !HostFlags::load(root)?.rex {
-        ui.info("Rex: disabled in local/host.toml; not opening it");
+        ui.result("Rex: disabled in local/host.toml; not opening it");
         return Ok(0);
     }
     if let Err(error) = checked_app_version() {
@@ -2383,7 +2383,7 @@ fn login(ui: &Ui, root: &Path, lock: &Lock) -> Result<u8> {
 
 fn retry(ui: &Ui, root: &Path, lock: &Lock) -> Result<u8> {
     if !HostFlags::load(root)?.rex {
-        ui.info("Rex: disabled in local/host.toml; not retrying");
+        ui.result("Rex: disabled in local/host.toml; not retrying");
         return Ok(0);
     }
     if let Err(error) = checked_app_version() {
@@ -2459,7 +2459,7 @@ fn retry(ui: &Ui, root: &Path, lock: &Lock) -> Result<u8> {
 
 fn default_repair(ui: &Ui, root: &Path, lock: &Lock, temporary: bool) -> Result<u8> {
     if !HostFlags::load(root)?.rex {
-        ui.info("Rex: disabled in local/host.toml; not repairing");
+        ui.result("Rex: disabled in local/host.toml; not repairing");
         return Ok(0);
     }
     if let Err(error) = checked_app_version() {
@@ -2567,12 +2567,12 @@ fn enable(ui: &Ui) -> Result<u8> {
     let mut flags = HostFlags::load(&root)?;
     flags.rex = true;
     if ui.dry_run {
-        ui.detail(&format!(
-            "would write {}: tailscale = {}, rex = true",
+        ui.would(&format!(
+            "write {}: tailscale = {}, rex = true",
             host::path(&root).display(),
             flags.tailscale
         ));
-        ui.detail("would switch the host, open Rex, and repair tsnet");
+        ui.would("switch the host, open Rex, and repair tsnet");
         return Ok(0);
     }
     {
@@ -2601,12 +2601,12 @@ fn disable(ui: &Ui) -> Result<u8> {
     let root = require_checkout()?;
     if ui.dry_run {
         let flags = HostFlags::load(&root)?;
-        ui.detail(&format!(
-            "would write {}: tailscale = {}, rex = false",
+        ui.would(&format!(
+            "write {}: tailscale = {}, rex = false",
             host::path(&root).display(),
             flags.tailscale
         ));
-        ui.detail("would delete local/rex-enrol.json and unload both LaunchAgents");
+        ui.would("delete local/rex-enrol.json and unload both LaunchAgents");
         return Ok(0);
     }
     {

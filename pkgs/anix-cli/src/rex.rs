@@ -444,7 +444,7 @@ fn status(ui: &Ui) -> Result<u8> {
                 }))?
             );
         } else {
-            ui.info("Rex: disabled in local/host.toml");
+            ui.result("Rex: disabled in local/host.toml");
         }
         return Ok(0);
     }
@@ -969,7 +969,7 @@ fn probe_builtin(ui: &Ui, rex: &Rex, route: &Value) -> Result<u8> {
         return Ok(3);
     };
     if ui.dry_run {
-        ui.detail("would probe the builtin Rex endpoint with `whoami`");
+        ui.would("probe the builtin Rex endpoint with `whoami`");
         return Ok(0);
     }
     let name = rex_peer_dns(route, suffix, "anix-rex");
@@ -1194,7 +1194,7 @@ fn doctor(ui: &Ui) -> Result<u8> {
         return Ok(3);
     };
     if !flags.rex {
-        ui.info("Rex: disabled in local/host.toml; nothing to check");
+        ui.result("Rex: disabled in local/host.toml; nothing to check");
         return Ok(0);
     }
 
@@ -1377,7 +1377,7 @@ fn repair(ui: &Ui, options: &RepairArgs) -> Result<u8> {
         return Ok(3);
     };
     if !flags.rex {
-        ui.info("Rex: disabled in local/host.toml; nothing to repair");
+        ui.result("Rex: disabled in local/host.toml; nothing to repair");
         return Ok(0);
     }
     let rex = match Rex::new(ui) {
@@ -1389,10 +1389,10 @@ fn repair(ui: &Ui, options: &RepairArgs) -> Result<u8> {
     };
 
     if ui.dry_run {
-        ui.detail("would run `rex skill setup --agent opencode`");
-        ui.detail("would check builtin tsnet and report the next step");
+        ui.would("run `rex skill setup --agent opencode`");
+        ui.would("check builtin tsnet and report the next step");
         if options.temporary {
-            ui.detail("would try a temporary `rex server tailscale on` if the server is up");
+            ui.would("try a temporary `rex server tailscale on` if the server is up");
         }
         return Ok(0);
     }
@@ -1506,12 +1506,12 @@ fn enable(ui: &Ui) -> Result<u8> {
 
     flags.rex = true;
     if ui.dry_run {
-        ui.detail(&format!(
-            "would write {}: tailscale = {}, rex = true",
+        ui.would(&format!(
+            "write {}: tailscale = {}, rex = true",
             host::path(&root).display(),
             flags.tailscale
         ));
-        ui.detail("would switch anix; Rex may restart and end running sessions");
+        ui.would("switch anix; Rex may restart and end running sessions");
         return Ok(0);
     }
     flags.write(&root)?;
@@ -1528,13 +1528,13 @@ fn disable(ui: &Ui) -> Result<u8> {
     let mut flags = HostFlags::load(&root)?;
     flags.rex = false;
     if ui.dry_run {
-        ui.detail(&format!(
-            "would write {}: tailscale = {}, rex = false",
+        ui.would(&format!(
+            "write {}: tailscale = {}, rex = false",
             host::path(&root).display(),
             flags.tailscale
         ));
-        ui.detail(&format!(
-            "would delete {} if present",
+        ui.would(&format!(
+            "delete {} if present",
             root.join(ENROL_REL).display()
         ));
         return Ok(0);

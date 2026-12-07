@@ -241,7 +241,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
         ui.dry_run,
     ) {
         Plan::WouldReclone => {
-            ui.note("would remove partial clone and re-clone");
+            ui.would("remove partial clone and re-clone");
             Ok(None)
         }
         Plan::Reclone => {
@@ -251,7 +251,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
             Ok(Some(target))
         }
         Plan::WouldClone => {
-            ui.note(&clone_note(&url, &target, git_ref.as_deref()));
+            ui.would(&clone_note(&url, &target, git_ref.as_deref()));
             Ok(None)
         }
         Plan::Clone => {
@@ -259,7 +259,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
             Ok(Some(target))
         }
         Plan::WouldPull => {
-            ui.detail(&format!("would update {}", target.display()));
+            ui.would(&format!("update {}", target.display()));
             Ok(Some(target))
         }
         Plan::Pull => {
@@ -268,7 +268,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
         }
         Plan::WouldCheckout => {
             if let Some(git_ref) = git_ref.as_deref() {
-                ui.detail(&format!("would check out {git_ref}"));
+                ui.would(&format!("check out {git_ref}"));
             }
             Ok(Some(target))
         }
@@ -329,11 +329,11 @@ fn adopt(ui: &Ui, root: &Path, git_ref: Option<&str>, update_when_unpinned: bool
         }
         Plan::WouldCheckout => {
             if let Some(git_ref) = git_ref {
-                ui.detail(&format!("would check out {git_ref}"));
+                ui.would(&format!("check out {git_ref}"));
             }
         }
         Plan::Pull => update_checkout(ui, root),
-        Plan::WouldPull => ui.detail(&format!("would update {}", root.display())),
+        Plan::WouldPull => ui.would(&format!("update {}", root.display())),
         Plan::SkipDirty => match git_ref {
             Some(git_ref) => return Err(pin_error(true, git_available, true, git_ref)),
             None => ui.warn("checkout has local changes; not pulling"),
@@ -352,7 +352,7 @@ fn adopt(ui: &Ui, root: &Path, git_ref: Option<&str>, update_when_unpinned: bool
 /// install must not proceed on the old tree while claiming the pin.
 fn switch_to(ui: &Ui, root: &Path, git_ref: &str) -> Result<()> {
     if ui.dry_run {
-        ui.detail(&format!("would check out {git_ref}"));
+        ui.would(&format!("check out {git_ref}"));
         return Ok(());
     }
     match gitops::switch_ref(root, git_ref) {
@@ -368,7 +368,7 @@ fn switch_to(ui: &Ui, root: &Path, git_ref: &str) -> Result<()> {
 /// would.
 fn update_checkout(ui: &Ui, root: &Path) {
     if ui.dry_run {
-        ui.detail(&format!("would update {}", root.display()));
+        ui.would(&format!("update {}", root.display()));
         return;
     }
     match gitops::update(root) {
@@ -640,10 +640,10 @@ fn repo_target() -> Result<Source> {
 fn clone_note(url: &str, target: &Path, git_ref: Option<&str>) -> String {
     match git_ref {
         Some(git_ref) => format!(
-            "would clone {url} to {} and check out {git_ref}",
+            "clone {url} to {} and check out {git_ref}",
             target.display()
         ),
-        None => format!("would clone {url} to {}", target.display()),
+        None => format!("clone {url} to {}", target.display()),
     }
 }
 
@@ -1028,11 +1028,11 @@ mod tests {
         let target = Path::new("/home/x/.config/anix");
         assert_eq!(
             clone_note("https://github.com/win0na/anix.git", target, Some("3d1e749")),
-            "would clone https://github.com/win0na/anix.git to /home/x/.config/anix and check out 3d1e749"
+            "clone https://github.com/win0na/anix.git to /home/x/.config/anix and check out 3d1e749"
         );
         assert_eq!(
             clone_note("https://github.com/win0na/anix.git", target, None),
-            "would clone https://github.com/win0na/anix.git to /home/x/.config/anix"
+            "clone https://github.com/win0na/anix.git to /home/x/.config/anix"
         );
     }
 
