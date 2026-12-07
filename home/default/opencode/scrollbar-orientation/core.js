@@ -23,6 +23,52 @@ export function scrollbarVisibleFromConfig(text) {
   }
 }
 
+// The renderer's width and height describe the region the TUI actually draws
+// in, which can be a pane narrower than the process stream's terminal. Prefer
+// them when they are usable and fall back to the stream.
+export function terminalSize(renderer, stdout) {
+  if (
+    Number.isFinite(renderer?.width) &&
+    Number.isFinite(renderer?.height) &&
+    renderer.width > 0 &&
+    renderer.height > 0
+  ) {
+    return [renderer.width, renderer.height];
+  }
+  return [stdout?.columns, stdout?.rows];
+}
+
+// A pane resize can reach the renderer without emitting `resize` on
+// process.stdout, so listen to both. Either may be missing or already closed.
+export function subscribeResize({ renderer, stdout, callback }) {
+  const targets = [];
+  for (const target of [renderer, stdout]) {
+    if (
+      !target ||
+      typeof target.on !== "function" ||
+      typeof target.off !== "function" ||
+      targets.includes(target)
+    ) {
+      continue;
+    }
+    try {
+      target.on("resize", callback);
+      targets.push(target);
+    } catch {
+      // Ignore emitters that refuse listeners; the other source may work.
+    }
+  }
+  return () => {
+    for (const target of targets.splice(0)) {
+      try {
+        target.off("resize", callback);
+      } catch {
+        // Disposal must not throw.
+      }
+    }
+  };
+}
+
 export function createScrollbarSync({
   readSize,
   dispatch,

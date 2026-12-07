@@ -5,6 +5,8 @@ import {
   createScrollbarSync,
   isVerticalTerminal,
   scrollbarVisibleFromConfig,
+  subscribeResize,
+  terminalSize,
 } from "../../home/default/opencode/scrollbar-orientation/core.js";
 
 test("vertical means narrow or portrait", () => {
@@ -203,4 +205,142 @@ test("keeps retrying when the command is still unavailable", () => {
   first();
   assert.equal(calls, 0);
   assert.equal(typeof retry, "function");
+});
+
+function resizeEmitter() {
+  const listeners = new Set();
+  return {
+    on(event, listener) {
+      assert.equal(event, "resize");
+      listeners.add(listener);
+    },
+    off(event, listener) {
+      assert.equal(event, "resize");
+      listeners.delete(listener);
+    },
+    emit(...args) {
+      for (const listener of listeners) listener(...args);
+    },
+    get count() {
+      return listeners.size;
+    },
+  };
+}
+
+test("prefers the renderer region over the process stream", () => {
+  assert.deepEqual(
+    terminalSize({ width: 51, height: 54 }, { columns: 120, rows: 40 }),
+    [51, 54],
+  );
+  assert.deepEqual(
+    terminalSize({ width: 0, height: 0 }, { columns: 120, rows: 40 }),
+    [120, 40],
+  );
+  assert.deepEqual(terminalSize(undefined, { columns: 120, rows: 40 }), [
+    120,
+    40,
+  ]);
+  assert.deepEqual(terminalSize(undefined, undefined), [undefined, undefined]);
+});
+
+test("subscribes to renderer and stdout resize events", () => {
+  const renderer = resizeEmitter();
+  const stdout = resizeEmitter();
+  let calls = 0;
+  const unsubscribe = subscribeResize({
+    renderer,
+    stdout,
+    callback: () => calls++,
+  });
+  assert.equal(renderer.count, 1);
+  assert.equal(stdout.count, 1);
+  renderer.emit();
+  stdout.emit();
+  assert.equal(calls, 2);
+
+  unsubscribe();
+  assert.equal(renderer.count, 0);
+  assert.equal(stdout.count, 0);
+});
+
+test("toggles once when both sources report one resize", () => {
+  const renderer = resizeEmitter();
+  const stdout = resizeEmitter();
+  let size = [120, 40];
+  let calls = 0;
+  const cleanup = createScrollbarSync({
+    readSize: () => size,
+    dispatch: () => calls++,
+    subscribe: (callback) => subscribeResize({ renderer, stdout, callback }),
+  });
+  assert.equal(calls, 0);
+
+  size = [51, 54];
+  renderer.emit(51, 54);
+  stdout.emit();
+  assert.equal(calls, 1);
+
+  size = [120, 40];
+  renderer.emit(120, 40);
+  stdout.emit();
+  assert.equal(calls, 2);
+
+  cleanup();
+  assert.equal(renderer.count, 0);
+  assert.equal(stdout.count, 0);
+});
+
+test("works without a renderer or stdout", () => {
+  const stdout = resizeEmitter();
+  let calls = 0;
+  const stop = subscribeResize({
+    stdout,
+    callback: () => calls++,
+  });
+  stdout.emit();
+  assert.equal(calls, 1);
+  stop();
+  assert.equal(stdout.count, 0);
+  assert.doesNotThrow(() =>
+    subscribeResize({
+      renderer: { width: 51, height: 54 },
+      stdout: null,
+      callback: () => calls++,
+    })(),
+  );
+});
+
+test("keeps the other listener when one emitter throws", () => {
+  const stdout = resizeEmitter();
+  let calls = 0;
+  const unsubscribe = subscribeResize({
+    renderer: {
+      on() {
+        throw new Error("closed");
+      },
+      off() {},
+    },
+    stdout,
+    callback: () => calls++,
+  });
+  stdout.emit();
+  assert.equal(calls, 1);
+  assert.doesNotThrow(unsubscribe);
+  assert.equal(stdout.count, 0);
+});
+
+test("cleanup still releases the other listener when off throws", () => {
+  const stdout = resizeEmitter();
+  const unsubscribe = subscribeResize({
+    renderer: {
+      on() {},
+      off() {
+        throw new Error("closed");
+      },
+    },
+    stdout,
+    callback: () => {},
+  });
+  assert.doesNotThrow(unsubscribe);
+  assert.equal(stdout.count, 0);
 });

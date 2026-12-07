@@ -3,7 +3,12 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { Plugin } from "@opencode/plugin/tui";
-import { createScrollbarSync, scrollbarVisibleFromConfig } from "./core.js";
+import {
+  createScrollbarSync,
+  scrollbarVisibleFromConfig,
+  subscribeResize,
+  terminalSize,
+} from "./core.js";
 
 function configText() {
   const base =
@@ -31,21 +36,20 @@ function hasScrollbarCommand(context) {
 export default Plugin.define({
   id: "scrollbar-orientation",
   setup(context) {
-    const readSize = () => [
-      process.stdout.columns || context.renderer.width,
-      process.stdout.rows || context.renderer.height,
-    ];
     return createScrollbarSync({
-      readSize,
+      readSize: () => terminalSize(context.renderer, process.stdout),
       initialHidden: !scrollbarVisibleFromConfig(configText()),
       // The session command is registered after the first tick. Dispatching
       // during setup silently does nothing, so wait until it appears.
       canDispatch: () => hasScrollbarCommand(context),
       dispatch: () => context.keymap.dispatch("session.toggle.scrollbar"),
-      subscribe: (callback) => {
-        process.stdout.on("resize", callback);
-        return () => process.stdout.off("resize", callback);
-      },
+      // The renderer sees pane resizes that never reach process.stdout.
+      subscribe: (callback) =>
+        subscribeResize({
+          renderer: context.renderer,
+          stdout: process.stdout,
+          callback,
+        }),
     });
   },
 });
