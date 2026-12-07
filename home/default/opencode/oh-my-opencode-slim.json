@@ -11,7 +11,7 @@
       "!explorer"
     ]
   },
-  "preset": "go-flash-claude",
+  "preset": "go-flash",
   "presets": {
     "deepseek-v4.1-flash-free": {
       "agents": {
@@ -325,7 +325,7 @@
         }
       }
     },
-    "go-flash-claude": {
+    "go-flash": {
       "orchestrator": {
         "model": "opencode-go/deepseek-v4.1-flash",
         "variant": "high",
