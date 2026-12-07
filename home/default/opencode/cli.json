@@ -24,6 +24,12 @@
     "new_location": "launch",
     "permissions": "autoaccept"
   },
+  "mini": {
+    "thinking": "hide",
+    "tools": "show",
+    "shell_output": "hide",
+    "turn_summary": "show"
+  },
   "animations": true,
   "tabs": {
     "mode": "off",
