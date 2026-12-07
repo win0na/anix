@@ -8,7 +8,8 @@
 --
 -- A pane keeps its marker until a real agent is known, so a failed session API
 -- never leaves a permanent `agent | ...` label.  Retries are throttled to one
--- per scan interval.
+-- per pane per scan interval, and a scan resolves at most one pane per tick so
+-- an OpenCode outage cannot stall the event loop.
 --
 -- Run with: rex do --all /etc/rex/float-omo.lua
 
@@ -18,8 +19,33 @@ local AGENT_RETRY_SECONDS = 5
 local state = {}
 local agents = {}
 
+-- Panes waiting for an agent lookup, resolved round-robin by scan ticks.
+local pending = {}
+local pending_set = {}
+local scanning = false
+
 local function log(message)
   print("rex-float-omo: " .. message)
+end
+
+local function pending_remove(block_id)
+  if not pending_set[block_id] then
+    return
+  end
+  pending_set[block_id] = nil
+  for i = #pending, 1, -1 do
+    if pending[i] == block_id then
+      table.remove(pending, i)
+    end
+  end
+end
+
+local function pending_add(block_id)
+  if pending_set[block_id] then
+    return
+  end
+  pending_set[block_id] = true
+  pending[#pending + 1] = block_id
 end
 
 local function strip_oc(title)
@@ -35,7 +61,7 @@ local function session_info(child)
 
   local result = rex.exec {
     "@timeout@",
-    "5s",
+    "2s",
     "@opencode@",
     "api",
     "get",
@@ -164,6 +190,7 @@ local function label_tracked(block_id, tracked, title)
   end
   if title and title ~= "" then
     tracked.title = title
+    tracked.title_provisional = nil
   end
   local label = make_label(tracked.agent, tracked.title)
   if not label then
@@ -172,27 +199,45 @@ local function label_tracked(block_id, tracked, title)
   return set_label(tracked.session_id, block_id, label)
 end
 
-local function ensure_agent(tracked)
+-- One retry per pane per interval, whether the trigger was a title event or
+-- the periodic scan, so a permanently failing API cannot spin.
+local function lookup_agent(tracked)
+  local agent, title = session_info(tracked.child)
+  -- The terminal title is only a stand-in while the agent is unknown; once
+  -- the session API answers, its title wins, as it did when adoption looked
+  -- up immediately.
+  if title and title ~= "" and (not tracked.title or tracked.title == "" or tracked.title_provisional) then
+    tracked.title = title
+    tracked.title_provisional = nil
+  end
+  if agent_missing(agent) then
+    return nil
+  end
+  tracked.agent = agent
+  return agent
+end
+
+local function ensure_agent(block_id, tracked)
   if not agent_missing(tracked.agent) then
+    pending_remove(block_id)
     return tracked.agent
   end
+  pending_add(block_id)
+  if scanning then
+    -- The scan pass only queues; lookup_one spends the tick's single lookup.
+    return nil
+  end
 
-  -- One lookup per scan interval, whether the trigger was a title event or
-  -- the periodic scan, so a permanently failing API cannot spin.
   local now = os.time()
   if tracked.agent_retry_at and now < tracked.agent_retry_at then
     return nil
   end
   tracked.agent_retry_at = now + AGENT_RETRY_SECONDS
 
-  local agent, title = session_info(tracked.child)
-  if title and title ~= "" and (not tracked.title or tracked.title == "") then
-    tracked.title = title
+  local agent = lookup_agent(tracked)
+  if agent then
+    pending_remove(block_id)
   end
-  if agent_missing(agent) then
-    return nil
-  end
-  tracked.agent = agent
   return agent
 end
 
@@ -214,15 +259,10 @@ local function adopt(session_id, block_id, original, floating)
     end
     -- Keep retrying at scan cadence; the marker stays until an agent is
     -- known, so this branch runs again on the next scan.
-    if ensure_agent(tracked) then
+    if ensure_agent(block_id, tracked) then
       label_tracked(block_id, tracked)
     end
     return
-  end
-
-  local agent, title = session_info(child)
-  if not title or title == "" then
-    title = terminal_title(session_id, block_id)
   end
 
   tracked = {
@@ -230,13 +270,7 @@ local function adopt(session_id, block_id, original, floating)
     child = child,
     original = original,
     floating = floating,
-    agent = agent ~= nil and agent ~= "" and agent or nil,
-    title = title ~= "" and title or nil,
   }
-  if agent_missing(tracked.agent) then
-    -- The first lookup already failed; wait one interval before retrying.
-    tracked.agent_retry_at = os.time() + AGENT_RETRY_SECONDS
-  end
   state[block_id] = tracked
 
   if not floating then
@@ -245,7 +279,17 @@ local function adopt(session_id, block_id, original, floating)
     end
   end
 
-  if agent_missing(tracked.agent) then
+  -- A scan defers the lookup to lookup_one; an event resolves it now.
+  local agent = ensure_agent(block_id, tracked)
+  if not tracked.title or tracked.title == "" then
+    local title = terminal_title(session_id, block_id)
+    if title ~= "" then
+      tracked.title = title
+      tracked.title_provisional = true
+    end
+  end
+
+  if not agent then
     log("adopted " .. block_id .. " waiting for agent")
     return
   end
@@ -286,7 +330,7 @@ local function title_changed(ctx, ev)
     return
   end
   tracked.title = title
-  if not ensure_agent(tracked) then
+  if not ensure_agent(block_id, tracked) then
     return
   end
   label_tracked(block_id, tracked, title)
@@ -295,10 +339,37 @@ end
 local function block_closed(ctx, ev)
   if ev.block_id then
     state[ev.block_id] = nil
+    pending_remove(ev.block_id)
+  end
+end
+
+-- Spend the tick's single agent lookup on the first due pane, rotating the
+-- queue so a pane that never resolves cannot starve the rest.
+local function lookup_one()
+  local attempts = #pending
+  local now = os.time()
+  for _ = 1, attempts do
+    local block_id = table.remove(pending, 1)
+    pending_set[block_id] = nil
+    local tracked = state[block_id]
+    if not tracked or not agent_missing(tracked.agent) then
+      -- Closed, or an event already resolved it.
+    elseif tracked.agent_retry_at and now < tracked.agent_retry_at then
+      pending_add(block_id)
+    else
+      tracked.agent_retry_at = now + AGENT_RETRY_SECONDS
+      if lookup_agent(tracked) then
+        label_tracked(block_id, tracked)
+      else
+        pending_add(block_id)
+      end
+      return
+    end
   end
 end
 
 local function scan()
+  scanning = true
   local listed = rex.call("session.list", {})
   for _, session in ipairs(listed and listed.sessions or {}) do
     local view = rex.call("session.view", { session_id = session.session_id })
@@ -312,6 +383,7 @@ local function scan()
       end
     end
   end
+  scanning = false
 end
 
 local function guarded(name, fn)
@@ -325,8 +397,13 @@ end
 
 local function scan_again()
   local ok, err = pcall(scan)
+  scanning = false
   if not ok then
     log("scan: " .. tostring(err))
+  end
+  local lookup_ok, lookup_err = pcall(lookup_one)
+  if not lookup_ok then
+    log("lookup: " .. tostring(lookup_err))
   end
 end
 

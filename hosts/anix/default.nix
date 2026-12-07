@@ -20,6 +20,13 @@ let
       lib.genList
         (i: "${homePrefix}/" + lib.concatStringsSep "/" (lib.take (i + 1) parts))
         (builtins.length parts);
+  # One store path feeds /etc and restartTriggers, so a switch that only
+  # changes this script restarts the listener instead of leaving the old
+  # Lua running against the new config.
+  rexFloatOmo = pkgs.replaceVars ./rex-float-omo.lua {
+    opencode = "${pkgs.opencode-official}/bin/opencode";
+    timeout = "${pkgs.coreutils}/bin/timeout";
+  };
 in
 {
   imports = [
@@ -92,24 +99,23 @@ in
     mode = "0444";
   };
   environment.etc."rex/float-omo.lua" = lib.mkIf rexEnabled {
-    source = pkgs.replaceVars ./rex-float-omo.lua {
-      opencode = "${pkgs.opencode-official}/bin/opencode";
-      timeout = "${pkgs.coreutils}/bin/timeout";
-    };
+    source = rexFloatOmo;
     mode = "0444";
   };
   systemd.user.services.rex-float-omo = lib.mkIf rexEnabled {
     description = "Float and label OMO slim panes in Rex";
     wantedBy = [ "default.target" ];
-    # A permanent Lua/config error must not restart forever: five starts in
-    # five minutes, then systemd leaves the unit failed until the next login.
-    startLimitBurst = 5;
-    startLimitIntervalSec = 300;
+    restartTriggers = [ rexFloatOmo ];
+    # Recovery after a Rex restart matters more than fast failure: keep
+    # retrying, but 30 starts in 10 minutes still stops a broken Lua or
+    # config from looping forever.
+    startLimitBurst = 30;
+    startLimitIntervalSec = 600;
     serviceConfig = {
       ExecStart = "${config.services.rex.package}/bin/rex do --all --autostart=false /etc/rex/float-omo.lua";
       Environment = [ "REX_SERVER=/run/rex/server.sock" ];
-      Restart = "on-failure";
-      RestartSec = 2;
+      Restart = "always";
+      RestartSec = 10;
     };
   };
   environment.sessionVariables.REX_SERVER = lib.mkIf rexEnabled "/run/rex/server.sock";
