@@ -488,10 +488,16 @@ fn rebuild_label(args: &[String]) -> Option<&'static str> {
     }
 }
 
+/// Routine nixos-rebuild-ng switch/activation lines. They are not part of the
+/// Nix internal-json stream rom understands, so they would otherwise pass
+/// through as plain text. Keep errors and warnings.
+const REBUILD_NOISE: &str = r"^(building the system configuration[.][.][.]|Checking switch inhibitors[.][.][.] done|switching to system configuration |activating the configuration[.][.][.]|setting up /(run/booted-system|bin|sbin|etc|sbin/init shim)[.][.][.]|sops-install-secrets: Imported |reloading user units for |restarting the following user units: |restarting sysinit-reactivation[.]target$|finished switching to system configuration |Done[.] The new configuration is |debug: nixos_rebuild[.])";
+
 /// The rom pipeline: `tee` keeps the raw `--log-format internal-json` stream
-/// for debugging, rom renders it, and the second `tee` keeps the rendered log
-/// that failure tails replay. `pipefail` makes a failed switch fail the
-/// pipeline.
+/// for debugging, awk drops nixos-rebuild's routine switch chatter while
+/// leaving errors and warnings, rom renders the build, and the second `tee`
+/// keeps the rendered log that failure tails replay. `pipefail` makes a
+/// failed switch fail the pipeline.
 fn rom_pipeline(ui: &Ui, program: &str, args: &[String], log: &Path) -> String {
     let log_text = log.display().to_string();
     let raw_text = format!("{log_text}.raw");
@@ -514,6 +520,11 @@ fn rom_pipeline(ui: &Ui, program: &str, args: &[String], log: &Path) -> String {
     // the default verbosity, so leave `-v` off and keep the trace out.
     pipeline.push_str(" --log-format internal-json 2>&1 | tee ");
     pipeline.push_str(&quote(&raw_text));
+    let filter = format!(
+        "BEGIN {{ noise = \"{REBUILD_NOISE}\" }} $0 !~ noise {{ print; fflush() }}"
+    );
+    pipeline.push_str(" | awk ");
+    pipeline.push_str(&quote(&filter));
     pipeline.push_str(" | rom | tee ");
     pipeline.push_str(&quote(&log_text));
     pipeline
@@ -976,8 +987,13 @@ mod tests {
         );
         assert!(!pipeline.contains("internal-json -v"), "{pipeline}");
         assert!(
-            pipeline.contains("tee /tmp/anix-state/anix/rebuild.log.raw | rom | tee /tmp/anix-state/anix/rebuild.log"),
+            pipeline.contains("tee /tmp/anix-state/anix/rebuild.log.raw | awk "),
             "{pipeline}"
         );
+        assert!(
+            pipeline.contains("| rom | tee /tmp/anix-state/anix/rebuild.log"),
+            "{pipeline}"
+        );
+        assert!(pipeline.contains("fflush()"), "{pipeline}");
     }
 }
