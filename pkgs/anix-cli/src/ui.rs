@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use comfy_table::{
     presets::{ASCII_FULL, UTF8_FULL},
-    Cell, ContentArrangement, Table,
+    Attribute, Cell, Color, ContentArrangement, Table,
 };
 use console::Style;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -453,6 +453,20 @@ impl Ui {
         args: &[S],
         log: &Path,
     ) -> Result<Ran> {
+        let label = format!("running {program}");
+        self.run_log_label(program, args, log, &label)
+    }
+
+    /// `run_log` with a display label for the spinner and the log line. The
+    /// log path is printed first, so an off-terminal or `--no-progress` run
+    /// still says where the output went; quiet mode keeps the path out.
+    pub fn run_log_label<S: AsRef<str>>(
+        &self,
+        program: &str,
+        args: &[S],
+        log: &Path,
+        label: &str,
+    ) -> Result<Ran> {
         let line = self.command(program, args);
         if self.dry_run {
             self.would(&format!("run {line}"));
@@ -461,7 +475,8 @@ impl Ui {
         if self.verbose > 0 {
             self.echo(&line);
         }
-        let spinner = self.spinner(format!("running {program}"));
+        self.detail(&format!("log: {}", log.display()));
+        let spinner = self.spinner(label.to_string());
         let refs: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
         let output = proc::run(program, &refs, Mode::Log(log.to_path_buf()));
         spinner.finish_and_clear();
@@ -821,7 +836,8 @@ pub(crate) fn table_width() -> u16 {
     100
 }
 
-/// Render a table with the same shape every reporting command uses.
+/// Render a table with the same shape every reporting command uses. With
+/// `color`, the header is bold cyan and everything else stays plain.
 pub fn render_table(
     headers: &[&str],
     rows: &[Vec<String>],
@@ -836,14 +852,15 @@ pub fn render_table(
         table.enforce_styling();
     }
     table.set_width(table_width());
-    table.set_header(headers.iter().map(|header| Cell::new(header)));
+    table.set_header(headers.iter().map(|header| label_cell(header, color)));
     for row in rows {
         table.add_row(row.iter().map(Cell::new));
     }
     table.to_string()
 }
 
-/// A field/value table with no header row.
+/// A field/value table with no header row. With `color`, the keys are bold
+/// cyan and the values stay plain.
 pub fn render_key_values(rows: &[(&str, String)], unicode: bool, color: bool) -> String {
     let mut table = Table::new();
     table
@@ -854,9 +871,21 @@ pub fn render_key_values(rows: &[(&str, String)], unicode: bool, color: bool) ->
     }
     table.set_width(table_width());
     for (key, value) in rows {
-        table.add_row(vec![Cell::new(key), Cell::new(value)]);
+        table.add_row(vec![label_cell(key, color), Cell::new(value)]);
     }
     table.to_string()
+}
+
+/// A row label: bold cyan when color is on, and untouched otherwise, so
+/// `--color=never` and a non-terminal stay escape-free.
+fn label_cell(text: &str, color: bool) -> Cell {
+    if color {
+        Cell::new(text)
+            .fg(Color::Cyan)
+            .add_attribute(Attribute::Bold)
+    } else {
+        Cell::new(text)
+    }
 }
 
 /// Border set for the terminal's capabilities.
@@ -1101,6 +1130,27 @@ mod tests {
             false,
         );
         assert!(!table.contains('\u{1b}'), "{table}");
+    }
+
+    #[test]
+    fn a_colored_table_styles_its_header() {
+        let table = render_table(
+            &["check", "status"],
+            &[vec!["platform".to_string(), "ok".to_string()]],
+            true,
+            true,
+        );
+        assert!(table.contains('\u{1b}'), "{table}");
+        assert!(table.contains("check"), "{table}");
+        assert!(table.contains("platform"), "{table}");
+    }
+
+    #[test]
+    fn colored_key_values_style_the_keys() {
+        let fields = render_key_values(&[("Rex", "healthy".to_string())], true, true);
+        assert!(fields.contains('\u{1b}'), "{fields}");
+        assert!(fields.contains("Rex"), "{fields}");
+        assert!(fields.contains("healthy"), "{fields}");
     }
 
     #[test]

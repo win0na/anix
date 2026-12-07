@@ -162,6 +162,13 @@ pub fn rebuild(
                 }
                 return rebuild_mac_local(ui, &nix);
             }
+            // `ssh -t` cannot allocate a terminal from a pipe or CI, and the
+            // remote `sudo -v` then has no one to answer a password prompt.
+            if !std::io::stdin().is_terminal() {
+                ui.hint(
+                    "stdin is not a terminal: remote sudo needs cached credentials or NOPASSWD; run the switch once interactively",
+                );
+            }
             if ui.dry_run {
                 if update {
                     update_lock(ui, root)?;
@@ -229,20 +236,21 @@ pub fn rebuild(
             // The fallback streams the remote switch through `tee` onto the
             // remote pty. `run_narration` points that pty at stderr, so a
             // `--json` run keeps stdout for its one document and a quiet run
-            // still shows the build. Without rom, a spinner marks the wait
-            // when a terminal can draw one; off a terminal the streamed log is
-            // the progress.
+            // still shows the build. Without rom nothing may own the screen
+            // while the log streams, so skip the spinner and print one
+            // waiting line; off a terminal the streamed log is the progress.
             ui.step(&format!("switching {}", cfg.mac_host));
-            let spinner = (!use_rom).then(|| ui.spinner(format!("rebuilding {}", cfg.mac_host)));
-            let result = ui.run_narration(
+            if !use_rom && ui.progress_enabled() {
+                ui.detail(&format!(
+                    "streaming the rebuild from {}; the log stays on the Mac",
+                    cfg.mac_host
+                ));
+            }
+            let ran = ui.run_narration(
                 "ssh",
                 &["-t", cfg.mac_host.as_str(), script.as_str()],
                 &[],
-            );
-            if let Some(spinner) = spinner {
-                spinner.finish_and_clear();
-            }
-            let ran = result?;
+            )?;
             if !ran.ok() {
                 ui.fail(&format!("rebuild of {} failed", cfg.mac_host));
                 // The remote script skips its tail under `--json` so only the
@@ -289,7 +297,10 @@ const REMOTE_REBUILD_LOG_HINT: &str =
 /// on stderr instead. Every other output of this script is narration and
 /// lands on the caller's stderr through `Ui::run_narration`. `printenv` keeps
 /// the nested `${...}` expression out of the command line the caller echoes on
-/// failure.
+/// failure. The rom capability check captures `--help` and matches it with
+/// `case`: under `pipefail`, `grep -q` exits at the first match and the
+/// upstream `darwin-rebuild` dies from SIGPIPE, which would read as "rom
+/// unsupported" and fail the whole run.
 fn remote_rebuild_script(attr: &str, use_rom: bool, json: bool) -> String {
     let failure_tail = if json {
         ""
@@ -304,7 +315,14 @@ fn remote_rebuild_script(attr: &str, use_rom: bool, json: bool) -> String {
          mkdir -p \"$(dirname \"$log\")\"\n\
          sudo -v || exit 1\n\
          flake=\"path:$HOME/.config/anix#{attr}\"\n\
-         if {use_rom} && command -v rom >/dev/null 2>&1 && darwin-rebuild --help 2>&1 | grep -q -- '--log-format'; then\n\
+         rom_ok=0\n\
+         if {use_rom}; then\n\
+           if command -v rom >/dev/null 2>&1; then\n\
+             help_out=\"$(darwin-rebuild --help 2>&1 || true)\"\n\
+             case \"$help_out\" in *--log-format*) rom_ok=1 ;; esac\n\
+           fi\n\
+         fi\n\
+         if [ \"$rom_ok\" -eq 1 ]; then\n\
            sudo darwin-rebuild switch --flake \"$flake\" --log-format internal-json -v 2>&1 | tee \"$log.raw\" | rom | tee \"$log\"\n\
            status=$?\n\
          else\n\
@@ -450,8 +468,24 @@ pub(crate) fn run_interactive_nix(
         && log_format;
     if use_rom {
         ui.run("bash", &["-c", &rom_pipeline(ui, program, args, log)])
+    } else if let Some(label) = rebuild_label(args) {
+        ui.run_log_label(program, args, log, label)
     } else {
         ui.run_log(program, args, log)
+    }
+}
+
+/// Name the host being rebuilt rather than the privileged launcher, so the
+/// spinner and the log line do not spend a whole build saying `sudo`.
+fn rebuild_label(args: &[String]) -> Option<&'static str> {
+    if args.iter().any(|arg| arg == "nixos-rebuild") {
+        Some("switching anix")
+    } else if args.iter().any(|arg| arg == "darwin-rebuild") {
+        Some("rebuilding amac")
+    } else if args.iter().any(|arg| arg == "build") {
+        Some("building anix")
+    } else {
+        None
     }
 }
 
@@ -865,6 +899,37 @@ mod tests {
         assert!(script.contains("tail -n 30 \"$log\" >&2"), "{script}");
         assert!(script.contains("echo \"full log: $log\" >&2"), "{script}");
         assert!(script.contains("exit $status"), "{script}");
+    }
+
+    #[test]
+    fn the_remote_rom_check_does_not_pipe_help_into_grep() {
+        let script = remote_rebuild_script("amac", true, false);
+        assert!(!script.contains("grep -q"), "{script}");
+        assert!(
+            script.contains("help_out=\"$(darwin-rebuild --help 2>&1 || true)\""),
+            "{script}"
+        );
+        assert!(
+            script.contains("case \"$help_out\" in *--log-format*) rom_ok=1 ;; esac"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn a_rebuild_label_names_the_step_not_the_launcher() {
+        assert_eq!(
+            rebuild_label(&["env".to_string(), "nixos-rebuild".to_string()]),
+            Some("switching anix")
+        );
+        assert_eq!(
+            rebuild_label(&["darwin-rebuild".to_string(), "switch".to_string()]),
+            Some("rebuilding amac")
+        );
+        assert_eq!(
+            rebuild_label(&["build".to_string(), "--no-link".to_string()]),
+            Some("building anix")
+        );
+        assert_eq!(rebuild_label(&["uname".to_string()]), None);
     }
 
     #[test]

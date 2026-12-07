@@ -1452,7 +1452,7 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
         bail!("could not create /var/lib/anix-build for the Nix build directory");
     }
     let log = crate::commands::state_log("install.log");
-    let ran = ui.run_log(
+    let ran = ui.run_log_label(
         "sudo",
         &[
             "env",
@@ -1466,6 +1466,7 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
             "/var/lib/anix-build",
         ],
         &log,
+        "rebuilding anix",
     )?;
     match ran.code() {
         Some(0) => {}
