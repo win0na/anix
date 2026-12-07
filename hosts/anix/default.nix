@@ -107,8 +107,8 @@ in
     wantedBy = [ "default.target" ];
     restartTriggers = [ rexFloatOmo ];
     # Recovery after a Rex restart matters more than fast failure: keep
-    # retrying, but 30 starts in 10 minutes still stops a broken Lua or
-    # config from looping forever.
+    # retrying, but 30 starts at one every 10s still stops a broken Lua or
+    # config after about five minutes.
     startLimitBurst = 30;
     startLimitIntervalSec = 600;
     serviceConfig = {

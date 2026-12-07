@@ -162,13 +162,6 @@ pub fn rebuild(
                 }
                 return rebuild_mac_local(ui, &nix);
             }
-            // `ssh -t` cannot allocate a terminal from a pipe or CI, and the
-            // remote `sudo -v` then has no one to answer a password prompt.
-            if !std::io::stdin().is_terminal() {
-                ui.hint(
-                    "stdin is not a terminal: remote sudo needs cached credentials or NOPASSWD; run the switch once interactively",
-                );
-            }
             if ui.dry_run {
                 if update {
                     update_lock(ui, root)?;
@@ -181,6 +174,14 @@ pub fn rebuild(
                 rebuild_json(ui, "amac", true, true, "would rebuild amac");
                 ui.summary("would rebuild amac");
                 return Ok(0);
+            }
+            // `ssh -t` cannot allocate a terminal from a pipe or CI, and the
+            // remote `sudo -v` then has no one to answer a password prompt.
+            // A dry run returns above and never reaches this hint.
+            if !std::io::stdin().is_terminal() {
+                ui.hint(
+                    "stdin is not a terminal: remote sudo needs cached credentials or NOPASSWD; run the switch once interactively",
+                );
             }
             let arch = remote(
                 ui,
@@ -207,9 +208,7 @@ pub fn rebuild(
             // `anix rebuild amac` is a switch too; keep the Mac's host-local
             // flags and enrolment record, and make sure its host key is a
             // recipient before the synced checkout activates sops.
-            if !ui.dry_run {
-                add_remote_mac_recipient(ui, root, cfg)?;
-            }
+            add_remote_mac_recipient(ui, root, cfg)?;
             ui.step(&format!("syncing the checkout to {}", cfg.mac_host));
             let tar = format!(
                 "tar -C {} --exclude=.git --exclude='./pkgs/*/target' --exclude='./result*' --exclude=./local/host.toml --exclude=./local/rex-enrol.json --exclude=./local/rex-enrol.lock -cf - .",

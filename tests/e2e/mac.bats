@@ -287,6 +287,16 @@ EOF
   }
 }
 
+@test "a rebuild amac dry run from a pipe stays silent about the tty" {
+  # The remote-sudo hint describes a switch; a dry run never reaches it, so it
+  # must not print one even though stdin is not a terminal.
+  e2e_run_split "$ANIX_CLI" rebuild amac --dry-run </dev/null
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ -z "$output" ] || { echo "stdout is not empty: $output"; return 1; }
+  assert_contains "$stderr" "would rebuild amac"
+  [[ $stderr != *"stdin is not a terminal"* ]] || { echo "$stderr"; return 1; }
+}
+
 @test "ios failure diagnostics go to stderr, not stdout" {
   export ANIX_SRC_ROOT=$fx/ios-src
   export XDG_STATE_HOME=$BATS_TEST_TMPDIR/ios-state
