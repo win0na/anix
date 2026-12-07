@@ -356,10 +356,10 @@ fn print_tsnet(ui: &Ui, ts: &rex::Tsnet) {
 
 fn action_hint(ui: &Ui, ts: &rex::Tsnet) {
     if let Some(state) = &ts.state {
-        ui.warn(&format!("Rex tsnet state: {state}"));
+        ui.result(&format!("Rex tsnet state: {state}"));
     }
     if let Some(auth) = &ts.auth_url {
-        ui.info(&format!("auth URL: {auth}"));
+        ui.result(&format!("auth URL: {auth}"));
     }
     ui.hint(&format!("open {}", rex::SETTINGS_PATH));
 }
@@ -651,12 +651,12 @@ fn endpoint(ui: &Ui) -> Result<u8> {
             ));
             return Ok(3);
         }
-        ui.ok(&format!("Rex endpoint: {url}"));
+        ui.result(&format!("Rex endpoint: {url}"));
         ui.info("Rex → Add Remote Host: use the URL above");
         return Ok(0);
     }
     if let Some(dns) = &ts.dns_name {
-        ui.warn(&format!(
+        ui.result(&format!(
             "Rex endpoint (unverified): https://{}",
             dns.trim_end_matches('.')
         ));
@@ -701,7 +701,7 @@ fn host_fallback(ui: &Ui) -> Result<u8> {
         return Ok(3);
     };
     let name = crate::rex::rex_peer_dns(&status, suffix, HOSTNAME);
-    ui.warn(&format!(
+    ui.result(&format!(
         "Rex app server is down; Rex-node fallback (unverified): https://{name}"
     ));
     ui.hint("open Rex, then verify with `anix rex endpoint`");
@@ -766,14 +766,18 @@ fn hosts_list(ui: &Ui) -> Result<u8> {
     }
     let entries = rex::entries(&raw);
     if entries.is_empty() {
-        ui.info("no hosts in the Rex CLI list");
+        ui.result("no hosts in the Rex CLI list");
     } else {
-        for entry in entries {
-            let name = rex::entry_name(entry).unwrap_or_else(|| "unknown".to_string());
-            let endpoint =
-                rex::entry_endpoint(entry).unwrap_or_else(|| "no endpoint".to_string());
-            ui.info(&format!("{name}: {endpoint}"));
-        }
+        let rows: Vec<Vec<String>> = entries
+            .into_iter()
+            .map(|entry| {
+                vec![
+                    rex::entry_name(entry).unwrap_or_else(|| "unknown".to_string()),
+                    rex::entry_endpoint(entry).unwrap_or_else(|| "no endpoint".to_string()),
+                ]
+            })
+            .collect();
+        ui.table(&["host", "endpoint"], &rows);
     }
     ui.hint("this is the CLI list; the Rex GUI may differ");
     Ok(0)
@@ -847,7 +851,7 @@ fn probe_builtin(ui: &Ui, program: &str, route: &Value) -> Result<u8> {
     }
     let name = crate::rex::rex_peer_dns(route, suffix, HOSTNAME);
     let url = format!("https://{name}");
-    ui.info(&format!("no hosts; probing {url}"));
+    ui.result(&format!("no hosts; probing {url}"));
     let args = vec![
         "-S".to_string(),
         url,
@@ -856,10 +860,10 @@ fn probe_builtin(ui: &Ui, program: &str, route: &Value) -> Result<u8> {
     ];
     let output = capture_cleared(program, &args)?;
     if output.status.success() {
-        ui.ok("builtin Rex answered whoami");
+        ui.result("builtin Rex answered whoami");
         Ok(0)
     } else {
-        ui.fail(&format!("Rex is down: {}", output.stderr.trim()));
+        ui.result(&format!("Rex is down: {}", output.stderr.trim()));
         Ok(1)
     }
 }
@@ -869,10 +873,10 @@ fn print_unverified(ui: &Ui) {
     if let Ok(raw) = local_status(ui) {
         let ts = rex::tsnet(&raw);
         if let Some(url) = ts.https_url {
-            ui.info(&format!("unverified app/server endpoint: {url}"));
+            ui.result(&format!("unverified app/server endpoint: {url}"));
             printed = true;
         } else if let Some(dns) = ts.dns_name {
-            ui.info(&format!(
+            ui.result(&format!(
                 "unverified app/server endpoint: https://{}",
                 dns.trim_end_matches('.')
             ));
@@ -882,7 +886,7 @@ fn print_unverified(ui: &Ui) {
     if printed {
         ui.hint("app/server reachable, CLI cannot route over the host node");
     } else {
-        ui.info("no verified or unverified Rex endpoint is available from this route");
+        ui.result("no verified or unverified Rex endpoint is available from this route");
     }
     ui.hint("the CLI cannot route over the host node until it is running");
 }
@@ -1118,17 +1122,17 @@ fn doctor(ui: &Ui) -> Result<u8> {
     match app_version() {
         Ok(version) => {
             if version < MIN_VERSION {
-                ui.warn(&format!(
+                ui.result(&format!(
                     "Rex.app: version {version}, older than {MIN_VERSION}"
                 ));
                 ui.hint("open Rex and update it with Sparkle");
                 actions = true;
             } else {
-                ui.ok(&format!("Rex.app: version {version}"));
+                ui.result(&format!("Rex.app: version {version}"));
             }
         }
         Err(error) => {
-            ui.fail(&format!("Rex.app: {error:#}"));
+            ui.result(&format!("Rex.app: {error:#}"));
             ui.hint("install Rex with `anix rex enable` or the host switch");
             hard = true;
         }
@@ -1139,13 +1143,13 @@ fn doctor(ui: &Ui) -> Result<u8> {
             let ts = rex::tsnet(&raw);
             if rex::healthy_mac(&ts) {
                 tsnet_healthy = true;
-                ui.ok("Rex app server: reachable, tsnet healthy");
+                ui.result("Rex app server: reachable, tsnet healthy");
             } else if rex::needs_action(&ts) {
-                ui.warn("Rex tsnet: action needed");
+                ui.result("Rex tsnet: action needed");
                 action_hint(ui, &ts);
                 actions = true;
             } else {
-                ui.warn(&format!(
+                ui.result(&format!(
                     "Rex tsnet: {}",
                     ts.state.as_deref().unwrap_or("not reported")
                 ));
@@ -1154,9 +1158,9 @@ fn doctor(ui: &Ui) -> Result<u8> {
             }
             let identity = identity_ok(ts.dns_name.as_deref(), HOSTNAME);
             if identity {
-                ui.ok(&format!("Rex tsnet identity: {HOSTNAME}"));
+                ui.result(&format!("Rex tsnet identity: {HOSTNAME}"));
             } else {
-                ui.warn(&format!(
+                ui.result(&format!(
                     "Rex tsnet identity: {}",
                     ts.dns_name.as_deref().unwrap_or("not reported")
                 ));
@@ -1164,32 +1168,32 @@ fn doctor(ui: &Ui) -> Result<u8> {
                 actions = true;
             }
             if ts.https_state.as_deref() == Some("available") && ts.https_url.is_some() {
-                ui.ok(&format!(
+                ui.result(&format!(
                     "Rex HTTPS: {}",
                     ts.https_url.as_deref().unwrap_or("")
                 ));
             } else {
-                ui.warn("Rex HTTPS: not available");
+                ui.result("Rex HTTPS: not available");
                 ui.hint("enable HTTPS in the tailnet admin console and MagicDNS");
                 actions = true;
             }
             if ts.allow_members == Some(false) {
-                ui.ok("Rex allow tailnet members: false");
+                ui.result("Rex allow tailnet members: false");
             } else if ts.allow_members == Some(true) {
-                ui.warn("Rex allow tailnet members is true");
+                ui.result("Rex allow tailnet members is true");
                 ui.hint(&format!(
                     "turn off Allow tailnet members in {}",
                     rex::SETTINGS_PATH
                 ));
                 actions = true;
             } else {
-                ui.warn("Rex allow tailnet members: not reported");
+                ui.result("Rex allow tailnet members: not reported");
                 ui.hint(&format!("check {}", rex::SETTINGS_PATH));
                 actions = true;
             }
         }
         Err(error) => {
-            ui.fail(&format!("Rex app server: not reachable: {error:#}"));
+            ui.result(&format!("Rex app server: not reachable: {error:#}"));
             ui.hint("`anix rex start` opens Rex");
             hard = true;
         }
@@ -1198,20 +1202,20 @@ fn doctor(ui: &Ui) -> Result<u8> {
     for label in [LOGIN_LABEL, RETRY_LABEL] {
         let (loaded, installed) = launchagent_status(label);
         if loaded {
-            ui.ok(&format!("LaunchAgent: {label}"));
+            ui.result(&format!("LaunchAgent: {label}"));
         } else if installed {
-            ui.warn(&format!("LaunchAgent: {label} is installed but not loaded"));
+            ui.result(&format!("LaunchAgent: {label} is installed but not loaded"));
             ui.hint("log out and back in, or run the host switch");
             actions = true;
         } else {
-            ui.warn(&format!("LaunchAgent: {label} is not installed"));
+            ui.result(&format!("LaunchAgent: {label} is not installed"));
             ui.hint("run `anix rex enable` or the host switch to install both agents");
             actions = true;
         }
     }
 
     if let Some(mismatch) = prefs_mismatch() {
-        ui.warn(&format!("Rex preferences: {mismatch}"));
+        ui.result(&format!("Rex preferences: {mismatch}"));
         ui.hint("run `anix rex repair --login` in a GUI session to rewrite them");
         actions = true;
     }
@@ -1219,21 +1223,21 @@ fn doctor(ui: &Ui) -> Result<u8> {
     if flags.tailscale {
         host_tailscale_checks(ui, &mut actions);
     } else {
-        ui.warn("host Tailscale: off in local/host.toml");
+        ui.result("host Tailscale: off in local/host.toml");
         ui.hint("SSH and the NFS mount need the host node; run `anix tailscale enable`");
     }
 
     if tsnet_healthy {
-        ui.info("tailscale-authkey: not needed while tsnet is healthy");
+        ui.result("tailscale-authkey: not needed while tsnet is healthy");
     } else {
         let nix = Nix::new(ui, &root, "amac");
         let secrets = Secrets::new(&nix);
         if secrets.tailscale_key().is_err() {
-            ui.warn("tailscale-authkey: not readable from sops");
+            ui.result("tailscale-authkey: not readable from sops");
             ui.hint("restore the age key from Apple Passwords, or log in through Rex → Settings → Server → Tailscale");
             actions = true;
         } else {
-            ui.ok("tailscale-authkey: readable");
+            ui.result("tailscale-authkey: readable");
         }
     }
 
@@ -1265,7 +1269,7 @@ fn host_tailscale_checks(ui: &Ui, actions: &mut bool) {
     let status = match tailscale::status_json(ui) {
         Ok(status) => status,
         Err(error) => {
-            ui.warn(&format!("host Tailscale: unavailable: {error:#}"));
+            ui.result(&format!("host Tailscale: unavailable: {error:#}"));
             ui.hint("run `anix tailscale enable`");
             *actions = true;
             return;
@@ -1276,12 +1280,12 @@ fn host_tailscale_checks(ui: &Ui, actions: &mut bool) {
         .and_then(Value::as_str)
         .unwrap_or("unknown");
     if state != "Running" {
-        ui.warn(&format!("host Tailscale: {state}"));
+        ui.result(&format!("host Tailscale: {state}"));
         ui.hint("run `anix tailscale enable`");
         *actions = true;
         return;
     }
-    ui.ok("host Tailscale: running");
+    ui.result("host Tailscale: running");
     let self_node = status.get("Self");
     let hostname = self_node
         .and_then(|node| node.get("HostName"))
@@ -1291,7 +1295,7 @@ fn host_tailscale_checks(ui: &Ui, actions: &mut bool) {
         .and_then(Value::as_str);
     let identity = host_identity(hostname, dns, "amac");
     if identity {
-        ui.ok(&format!(
+        ui.result(&format!(
             "host node: {} ({})",
             hostname.unwrap_or("amac"),
             dns.unwrap_or("no DNS name")
@@ -1303,7 +1307,7 @@ fn host_tailscale_checks(ui: &Ui, actions: &mut bool) {
             .and_then(|name| name.trim_end_matches('.').split('.').next())
             .or(hostname)
             .unwrap_or("unknown");
-        ui.warn(&format!(
+        ui.result(&format!(
             "host node: {label} (HostName {}); expected amac",
             hostname.unwrap_or("unknown")
         ));
@@ -1311,10 +1315,10 @@ fn host_tailscale_checks(ui: &Ui, actions: &mut bool) {
     }
     match status.get("MagicDNSSuffix").and_then(Value::as_str) {
         Some(suffix) if !suffix.trim_matches('.').is_empty() => {
-            ui.ok(&format!("host MagicDNS: {}", suffix.trim_end_matches('.')))
+            ui.result(&format!("host MagicDNS: {}", suffix.trim_end_matches('.')))
         }
         _ => {
-            ui.warn("host MagicDNS: not reported");
+            ui.result("host MagicDNS: not reported");
             *actions = true;
         }
     }
@@ -1323,28 +1327,28 @@ fn host_tailscale_checks(ui: &Ui, actions: &mut bool) {
         .and_then(Value::as_str);
     match expiry_state(expiry, &utc_now()) {
         Expiry::Expired => {
-            ui.warn("host node key: expired");
+            ui.result("host node key: expired");
             ui.hint("re-auth the host node in the tailnet admin console");
             *actions = true;
         }
         Expiry::Today => {
-            ui.warn("host node key: expires today");
+            ui.result("host node key: expires today");
             ui.hint("re-auth the host node in the tailnet admin console");
             *actions = true;
         }
-        Expiry::Ok => ui.ok("host node key: not expired"),
-        Expiry::Unknown => ui.info("host node key expiry: not locally available"),
+        Expiry::Ok => ui.result("host node key: not expired"),
+        Expiry::Unknown => ui.result("host node key expiry: not locally available"),
         Expiry::Invalid => {
-            ui.warn("host node key expiry: not a valid timestamp");
+            ui.result("host node key expiry: not a valid timestamp");
             *actions = true;
         }
     }
     if has_peer(&status, "apc") {
-        ui.ok("Windows node: apc");
+        ui.result("Windows node: apc");
     } else {
         // A missing Windows node is a warning, matching Linux doctor: the
         // Linux and Mac hosts do not depend on apc.
-        ui.warn("Windows node: apc not announced");
+        ui.result("Windows node: apc not announced");
     }
 }
 

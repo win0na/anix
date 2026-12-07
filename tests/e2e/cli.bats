@@ -6,6 +6,29 @@ setup() {
   e2e_setup
 }
 
+# A Rex stub with one host, for the list and check forms. The shared stub only
+# answers `server status`, so these tests write their own.
+rex_hosts_stub() {
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  cat >"$BATS_TEST_TMPDIR/bin/rex" <<'SH'
+#!/usr/bin/env bash
+case " $* " in
+  *" hosts check "*)
+    cat <<'JSON'
+{"hosts":[{"name":"amac","endpoint":"https://amac.tailnet.ts.net","status":"reachable"}]}
+JSON
+    ;;
+  *" hosts "*)
+    cat <<'JSON'
+{"hosts":[{"name":"amac","endpoint":"https://amac.tailnet.ts.net"}]}
+JSON
+    ;;
+  *) exit 0 ;;
+esac
+SH
+  chmod +x "$BATS_TEST_TMPDIR/bin/rex"
+}
+
 @test "anix version prints the crate version" {
   run "$ANIX_CLI" version
   [ "$status" -eq 0 ]
@@ -548,6 +571,48 @@ setup() {
   [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
   assert_contains "$output" "healthy"
   assert_contains "$output" "anix-rex.tailnet.ts.net"
+}
+
+@test "rex doctor -q still prints the check report" {
+  printf 'tailscale = true\nrex = true\n' >local/host.toml
+  export ANIX_REX_BIN=$ANIX_E2E_STUBS/rex
+  export ANIX_E2E_TAILSCALE=running
+  e2e_run_split "$ANIX_CLI" rex doctor -q
+  # The stubbed service check reports no state, so doctor exits 3 even when
+  # every other check is healthy; the report must still be on stdout.
+  [ "$status" -eq 3 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$output" "rex binary: found"
+  assert_contains "$output" "builtin tsnet: healthy"
+  assert_contains "$output" "host Tailscale: running"
+}
+
+@test "rex hosts -q keeps the host list" {
+  printf 'tailscale = true\nrex = true\n' >local/host.toml
+  rex_hosts_stub
+  export ANIX_REX_BIN=$BATS_TEST_TMPDIR/bin/rex
+  e2e_run_split "$ANIX_CLI" rex hosts -q
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$output" "amac"
+  assert_contains "$output" "https://amac.tailnet.ts.net"
+}
+
+@test "rex hosts check -q keeps the check report" {
+  printf 'tailscale = true\nrex = true\n' >local/host.toml
+  export ANIX_E2E_TAILSCALE=running
+  rex_hosts_stub
+  export ANIX_REX_BIN=$BATS_TEST_TMPDIR/bin/rex
+  e2e_run_split "$ANIX_CLI" rex hosts check -q
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$output" "amac"
+  assert_contains "$output" "reachable"
+}
+
+@test "rex endpoint -q keeps the endpoint URL" {
+  printf 'tailscale = true\nrex = true\n' >local/host.toml
+  export ANIX_REX_BIN=$ANIX_E2E_STUBS/rex
+  e2e_run_split "$ANIX_CLI" rex endpoint -q
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$output" "Rex endpoint: https://anix-rex.tailnet.ts.net"
 }
 
 @test "NO_COLOR overrides CLICOLOR_FORCE" {
