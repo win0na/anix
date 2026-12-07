@@ -24,7 +24,7 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
 
     if current_uid() == 0 {
         ui.fail("run as your user, not root");
-        ui.note("sudo puts the checkout, keys, and secrets under /root");
+        ui.hint("sudo puts the checkout, keys, and secrets under /root");
         return Ok(1);
     }
 
@@ -43,7 +43,7 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
 
     if let Some(error) = nixos_host_error(os, is_nixos(), crate::probe::is_wsl()) {
         ui.fail(error);
-        ui.note("the anix configuration targets NixOS-WSL; run anix install inside Ubuntu WSL");
+        ui.hint("the anix configuration targets NixOS-WSL; run anix install inside Ubuntu WSL");
         return Ok(1);
     }
 
@@ -64,7 +64,7 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
                 ui.note("would require WSL2 with systemd");
             } else {
                 ui.fail("systemd is not running in this WSL2 distro");
-                ui.note(
+                ui.hint(
                     "add [boot] systemd=true to /etc/wsl.conf, run wsl --shutdown from Windows, then rerun",
                 );
                 return Ok(1);
@@ -128,7 +128,7 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     let flags = host_flags(fresh, existing_flags, args.tailscale, args.no_tailscale);
     if args.no_tailscale && existing_flags.is_some_and(|existing| existing.rex) {
         ui.warn("--no-tailscale also disables Rex; the next switch ends its sessions");
-        ui.note("use `anix rex disable` explicitly if that is what you want");
+        ui.hint("use `anix rex disable` explicitly if that is what you want");
     }
     // This runs on every WSL install path, not only the Ubuntu migration:
     // NixOS-WSL reaches `anix()` below, and still needs NAT + DNS tunneling
@@ -247,7 +247,7 @@ fn host_flags(
 fn write_host_flags(ui: &Ui, root: &Path, flags: HostFlags) -> Result<()> {
     let path = host::path(root);
     if ui.dry_run {
-        ui.info(&format!(
+        ui.detail(&format!(
             "would write {}: tailscale = {}, rex = {}",
             path.display(),
             flags.tailscale,
@@ -256,7 +256,7 @@ fn write_host_flags(ui: &Ui, root: &Path, flags: HostFlags) -> Result<()> {
         return Ok(());
     }
     flags.write(root)?;
-    ui.info(&format!(
+    ui.detail(&format!(
         "host flags: {} (tailscale = {}, rex = {})",
         path.display(),
         flags.tailscale,
@@ -304,8 +304,8 @@ fn warn_intel(ui: &Ui) {
 
 fn configure(ui: &Ui, root: &Path, cfg: &mut Config) -> Result<()> {
     ui.step("configuration");
-    ui.info(&format!("checkout: {}", root.display()));
-    ui.info(&format!("host: {}", crate::probe::host(env::consts::OS)));
+    ui.detail(&format!("checkout: {}", root.display()));
+    ui.detail(&format!("host: {}", crate::probe::host(env::consts::OS)));
 
     if ui.dry_run {
         ui.note(&describe(cfg));
@@ -317,11 +317,11 @@ fn configure(ui: &Ui, root: &Path, cfg: &mut Config) -> Result<()> {
         // accept is checked here rather than after the import.
         crate::migrate::validate_login(&cfg.anix)?;
         cfg.validate()?;
-        ui.info(&describe(cfg));
+        ui.detail(&describe(cfg));
         return Ok(());
     }
     if !std::io::stdin().is_terminal() {
-        ui.info(&describe(cfg));
+        ui.detail(&describe(cfg));
         bail!(
             "no terminal for the config prompts; rerun with --yes to accept these values, or connect with a tty (ssh -t)"
         );
@@ -342,7 +342,7 @@ fn configure(ui: &Ui, root: &Path, cfg: &mut Config) -> Result<()> {
             if attempt == 2 {
                 return Err(error);
             }
-            ui.info("try again");
+            ui.detail("try again");
             continue;
         }
         break;
@@ -410,11 +410,11 @@ fn confirm_time_zone(ui: &Ui, cfg: &mut Config, time_zone_set: bool) -> Result<(
         return Ok(());
     }
 
-    ui.step("time zone");
-    ui.info(&format!("detected: {detected}"));
+    ui.detail("time zone");
+    ui.detail(&format!("detected: {detected}"));
     if ui.assume_yes || !std::io::stdin().is_terminal() {
         cfg.time_zone = unattended_time_zone(&detected, &cfg.time_zone, time_zone_set);
-        ui.info(&format!("time zone: {}", cfg.time_zone));
+        ui.detail(&format!("time zone: {}", cfg.time_zone));
         return Ok(());
     }
 
@@ -431,7 +431,7 @@ fn confirm_time_zone(ui: &Ui, cfg: &mut Config, time_zone_set: bool) -> Result<(
         zone = detected;
     }
     cfg.time_zone = zone;
-    ui.info(&format!("time zone: {}", cfg.time_zone));
+    ui.detail(&format!("time zone: {}", cfg.time_zone));
     Ok(())
 }
 
@@ -446,11 +446,11 @@ pub(crate) fn write_config(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
         .map(|old| old == contents)
         .unwrap_or(false)
     {
-        ui.info(&format!("config: {}", path.display()));
+        ui.detail(&format!("config: {}", path.display()));
         return Ok(());
     }
     if ui.dry_run {
-        ui.info(&format!("would write {}\n{contents}", path.display()));
+        ui.detail(&format!("would write {}\n{contents}", path.display()));
         return Ok(());
     }
     if let Some(parent) = path.parent() {
@@ -482,8 +482,8 @@ pub(crate) fn write_config(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
 
 fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config, no_mac: bool) -> Result<u8> {
     ui.step("installing anix");
-    ui.info(&format!("checkout: {}", nix.root.display()));
-    ui.info(&format!(
+    ui.detail(&format!("checkout: {}", nix.root.display()));
+    ui.detail(&format!(
         "project root: {}; exported to amac over NFS",
         cfg.projects_dir
     ));
@@ -522,12 +522,12 @@ fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config, no_mac: bool) -> Re
     }
 
     if no_mac {
-        ui.note("Mac phase skipped (--no-mac); run `anix mac` when the Mac is reachable.");
+        ui.hint("Mac phase skipped (--no-mac); run `anix mac` when the Mac is reachable.");
     } else if ui.dry_run {
-        ui.note("would offer to prepare the Mac; run anix mac");
+        ui.hint("would offer to prepare the Mac; run anix mac");
     } else if ui.assume_yes && !has_mac_password(ui, secrets) {
-        ui.note("Mac phase skipped: mac-login-password is empty.");
-        ui.note("run `anix install` without --yes to store it and prepare the Mac.");
+        ui.hint("Mac phase skipped: mac-login-password is empty.");
+        ui.hint("run `anix install` without --yes to store it and prepare the Mac.");
     } else if ui.ask("Prepare the Mac now?", true)? {
         let options = crate::mac::Options {
             no_first_switch: false,
@@ -541,8 +541,13 @@ fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config, no_mac: bool) -> Re
             Err(error) => ui.warn(&format!("anix mac did not finish: {error:#}")),
         }
     } else {
-        ui.note("next: run `anix mac` from here to prepare the Mac (or `anix apw login`).");
+        ui.hint("next: run `anix mac` from here to prepare the Mac (or `anix apw login`).");
     }
+    ui.summary(if ui.dry_run {
+        "would install anix"
+    } else {
+        "installed anix"
+    });
     Ok(0)
 }
 
@@ -625,8 +630,8 @@ fn wsl(
 
 fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
     ui.step("installing amac");
-    ui.info(&format!("checkout: {}", nix.root.display()));
-    ui.info(&format!(
+    ui.detail(&format!("checkout: {}", nix.root.display()));
+    ui.detail(&format!(
         "project root: {}; mounted from anix over NFS",
         cfg.projects_dir
     ));
@@ -634,7 +639,8 @@ fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
     // A dry run must not need the checkout's keys or the tools, which is the
     // state a fresh Mac is in when the plan is inspected.
     if ui.dry_run {
-        ui.info("would check the command line tools, prepare keys and secrets, and switch amac");
+        ui.detail("would check the command line tools, prepare keys and secrets, and switch amac");
+        ui.summary("would install amac");
         return Ok(0);
     }
 
@@ -722,7 +728,8 @@ fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
             Err(_) => ui.warn("cannot locate this anix binary; run: sudo anix mount-src"),
         }
     }
-    ui.note("next: `anix doctor` checks the result.");
+    ui.summary("installed amac");
+    ui.hint("next: `anix doctor` checks the result.");
     Ok(0)
 }
 
@@ -769,7 +776,7 @@ fn ensure_host_public(ui: &Ui, key: &Path, public: &Path) -> Result<()> {
         return Ok(());
     }
     if ui.dry_run {
-        ui.info(&format!("would derive {}", public.display()));
+        ui.detail(&format!("would derive {}", public.display()));
         return Ok(());
     }
     let ran = ui.run("sudo", &["sh", "-c", DERIVE_HOST_PUBLIC])?;
@@ -789,11 +796,11 @@ fn ensure_host_key(ui: &Ui) -> Result<()> {
     let public = Path::new(HOST_KEY_PUB);
     if nonempty(key) {
         ensure_host_public(ui, key, public)?;
-        ui.info(&format!("host key: {}", key.display()));
+        ui.detail(&format!("host key: {}", key.display()));
         return Ok(());
     }
     if ui.dry_run {
-        ui.info(&format!("would generate {}", key.display()));
+        ui.detail(&format!("would generate {}", key.display()));
         return Ok(());
     }
     let ran = ui.run(
@@ -916,7 +923,7 @@ pub(crate) fn ensure_mac_recipient(ui: &Ui, nix: &Nix) -> Result<()> {
     // normal `anix install` -> `anix mac` -> `anix rebuild` path.
     let text = fs::read_to_string(&file)?;
     if text.contains(&recipient) {
-        ui.info(&format!("amac recipient: {recipient}"));
+        ui.detail(&format!("amac recipient: {recipient}"));
         return Ok(());
     }
     let public = secrets.ensure_personal_key(true).with_context(|| {
@@ -926,7 +933,7 @@ pub(crate) fn ensure_mac_recipient(ui: &Ui, nix: &Nix) -> Result<()> {
         )
     })?;
     secrets.ensure_sops_personal(&public)?;
-    ui.info(&format!("amac recipient: {recipient}"));
+    ui.detail(&format!("amac recipient: {recipient}"));
     secrets.add_recipient("amac", &recipient)?;
     Ok(())
 }
@@ -959,7 +966,7 @@ pub(crate) fn ensure_host_recipient(ui: &Ui, secrets: &Secrets) -> Result<()> {
     };
     if text.is_none() {
         if !ui.dry_run {
-            ui.note("no secrets file; sops is not activated and the host key needs no recipient");
+            ui.detail("no secrets file; sops is not activated and the host key needs no recipient");
         }
         return Ok(());
     }
@@ -1016,7 +1023,7 @@ pub(crate) fn ensure_host_recipient(ui: &Ui, secrets: &Secrets) -> Result<()> {
         }
         if state == HostRecipient::Present {
             if let Some(found) = recipient.as_deref() {
-                ui.info(&format!("host key is a sops recipient: {found}"));
+                ui.detail(&format!("host key is a sops recipient: {found}"));
             }
         }
     }
@@ -1030,7 +1037,7 @@ fn ensure_mac_host_key(ui: &Ui) -> Result<()> {
         return Ok(());
     }
     if ui.dry_run {
-        ui.info("would generate /etc/ssh/ssh_host_ed25519_key");
+        ui.detail("would generate /etc/ssh/ssh_host_ed25519_key");
         return Ok(());
     }
     ui.run("sudo", &["ssh-keygen", "-A"])?;
@@ -1057,7 +1064,7 @@ fn ensure_authorized_keys(ui: &Ui) -> Result<()> {
     };
     let path = PathBuf::from(home).join(".ssh/authorized_keys");
     if ui.dry_run {
-        ui.info(&format!(
+        ui.detail(&format!(
             "would offer to add public keys to {}",
             path.display()
         ));
@@ -1067,8 +1074,8 @@ fn ensure_authorized_keys(ui: &Ui) -> Result<()> {
         return Ok(());
     }
 
-    ui.step("authorized keys");
-    ui.info(&format!("editing {}", path.display()));
+    ui.detail("authorized keys");
+    ui.detail(&format!("editing {}", path.display()));
     let mut existing = read_authorized_keys(&path)?;
     let mut added = 0u32;
     loop {
@@ -1084,7 +1091,7 @@ fn ensure_authorized_keys(ui: &Ui) -> Result<()> {
             }
         };
         if is_authorized(&existing, &key) {
-            ui.info("already authorized");
+            ui.detail("already authorized");
             continue;
         }
         append_authorized_key(&path, &mut existing, &key)?;
@@ -1095,7 +1102,7 @@ fn ensure_authorized_keys(ui: &Ui) -> Result<()> {
         }
     }
     if added == 0 {
-        ui.info("no keys added");
+        ui.detail("no keys added");
     }
     Ok(())
 }
@@ -1115,7 +1122,7 @@ fn ensure_windows_authorized_keys(ui: &Ui) -> Result<()> {
     // powershell lives in a Windows directory, which the NixOS PATH may not
     // carry; extending it is what makes the profile resolvable.
     if crate::migrate::ensure_windows_tools(ui).is_err() {
-        ui.note("could not resolve the Windows profile; skipping SSH key merge");
+        ui.detail("could not resolve the Windows profile; skipping SSH key merge");
         return Ok(());
     }
     let profile = crate::migrate::powershell(ui, "$env:USERPROFILE")
@@ -1124,25 +1131,25 @@ fn ensure_windows_authorized_keys(ui: &Ui) -> Result<()> {
     let profile = match profile {
         Ok(profile) => profile,
         Err(_) => {
-            ui.note("could not resolve the Windows profile; skipping SSH key merge");
+            ui.detail("could not resolve the Windows profile; skipping SSH key merge");
             return Ok(());
         }
     };
 
     let candidates = windows_public_keys(&profile.join(".ssh"));
     if candidates.is_empty() {
-        ui.note("no Windows SSH public keys found; generated key will be added on the next run");
+        ui.detail("no Windows SSH public keys found; generated key will be added on the next run");
         return Ok(());
     }
 
     let existing = read_authorized_keys(&path)?;
     let (merged, added) = merge_keys(&existing, &candidates);
     if added == 0 {
-        ui.info("Windows SSH keys already authorized");
+        ui.detail("Windows SSH keys already authorized");
         return Ok(());
     }
     write_authorized_keys(&path, &merged)?;
-    ui.info(&format!(
+    ui.detail(&format!(
         "merged {added} Windows key(s) into {}",
         path.display()
     ));
@@ -1364,7 +1371,7 @@ fn ensure_clt(ui: &Ui) -> Result<()> {
         return Ok(());
     }
     if ui.dry_run {
-        ui.info("would install the Xcode command line tools");
+        ui.detail("would install the Xcode command line tools");
         return Ok(());
     }
     if !ui.ask("Install the Xcode command line tools now?", true)? {
@@ -1372,13 +1379,13 @@ fn ensure_clt(ui: &Ui) -> Result<()> {
     }
     let _ = ui.run("xcode-select", &["--install"]);
     if ui.assume_yes {
-        ui.note("the command line tools installer started; waiting up to 15 minutes");
+        ui.detail("the command line tools installer started; waiting up to 15 minutes");
         if !wait_for_clt() {
             bail!("{CLT_TIMEOUT}");
         }
         ui.ok("the command line tools are installed");
     } else {
-        ui.note("finish the installer window, then press Enter");
+        ui.hint("finish the installer window, then press Enter");
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
         if !clt_installed() {
@@ -1418,7 +1425,7 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
     let secrets = Secrets::new(nix);
     ensure_host_recipient(ui, &secrets)?;
     if ui.dry_run {
-        ui.info(&format!(
+        ui.detail(&format!(
             "would run sudo nixos-rebuild switch --flake {}#anix",
             nix.flake()
         ));
@@ -1553,7 +1560,7 @@ fn mac_cli_after_switch() -> Option<PathBuf> {
 
 pub(crate) fn switch_mac(ui: &Ui, nix: &Nix) -> Result<()> {
     if ui.dry_run {
-        ui.info("would run the first or normal darwin-rebuild switch");
+        ui.detail("would run the first or normal darwin-rebuild switch");
         return Ok(());
     }
     ensure_mac_recipient(ui, nix)?;
@@ -1590,7 +1597,7 @@ pub(crate) fn switch_mac(ui: &Ui, nix: &Nix) -> Result<()> {
         }
     }
 
-    ui.step("running the first darwin-rebuild");
+    ui.detail("running the first darwin-rebuild");
     let nix_bin = proc::probe("which", &["nix"]).unwrap_or_else(|| "nix".to_string());
     let ran = ui.run(
         "sudo",
@@ -1624,7 +1631,7 @@ fn ensure_code_tunnel(ui: &Ui) -> Result<()> {
         None => return Ok(()),
     };
     if token.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-        ui.info("code tunnel: already logged in");
+        ui.detail("code tunnel: already logged in");
     } else if !ui.assume_yes
         && ui.ask(
             "Log in to the VS Code tunnel now (GitHub device login)?",

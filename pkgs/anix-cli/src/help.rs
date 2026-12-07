@@ -184,7 +184,11 @@ mod tests {
             "### `anix doctor`",
             "--yes",
             "--dry-run",
+            "--quiet",
+            "--verbose",
+            "--no-progress",
             "--json",
+            "--color",
         ] {
             assert!(text.contains(needle), "missing {needle}");
         }

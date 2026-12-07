@@ -87,11 +87,12 @@ impl<'a> Nix<'a> {
         ]
     }
 
-    #[allow(dead_code)]
-    pub fn run(&self, args: &[&str]) -> Result<Ran> {
+    /// The common flags followed by `args`, for callers that need to run the
+    /// command through a pipeline instead of `capture`.
+    pub fn args(&self, args: &[&str]) -> Vec<String> {
         let mut all = self.base();
         all.extend(args.iter().map(|arg| arg.to_string()));
-        self.ui.run("nix", &all)
+        all
     }
 
     pub fn capture(&self, args: &[&str]) -> Result<Output> {
@@ -101,7 +102,7 @@ impl<'a> Nix<'a> {
     }
 
     /// Run a tool from the host's nixpkgs when it is not already on PATH.
-    #[allow(dead_code)] // mac preparation uses these from Pass 4 on.
+    #[allow(dead_code)]
     pub fn tool_run(&self, tool: &str, args: &[&str]) -> Result<Ran> {
         self.tool_bin_run(tool, tool, args)
     }

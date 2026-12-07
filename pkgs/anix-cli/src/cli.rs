@@ -12,8 +12,50 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub dry_run: bool,
 
+    /// Reduce narration. Repeat to hide warnings too.
+    #[arg(
+        short = 'q',
+        long,
+        global = true,
+        action = clap::ArgAction::Count,
+        long_help = "Reduce narration. Repeat to hide warnings too.\n\nANIX_QUIET sets the same count when the flag is absent. Quiet wins when both quiet and verbose are set."
+    )]
+    pub quiet: u8,
+
+    /// Add detail.
+    #[arg(
+        short = 'v',
+        long,
+        global = true,
+        action = clap::ArgAction::Count,
+        long_help = "Add detail.\n\nThe flag is still a count for compatibility, but levels above one currently add nothing. ANIX_VERBOSE sets the count when the flag is absent. Quiet wins when both quiet and verbose are set."
+    )]
+    pub verbose: u8,
+
+    /// Disable spinners and rom.
+    #[arg(long, global = true)]
+    pub no_progress: bool,
+
+    /// Print machine-readable JSON on stdout (doctor, tailscale status, rex
+    /// status, rebuild); other commands reject it.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// When to color output.
+    #[arg(long, global = true, value_enum, default_value = "auto")]
+    pub color: ColorWhen,
+
     #[command(subcommand)]
     pub command: Command,
+}
+
+/// The `--color` values, with `auto` following the usual tty and environment
+/// rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ColorWhen {
+    Auto,
+    Always,
+    Never,
 }
 
 #[derive(Debug, Subcommand)]
@@ -154,10 +196,6 @@ pub struct DoctorArgs {
     /// Machine to inspect. Defaults to the detected machine.
     #[arg(value_enum)]
     pub host: Option<Host>,
-
-    /// Print machine-readable JSON.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

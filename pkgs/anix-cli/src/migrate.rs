@@ -143,7 +143,7 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
                     ui.warn(
                         "secrets are missing; the migrated host starts both nodes in needs_login",
                     );
-                    ui.note("run `anix tailscale key` after the first switch to store the key");
+                    ui.hint("run `anix tailscale key` after the first switch to store the key");
                 } else {
                     bail!("keys or secrets are still missing after the prepare step");
                 }
@@ -163,10 +163,10 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
     }
 
     ui.step("plan");
-    ui.note(&format!("distro: {DISTRO}"));
-    ui.note(&format!("anix user: {}", cfg.anix));
-    ui.note(&format!("mac host: {}", cfg.mac_host));
-    ui.note(&format!("project root: {}", cfg.projects_dir));
+    ui.detail(&format!("distro: {DISTRO}"));
+    ui.detail(&format!("anix user: {}", cfg.anix));
+    ui.detail(&format!("mac host: {}", cfg.mac_host));
+    ui.detail(&format!("project root: {}", cfg.projects_dir));
     if ui.dry_run {
         ui.note(
             "keys and secrets are not checked in a dry run; run without --dry-run to prepare them",
@@ -185,7 +185,7 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
         let backup = export_ubuntu(ui, &nix, &secrets)?;
         ui.info(&format!("backup: {}", backup.display()));
     } else {
-        ui.note("no Ubuntu export; rerun anix install --migrate if you need a backup first");
+        ui.hint("no Ubuntu export; rerun anix install --migrate if you need a backup first");
     }
 
     ui.step("preparing Windows");
@@ -195,7 +195,7 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
             // fail (the PS1 refuses to import over it), and its state is the
             // one an earlier run left. Go on to the user and first-switch
             // steps so an interactive rerun finishes.
-            ui.note(&format!(
+            ui.detail(&format!(
                 "{DISTRO} is already the anix disk; skipping the import and keeping its state"
             ));
         }
@@ -241,24 +241,25 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
     if mode == Flow::Migrate {
         transfer_projects(ui, &cfg)?;
     } else {
-        ui.note("projects were not copied; add them to the new distro yourself");
+        ui.hint("projects were not copied; add them to the new distro yourself");
     }
     start_install(ui, &cfg, no_mac)?;
 
     ui.step("done");
-    ui.note(&format!(
-        "NixOS is installed and the anix install is running in tmux as {}.",
+    ui.summary("installed NixOS");
+    ui.info(&format!(
+        "the anix install is running in tmux as {}",
         cfg.anix
     ));
-    ui.note(&format!(
+    ui.hint(&format!(
         "attach with: wsl -d {DISTRO} -u {} --exec /run/current-system/sw/bin/tmux attach -t anix-install",
         cfg.anix
     ));
-    ui.note(&format!(
+    ui.hint(&format!(
         "{source} is kept. Unregistering it deletes everything inside it, including"
     ));
-    ui.note("the projects above; copy them into NixOS before you run:");
-    ui.note(&format!("  wsl.exe --unregister {source}"));
+    ui.hint("the projects above; copy them into NixOS before you run:");
+    ui.hint(&format!("  wsl.exe --unregister {source}"));
     Ok(0)
 }
 
@@ -850,7 +851,7 @@ test -s "$HOME/.ssh/mac-builder""#;
     // only sent when the destination has nothing to keep.
     let dest_has_authorized = has_authorized && destination_has_authorized(ui, user);
     if dest_has_authorized {
-        ui.note(&format!("keeping the existing authorized_keys in {DISTRO}"));
+        ui.detail(&format!("keeping the existing authorized_keys in {DISTRO}"));
     }
     let members = key_members(has_authorized, has_pub, dest_has_authorized)
         .iter()

@@ -15,17 +15,17 @@ use crate::ui::{quote, Ui};
 pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
     if proc::probe("id", &["-u"]).as_deref() != Some("0") {
         ui.fail("--provision-user must run as root inside a fresh NixOS-WSL image");
-        ui.note("run `anix install` as the user instead");
+        ui.hint("run `anix install` as the user instead");
         return Ok(1);
     }
     if !Path::new("/etc/NIXOS").exists() {
         ui.fail("this is not a NixOS image");
-        ui.note("run `anix install` as the user instead");
+        ui.hint("run `anix install` as the user instead");
         return Ok(1);
     }
     if !crate::probe::is_wsl() {
         ui.fail("this NixOS host is not WSL");
-        ui.note("run `anix install` as the user instead");
+        ui.hint("run `anix install` as the user instead");
         return Ok(1);
     }
 
@@ -120,7 +120,7 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
     }
 
     ui.ok(&format!("provisioned {name}"));
-    ui.note(&format!(
+    ui.hint(&format!(
         "restart the distro, then run install.sh or `nix run …#anix -- install` as {name}"
     ));
     Ok(0)

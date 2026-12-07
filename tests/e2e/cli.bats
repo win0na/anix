@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+bats_require_minimum_version 1.5.0
 
 setup() {
   load lib
@@ -11,19 +12,45 @@ setup() {
   [ "$output" = "anix 0.1.0" ]
 }
 
-@test "doctor reports the checkout and the local config" {
-  run "$ANIX_CLI" doctor --json
+@test "commands outside the JSON contract reject --json" {
+  e2e_run_json "$ANIX_CLI" projects --json
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false' <<<"$output" >/dev/null
+  jq -e '.error | contains("--json is only supported")' <<<"$output" >/dev/null
+}
+
+@test "clap usage errors honor --json" {
+  e2e_run_json "$ANIX_CLI" --json doctor --bad
+  [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false' <<<"$output" >/dev/null
+  jq -e '.error | type == "string"' <<<"$output" >/dev/null
+
+  e2e_run_json "$ANIX_CLI" --json bogus
+  [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false' <<<"$output" >/dev/null
+
+  # Help and version are not errors: clap prints them and exits 0.
+  run "$ANIX_CLI" --json --help
   [ "$status" -eq 0 ]
-  echo "$output" | grep -q '"host": "anix"'
-  echo "$output" | grep -q 'local/anix.toml'
-  echo "$output" | grep -q '"ok": true'
+  assert_contains "$output" "Usage:"
+}
+
+@test "doctor reports the checkout and the local config" {
+  e2e_run_json "$ANIX_CLI" doctor --json
+  [ "$status" -eq 0 ] || { echo "$output"; echo "$stderr" >&2; return 1; }
+  jq -e '.ok == true and .exit_code == 0' <<<"$output" >/dev/null
+  jq -e '.facts.host == "anix"' <<<"$output" >/dev/null
+  jq -e '.facts.config | contains("local/anix.toml")' <<<"$output" >/dev/null
 }
 
 @test "a fresh dry run seeds both host flags" {
+  export XDG_STATE_HOME=$BATS_TEST_TMPDIR/state
   rm -rf local
-  run "$ANIX_CLI" install --dry-run --yes
-  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  assert_contains "$output" "tailscale = true, rex = true"
+  e2e_run_split "$ANIX_CLI" install --dry-run --yes
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
+  assert_contains "$stderr" "tailscale = true, rex = true"
+  [[ ! -e "$XDG_STATE_HOME/anix" ]] || { echo "dry run created a state directory"; return 1; }
 }
 
 @test "an existing checkout without host.toml stays off" {
@@ -65,29 +92,31 @@ setup() {
   export ANIX_REX_BIN=$ANIX_E2E_STUBS/rex
   run "$ANIX_CLI" rex status
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  assert_contains "$output" "Rex: healthy"
+  assert_contains "$output" "Rex"
+  assert_contains "$output" "healthy"
   assert_contains "$output" "anix-rex.tailnet.ts.net"
 }
 
 @test "rex status --json without a checkout still prints JSON" {
-  run bash -c 'cd "$1" && "$2" rex status --json' _ "$BATS_TEST_TMPDIR" "$ANIX_CLI"
+  e2e_run_json bash -c 'cd "$1" && "$2" rex status --json' _ "$BATS_TEST_TMPDIR" "$ANIX_CLI"
   [ "$status" -eq 3 ] || { echo "$output"; return 1; }
-  assert_contains "$output" '"error": "no anix checkout"'
+  jq -e '.configured == false and .exit_code == 3' <<<"$output" >/dev/null
+  jq -e '.error == "no anix checkout"' <<<"$output" >/dev/null
 }
 
 @test "tailscale status --json without a checkout still prints JSON" {
-  run bash -c 'cd "$1" && "$2" tailscale status --json' _ "$BATS_TEST_TMPDIR" "$ANIX_CLI"
+  e2e_run_json bash -c 'cd "$1" && "$2" tailscale status --json' _ "$BATS_TEST_TMPDIR" "$ANIX_CLI"
   [ "$status" -eq 3 ] || { echo "$output"; return 1; }
-  assert_contains "$output" '"error": "no anix checkout"'
+  jq -e '.configured == false and .exit_code == 3' <<<"$output" >/dev/null
+  jq -e '.error == "no anix checkout"' <<<"$output" >/dev/null
 }
 
 @test "rex status --json reports a missing binary as JSON" {
   printf 'tailscale = true\nrex = true\n' >local/host.toml
-  ANIX_REX_BIN=/no/such/rex run "$ANIX_CLI" rex status --json
+  ANIX_REX_BIN=/no/such/rex e2e_run_json "$ANIX_CLI" rex status --json
   [ "$status" -eq 3 ] || { echo "$output"; return 1; }
-  assert_contains "$output" '"configured": false'
-  assert_contains "$output" '"exit_code": 3'
-  assert_contains "$output" '"error"'
+  jq -e '.configured == false and .exit_code == 3' <<<"$output" >/dev/null
+  jq -e '.error | type == "string"' <<<"$output" >/dev/null
 }
 
 @test "tailscale status --json reports an unparsable binary as JSON" {
@@ -95,11 +124,10 @@ setup() {
   mkdir -p "$BATS_TEST_TMPDIR/bin"
   printf '#!/bin/sh\necho not-json\n' >"$BATS_TEST_TMPDIR/bin/tailscale"
   chmod +x "$BATS_TEST_TMPDIR/bin/tailscale"
-  PATH="$BATS_TEST_TMPDIR/bin:$PATH" run "$ANIX_CLI" tailscale status --json
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" e2e_run_json "$ANIX_CLI" tailscale status --json
   [ "$status" -eq 1 ] || { echo "$output"; return 1; }
-  assert_contains "$output" '"configured": false'
-  assert_contains "$output" '"exit_code": 1'
-  assert_contains "$output" '"error"'
+  jq -e '.configured == false and .exit_code == 1' <<<"$output" >/dev/null
+  jq -e '.error | type == "string"' <<<"$output" >/dev/null
 }
 
 @test "tailscale status reports the disabled host flags" {
@@ -263,9 +291,11 @@ setup() {
 
 @test "doctor fails on a broken local config" {
   printf 'anix = 3\n' >local/anix.toml
-  run "$ANIX_CLI" doctor --json
-  [ "$status" -eq 1 ]
-  echo "$output" | grep -q 'invalid'
+  e2e_run_json "$ANIX_CLI" doctor --json
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and .exit_code == 1' <<<"$output" >/dev/null
+  jq -e 'any(.checks[]; .id == "config" and .status == "fail" and (.summary | test("invalid")))' \
+    <<<"$output" >/dev/null
 }
 
 @test "rebuild renames Windows before the Linux switch" {
@@ -311,6 +341,21 @@ setup() {
   grep -qxF -- 'set --hostname=anix --accept-dns=true --accept-routes=false' \
     "$fx/tailscale.state.set"
   assert_contains "$output" "host Tailscale is up as anix"
+
+  # The same repair path under --json keeps stdout to one object, with no
+  # human result line mixed in. A fresh state proves the collision is repaired.
+  rm -f "$fx/tailscale-json.state" "$fx/tailscale-json.state.set"
+  export ANIX_E2E_TAILSCALE_STATE=$fx/tailscale-json.state
+  e2e_run_json "$ANIX_CLI" rebuild --json
+  [ "$status" -eq 0 ] || { echo "$output"; echo "$stderr" >&2; return 1; }
+  jq -e '.ok == true and .host == "anix" and .dry_run == false' <<<"$output" >/dev/null
+  [[ $output != *"host Tailscale"* ]] || { echo "$output"; return 1; }
+  # The PowerShell stub narrates on stdout like install.ps1. Under --json that
+  # stream must land on stderr, so stdout stays one object.
+  assert_contains "$stderr" "==> Tailscale is up as apc"
+  assert_file "$fx/tailscale-json.state.set"
+  grep -qxF -- 'set --hostname=anix --accept-dns=true --accept-routes=false' \
+    "$fx/tailscale-json.state.set"
 }
 
 @test "rebuild polls a starting host node before the repair" {
@@ -332,8 +377,130 @@ setup() {
 }
 
 @test "rebuild --dry-run --update prints the update and the switch" {
-  run "$ANIX_CLI" rebuild --dry-run --update
+  e2e_run_split "$ANIX_CLI" rebuild --dry-run --update
   [ "$status" -eq 0 ]
-  echo "$output" | grep -q 'would run nix flake update --flake'
-  echo "$output" | grep -q 'nixos-rebuild switch'
+  [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
+  assert_contains "$stderr" "would run nix flake update --flake"
+  assert_contains "$stderr" "nixos-rebuild switch"
+}
+
+@test "a plain rebuild --dry-run leaves stdout empty" {
+  export XDG_STATE_HOME=$BATS_TEST_TMPDIR/state
+  e2e_run_split "$ANIX_CLI" rebuild --dry-run
+  [ "$status" -eq 0 ]
+  [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
+  assert_contains "$stderr" "nixos-rebuild switch"
+  [[ ! -e "$XDG_STATE_HOME/anix" ]] || { echo "dry run created a state directory"; return 1; }
+}
+
+@test "mount-src --dry-run plans without creating the mount point" {
+  export ANIX_MOUNT_POINT=$BATS_TEST_TMPDIR/mnt
+  e2e_run_split "$ANIX_CLI" mount-src --dry-run
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
+  assert_contains "$stderr" "would mount anix:/ at $ANIX_MOUNT_POINT"
+  [[ ! -e "$ANIX_MOUNT_POINT" ]] || { echo "dry run created the mount point"; return 1; }
+}
+
+@test "a rex dry run leaves stdout empty" {
+  printf 'tailscale = true\nrex = true\n' >local/host.toml
+  e2e_run_split "$ANIX_CLI" rex repair --dry-run
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
+  assert_contains "$stderr" "would run \`rex skill setup"
+}
+
+@test "an interop --fix dry run leaves stdout empty" {
+  if ! grep -qi microsoft /proc/version 2>/dev/null; then
+    skip "interop is only meaningful on WSL"
+  fi
+  export ANIX_E2E_ADMIN=False
+  e2e_run_split "$ANIX_CLI" interop --fix --dry-run
+  [ "$status" -eq 3 ] || { echo "$stderr"; return 1; }
+  [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
+  assert_contains "$stderr" "would cache one Windows elevation"
+}
+
+@test "an ios dry run leaves stdout empty" {
+  e2e_run_split "$ANIX_CLI" ios --dry-run --build-only proj-one App
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
+  assert_contains "$stderr" "would run on amac: bash -s"
+}
+
+@test "tables follow a narrow terminal and wrap a long project name" {
+  command -v script >/dev/null || skip "script is not available"
+  long=project-directory-with-a-name-long-enough-to-overflow-a-sixty-column-terminal
+  mkdir -p "$HOME/$long/.git"
+  run script -qec "stty cols 60; '$ANIX_CLI' projects --color=never" /dev/null
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | tr -d '\r' >"$BATS_TEST_TMPDIR/table.txt"
+  # The name wraps across lines, so match the part before the break.
+  grep -q 'project-directory-with-a-name-long-enough-to-overflow-a-' \
+    "$BATS_TEST_TMPDIR/table.txt" || {
+    echo "the table did not contain the project name" >&2
+    cat "$BATS_TEST_TMPDIR/table.txt" >&2
+    return 1
+  }
+  if awk 'length > 60 { found = 1 } END { exit !found }' "$BATS_TEST_TMPDIR/table.txt"; then
+    echo "a line exceeded the 60-column terminal:" >&2
+    cat "$BATS_TEST_TMPDIR/table.txt" >&2
+    return 1
+  fi
+}
+
+@test "a failed local rebuild keeps stdout to JSON and tails the human log" {
+  export ANIX_E2E_NIXOS_REBUILD_FAIL=1
+  export XDG_STATE_HOME=$BATS_TEST_TMPDIR/state
+  mkdir -p "$XDG_STATE_HOME/anix"
+  printf '{"action":"raw-only"}\n' >"$XDG_STATE_HOME/anix/rebuild.log.raw"
+
+  e2e_run_json "$ANIX_CLI" rebuild --json
+  [ "$status" -eq 1 ] || { echo "$output"; echo "$stderr" >&2; return 1; }
+  jq -e '.ok == false and .exit_code == 1 and .host == "anix"' <<<"$output" >/dev/null
+  assert_contains "$stderr" "rebuild failed"
+  assert_contains "$stderr" "error: the e2e switch failed"
+  assert_contains "$stderr" "full log:"
+  [[ $stderr != *"raw-only"* ]] || { echo "$stderr"; return 1; }
+  [[ $stderr != *"raw log:"* ]] || { echo "$stderr"; return 1; }
+  [[ $output != *"the e2e switch failed"* ]] || { echo "$output"; return 1; }
+  log=$XDG_STATE_HOME/anix/rebuild.log
+  assert_file "$log"
+  grep -q 'error: the e2e switch failed' "$log"
+
+  # -v names the separate raw log without putting it on stdout.
+  e2e_run_json "$ANIX_CLI" rebuild --json -v
+  [ "$status" -eq 1 ] || { echo "$output"; echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "raw log:"
+  [[ $output != *"raw log:"* ]] || { echo "$output"; return 1; }
+}
+
+@test "doctor keeps an ASCII table off a terminal" {
+  export LC_ALL=C TERM=dumb
+  e2e_run_split "$ANIX_CLI" doctor --color=never
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$output" "anix doctor"
+  if printf '%s\n' "$output" | LC_ALL=C grep -q '[^[:print:][:space:]]'; then
+    echo "doctor printed non-ASCII bytes" >&2
+    printf '%s\n' "$output" >&2
+    return 1
+  fi
+}
+
+@test "-q suppresses the informational status line" {
+  e2e_run_split "$ANIX_CLI" tailscale status -q
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  [ -z "$output" ]
+}
+
+@test "NO_COLOR overrides CLICOLOR_FORCE" {
+  export CLICOLOR_FORCE=1
+  e2e_run_split "$ANIX_CLI" doctor
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  [[ $output == *$'\033['* ]] || { echo "CLICOLOR_FORCE did not add color"; return 1; }
+
+  export NO_COLOR=1
+  e2e_run_split "$ANIX_CLI" doctor
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  [[ $output != *$'\033['* ]] || { echo "NO_COLOR did not beat CLICOLOR_FORCE"; return 1; }
 }

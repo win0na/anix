@@ -32,7 +32,7 @@ pub struct Args {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Report the host node, MagicDNS, builtin Rex path, and Windows node.
-    Status(StatusArgs),
+    Status,
     /// Enable host Tailscale and apply the switch.
     Enable,
     /// Disable host Tailscale in local/host.toml only.
@@ -41,20 +41,13 @@ pub enum Command {
     Key,
 }
 
-#[derive(Debug, ClapArgs)]
-pub struct StatusArgs {
-    /// Print machine-readable JSON.
-    #[arg(long)]
-    pub json: bool,
-}
-
 pub fn run(ui: &Ui, args: &Args) -> Result<u8> {
     if crate::install::current_uid() == 0 {
-        if matches!(&args.command, Command::Status(options) if options.json) {
+        if matches!(&args.command, Command::Status) && ui.json {
             status_json_error(1, "run as your user, not root")?;
         } else {
             ui.fail("run as your user, not root");
-            ui.note("sudo writes local/host.toml and the sops key as root");
+            ui.hint("sudo writes local/host.toml and the sops key as root");
         }
         return Ok(1);
     }
@@ -67,7 +60,7 @@ pub fn run(ui: &Ui, args: &Args) -> Result<u8> {
         }
     }
     match &args.command {
-        Command::Status(options) => status(ui, options),
+        Command::Status => status(ui),
         Command::Enable => enable(ui),
         Command::Disable => disable(ui),
         Command::Key => key(ui),
@@ -101,7 +94,7 @@ pub(crate) fn select_mac_candidate(exists: &[bool]) -> Option<usize> {
 
 fn run_mac(ui: &Ui, args: &Args) -> Result<u8> {
     match &args.command {
-        Command::Status(options) => mac_status(ui, options),
+        Command::Status => mac_status(ui),
         Command::Enable => mac_enable(ui),
         Command::Disable => disable(ui),
         Command::Key => mac_key(ui),
@@ -192,9 +185,9 @@ fn mac_status_json(ui: &Ui) -> Result<Value> {
     serde_json::from_str(text).context("could not parse tailscale status")
 }
 
-fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
+fn mac_status(ui: &Ui) -> Result<u8> {
     let Some(root) = checkout() else {
-        if options.json {
+        if ui.json {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -206,14 +199,14 @@ fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
             );
         } else {
             ui.fail("no anix checkout; cannot read local/host.toml");
-            ui.note("run anix install first");
+            ui.hint("run anix install first");
         }
         return Ok(3);
     };
     let flags = match HostFlags::load(&root) {
         Ok(flags) => flags,
         Err(error) => {
-            if options.json {
+            if ui.json {
                 status_json_error(3, &format!("{error:#}"))?;
             } else {
                 ui.fail(&format!("{error:#}"));
@@ -222,7 +215,7 @@ fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         }
     };
     if !flags.tailscale {
-        if options.json {
+        if ui.json {
             let payload = json!({
                 "configured": false,
                 "healthy": false,
@@ -237,21 +230,21 @@ fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         } else {
             ui.info("host Tailscale: disabled in local/host.toml");
             if flags.rex {
-                ui.note("Rex is enabled and keeps its own tsnet node.");
+                ui.hint("Rex is enabled and keeps its own tsnet node.");
             }
         }
         return Ok(0);
     }
 
     if let Err(error) = mac_bin().and_then(|bin| check_mac_features(ui, &bin)) {
-        if options.json {
+        if ui.json {
             status_json_error(3, &format!("{error:#}"))?;
         } else {
             ui.fail(&format!("{error:#}"));
             if mac_installed() {
-                ui.note("Tailscale.app is installed but its CLI is not ready; open Tailscale once, then rerun `anix tailscale status`");
+                ui.hint("Tailscale.app is installed but its CLI is not ready; open Tailscale once, then rerun `anix tailscale status`");
             } else {
-                ui.note("install Tailscale with `anix tailscale enable` and the host switch");
+                ui.hint("install Tailscale with `anix tailscale enable` and the host switch");
             }
         }
         return Ok(3);
@@ -259,11 +252,11 @@ fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     let status = match mac_status_json(ui) {
         Ok(status) => status,
         Err(error) => {
-            if options.json {
+            if ui.json {
                 status_json_error(3, &format!("{error:#}"))?;
             } else {
                 ui.fail(&format!("{error:#}"));
-                ui.note("open Tailscale, finish login, then rerun `anix tailscale status`");
+                ui.hint("open Tailscale, finish login, then rerun `anix tailscale status`");
             }
             return Ok(3);
         }
@@ -294,7 +287,7 @@ fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         3
     };
 
-    if options.json {
+    if ui.json {
         let payload = json!({
             "configured": true,
             "healthy": running && identity_ok && magic_ok,
@@ -319,44 +312,65 @@ fn mac_status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
-        let host = match (&summary.hostname, &summary.dns_name) {
+        let base = match (&summary.hostname, &summary.dns_name) {
             (Some(name), Some(dns)) => format!("{name} ({dns})"),
             (Some(name), None) => name.clone(),
             (None, Some(dns)) => dns.clone(),
             (None, None) => "unknown".to_string(),
         };
-        if running && identity_ok {
-            ui.ok(&format!("host node: {host}"));
-        } else if running {
-            ui.fail(&format!("host node: {host} (expected amac)"));
-            ui.note("rename the node in the tailnet admin console, then rerun anix tailscale enable");
+        let host = if running && !identity_ok {
+            format!("{base} (expected amac)")
         } else {
-            ui.fail(&format!(
-                "host node: {host} ({})",
-                summary.backend_state.as_deref().unwrap_or("down")
-            ));
-            if needs_login {
-                ui.note("run `anix tailscale enable` to log in the host node");
-            }
+            base
+        };
+        let status = if running && identity_ok && magic_ok {
+            "ok"
+        } else if running {
+            "action needed"
+        } else if needs_login {
+            "action needed: log in"
+        } else {
+            "down"
+        };
+        let magic = summary
+            .magic_dns_suffix
+            .clone()
+            .unwrap_or_else(|| "not reported".to_string());
+        let rex_url = rex
+            .clone()
+            .unwrap_or_else(|| "unavailable until MagicDNS is reported".to_string());
+        let windows = summary
+            .windows
+            .as_ref()
+            .map(|node| {
+                format!(
+                    "{} ({})",
+                    node.hostname,
+                    if node.online { "online" } else { "offline" }
+                )
+            })
+            .unwrap_or_else(|| "apc not announced".to_string());
+        ui.key_values(&[
+            ("Host Tailscale", status.to_string()),
+            ("Host node", host),
+            (
+                "State",
+                summary
+                    .backend_state
+                    .clone()
+                    .unwrap_or_else(|| "not reported".to_string()),
+            ),
+            ("MagicDNS", magic),
+            ("Rex", rex_url),
+            ("Windows", windows),
+        ]);
+        if running && !identity_ok {
+            ui.hint("rename the node in the tailnet admin console, then rerun anix tailscale enable");
+        } else if needs_login {
+            ui.hint("run `anix tailscale enable` to log in the host node");
         }
-        match &summary.magic_dns_suffix {
-            Some(suffix) => ui.info(&format!("MagicDNS: {suffix}")),
-            None => {
-                ui.info("MagicDNS: not reported");
-                ui.note("enable MagicDNS in the tailnet admin console");
-            }
-        }
-        match &rex {
-            Some(url) => ui.info(&format!("builtin Rex: {url} (unverified)")),
-            None => ui.info("builtin Rex: unavailable until MagicDNS is reported"),
-        }
-        match &summary.windows {
-            Some(node) => ui.info(&format!(
-                "Windows node: {} ({})",
-                node.hostname,
-                if node.online { "online" } else { "offline" }
-            )),
-            None => ui.info("Windows node: apc not announced"),
+        if !magic_ok {
+            ui.hint("enable MagicDNS in the tailnet admin console");
         }
     }
 
@@ -407,15 +421,15 @@ fn mac_enable(ui: &Ui) -> Result<u8> {
     // only the node-up half.
     let no_switch = env::var_os("ANIX_TAILSCALE_NO_SWITCH").is_some();
     if ui.dry_run {
-        ui.info(&format!(
+        ui.detail(&format!(
             "would write {}: tailscale = true, rex = {}",
             host::path(&root).display(),
             flags.rex
         ));
         if !no_switch {
-            ui.info("would switch the host");
+            ui.detail("would switch the host");
         }
-        ui.info("would open Tailscale if needed, then run `tailscale up --auth-key=file:… --hostname=amac`");
+        ui.detail("would open Tailscale if needed, then run `tailscale up --auth-key=file:… --hostname=amac`");
         return Ok(0);
     }
     flags.write(&root)?;
@@ -458,8 +472,8 @@ pub(crate) fn mac_up(ui: &Ui, root: &Path) -> Result<u8> {
         Ok(key) => key,
         Err(_) => {
             ui.warn("no readable tailscale-authkey on the Mac");
-            ui.note("open Tailscale.app and log in; the host node is named amac");
-            ui.note("or restore the age key from Apple Passwords, then rerun this command");
+            ui.hint("open Tailscale.app and log in; the host node is named amac");
+            ui.hint("or restore the age key from Apple Passwords, then rerun this command");
             return Ok(3);
         }
     };
@@ -514,7 +528,7 @@ fn verify_mac_identity(ui: &Ui) -> Result<u8> {
                 "Tailscale ended on {}, not amac",
                 host_label(&summary)
             ));
-            ui.note("check the node name in the tailnet admin console, then rerun anix tailscale enable");
+            ui.hint("check the node name in the tailnet admin console, then rerun anix tailscale enable");
         }
         None => {
             ui.fail("Tailscale did not report its node identity after `tailscale up`");
@@ -528,19 +542,19 @@ fn mac_key(ui: &Ui) -> Result<u8> {
     let nix = Nix::new(ui, &root, "amac");
     let secrets = Secrets::new(&nix);
     if ui.dry_run {
-        ui.info("would read tailscale-authkey; macOS sops is read-only");
+        ui.detail("would read tailscale-authkey; macOS sops is read-only");
         return Ok(0);
     }
     match secrets.tailscale_key() {
         Ok(_) => {
             ui.ok("tailscale-authkey: present");
-            ui.note("macOS sops is read-only; rotate the key on anix with `anix tailscale key`");
+            ui.hint("macOS sops is read-only; rotate the key on anix with `anix tailscale key`");
             Ok(0)
         }
         Err(_) => {
             ui.fail("tailscale-authkey is not readable on this Mac");
-            ui.note("restore the age key from Apple Passwords, then rerun");
-            ui.note("or log in through the Tailscale app; the host node is named amac");
+            ui.hint("restore the age key from Apple Passwords, then rerun");
+            ui.hint("or log in through the Tailscale app; the host node is named amac");
             Ok(3)
         }
     }
@@ -571,9 +585,9 @@ fn status_json_error(code: u8, error: &str) -> Result<()> {
     Ok(())
 }
 
-fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
+fn status(ui: &Ui) -> Result<u8> {
     let Some(root) = checkout() else {
-        if options.json {
+        if ui.json {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -585,14 +599,14 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
             );
         } else {
             ui.fail("no anix checkout; cannot read local/host.toml");
-            ui.note("run anix install first");
+            ui.hint("run anix install first");
         }
         return Ok(3);
     };
     let flags = match HostFlags::load(&root) {
         Ok(flags) => flags,
         Err(error) => {
-            if options.json {
+            if ui.json {
                 status_json_error(3, &format!("{error:#}"))?;
             } else {
                 ui.fail(&format!("{error:#}"));
@@ -602,7 +616,7 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     };
 
     if !flags.tailscale {
-        if options.json {
+        if ui.json {
             let payload = json!({
                 "configured": false,
                 "healthy": false,
@@ -617,7 +631,7 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         } else {
             ui.info("host Tailscale: disabled in local/host.toml");
             if flags.rex {
-                ui.note("Rex is enabled and keeps its own tsnet node.");
+                ui.hint("Rex is enabled and keeps its own tsnet node.");
             }
         }
         return Ok(0);
@@ -626,7 +640,7 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     let bin = match bin() {
         Ok(bin) => bin,
         Err(error) => {
-            if options.json {
+            if ui.json {
                 status_json_error(3, &format!("{error:#}"))?;
             } else {
                 ui.fail(&format!("{error:#}"));
@@ -637,7 +651,7 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     let output = match ui.capture(&bin, &["status", "--json"]) {
         Ok(output) => output,
         Err(error) => {
-            if options.json {
+            if ui.json {
                 status_json_error(1, &format!("{error:#}"))?;
             } else {
                 ui.fail(&format!("{error:#}"));
@@ -647,7 +661,7 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     };
     let text = output.stdout.trim();
     if text.is_empty() {
-        if options.json {
+        if ui.json {
             status_json_error(
                 1,
                 &format!("tailscale status failed: {}", output.stderr.trim()),
@@ -663,7 +677,7 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
     let status: Value = match serde_json::from_str(text) {
         Ok(status) => status,
         Err(error) => {
-            if options.json {
+            if ui.json {
                 status_json_error(1, &format!("could not parse tailscale status: {error}"))?;
             } else {
                 ui.fail(&format!("could not parse tailscale status: {error}"));
@@ -697,7 +711,7 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         3
     };
 
-    if options.json {
+    if ui.json {
         let payload = json!({
             "configured": true,
             "healthy": running && identity_ok && magic_ok,
@@ -722,44 +736,65 @@ fn status(ui: &Ui, options: &StatusArgs) -> Result<u8> {
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
-        let host = match (&summary.hostname, &summary.dns_name) {
+        let base = match (&summary.hostname, &summary.dns_name) {
             (Some(name), Some(dns)) => format!("{name} ({dns})"),
             (Some(name), None) => name.clone(),
             (None, Some(dns)) => dns.clone(),
             (None, None) => "unknown".to_string(),
         };
-        if running && identity_ok {
-            ui.ok(&format!("host node: {host}"));
-        } else if running {
-            ui.fail(&format!("host node: {host} (expected anix)"));
-            ui.note("rename the host node in the tailnet admin console, then rerun anix tailscale enable");
+        let host = if running && !identity_ok {
+            format!("{base} (expected anix)")
         } else {
-            ui.fail(&format!(
-                "host node: {host} ({})",
-                summary.backend_state.as_deref().unwrap_or("down")
-            ));
-            if needs_login {
-                ui.note("run `anix tailscale enable` to log in the host node");
-            }
+            base
+        };
+        let status = if running && identity_ok && magic_ok {
+            "ok"
+        } else if running {
+            "action needed"
+        } else if needs_login {
+            "action needed: log in"
+        } else {
+            "down"
+        };
+        let magic = summary
+            .magic_dns_suffix
+            .clone()
+            .unwrap_or_else(|| "not reported".to_string());
+        let rex_url = rex
+            .clone()
+            .unwrap_or_else(|| "unavailable until MagicDNS is reported".to_string());
+        let windows = summary
+            .windows
+            .as_ref()
+            .map(|node| {
+                format!(
+                    "{} ({})",
+                    node.hostname,
+                    if node.online { "online" } else { "offline" }
+                )
+            })
+            .unwrap_or_else(|| "apc not announced".to_string());
+        ui.key_values(&[
+            ("Host Tailscale", status.to_string()),
+            ("Host node", host),
+            (
+                "State",
+                summary
+                    .backend_state
+                    .clone()
+                    .unwrap_or_else(|| "not reported".to_string()),
+            ),
+            ("MagicDNS", magic),
+            ("Rex", rex_url),
+            ("Windows", windows),
+        ]);
+        if running && !identity_ok {
+            ui.hint("rename the host node in the tailnet admin console, then rerun anix tailscale enable");
+        } else if needs_login {
+            ui.hint("run `anix tailscale enable` to log in the host node");
         }
-        match &summary.magic_dns_suffix {
-            Some(suffix) => ui.info(&format!("MagicDNS: {suffix}")),
-            None => {
-                ui.info("MagicDNS: not reported");
-                ui.note("enable MagicDNS in the tailnet admin console");
-            }
-        }
-        match rex {
-            Some(url) => ui.info(&format!("builtin Rex: {url} (unverified)")),
-            None => ui.info("builtin Rex: unavailable until MagicDNS is reported"),
-        }
-        match &summary.windows {
-            Some(node) => ui.info(&format!(
-                "Windows node: {} ({})",
-                node.hostname,
-                if node.online { "online" } else { "offline" }
-            )),
-            None => ui.info("Windows node: apc not announced"),
+        if !magic_ok {
+            ui.hint("enable MagicDNS in the tailnet admin console");
         }
     }
 
@@ -798,12 +833,12 @@ fn enable(ui: &Ui) -> Result<u8> {
     let mut flags = HostFlags::load(&root)?;
     flags.tailscale = true;
     if ui.dry_run {
-        ui.info(&format!(
+        ui.detail(&format!(
             "would write {}: tailscale = true, rex = {}",
             host::path(&root).display(),
             flags.rex
         ));
-        ui.info("would switch anix and enroll the host node with the sops key");
+        ui.detail("would switch anix and enroll the host node with the sops key");
         return Ok(0);
     }
     flags.write(&root)?;
@@ -848,7 +883,7 @@ fn enable(ui: &Ui) -> Result<u8> {
             return Ok(0);
         }
         ui.fail("tailscale up failed");
-        ui.note("check the key, then rerun `anix tailscale enable`");
+        ui.hint("check the key, then rerun `anix tailscale enable`");
         return Ok(3);
     }
     let code = verify_host_identity(ui)?;
@@ -887,7 +922,7 @@ pub(crate) fn ensure_windows_node(ui: &Ui, root: &Path) -> Result<bool> {
                 ui.warn(&format!(
                     "could not stage the Tailscale key for Windows: {error:#}"
                 ));
-                ui.note("sign in through the Tailscale app on apc, then rerun");
+                ui.hint("sign in through the Tailscale app on apc, then rerun");
                 None
             }
         },
@@ -904,14 +939,14 @@ pub(crate) fn ensure_windows_node(ui: &Ui, root: &Path) -> Result<bool> {
         Ok(true) => Ok(true),
         Ok(false) => {
             ui.warn("Windows Tailscale setup did not finish");
-            ui.note(
+            ui.hint(
                 "sign in on apc, or rename the machine in the Tailscale admin console, then rerun `anix tailscale enable`",
             );
             Ok(false)
         }
         Err(error) => {
             ui.warn(&format!("Windows Tailscale setup failed: {error:#}"));
-            ui.note(
+            ui.hint(
                 "sign in on apc, or rename the machine in the Tailscale admin console, then rerun `anix tailscale enable`",
             );
             Ok(false)
@@ -978,7 +1013,7 @@ pub(crate) fn repair_host_name(ui: &Ui, root: &Path) {
         HostNameRepair::Named => return,
         HostNameRepair::Wait | HostNameRepair::Skipped => {
             let summary = summarize(&status);
-            ui.note(&format!(
+            ui.hint(&format!(
                 "host Tailscale is not running ({}); skipped the anix name repair",
                 summary.backend_state.as_deref().unwrap_or("unknown")
             ));
@@ -1033,7 +1068,7 @@ pub(crate) fn repair_host_name(ui: &Ui, root: &Path) {
         .map(|status| host_label(&summarize(&status)))
         .unwrap_or(before);
     ui.warn(&format!("host Tailscale is still {observed}, not anix"));
-    ui.note("rename the node in the tailnet admin console, then rerun anix tailscale enable");
+    ui.hint("rename the node in the tailnet admin console, then rerun anix tailscale enable");
 }
 
 fn running_as(summary: &Summary, wanted: &str) -> bool {
@@ -1079,11 +1114,11 @@ fn verify_host_identity(ui: &Ui) -> Result<u8> {
                 "Tailscale ended on {}, not anix",
                 host_label(&summary)
             ));
-            ui.note("check the node name in the tailnet admin console, then rerun anix tailscale enable");
+            ui.hint("check the node name in the tailnet admin console, then rerun anix tailscale enable");
         }
         None => {
             ui.fail("Tailscale did not report its node identity after `tailscale up`");
-            ui.note("check `tailscale status`, then rerun anix tailscale enable");
+            ui.hint("check `tailscale status`, then rerun anix tailscale enable");
         }
     }
     Ok(3)
@@ -1163,10 +1198,10 @@ fn disable(ui: &Ui) -> Result<u8> {
     } else {
         ui.warn("the Mac NFS mount and host SSH use the anix node; unmount or switch routes first");
     }
-    ui.note("Rex is unchanged and stays reachable through its own tsnet node.");
+    ui.hint("Rex is unchanged and stays reachable through its own tsnet node.");
 
     if ui.dry_run {
-        ui.info(&format!(
+        ui.detail(&format!(
             "would write {}: tailscale = false, rex = {}",
             host::path(&root).display(),
             flags.rex
@@ -1175,7 +1210,7 @@ fn disable(ui: &Ui) -> Result<u8> {
     }
     flags.write(&root)?;
     ui.info(&format!("wrote {}", host::path(&root).display()));
-    ui.note("services are not stopped; run the next switch to apply the change.");
+    ui.hint("services are not stopped; run the next switch to apply the change.");
     Ok(0)
 }
 
@@ -1184,7 +1219,7 @@ fn key(ui: &Ui) -> Result<u8> {
     let nix = Nix::new(ui, &root, "anix");
     let secrets = Secrets::new(&nix);
     if ui.dry_run {
-        ui.info("would prompt for a Tailscale auth key and store it as tailscale-authkey");
+        ui.detail("would prompt for a Tailscale auth key and store it as tailscale-authkey");
         return Ok(0);
     }
     let flags = HostFlags::load(&root)?;
@@ -1481,11 +1516,11 @@ impl Drop for KeyFile {
 pub(crate) fn wsl_gate(ui: &Ui, rerun: &str) -> Result<Option<u8>> {
     if let Err(error) = migrate::ensure_windows_tools(ui) {
         if ui.dry_run {
-            ui.note("would check Windows tools and %USERPROFILE%\\.wslconfig");
+            ui.hint("would check Windows tools and %USERPROFILE%\\.wslconfig");
             return Ok(Some(0));
         }
         ui.fail(&format!("cannot check .wslconfig: {error:#}"));
-        ui.note("set [wsl2] networkingMode=nat and dnsTunneling=true manually, then run wsl --shutdown");
+        ui.hint("set [wsl2] networkingMode=nat and dnsTunneling=true manually, then run wsl --shutdown");
         return Ok(Some(3));
     }
     let profile = migrate::powershell(ui, "$env:USERPROFILE")?;
@@ -1504,33 +1539,40 @@ pub(crate) fn wsl_gate(ui: &Ui, rerun: &str) -> Result<Option<u8>> {
     }
 
     ui.step("WSL networking");
-    ui.info(&format!(
+    // A dry run reports a plan, so it belongs on stderr; a real run keeps this
+    // line on stdout as before.
+    let notice = format!(
         "{} needs NAT networking and DNS tunneling for Tailscale:",
         path.display()
-    ));
+    );
+    if ui.dry_run {
+        ui.detail(&notice);
+    } else {
+        ui.info(&notice);
+    }
     if text.lines().any(|line| {
         key_value(line).is_some_and(|(key, value)| {
             key.eq_ignore_ascii_case("networkingMode")
                 && value_token(value).eq_ignore_ascii_case("mirrored")
         })
     }) {
-        ui.note("mirrored networking is replaced with nat so Tailscale can reach the host");
+        ui.hint("mirrored networking is replaced with nat so Tailscale can reach the host");
     }
     for line in diff_lines(&text, &merged).lines() {
-        ui.note(line);
+        ui.hint(line);
     }
     if ui.dry_run {
-        ui.note("dry run: .wslconfig not written");
+        ui.hint("dry run: .wslconfig not written");
         return Ok(Some(0));
     }
     if !ui.assume_yes {
         if !std::io::stdin().is_terminal() {
-            ui.note("not a terminal; .wslconfig was not changed");
-            ui.note("rerun with --yes, or edit .wslconfig, then run `wsl --shutdown` from Windows");
+            ui.hint("not a terminal; .wslconfig was not changed");
+            ui.hint("rerun with --yes, or edit .wslconfig, then run `wsl --shutdown` from Windows");
             return Ok(Some(3));
         }
         if !ui.ask("Write this change to .wslconfig now?", true)? {
-            ui.note("no change written; edit .wslconfig, then run `wsl --shutdown` from Windows");
+            ui.hint("no change written; edit .wslconfig, then run `wsl --shutdown` from Windows");
             return Ok(Some(3));
         }
     }
@@ -1542,7 +1584,7 @@ pub(crate) fn wsl_gate(ui: &Ui, rerun: &str) -> Result<Option<u8>> {
     }
     write_atomic(&path, &merged)?;
     ui.ok(&format!("wrote {}", path.display()));
-    ui.note(&format!(
+    ui.hint(&format!(
         "run `wsl --shutdown` from Windows, start the distro again, then rerun {rerun}"
     ));
     Ok(Some(3))

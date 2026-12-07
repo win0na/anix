@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
@@ -10,11 +10,14 @@ use anyhow::{bail, Context, Result};
 ///
 /// Anything that can prompt must `Inherit`, or `sudo` and `ssh` lose their
 /// tty. Probes `Capture`. Noisy builds that never prompt write a `Log` file.
-#[allow(dead_code)] // Inherit and Log back install and migrate from Pass 2 on.
 #[derive(Debug, Clone)]
 pub enum Mode {
     /// Share stdin, stdout and stderr with the terminal.
     Inherit,
+    /// Share stdin and stderr with the terminal, but point the child's stdout
+    /// at the parent's stderr. `--json` keeps stdout for one document, so a
+    /// child that narrates on stdout must not write there.
+    InheritStdoutToStderr,
     /// Collect stdout and stderr in memory. Stdin is closed.
     Capture,
     /// Send stdout and stderr to a file. Stdin is closed.
@@ -25,7 +28,6 @@ pub enum Mode {
 pub struct Output {
     pub status: ExitStatus,
     pub stdout: String,
-    #[allow(dead_code)] // Captured probes report stderr during install.
     pub stderr: String,
 }
 
@@ -74,6 +76,40 @@ fn spawn_with_retry(program: &str, command: &mut Command) -> Result<Child> {
     retry_executable_busy(|| command.spawn().with_context(|| format!("could not run {program}")))
 }
 
+/// Point the child's stdout at the inherited stderr descriptor. `pre_exec`
+/// runs between fork and exec, where `dup2` is async-signal-safe; only the
+/// child's file descriptors change, so the parent's stdout stays clean.
+fn send_stdout_to_stderr(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        unsafe {
+            command.pre_exec(|| {
+                if libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) == -1 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = command;
+    }
+}
+
+fn wait_inherited(program: &str, command: &mut Command) -> Result<Output> {
+    let status = spawn_with_retry(program, command)?
+        .wait()
+        .with_context(|| format!("could not wait for {program}"))?;
+    Ok(Output {
+        status,
+        stdout: String::new(),
+        stderr: String::new(),
+    })
+}
+
 pub fn run_with(program: &str, args: &[&str], mode: Mode, env: &[(&str, &str)]) -> Result<Output> {
     let mut command = Command::new(program);
     command.args(args);
@@ -82,15 +118,10 @@ pub fn run_with(program: &str, args: &[&str], mode: Mode, env: &[(&str, &str)]) 
     }
 
     match mode {
-        Mode::Inherit => {
-            let status = spawn_with_retry(program, &mut command)?
-                .wait()
-                .with_context(|| format!("could not wait for {program}"))?;
-            Ok(Output {
-                status,
-                stdout: String::new(),
-                stderr: String::new(),
-            })
+        Mode::Inherit => wait_inherited(program, &mut command),
+        Mode::InheritStdoutToStderr => {
+            send_stdout_to_stderr(&mut command);
+            wait_inherited(program, &mut command)
         }
         Mode::Capture => {
             // `Command::output` nulls stdin; do the same before spawning so
@@ -148,8 +179,6 @@ pub fn run_capture_stdin(
     env: &[(&str, &str)],
     input: &[u8],
 ) -> Result<Output> {
-    use std::io::Write;
-
     let mut command = Command::new(program);
     command.args(args);
     for (key, value) in env {
@@ -312,8 +341,6 @@ pub fn run_with_stdin(
     env: &[(&str, &str)],
     input: &[u8],
 ) -> Result<Output> {
-    use std::io::Write;
-
     let mut command = Command::new(program);
     command.args(args);
     for (key, value) in env {
@@ -365,15 +392,10 @@ pub fn run_in(
         command.env(key, value);
     }
     match mode {
-        Mode::Inherit => {
-            let status = spawn_with_retry(program, &mut command)?
-                .wait()
-                .with_context(|| format!("could not wait for {program}"))?;
-            Ok(Output {
-                status,
-                stdout: String::new(),
-                stderr: String::new(),
-            })
+        Mode::Inherit => wait_inherited(program, &mut command),
+        Mode::InheritStdoutToStderr => {
+            send_stdout_to_stderr(&mut command);
+            wait_inherited(program, &mut command)
         }
         Mode::Capture => {
             command
@@ -437,6 +459,24 @@ mod tests {
         let output = run("sh", &["-c", "printf hello"], Mode::Capture).unwrap();
         assert!(output.success());
         assert_eq!(output.stdout, "hello");
+    }
+
+    #[test]
+    fn json_mode_points_the_child_stdout_at_stderr() {
+        // After the dup2 in pre_exec, both descriptors name the same file. The
+        // test never inspects the parent's streams, so it is stable under the
+        // harness and under `--nocapture`.
+        let output = run(
+            "bash",
+            &["-c", "test /dev/fd/1 -ef /dev/fd/2"],
+            Mode::InheritStdoutToStderr,
+        )
+        .unwrap();
+        assert!(
+            output.success(),
+            "child stdout was not a dup of stderr: {:?}",
+            output.status
+        );
     }
 
     #[test]

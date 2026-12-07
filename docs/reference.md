@@ -19,6 +19,11 @@ anix [OPTIONS] <COMMAND>
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 | Command | What it does |
 | --- | --- |
@@ -46,6 +51,11 @@ Print the version
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix install`
 
@@ -60,6 +70,11 @@ Install or update this host
 | `--provision-user <NAME>` |  | Provision the first non-root user in a fresh NixOS-WSL image (root only) |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix mac`
 
@@ -71,6 +86,11 @@ Prepare the Mac over SSH and start its first switch
 | `--disable-filevault` |  | Disable FileVault without prompting |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 | Command | What it does |
 | --- | --- |
@@ -86,6 +106,11 @@ Inspect or toggle Screen Sharing on the Mac
 | `--disable` |  | Stop and disable Screen Sharing |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix apw`
 
@@ -95,6 +120,11 @@ Read and write Apple Passwords through apw
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 | Command | What it does |
 | --- | --- |
@@ -115,6 +145,11 @@ List what apw can tell you (JSON-backed availability check)
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix apw version`
 
@@ -124,6 +159,11 @@ Print the apw version
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix apw login`
 
@@ -133,6 +173,11 @@ Sign in to Apple Passwords
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix apw sync`
 
@@ -142,6 +187,11 @@ Force a sync
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix apw backup`
 
@@ -151,6 +201,11 @@ Check the local backup state
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix apw secret`
 
@@ -160,6 +215,11 @@ Inspect or change one secret
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 | Command | What it does |
 | --- | --- |
@@ -178,6 +238,11 @@ Report whether one secret exists
 | `<name>` |  |  |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix apw secret get`
 
@@ -188,6 +253,11 @@ Print one secret
 | `<name>` |  |  |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix apw secret set`
 
@@ -200,6 +270,11 @@ Store a one-line value from stdin, then sync
 | `--url <URL>` |  | Login URL for a new entry. Defaults to https://anix.invalid/NAME |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix apw secret delete`
 
@@ -210,6 +285,11 @@ Delete one secret, then sync
 | `<name>` |  |  |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix apw secret verify`
 
@@ -220,6 +300,11 @@ Compare stdin with the stored value
 | `<name>` |  |  |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix apw install`
 
@@ -231,6 +316,11 @@ Build and install the pinned apw binary (Linux only)
 | `--force` |  | Rebuild and replace an existing install |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix apw self-test`
 
@@ -240,6 +330,11 @@ Run the adapter self-test
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix herdr`
 
@@ -249,6 +344,11 @@ Herdr shortcuts, IDE layout, and plugins
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 | Command | What it does |
 | --- | --- |
@@ -265,6 +365,11 @@ Run one Rootshel profile shortcut
 | `<action>` |  | [possible values: ide, bar, sidebar, ttt] |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix herdr ide`
 
@@ -275,6 +380,11 @@ Build the IDE layout in the focused workspace
 | `--pane <PANE>` |  | Pane to build the layout around. Defaults to the focused pane |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix herdr plugins`
 
@@ -284,6 +394,11 @@ Link the local Herdr plugins from this checkout
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix ttt`
 
@@ -293,6 +408,11 @@ Open files in a Mac editor
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 | Command | What it does |
 | --- | --- |
@@ -310,6 +430,11 @@ Open a file in VS Code on the Mac over the code tunnel
 | `[col]` |  | Column to place the cursor on |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix doctor`
 
@@ -318,9 +443,13 @@ Check this machine and report what is missing
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `[host]` |  | Machine to inspect. Defaults to the detected machine [possible values: anix, amac] |
-| `--json` |  | Print machine-readable JSON |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix tailscale`
 
@@ -330,6 +459,11 @@ Report or change host Tailscale
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 | Command | What it does |
 | --- | --- |
@@ -344,9 +478,13 @@ Report the host node, MagicDNS, builtin Rex path, and Windows node
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `--json` |  | Print machine-readable JSON |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix tailscale enable`
 
@@ -356,6 +494,11 @@ Enable host Tailscale and apply the switch
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix tailscale disable`
 
@@ -365,6 +508,11 @@ Disable host Tailscale in local/host.toml only
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix tailscale key`
 
@@ -374,6 +522,11 @@ Set or rotate the sops tailscale-authkey (macOS is read-only; WSL may need a res
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix rex`
 
@@ -383,6 +536,11 @@ Operate the Rex server
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 | Command | What it does |
 | --- | --- |
@@ -405,9 +563,13 @@ Report Rex and the builtin tsnet state
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `--json` |  | Print machine-readable JSON |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix rex endpoint`
 
@@ -417,6 +579,11 @@ Print the builtin endpoint and GUI Add Remote Host values
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix rex start`
 
@@ -426,6 +593,11 @@ Start the Rex server
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix rex stop`
 
@@ -435,6 +607,11 @@ Stop the Rex server
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix rex restart`
 
@@ -444,6 +621,11 @@ Restart the Rex server
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix rex logs`
 
@@ -454,6 +636,11 @@ Read the Rex server log
 | `--follow` |  | Follow the journal as it grows |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix rex hosts`
 
@@ -463,6 +650,11 @@ Print the Rex CLI host list, or check it
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 | Command | What it does |
 | --- | --- |
@@ -476,6 +668,11 @@ Check reachability through the host Tailscale node
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix rex config`
 
@@ -485,6 +682,11 @@ Check or reload the Rex server config
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 | Command | What it does |
 | --- | --- |
@@ -500,6 +702,11 @@ Check a Rex Lua config file
 | `[path]` |  | Config file to check. Defaults to /etc/rex/init.lua on Linux and ~/.config/rex/init.lua on macOS |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix rex config reload`
 
@@ -509,6 +716,11 @@ Reload the running server's config over the local socket
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix rex doctor`
 
@@ -518,6 +730,11 @@ Check Rex, tsnet, groups, and host Tailscale
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix rex repair`
 
@@ -530,6 +747,11 @@ Verify builtin tsnet and report the next step
 | `--retry` |  | macOS only: make one retry attempt |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix rex enable`
 
@@ -539,6 +761,11 @@ Enable Rex in local/host.toml and switch
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix rex disable`
 
@@ -548,6 +775,11 @@ Disable Rex, remove the enrolment record, and remove the macOS agent plists
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix interop`
 
@@ -558,6 +790,11 @@ Check Windows interop and elevation, and print the fix (WSL)
 | `--fix` |  | Restart the distro under gsudo when the Windows token is not elevated, or print the manual [interop] steps |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix rebuild`
 
@@ -569,6 +806,11 @@ Rebuild a host
 | `--update` |  | Update every flake input to its latest revision before rebuilding |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix mount-src`
 
@@ -578,6 +820,11 @@ Mount the anix project root over NFS (macOS)
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix projects`
 
@@ -588,6 +835,11 @@ Move home directories under the shared project root
 | `[names]` |  | Directory names under $HOME to move. Without them, list candidates |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix cache`
 
@@ -597,6 +849,11 @@ Build the CLI and push it to the binary cache
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 | Command | What it does |
 | --- | --- |
@@ -610,6 +867,11 @@ Build this system's CLI and push it to the cache
 | --- | --- | --- |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 ### `anix ios`
 
@@ -624,6 +886,12 @@ Build and install an iOS app on the Mac
 | `--configuration <CONFIGURATION>` | `Release` |  |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
+| `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too |
+| `-v, --verbose` | `0` | Add detail |
+| `--no-progress` |  | Disable spinners and rom |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
+
 <!-- cli:end -->
 
 ## Configuration

@@ -190,7 +190,7 @@ fn evaluate(ui: &Ui, fix: bool) -> Result<u8> {
 
     ui.step("windows interop");
     if fix && ui.dry_run {
-        ui.note("dry run: reporting only; nothing is written or restarted");
+        ui.hint("dry run: reporting only; nothing is written or restarted");
     }
     match probe() {
         Some(windows) if windows.elevated => {
@@ -202,15 +202,15 @@ fn evaluate(ui: &Ui, fix: bool) -> Result<u8> {
             if fix {
                 fix_elevation(ui)?;
             } else if env::var_os("SSH_CONNECTION").is_some() {
-                ui.note(&format!("start it with gsudo: gsudo wsl -d {}", distro()));
-                ui.note(&format!(
+                ui.hint(&format!("start it with gsudo: gsudo wsl -d {}", distro()));
+                ui.hint(&format!(
                     "or run: {}",
                     fix_command(on_path("anix").is_some())
                 ));
             } else {
-                ui.note("start this distro from an elevated Windows terminal, or use gsudo:");
-                ui.note(&format!("  gsudo wsl -d {}", distro()));
-                ui.note(&format!(
+                ui.hint("start this distro from an elevated Windows terminal, or use gsudo:");
+                ui.hint(&format!("  gsudo wsl -d {}", distro()));
+                ui.hint(&format!(
                     "or run: {}",
                     fix_command(on_path("anix").is_some())
                 ));
@@ -224,7 +224,7 @@ fn evaluate(ui: &Ui, fix: bool) -> Result<u8> {
                 } else {
                     ui.fail("off; interop is disabled and powershell.exe is not reachable");
                 }
-                ui.note("it is not on PATH, and no /mnt/<drive>/Windows/System32/WindowsPowerShell/v1.0 has it");
+                ui.hint("it is not on PATH, and no /mnt/<drive>/Windows/System32/WindowsPowerShell/v1.0 has it");
             } else {
                 ui.fail("off; powershell.exe did not run");
             }
@@ -232,12 +232,12 @@ fn evaluate(ui: &Ui, fix: bool) -> Result<u8> {
             // running PowerShell there is no %USERPROFILE% to locate
             // .wslconfig from. Print the block for the user to paste instead
             // of pretending a write happened.
-            ui.note("in Windows, add this to %USERPROFILE%\\.wslconfig:");
-            ui.note(&format!("  {}", WSL_CONFIG_INTEROP[0]));
-            ui.note(&format!("  {}", WSL_CONFIG_INTEROP[1]));
-            ui.note(&format!("  {}", WSL_CONFIG_INTEROP[2]));
-            ui.note("then run `wsl --shutdown` and start the distro again");
-            ui.note("`anix interop --fix` cannot edit .wslconfig while powershell.exe cannot run");
+            ui.hint("in Windows, add this to %USERPROFILE%\\.wslconfig:");
+            ui.hint(&format!("  {}", WSL_CONFIG_INTEROP[0]));
+            ui.hint(&format!("  {}", WSL_CONFIG_INTEROP[1]));
+            ui.hint(&format!("  {}", WSL_CONFIG_INTEROP[2]));
+            ui.hint("then run `wsl --shutdown` and start the distro again");
+            ui.hint("`anix interop --fix` cannot edit .wslconfig while powershell.exe cannot run");
             Ok(1)
         }
     }
@@ -264,17 +264,17 @@ fn restart_script(distro: &str) -> String {
 /// explains the one-time cache and automates the restart after it.
 fn fix_elevation(ui: &Ui) -> Result<()> {
     if ui.dry_run {
-        ui.info("would cache one Windows elevation and restart the distro under gsudo");
-        ui.note("  gsudo cache on");
-        ui.note(&format!("  gsudo wsl -d {}", distro()));
+        ui.detail("would cache one Windows elevation and restart the distro under gsudo");
+        ui.hint("  gsudo cache on");
+        ui.hint(&format!("  gsudo wsl -d {}", distro()));
         return Ok(());
     }
     let remote =
         env::var_os("SSH_CONNECTION").is_some() || env::var_os("SSH_TTY").is_some();
     let Some(gsudo) = gsudo() else {
-        ui.note("gsudo is not installed on Windows");
-        ui.note("at the machine: winget install gerardog.gsudo");
-        ui.note("then run `gsudo cache on`, and rerun: anix interop --fix");
+        ui.hint("gsudo is not installed on Windows");
+        ui.hint("at the machine: winget install gerardog.gsudo");
+        ui.hint("then run `gsudo cache on`, and rerun: anix interop --fix");
         return Ok(());
     };
     let usable = ui
@@ -282,19 +282,19 @@ fn fix_elevation(ui: &Ui) -> Result<()> {
         .map(|output| output.success())
         .unwrap_or(false);
     if !usable {
-        ui.note(&format!("could not run {gsudo}"));
-        ui.note("start this distro from an elevated Windows terminal instead");
+        ui.hint(&format!("could not run {gsudo}"));
+        ui.hint("start this distro from an elevated Windows terminal instead");
         return Ok(());
     }
     if remote {
-        ui.note("UAC cannot be shown over SSH");
-        ui.note("at the machine, run `gsudo cache on` once");
-        ui.note("then rerun `anix interop --fix`; it restarts the distro under gsudo");
+        ui.hint("UAC cannot be shown over SSH");
+        ui.hint("at the machine, run `gsudo cache on` once");
+        ui.hint("then rerun `anix interop --fix`; it restarts the distro under gsudo");
         return Ok(());
     }
     let cached = ui.run(&gsudo, &["cache", "on"])?;
     if !cached.ok() {
-        ui.note("gsudo could not cache an elevation; run `gsudo cache on` at the machine");
+        ui.hint("gsudo could not cache an elevation; run `gsudo cache on` at the machine");
         return Ok(());
     }
     if !ui.ask(
@@ -318,8 +318,8 @@ fn fix_elevation(ui: &Ui) -> Result<()> {
     if ran.ok() {
         ui.ok("restarting under gsudo; reconnect, then rerun anix interop");
     } else {
-        ui.note("could not start the elevated restart; at the machine run:");
-        ui.note(&format!("  gsudo wsl -d {}", distro()));
+        ui.hint("could not start the elevated restart; at the machine run:");
+        ui.hint(&format!("  gsudo wsl -d {}", distro()));
     }
     Ok(())
 }

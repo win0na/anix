@@ -3,6 +3,7 @@
 # host with HOME set to the fake Mac home.
 set -u
 auth=key
+tty=0
 while (($#)); do
   case "$1" in
     -o)
@@ -13,13 +14,20 @@ while (($#)); do
       shift 2
       ;;
     -i|-p|-l|-F) shift 2 ;;
-    -tt|-t|-T|-v) shift ;;
+    -tt|-t)
+      tty=1
+      shift
+      ;;
+    -T|-v) shift ;;
     -*) shift ;;
     *) break ;;
   esac
 done
 shift
-[[ ${1:-} == -tt ]] && shift
+if [[ ${1:-} == -tt || ${1:-} == -t ]]; then
+  tty=1
+  shift
+fi
 cmd=$*
 mac=${ANIX_E2E_MAC_HOME:?}
 msys=${ANIX_E2E_MAC_SYSTEM:?}
@@ -73,4 +81,9 @@ case "$cmd" in
     exit 0
     ;;
 esac
+if (( tty )); then
+  # `ssh -t` gives the remote command a pty, where its stderr is the same
+  # stream as stdout. Merge them here so tests see the same ordering.
+  HOME=$mac exec env PATH="$ANIX_E2E_STUBS:${ANIX_E2E_BIN:-}:$PATH" bash -c "$cmd" 2>&1
+fi
 HOME=$mac exec env PATH="$ANIX_E2E_STUBS:${ANIX_E2E_BIN:-}:$PATH" bash -c "$cmd"

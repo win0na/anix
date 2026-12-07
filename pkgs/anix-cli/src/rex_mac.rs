@@ -49,7 +49,7 @@ const IN_PROGRESS_STALE: i64 = 180;
 
 pub(crate) fn run(ui: &Ui, args: &crate::rex::Args) -> Result<u8> {
     match &args.command {
-        RexCommand::Status(options) => status(ui, options),
+        RexCommand::Status => status(ui),
         RexCommand::Endpoint => endpoint(ui),
         RexCommand::Start => start(ui),
         RexCommand::Stop => stop(ui, true),
@@ -361,7 +361,7 @@ fn action_hint(ui: &Ui, ts: &rex::Tsnet) {
     if let Some(auth) = &ts.auth_url {
         ui.info(&format!("auth URL: {auth}"));
     }
-    ui.note(&format!("open {}", rex::SETTINGS_PATH));
+    ui.hint(&format!("open {}", rex::SETTINGS_PATH));
 }
 
 fn flags(_ui: &Ui) -> Result<Option<HostFlags>> {
@@ -385,11 +385,11 @@ pub(crate) fn healthy_now(ui: &Ui) -> Result<bool> {
     Ok(rex::healthy_mac(&ts) && identity_ok(ts.dns_name.as_deref(), HOSTNAME))
 }
 
-fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
+fn status(ui: &Ui) -> Result<u8> {
     let flags = match flags(ui) {
         Ok(Some(flags)) => flags,
         Err(error) => {
-            if options.json {
+            if ui.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
@@ -402,12 +402,12 @@ fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
                 );
             } else {
                 ui.fail(&format!("{error:#}"));
-                ui.note("fix local/host.toml, then rerun");
+                ui.hint("fix local/host.toml, then rerun");
             }
             return Ok(1);
         }
         Ok(None) => {
-            if options.json {
+            if ui.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
@@ -419,13 +419,13 @@ fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
                     }))?
                 );
             } else {
-                ui.note("no anix checkout; run anix install first");
+                ui.hint("no anix checkout; run anix install first");
             }
             return Ok(3);
         }
     };
     if !flags.rex {
-        if options.json {
+        if ui.json {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -442,7 +442,7 @@ fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
     }
 
     if let Err(error) = checked_app_version() {
-        if options.json {
+        if ui.json {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -455,14 +455,14 @@ fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
             );
         } else {
             ui.fail(&format!("{error:#}"));
-            ui.note("install Rex with `anix rex enable` or the host switch");
+            ui.hint("install Rex with `anix rex enable` or the host switch");
         }
         return Ok(3);
     }
     let raw = match local_status(ui) {
         Ok(raw) => raw,
         Err(error) => {
-            if options.json {
+            if ui.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
@@ -475,7 +475,7 @@ fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
                 );
             } else {
                 ui.fail(&format!("Rex is not reachable: {error:#}"));
-                ui.note("start it with `anix rex start`, or open Rex");
+                ui.hint("start it with `anix rex start`, or open Rex");
             }
             return Ok(1);
         }
@@ -487,7 +487,7 @@ fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
         code = 3;
     }
 
-    if options.json {
+    if ui.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -499,27 +499,70 @@ fn status(ui: &Ui, options: &crate::rex::StatusArgs) -> Result<u8> {
             }))?
         );
     } else {
-        match code {
-            0 => ui.ok("Rex: healthy"),
-            3 => ui.warn("Rex: action needed"),
-            _ => ui.fail("Rex: enabled but not healthy"),
+        let state = match code {
+            0 => "healthy",
+            3 => "action needed",
+            _ => "enabled but not healthy",
+        };
+        let https = match (
+            ts.https_state.as_deref().unwrap_or("not reported"),
+            ts.https_url.as_deref().unwrap_or(""),
+        ) {
+            ("not reported", "") => "not reported".to_string(),
+            (state, "") => state.to_string(),
+            (state, url) => format!("{state} {url}"),
+        };
+        let mut rows = vec![
+            ("Rex", state.to_string()),
+            (
+                "tsnet",
+                ts.state.as_deref().unwrap_or("not reported").to_string(),
+            ),
+            ("HTTPS", https),
+            (
+                "MagicDNS",
+                ts.dns_name.as_deref().unwrap_or("not reported").to_string(),
+            ),
+            (
+                "allow tailnet members",
+                match ts.allow_members {
+                    Some(true) => "true",
+                    Some(false) => "false",
+                    None => "not reported",
+                }
+                .to_string(),
+            ),
+        ];
+        if let Some(error) = ts
+            .error
+            .as_deref()
+            .map(rex::redact_key_tokens)
+            .filter(|error| !error.trim().is_empty())
+        {
+            rows.push(("tsnet error", error));
         }
-        print_tsnet(ui, &ts);
+        if let Some(auth) = &ts.auth_url {
+            rows.push(("auth URL", auth.clone()));
+        }
+        ui.key_values(&rows);
         if rex::healthy_mac(&ts) && !identity {
             ui.warn(&format!(
                 "tsnet node is {}, not {HOSTNAME}",
                 ts.dns_name.as_deref().unwrap_or("unknown")
             ));
-            ui.note("rename it in Rex → Settings → Server → Tailscale, or accept the -1 suffix");
+            ui.hint("rename it in Rex → Settings → Server → Tailscale, or accept the -1 suffix");
         }
         if rex::needs_action(&ts) {
-            action_hint(ui, &ts);
+            if ts.auth_url.is_some() {
+                ui.hint("open the auth URL, then rerun `anix rex status`");
+            }
+            ui.hint(&format!("open {}", rex::SETTINGS_PATH));
         }
         if ts.state.as_deref() == Some("disabled") {
-            ui.note("tsnet is off; run `anix rex repair --login` to enroll");
+            ui.hint("tsnet is off; run `anix rex repair --login` to enroll");
         }
         if code == 1 {
-            ui.note("start it with `anix rex start`, or open Rex");
+            ui.hint("start it with `anix rex start`, or open Rex");
         }
     }
     Ok(code)
@@ -570,12 +613,12 @@ fn endpoint(ui: &Ui) -> Result<u8> {
     match flags(ui)? {
         Some(flags) if !flags.rex => {
             ui.fail("Rex: disabled in local/host.toml");
-            ui.note("run `anix rex enable` or the host install to enable it");
+            ui.hint("run `anix rex enable` or the host install to enable it");
             return Ok(3);
         }
         Some(_) => {}
         None => {
-            ui.note("no anix checkout; run anix install first");
+            ui.hint("no anix checkout; run anix install first");
             return Ok(3);
         }
     }
@@ -602,7 +645,7 @@ fn endpoint(ui: &Ui) -> Result<u8> {
     if let (Some(url), Some("available")) = (ts.https_url.as_deref(), ts.https_state.as_deref()) {
         if ts.allow_members != Some(false) {
             ui.fail("Rex tsnet does not report tailnet members off; the endpoint is not verified");
-            ui.note(&format!(
+            ui.hint(&format!(
                 "open {} and turn off Allow tailnet members",
                 rex::SETTINGS_PATH
             ));
@@ -617,7 +660,7 @@ fn endpoint(ui: &Ui) -> Result<u8> {
             "Rex endpoint (unverified): https://{}",
             dns.trim_end_matches('.')
         ));
-        ui.note("HTTPS is not available yet; this name comes from tailscale.dns_name");
+        ui.hint("HTTPS is not available yet; this name comes from tailscale.dns_name");
         return Ok(3);
     }
     if let Some(state) = &ts.state {
@@ -661,7 +704,7 @@ fn host_fallback(ui: &Ui) -> Result<u8> {
     ui.warn(&format!(
         "Rex app server is down; Rex-node fallback (unverified): https://{name}"
     ));
-    ui.note("open Rex, then verify with `anix rex endpoint`");
+    ui.hint("open Rex, then verify with `anix rex endpoint`");
     Ok(3)
 }
 
@@ -699,7 +742,7 @@ fn hosts_list(ui: &Ui) -> Result<u8> {
         Ok(home) => home,
         Err(error) => {
             ui.fail(&format!("Rex is not reachable: {error:#}"));
-            ui.note("start it with `anix rex start`, or open Rex");
+            ui.hint("start it with `anix rex start`, or open Rex");
             return Ok(3);
         }
     };
@@ -732,7 +775,7 @@ fn hosts_list(ui: &Ui) -> Result<u8> {
             ui.info(&format!("{name}: {endpoint}"));
         }
     }
-    ui.note("this is the CLI list; the Rex GUI may differ");
+    ui.hint("this is the CLI list; the Rex GUI may differ");
     Ok(0)
 }
 
@@ -799,7 +842,7 @@ fn probe_builtin(ui: &Ui, program: &str, route: &Value) -> Result<u8> {
         return Ok(3);
     };
     if ui.dry_run {
-        ui.info("would probe the builtin Rex endpoint with `whoami`");
+        ui.detail("would probe the builtin Rex endpoint with `whoami`");
         return Ok(0);
     }
     let name = crate::rex::rex_peer_dns(route, suffix, HOSTNAME);
@@ -837,11 +880,11 @@ fn print_unverified(ui: &Ui) {
         }
     }
     if printed {
-        ui.note("app/server reachable, CLI cannot route over the host node");
+        ui.hint("app/server reachable, CLI cannot route over the host node");
     } else {
         ui.info("no verified or unverified Rex endpoint is available from this route");
     }
-    ui.note("the CLI cannot route over the host node until it is running");
+    ui.hint("the CLI cannot route over the host node until it is running");
 }
 
 // ---------------------------------------------------------------------------
@@ -864,7 +907,7 @@ fn wait_for_quit(attempts: u32) -> bool {
 /// to `pkill` when AppleScript cannot reach the app.
 fn quit_app(ui: &Ui) -> Result<bool> {
     if ui.dry_run {
-        ui.info("would quit Rex");
+        ui.detail("would quit Rex");
         return Ok(true);
     }
     if !app_running() {
@@ -880,7 +923,7 @@ fn quit_app(ui: &Ui) -> Result<bool> {
 
 fn start(ui: &Ui) -> Result<u8> {
     if ui.dry_run {
-        ui.info("would open Rex and wait for its app server");
+        ui.detail("would open Rex and wait for its app server");
         return Ok(0);
     }
     if local_status(ui).is_ok() {
@@ -905,7 +948,7 @@ fn start(ui: &Ui) -> Result<u8> {
         }
         None => {
             ui.warn("Rex opened, but its server is not reachable yet");
-            ui.note("give it a moment, then run `anix rex status`");
+            ui.hint("give it a moment, then run `anix rex status`");
             Ok(3)
         }
     }
@@ -913,7 +956,7 @@ fn start(ui: &Ui) -> Result<u8> {
 
 fn stop(ui: &Ui, confirm: bool) -> Result<u8> {
     if ui.dry_run {
-        ui.info("would quit Rex; the app owns the server");
+        ui.detail("would quit Rex; the app owns the server");
         return Ok(0);
     }
     if !app_running() {
@@ -934,13 +977,13 @@ fn stop(ui: &Ui, confirm: bool) -> Result<u8> {
         return Ok(1);
     }
     ui.ok("Rex quit; its app server is stopped");
-    ui.note("`anix rex start` opens it again");
+    ui.hint("`anix rex start` opens it again");
     Ok(0)
 }
 
 fn restart(ui: &Ui) -> Result<u8> {
     if ui.dry_run {
-        ui.info("would quit Rex, wait for exit, then open it again");
+        ui.detail("would quit Rex, wait for exit, then open it again");
         return Ok(0);
     }
     if !app_running() {
@@ -1038,7 +1081,7 @@ fn config_reload(ui: &Ui) -> Result<u8> {
         || text.to_ascii_lowercase().contains("forbidden")
         || text.to_ascii_lowercase().contains("permission")
     {
-        ui.note("local-only methods need the app's Unix listener, not a TCP target");
+        ui.hint("local-only methods need the app's Unix listener, not a TCP target");
         return Ok(3);
     }
     Ok(1)
@@ -1052,7 +1095,7 @@ fn doctor(ui: &Ui) -> Result<u8> {
     let flags = match flags(ui)? {
         Some(flags) => flags,
         None => {
-            ui.note("no anix checkout; run anix install first");
+            ui.hint("no anix checkout; run anix install first");
             return Ok(3);
         }
     };
@@ -1078,7 +1121,7 @@ fn doctor(ui: &Ui) -> Result<u8> {
                 ui.warn(&format!(
                     "Rex.app: version {version}, older than {MIN_VERSION}"
                 ));
-                ui.note("open Rex and update it with Sparkle");
+                ui.hint("open Rex and update it with Sparkle");
                 actions = true;
             } else {
                 ui.ok(&format!("Rex.app: version {version}"));
@@ -1086,7 +1129,7 @@ fn doctor(ui: &Ui) -> Result<u8> {
         }
         Err(error) => {
             ui.fail(&format!("Rex.app: {error:#}"));
-            ui.note("install Rex with `anix rex enable` or the host switch");
+            ui.hint("install Rex with `anix rex enable` or the host switch");
             hard = true;
         }
     }
@@ -1106,7 +1149,7 @@ fn doctor(ui: &Ui) -> Result<u8> {
                     "Rex tsnet: {}",
                     ts.state.as_deref().unwrap_or("not reported")
                 ));
-                ui.note(&format!("open {}", rex::SETTINGS_PATH));
+                ui.hint(&format!("open {}", rex::SETTINGS_PATH));
                 actions = true;
             }
             let identity = identity_ok(ts.dns_name.as_deref(), HOSTNAME);
@@ -1117,7 +1160,7 @@ fn doctor(ui: &Ui) -> Result<u8> {
                     "Rex tsnet identity: {}",
                     ts.dns_name.as_deref().unwrap_or("not reported")
                 ));
-                ui.note("expect amac-rex (a -1 suffix is accepted)");
+                ui.hint("expect amac-rex (a -1 suffix is accepted)");
                 actions = true;
             }
             if ts.https_state.as_deref() == Some("available") && ts.https_url.is_some() {
@@ -1127,27 +1170,27 @@ fn doctor(ui: &Ui) -> Result<u8> {
                 ));
             } else {
                 ui.warn("Rex HTTPS: not available");
-                ui.note("enable HTTPS in the tailnet admin console and MagicDNS");
+                ui.hint("enable HTTPS in the tailnet admin console and MagicDNS");
                 actions = true;
             }
             if ts.allow_members == Some(false) {
                 ui.ok("Rex allow tailnet members: false");
             } else if ts.allow_members == Some(true) {
                 ui.warn("Rex allow tailnet members is true");
-                ui.note(&format!(
+                ui.hint(&format!(
                     "turn off Allow tailnet members in {}",
                     rex::SETTINGS_PATH
                 ));
                 actions = true;
             } else {
                 ui.warn("Rex allow tailnet members: not reported");
-                ui.note(&format!("check {}", rex::SETTINGS_PATH));
+                ui.hint(&format!("check {}", rex::SETTINGS_PATH));
                 actions = true;
             }
         }
         Err(error) => {
             ui.fail(&format!("Rex app server: not reachable: {error:#}"));
-            ui.note("`anix rex start` opens Rex");
+            ui.hint("`anix rex start` opens Rex");
             hard = true;
         }
     }
@@ -1158,18 +1201,18 @@ fn doctor(ui: &Ui) -> Result<u8> {
             ui.ok(&format!("LaunchAgent: {label}"));
         } else if installed {
             ui.warn(&format!("LaunchAgent: {label} is installed but not loaded"));
-            ui.note("log out and back in, or run the host switch");
+            ui.hint("log out and back in, or run the host switch");
             actions = true;
         } else {
             ui.warn(&format!("LaunchAgent: {label} is not installed"));
-            ui.note("run `anix rex enable` or the host switch to install both agents");
+            ui.hint("run `anix rex enable` or the host switch to install both agents");
             actions = true;
         }
     }
 
     if let Some(mismatch) = prefs_mismatch() {
         ui.warn(&format!("Rex preferences: {mismatch}"));
-        ui.note("run `anix rex repair --login` in a GUI session to rewrite them");
+        ui.hint("run `anix rex repair --login` in a GUI session to rewrite them");
         actions = true;
     }
 
@@ -1177,7 +1220,7 @@ fn doctor(ui: &Ui) -> Result<u8> {
         host_tailscale_checks(ui, &mut actions);
     } else {
         ui.warn("host Tailscale: off in local/host.toml");
-        ui.note("SSH and the NFS mount need the host node; run `anix tailscale enable`");
+        ui.hint("SSH and the NFS mount need the host node; run `anix tailscale enable`");
     }
 
     if tsnet_healthy {
@@ -1187,7 +1230,7 @@ fn doctor(ui: &Ui) -> Result<u8> {
         let secrets = Secrets::new(&nix);
         if secrets.tailscale_key().is_err() {
             ui.warn("tailscale-authkey: not readable from sops");
-            ui.note("restore the age key from Apple Passwords, or log in through Rex → Settings → Server → Tailscale");
+            ui.hint("restore the age key from Apple Passwords, or log in through Rex → Settings → Server → Tailscale");
             actions = true;
         } else {
             ui.ok("tailscale-authkey: readable");
@@ -1223,7 +1266,7 @@ fn host_tailscale_checks(ui: &Ui, actions: &mut bool) {
         Ok(status) => status,
         Err(error) => {
             ui.warn(&format!("host Tailscale: unavailable: {error:#}"));
-            ui.note("run `anix tailscale enable`");
+            ui.hint("run `anix tailscale enable`");
             *actions = true;
             return;
         }
@@ -1234,7 +1277,7 @@ fn host_tailscale_checks(ui: &Ui, actions: &mut bool) {
         .unwrap_or("unknown");
     if state != "Running" {
         ui.warn(&format!("host Tailscale: {state}"));
-        ui.note("run `anix tailscale enable`");
+        ui.hint("run `anix tailscale enable`");
         *actions = true;
         return;
     }
@@ -1281,12 +1324,12 @@ fn host_tailscale_checks(ui: &Ui, actions: &mut bool) {
     match expiry_state(expiry, &utc_now()) {
         Expiry::Expired => {
             ui.warn("host node key: expired");
-            ui.note("re-auth the host node in the tailnet admin console");
+            ui.hint("re-auth the host node in the tailnet admin console");
             *actions = true;
         }
         Expiry::Today => {
             ui.warn("host node key: expires today");
-            ui.note("re-auth the host node in the tailnet admin console");
+            ui.hint("re-auth the host node in the tailnet admin console");
             *actions = true;
         }
         Expiry::Ok => ui.ok("host node key: not expired"),
@@ -1449,8 +1492,8 @@ fn apply_prefs(ui: &Ui) -> Result<u8> {
 
 fn apply_prefs_values(ui: &Ui, include_enabled: bool) -> Result<u8> {
     let Some(uid) = gui_session() else {
-        ui.note("no GUI session; Rex preferences were not written");
-        ui.note("run `anix rex repair --login` from the Mac's own GUI session");
+        ui.hint("no GUI session; Rex preferences were not written");
+        ui.hint("run `anix rex repair --login` from the Mac's own GUI session");
         return Ok(3);
     };
     // Write the name and policy first; `tailnet-enabled` is last so a partial
@@ -1471,10 +1514,10 @@ fn apply_prefs_values(ui: &Ui, include_enabled: bool) -> Result<u8> {
             continue;
         }
         if !defaults_write(&uid, key, value, *kind) {
-            ui.note(&format!(
+            ui.hint(&format!(
                 "could not write {PREF_DOMAIN} {key} through the GUI session"
             ));
-            ui.note("run `anix rex repair --login` from the Mac's own GUI session");
+            ui.hint("run `anix rex repair --login` from the Mac's own GUI session");
             return Ok(3);
         }
     }
@@ -1484,7 +1527,7 @@ fn apply_prefs_values(ui: &Ui, include_enabled: bool) -> Result<u8> {
             Some(actual) if pref_value_matches(key, value, *kind, &actual) => {}
             Some(actual) => wrong.push(format!("{key} is {actual}, expected {value}")),
             None => {
-                ui.note(&format!(
+                ui.hint(&format!(
                     "could not determine the effective defaults domain for {key}"
                 ));
                 return Ok(3);
@@ -1493,7 +1536,7 @@ fn apply_prefs_values(ui: &Ui, include_enabled: bool) -> Result<u8> {
     }
     if !wrong.is_empty() {
         ui.warn(&format!("Rex preferences did not verify: {}", wrong.join("; ")));
-        ui.note("run `anix rex repair --login` from the Mac's own GUI session");
+        ui.hint("run `anix rex repair --login` from the Mac's own GUI session");
         return Ok(3);
     }
     ui.ok(&format!("Rex preferences: {HOSTNAME}, tailnet members off"));
@@ -1966,7 +2009,7 @@ fn redact_secret(text: &str, secret: &str) -> String {
 
 fn settings_key_hint(ui: &Ui, ts: &rex::Tsnet) {
     action_hint(ui, ts);
-    ui.note("if the device already started, disable Serve over Tailscale in Rex, quit and reopen Rex, then retry");
+    ui.hint("if the device already started, disable Serve over Tailscale in Rex, quit and reopen Rex, then retry");
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2021,7 +2064,7 @@ fn attempt_enrol(
         Ok(key) => key,
         Err(error) => {
             ui.fail(&format!("{error:#}"));
-            ui.note("restore the age key from Apple Passwords, or log in through Rex → Settings → Server → Tailscale");
+            ui.hint("restore the age key from Apple Passwords, or log in through Rex → Settings → Server → Tailscale");
             return Ok(3);
         }
     };
@@ -2034,8 +2077,8 @@ fn attempt_enrol(
     if class == ErrorClass::Auth && state.key_sha256.as_deref() == Some(hash.as_str()) {
         let safe_error = redact_secret(&error_text, &key);
         ui.warn(&format!("Rex rejected this auth key: {safe_error}"));
-        ui.note("create a new tailscale-authkey on anix (`anix tailscale key`), then retry");
-        ui.note("or log in through Rex → Settings → Server → Tailscale");
+        ui.hint("create a new tailscale-authkey on anix (`anix tailscale key`), then retry");
+        ui.hint("or log in through Rex → Settings → Server → Tailscale");
         return Ok(3);
     }
     if class == ErrorClass::Unknown
@@ -2048,7 +2091,7 @@ fn attempt_enrol(
         } else {
             safe_error
         }));
-        ui.note("this error is not transient; fix it before retrying");
+        ui.hint("this error is not transient; fix it before retrying");
         return Ok(3);
     }
 
@@ -2099,7 +2142,7 @@ fn attempt_enrol(
         Err(error) => {
             lock.mutate(root, |enrol| enrol.finish_failure())?;
             ui.fail(&format!("Rex enrolment did not finish: {error:#}"));
-            ui.note("quit and reopen Rex, then run `anix rex repair`");
+            ui.hint("quit and reopen Rex, then run `anix rex repair`");
             return Ok(3);
         }
     };
@@ -2169,21 +2212,21 @@ fn attempt_enrol(
     };
     match classify_error(outcome_text) {
         ErrorClass::Auth => {
-            ui.note("the key is not accepted; create a new one on anix → `anix tailscale key`");
+            ui.hint("the key is not accepted; create a new one on anix → `anix tailscale key`");
             Ok(3)
         }
         ErrorClass::Https => {
-            ui.note("the key was accepted; fix HTTPS/MagicDNS/certificate, then retry with the same key");
+            ui.hint("the key was accepted; fix HTTPS/MagicDNS/certificate, then retry with the same key");
             retry_note(ui, retry_left);
             Ok(1)
         }
         ErrorClass::Transient => {
-            ui.note("transient failure");
+            ui.hint("transient failure");
             retry_note(ui, retry_left);
             Ok(1)
         }
         ErrorClass::Unknown => {
-            ui.note("this is not a transient error; fix it before retrying");
+            ui.hint("this is not a transient error; fix it before retrying");
             Ok(3)
         }
     }
@@ -2207,9 +2250,9 @@ fn mode_allows(actionable: bool, mode: Attempt) -> bool {
 /// Never promise a background retry after the third failed attempt.
 fn retry_note(ui: &Ui, retry_left: bool) {
     if retry_left {
-        ui.note("the retry LaunchAgent will try again");
+        ui.hint("the retry LaunchAgent will try again");
     } else {
-        ui.note("retry budget exhausted (3 attempts); run `anix rex repair` after fixing");
+        ui.hint("retry budget exhausted (3 attempts); run `anix rex repair` after fixing");
     }
 }
 
@@ -2228,27 +2271,27 @@ fn repair(ui: &Ui, options: &crate::rex::RepairArgs) -> Result<u8> {
         let flags = match flags(ui)? {
             Some(flags) => flags,
             None => {
-                ui.note("no anix checkout; run anix install first");
+                ui.hint("no anix checkout; run anix install first");
                 return Ok(3);
             }
         };
         if !flags.rex {
-            ui.info("Rex: disabled in local/host.toml; nothing to repair");
+            ui.detail("Rex: disabled in local/host.toml; nothing to repair");
             return Ok(0);
         }
         let root = require_checkout()?;
-        ui.info(&format!(
+        ui.detail(&format!(
             "would check {} and apply the tailnet preferences only after a healthy node",
             host::path(&root).display()
         ));
         if options.temporary {
-            ui.info("would run a temporary `rex server tailscale on` if disabled");
+            ui.detail("would run a temporary `rex server tailscale on` if disabled");
         }
         if options.login {
-            ui.info("would record session_started and enroll once if disabled");
+            ui.detail("would record session_started and enroll once if disabled");
         }
         if options.retry {
-            ui.info("would act only on a pending failure or retry_due");
+            ui.detail("would act only on a pending failure or retry_due");
         }
         return Ok(0);
     }
@@ -2306,7 +2349,7 @@ fn login(ui: &Ui, root: &Path, lock: &Lock) -> Result<u8> {
         Ok(raw) => raw,
         Err(_) => {
             ui.ok("Rex opened; the login session is recorded");
-            ui.note("the server is not reachable yet; the retry LaunchAgent handles pending enrollment");
+            ui.hint("the server is not reachable yet; the retry LaunchAgent handles pending enrollment");
             return Ok(pref_code);
         }
     };
@@ -2328,7 +2371,7 @@ fn login(ui: &Ui, root: &Path, lock: &Lock) -> Result<u8> {
             ui.ok("login session recorded");
             return Ok(0);
         } else if code == 1 {
-            ui.note("the login session is recorded");
+            ui.hint("the login session is recorded");
             retry_note(ui, budget_left(root, lock));
             return Ok(0);
         }
@@ -2345,7 +2388,7 @@ fn retry(ui: &Ui, root: &Path, lock: &Lock) -> Result<u8> {
     }
     if let Err(error) = checked_app_version() {
         ui.fail(&format!("{error:#}"));
-        ui.note("open Rex and update it with Sparkle, or run the host switch");
+        ui.hint("open Rex and update it with Sparkle, or run the host switch");
         return Ok(3);
     }
     if !app_running() {
@@ -2421,7 +2464,7 @@ fn default_repair(ui: &Ui, root: &Path, lock: &Lock, temporary: bool) -> Result<
     }
     if let Err(error) = checked_app_version() {
         ui.fail(&format!("{error:#}"));
-        ui.note("install Rex with `anix rex enable` or the host switch");
+        ui.hint("install Rex with `anix rex enable` or the host switch");
         return Ok(3);
     }
     if local_status(ui).is_err() {
@@ -2435,7 +2478,7 @@ fn default_repair(ui: &Ui, root: &Path, lock: &Lock, temporary: bool) -> Result<
             ui.fail(&format!(
                 "Rex app server is not ready after opening it: {error:#}"
             ));
-            ui.note("open Rex from the Applications folder, then retry");
+            ui.hint("open Rex from the Applications folder, then retry");
             return Ok(3);
         }
     };
@@ -2444,7 +2487,7 @@ fn default_repair(ui: &Ui, root: &Path, lock: &Lock, temporary: bool) -> Result<
         lock.mutate(root, |enrol| enrol.mark_healthy(now()))?;
         ui.ok("Rex is healthy");
         if temporary {
-            ui.note("--temporary does not write the persistent preference");
+            ui.hint("--temporary does not write the persistent preference");
             return Ok(0);
         }
         return apply_prefs(ui);
@@ -2461,7 +2504,7 @@ fn default_repair(ui: &Ui, root: &Path, lock: &Lock, temporary: bool) -> Result<
         apply_pre_enrol_prefs(ui)?;
         let code = attempt_enrol(ui, root, lock, &ts, Attempt::Repair)?;
         if code == 1 {
-            ui.note("interactive repair made one attempt");
+            ui.hint("interactive repair made one attempt");
             retry_note(ui, budget_left(root, lock));
             return Ok(3);
         }
@@ -2476,7 +2519,7 @@ fn default_repair(ui: &Ui, root: &Path, lock: &Lock, temporary: bool) -> Result<
         "Rex tsnet is {}; not ready",
         ts.state.as_deref().unwrap_or("not reported")
     ));
-    ui.note(&format!("check {}", rex::SETTINGS_PATH));
+    ui.hint(&format!("check {}", rex::SETTINGS_PATH));
     Ok(3)
 }
 
@@ -2503,7 +2546,7 @@ fn temporary_repair(ui: &Ui) -> Result<u8> {
         ui.fail("temporary tsnet enable failed");
         return Ok(3);
     }
-    ui.note("verify with `anix rex status`; the persistent switch is the app preference");
+    ui.hint("verify with `anix rex status`; the persistent switch is the app preference");
     if let Some(raw) = wait_for_status(ui, 5) {
         let ts = rex::tsnet(&raw);
         print_tsnet(ui, &ts);
@@ -2524,12 +2567,12 @@ fn enable(ui: &Ui) -> Result<u8> {
     let mut flags = HostFlags::load(&root)?;
     flags.rex = true;
     if ui.dry_run {
-        ui.info(&format!(
+        ui.detail(&format!(
             "would write {}: tailscale = {}, rex = true",
             host::path(&root).display(),
             flags.tailscale
         ));
-        ui.info("would switch the host, open Rex, and repair tsnet");
+        ui.detail("would switch the host, open Rex, and repair tsnet");
         return Ok(0);
     }
     {
@@ -2541,7 +2584,7 @@ fn enable(ui: &Ui) -> Result<u8> {
     ui.ok("Rex is enabled in local/host.toml and the switch applied");
     let secrets = Secrets::new(&nix);
     if secrets.tailscale_key().is_err() {
-        ui.note("no readable tailscale-authkey; log in through Rex → Settings → Server → Tailscale");
+        ui.hint("no readable tailscale-authkey; log in through Rex → Settings → Server → Tailscale");
     }
     // Open the app and run the repair body after the switch. The repair body
     // also recovers a running app whose server was stopped. This is the only
@@ -2558,12 +2601,12 @@ fn disable(ui: &Ui) -> Result<u8> {
     let root = require_checkout()?;
     if ui.dry_run {
         let flags = HostFlags::load(&root)?;
-        ui.info(&format!(
+        ui.detail(&format!(
             "would write {}: tailscale = {}, rex = false",
             host::path(&root).display(),
             flags.tailscale
         ));
-        ui.info("would delete local/rex-enrol.json and unload both LaunchAgents");
+        ui.detail("would delete local/rex-enrol.json and unload both LaunchAgents");
         return Ok(0);
     }
     {
@@ -2609,7 +2652,7 @@ fn disable(ui: &Ui) -> Result<u8> {
                 ui.warn(&format!(
                     "could not remove the {label} LaunchAgent plist: {error}"
                 ));
-                ui.note(&format!("delete {} by hand", path.display()));
+                ui.hint(&format!("delete {} by hand", path.display()));
             }
         }
     }
@@ -2618,9 +2661,9 @@ fn disable(ui: &Ui) -> Result<u8> {
         ui.ok("Rex is disabled; both LaunchAgents are unloaded and removed, and the enrolment record is gone");
     } else {
         ui.warn("Rex is disabled, but a LaunchAgent did not unload or could not be removed");
-        ui.note("log out and back in, then delete the plist by hand if it returns");
+        ui.hint("log out and back in, then delete the plist by hand if it returns");
     }
-    ui.note("the Mac app stays installed and keeps running until you quit it");
+    ui.hint("the Mac app stays installed and keeps running until you quit it");
     Ok(if unloaded { 0 } else { 3 })
 }
 

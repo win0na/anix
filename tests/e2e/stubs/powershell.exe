@@ -32,7 +32,12 @@ if [[ -n $cmd ]]; then
       fi
       exit 0 ;;
     *USERPROFILE*) printf '%s\r\n' "${ANIX_E2E_WIN_HOME:?}"; exit 0 ;;
-    *LOCALAPPDATA*) printf '%s\r\n' "${ANIX_E2E_WIN_LOCALAPPDATA:-C:\\Users\\e2e\\AppData\\Local}"; exit 0 ;;
+    '$env:LOCALAPPDATA')
+      printf '%s\r\n' "${ANIX_E2E_WIN_LOCALAPPDATA:-C:\\Users\\e2e\\AppData\\Local}"
+      exit 0 ;;
+    # The staging command also mentions %LOCALAPPDATA%, but the real
+    # New-Item/Copy-Item pipeline is silent. Only the exact query prints.
+    *LOCALAPPDATA*) exit 0 ;;
     *TEMP*) printf '%s\r\n' "${ANIX_E2E_WIN_TEMP:?}"; exit 0 ;;
     *Administrator*) printf '%s\r\n' "${ANIX_E2E_ADMIN:-True}"; exit 0 ;;
     *) exit 1 ;;
@@ -112,6 +117,9 @@ case "$action" in
       # Windows node is renamed before the Linux node claims the same name.
       : >"$ANIX_E2E_WIN_ROOT/windows-action.ok"
     fi
+    # Real install.ps1 narrates through Say, which writes to stdout. Keeping
+    # that on the stub makes `--json` prove it redirects child stdout.
+    printf '%s\n' '==> Tailscale is up as apc'
     if [[ -n $auth_key_file ]]; then
       if [[ -f $auth_key_file ]]; then
         bytes=$(wc -c <"$auth_key_file")

@@ -216,7 +216,7 @@ pub fn ensure_extras(ui: &Ui, root: &Path, user: &str, distro: &str) {
                     // `[interop]` is read by WSL at distro start, so the
                     // settings only apply after a shutdown. The step is the
                     // user's to run: it stops every distro.
-                    ui.note(INTEROP_SHUTDOWN_NOTE);
+                    ui.hint(INTEROP_SHUTDOWN_NOTE);
                 }
                 InteropOutcome::Unchanged => {}
                 InteropOutcome::Failed => {

@@ -70,6 +70,12 @@
       flake = false;
     };
 
+    # Build output prettifier for nixos-rebuild and darwin-rebuild. rom pins
+    # its own nixpkgs because it needs an unstable channel even on amac.
+    rom = {
+      url = "github:manic-systems/rom";
+    };
+
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";

@@ -151,6 +151,31 @@ assert_contains() {
   [[ $1 == *"$2"* ]] || { echo "missing text: $2" >&2; return 1; }
 }
 
+# Run with stdout and stderr kept apart: `$output` is stdout, `$stderr` is
+# stderr. Requires bats 1.5 or newer (declared by the files that use it).
+e2e_run_split() {
+  run --separate-stderr "$@"
+}
+
+# The stdout of a JSON command must be exactly one object, with no merged
+# narration or second document.
+# shellcheck disable=SC2154  # bats' run sets output and stderr
+e2e_assert_json_object() {
+  printf '%s' "$output" |
+    jq -s -e 'length == 1 and (.[0] | type) == "object"' >/dev/null || {
+      echo "stdout is not exactly one JSON object:" >&2
+      printf '%s\n' "$output" >&2
+      return 1
+    }
+}
+
+# Run the command with the streams apart and assert stdout is one JSON
+# object. The test still checks `$status` and may read `$output` and `$stderr`.
+e2e_run_json() {
+  e2e_run_split "$@"
+  e2e_assert_json_object
+}
+
 E2E_USER=${E2E_USER:-$(id -un)}
 export E2E_USER
 # The CLI derives its default user from USER or LOGNAME. Keep them in step with

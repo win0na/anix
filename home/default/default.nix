@@ -1,5 +1,10 @@
-{ config, lib, pkgs, userName, macUserName ? null, macHost ? "amac", projectsDir ? "src", projectsPath ? null, ... }:
+{ config, lib, pkgs, inputs, userName, macUserName ? null, macHost ? "amac", projectsDir ? "src", projectsPath ? null, ... }:
 
+let
+  # rom has no x86_64-darwin package, so amac-intel falls back to the plain
+  # rebuild log. anix and aarch64-darwin get the tree view.
+  rom = inputs.rom.packages.${pkgs.stdenv.hostPlatform.system}.rom or null;
+in
 {
   imports = [
     ./editors
@@ -14,7 +19,17 @@
   home.packages = [
     pkgs.anix-cli
     pkgs.trzsz-ssh
-  ];
+  ] ++ lib.optional (rom != null) rom;
+
+  # Only a host with the rom package gets rom's config. xdg.configFile follows
+  # XDG_CONFIG_HOME, which home.file.$HOME/.config does not.
+  xdg.configFile."rom/config.toml" = lib.mkIf (rom != null) {
+    text = ''
+      format = "tree"
+      icons = "auto"
+      summary = "concise"
+    '';
+  };
   home.sessionPath = [ "$HOME/.local/bin" ]
     ++ lib.optional (pkgs.stdenv.hostPlatform.isDarwin && pkgs.stdenv.hostPlatform.isAarch64) "/opt/homebrew/bin";
   home.sessionVariables = {

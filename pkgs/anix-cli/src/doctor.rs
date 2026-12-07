@@ -1,6 +1,7 @@
 use std::fs;
 
 use anyhow::Result;
+use comfy_table::{Cell, Color, ContentArrangement, Table};
 use serde::Serialize;
 
 use crate::cli::{DoctorArgs, Host};
@@ -11,7 +12,7 @@ use crate::probe::{self, Facts};
 use crate::rex;
 use crate::secrets::{self, Secrets};
 use crate::tailscale;
-use crate::ui::Ui;
+use crate::ui::{preset, Ui};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -86,7 +87,7 @@ struct Report<'a> {
     checks: &'a [Check],
 }
 
-pub fn run(args: DoctorArgs) -> Result<u8> {
+pub fn run(ui: &Ui, args: DoctorArgs) -> Result<u8> {
     let loaded = config::load();
     let facts = probe::facts(&loaded);
     let checks = inspect(&facts, &loaded, args.host);
@@ -100,10 +101,10 @@ pub fn run(args: DoctorArgs) -> Result<u8> {
         checks: &checks,
     };
 
-    if args.json {
+    if ui.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        print_human(&report);
+        print_human(&report, ui);
     }
 
     Ok(code)
@@ -838,7 +839,16 @@ fn secrets_check(loaded: &Loaded, host: &'static str) -> Check {
     }
 }
 
-fn print_human(report: &Report) {
+fn print_human(report: &Report, ui: &Ui) {
+    let color = ui.color_stdout();
+    let unicode = ui.unicode();
+    let paint = |text: &str, style: console::Style| {
+        if color {
+            style.apply_to(text).to_string()
+        } else {
+            text.to_string()
+        }
+    };
     let facts = report.facts;
     let mut place = facts.system.clone();
     if let Some(release) = &facts.release {
@@ -848,40 +858,52 @@ fn print_human(report: &Report) {
     if facts.wsl {
         place.push_str(" (WSL)");
     }
+    let separator = if unicode { "—" } else { "-" };
 
     println!(
         "{} {}{}",
         paint("anix doctor", console::Style::new().bold()),
         report.version,
-        paint(&format!(" — {place}"), console::Style::new().dim())
+        paint(&format!(" {separator} {place}"), console::Style::new().dim())
     );
     println!();
 
-    let width = report.checks.iter().map(|c| c.id.len()).max().unwrap_or(0);
+    let mut table = Table::new();
+    table
+        .load_style(preset(unicode))
+        .set_content_arrangement(ContentArrangement::Dynamic);
+    table.set_width(crate::ui::table_width());
+    table.set_header(vec!["", "check", "result"]);
     for check in report.checks {
-        let (label, style) = match check.status {
-            Status::Ok => ("ok", console::Style::new().green()),
-            Status::Warn => ("warn", console::Style::new().yellow()),
-            Status::Fail => ("fail", console::Style::new().red()),
-            Status::Action => ("todo", console::Style::new().yellow()),
+        let (label, cell_color) = match check.status {
+            Status::Ok => ("ok", Color::Green),
+            Status::Warn => ("warn", Color::Yellow),
+            Status::Fail => ("fail", Color::Red),
+            Status::Action => ("todo", Color::Yellow),
         };
-        println!(
-            "  {}  {:<width$}  {}",
-            paint(&format!("{label:<4}"), style),
-            check.id,
-            check.summary,
-            width = width
-        );
+        let mut status = Cell::new(label);
+        if color {
+            status = status.fg(cell_color);
+        }
+        table.add_row(vec![status, Cell::new(check.id), Cell::new(&check.summary)]);
+    }
+    println!("{table}");
+
+    // Keep the bordered table to the three short columns. Detail and fix text
+    // is free-form (paths, error messages, commands), so print it below where
+    // it can wrap without distorting the grid.
+    for check in report.checks {
+        if check.detail.is_none() && check.fix.is_none() {
+            continue;
+        }
+        println!("  {}", check.id);
         if let Some(detail) = &check.detail {
-            println!("        {:<width$}  {}", "", detail, width = width);
+            for line in detail.lines() {
+                println!("    {line}");
+            }
         }
         if let Some(fix) = &check.fix {
-            println!(
-                "        {:<width$}  {}",
-                "",
-                paint(&format!("fix: {fix}"), console::Style::new().dim()),
-                width = width
-            );
+            println!("  fix: {fix}");
         }
     }
 
@@ -939,24 +961,6 @@ fn plural(count: usize) -> &'static str {
     } else {
         "s"
     }
-}
-
-fn paint(text: &str, style: console::Style) -> String {
-    if colors() {
-        style.apply_to(text).to_string()
-    } else {
-        text.to_string()
-    }
-}
-
-fn colors() -> bool {
-    if std::env::var_os("NO_COLOR").is_some() {
-        return false;
-    }
-    if std::env::var("TERM").is_ok_and(|term| term == "dumb") {
-        return false;
-    }
-    console::Term::stdout().is_term()
 }
 
 #[cfg(test)]

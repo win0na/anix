@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser};
 
 mod apw;
@@ -35,21 +35,86 @@ mod windows;
 
 use cli::{Cli, Command};
 use config::Config;
-use ui::Ui;
+use ui::{Settings, Ui};
 
 fn main() -> ExitCode {
-    match run() {
+    let raw_json = std::env::args_os().any(|arg| arg == "--json");
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => return parse_error(error, raw_json),
+    };
+    let json = cli.json;
+    match run(cli) {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
-            eprintln!("anix: {err:#}");
+            if json {
+                print_json_error(&format!("{err:#}"));
+            } else {
+                eprintln!("anix: {err:#}");
+            }
             ExitCode::from(1)
         }
     }
 }
 
-fn run() -> Result<u8> {
-    let cli = Cli::parse();
-    let ui = Ui::new(cli.dry_run, cli.yes);
+/// A clap failure, rendered as the JSON envelope when the raw arguments asked
+/// for `--json`. Help and version are not errors: let clap print and exit.
+fn parse_error(error: clap::Error, json: bool) -> ExitCode {
+    use clap::error::ErrorKind;
+    if json
+        && !matches!(
+            error.kind(),
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+        )
+    {
+        // clap exits 2 for a usage error; the JSON envelope keeps that status.
+        print_json_error(&error.to_string());
+        return ExitCode::from(2);
+    }
+    error.exit()
+}
+
+/// Reject the flag before dispatch unless the command actually produces JSON.
+/// Keeping `--json` global gives every subcommand the same spelling while the
+/// contract stays honest.
+fn json_supported(command: &Command) -> bool {
+    match command {
+        Command::Doctor(_) | Command::Rebuild(_) => true,
+        Command::Tailscale(args) => matches!(&args.command, tailscale::Command::Status),
+        Command::Rex(args) => matches!(&args.command, rex::Command::Status),
+        _ => false,
+    }
+}
+
+/// The error envelope a `--json` caller sees when the command cannot produce
+/// its normal payload. The struct keeps `ok` before `error` on the wire.
+#[derive(serde::Serialize)]
+struct JsonError<'a> {
+    ok: bool,
+    error: &'a str,
+}
+
+fn print_json_error(message: &str) {
+    let payload = JsonError {
+        ok: false,
+        error: message,
+    };
+    println!(
+        "{}",
+        serde_json::to_string(&payload)
+            .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"anix failed\"}".to_string())
+    );
+}
+
+fn run(cli: Cli) -> Result<u8> {
+    let ui = Ui::with_settings(cli.dry_run, cli.yes, Settings::from_cli(&cli));
+
+    if cli.json && !json_supported(&cli.command) {
+        bail!(
+            "--json is only supported by doctor, tailscale status, rex status, and rebuild; \
+             other commands reject it"
+        );
+    }
 
     match cli.command {
         Command::Version => {
@@ -65,7 +130,7 @@ fn run() -> Result<u8> {
             }
             Ok(0)
         }
-        Command::Doctor(args) => doctor::run(args),
+        Command::Doctor(args) => doctor::run(&ui, args),
         Command::Tailscale(args) => tailscale::run(&ui, &args),
         Command::Rex(args) => rex::run(&ui, &args),
         Command::Interop(args) => interop::run(&ui, &args),

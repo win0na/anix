@@ -1,5 +1,6 @@
 #!/usr/bin/env bats
 # shellcheck disable=SC2030,SC2031  # bats runs each @test in its own subshell
+bats_require_minimum_version 1.5.0
 
 setup() {
   load lib
@@ -222,6 +223,32 @@ EOF
   grep -q "$recipient" local/.sops.yaml
   assert_file "$ANIX_E2E_MAC_HOME/darwin-rebuild.log"
   grep -q 'switch --flake path:.*#amac' "$ANIX_E2E_MAC_HOME/darwin-rebuild.log"
+}
+
+@test "a successful rebuild amac --json prints one object" {
+  e2e_run_json "$ANIX_CLI" rebuild amac --json
+  [ "$status" -eq 0 ] || { echo "$output"; echo "$stderr" >&2; return 1; }
+  jq -e '.ok == true and .host == "amac" and .dry_run == false' <<<"$output" >/dev/null
+  assert_file "$ANIX_E2E_MAC_HOME/darwin-rebuild.log"
+}
+
+@test "a failed rebuild amac --json keeps the remote tail off stdout" {
+  unset XDG_STATE_HOME
+  export ANIX_E2E_DARWIN_REBUILD_FAIL=1
+  e2e_run_json "$ANIX_CLI" rebuild amac --json
+  [ "$status" -eq 1 ] || { echo "$output"; echo "$stderr" >&2; return 1; }
+  jq -e '.ok == false and .exit_code == 1 and .host == "amac"' <<<"$output" >/dev/null
+  assert_contains "$stderr" "rebuild of amac failed"
+  assert_contains "$stderr" "full log on amac:"
+  assert_contains "$stderr" '$HOME/.local/state/anix/rebuild.log'
+  [[ $stderr != *'${XDG_STATE_HOME'* ]] || { echo "$stderr"; return 1; }
+  [[ $output != *"full log:"* ]] || { echo "$output"; return 1; }
+  [[ $output != *"the e2e darwin switch failed"* ]] || { echo "$output"; return 1; }
+  [[ $output != *"internal json"* ]] || { echo "$output"; return 1; }
+  log=$ANIX_E2E_MAC_HOME/.local/state/anix/rebuild.log
+  assert_file "$log"
+  grep -q 'error: the e2e darwin switch failed' "$log"
+  grep -q 'internal json' "$log"
 }
 
 @test "an existing Mac checkout without host.toml keeps both flags off" {

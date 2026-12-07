@@ -290,7 +290,7 @@ impl<'a> Remote<'a> {
     pub fn key_run_stdin(&self, command: &str, input: &[u8]) -> Result<Ran> {
         if self.ui.dry_run {
             self.ui
-                .info(&format!("would run on {}: {command}", self.host));
+                .detail(&format!("would run on {}: {command}", self.host));
             return Ok(Ran::Skipped);
         }
         let args = self.args_with_command(&self.key_args(false), command);
@@ -368,7 +368,7 @@ impl<'a> Remote<'a> {
         remote: &str,
     ) -> Result<()> {
         if self.ui.dry_run {
-            self.ui.info(&format!(
+            self.ui.detail(&format!(
                 "would copy {} to {remote} on {}",
                 members.join(" "),
                 self.host
@@ -408,7 +408,7 @@ impl<'a> Remote<'a> {
     fn tty_phase(&self, password: &str, command: &str, script: Option<&str>) -> Result<Ran> {
         if self.ui.dry_run {
             self.ui
-                .info(&format!("would run a sudo phase on {}", self.host));
+                .detail(&format!("would run a sudo phase on {}", self.host));
             return Ok(Ran::Skipped);
         }
         let args = self.args_with_command(&self.key_args(true), command);
@@ -425,7 +425,7 @@ impl<'a> Remote<'a> {
     fn tty_phase_capture(&self, password: &str, command: &str, script: &str) -> Result<Output> {
         if self.ui.dry_run {
             self.ui
-                .info(&format!("would run a sudo phase on {}", self.host));
+                .detail(&format!("would run a sudo phase on {}", self.host));
             return Ok(Output {
                 status: success_status(),
                 stdout: String::new(),

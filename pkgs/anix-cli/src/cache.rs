@@ -23,7 +23,7 @@ fn push(ui: &Ui) -> Result<u8> {
     let secrets = Secrets::new(&nix);
     let mut token = String::new();
     if ui.dry_run {
-        ui.info(&format!(
+        ui.detail(&format!(
             "would read cachix-token from {} or prompt for it",
             secrets.file().display()
         ));
@@ -39,7 +39,7 @@ fn push(ui: &Ui) -> Result<u8> {
                 bail!("no token given; run anix cache push again when you have one");
             }
             secrets.set_value("cachix-token", entered.trim())?;
-            ui.info(&format!("stored in {}", secrets.file().display()));
+            ui.detail(&format!("stored in {}", secrets.file().display()));
             token = entered.trim().to_string();
         }
     }
@@ -49,28 +49,49 @@ fn push(ui: &Ui) -> Result<u8> {
     let attr = format!("{}#packages.{system}.anix", nix.flake());
 
     if ui.dry_run {
-        ui.info(&format!("would build {attr} and push it to {cache}"));
+        ui.detail(&format!("would build {attr} and push it to {cache}"));
+        ui.summary(&format!("would push packages.{system}.anix to {cache}"));
         return Ok(0);
     }
 
     ui.step(&format!("building packages.{system}.anix"));
-    let output = nix.capture(&["build", "--no-link", "--print-out-paths", &attr])?;
+    let log = crate::commands::state_log("cache.log");
+    if let Some(parent) = log.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let build = ["build", "--no-link", attr.as_str()];
+    let args = nix.args(&build);
+    let ran = crate::commands::run_interactive_nix(
+        ui,
+        "nix",
+        &args,
+        &log,
+        crate::commands::supports_log_format("nix"),
+    )?;
+    if !ran.ok() {
+        ui.fail(&format!("nix build {attr} failed"));
+        crate::commands::tail_failed(ui, &log);
+        return Ok(1);
+    }
+    let output = nix.capture(&["path-info", &attr])?;
     if !output.success() {
-        let stderr = output.stderr.trim();
-        if stderr.is_empty() {
-            bail!("nix build {attr} failed with no error output");
-        }
-        bail!("nix build {attr} failed: {stderr}");
+        bail!("nix path-info {attr} failed: {}", output.stderr.trim());
     }
     let store_path = output.stdout.trim();
     if store_path.is_empty() {
-        bail!("nix build printed no store path");
+        bail!("nix path-info printed no store path");
     }
 
     ui.step(&format!("pushing to {cache}.cachix.org"));
     let env = [("CACHIX_AUTH_TOKEN", token.trim())];
     let ran = nix.tool_bin_run_env("cachix", "cachix", &["push", &cache, store_path], &env)?;
-    Ok(if ran.ok() { 0 } else { 1 })
+    if ran.ok() {
+        ui.summary(&format!("pushed packages.{system}.anix to {cache}"));
+        Ok(0)
+    } else {
+        ui.fail("cachix push failed");
+        Ok(1)
+    }
 }
 
 /// `ANIX_CACHE` may be a `https://<name>.cachix.org` URL or a bare cache name.

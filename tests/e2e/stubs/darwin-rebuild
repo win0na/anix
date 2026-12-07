@@ -2,4 +2,11 @@
 # Record the remote Mac switch the e2e fixture cannot run.
 set -u
 printf '%s\n' "$*" >>"${ANIX_E2E_MAC_HOME:?}/darwin-rebuild.log"
+# A switch can fail; --help must still answer so the rom probe works. The
+# remote script sends this output to its own log, not the caller's stdout.
+if [[ ${ANIX_E2E_DARWIN_REBUILD_FAIL:-0} == 1 && " $* " == *" switch "* ]]; then
+  printf '%s\n' '{"action":"msg","msg":"internal json"}'
+  echo 'error: the e2e darwin switch failed'
+  exit 1
+fi
 exit 0

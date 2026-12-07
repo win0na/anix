@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # Record the switch and install the builder key where sops would.
 set -u
+# A switch can fail; --help must still answer so the rom probe works. Answer
+# before touching ANIX_E2E_SYSTEM so a probe is not recorded as a switch.
+if [[ " $* " == *" --help "* ]]; then
+  echo '  --log-format FORMAT  log the build in a machine-readable format'
+  exit 0
+fi
+if [[ ${ANIX_E2E_NIXOS_REBUILD_FAIL:-0} == 1 && " $* " == *" switch "* ]]; then
+  echo 'error: the e2e switch failed' >&2
+  exit 1
+fi
 # nixos-rebuild creates the configured user in the running system. The fixture
 # imports a fresh image with no user, so the first switch is what creates it.
 if [[ -n ${ANIX_E2E_DISTRO:-} && -n ${ANIX_E2E_WSL_ROOT:-} && -n ${E2E_USER:-} ]]; then

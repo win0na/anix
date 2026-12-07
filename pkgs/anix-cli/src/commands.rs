@@ -1,8 +1,10 @@
 use std::env;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use serde_json::json;
 
 use crate::config::Config;
 use crate::nix;
@@ -96,39 +98,59 @@ pub fn rebuild(
             if !made.ok() {
                 bail!("could not create /var/lib/anix-build for the Nix build directory");
             }
-            let ran = ui.run(
-                "sudo",
-                &[
-                    "env",
-                    "TMPDIR=/var/lib/anix-tmp",
-                    "nixos-rebuild",
-                    "switch",
-                    "--flake",
-                    &flake,
-                    "--option",
-                    "build-dir",
-                    "/var/lib/anix-build",
-                ],
-            )?;
-            if ran.ok() {
-                // The switch already applied, so the post-switch steps only
-                // warn. Retry a failed pre-switch Windows pass before the
-                // Linux rename so it can release `anix`; a successful pass
-                // needs no second elevated action.
-                if !windows_named
-                    && crate::host::HostFlags::load(root)
-                        .unwrap_or_default()
-                        .tailscale
-                {
-                    let _ = crate::tailscale::ensure_windows_node(ui, root);
+            let log = rebuild_log();
+            // Cache sudo before rom takes over the terminal, or a password
+            // prompt would be drawn into the tree.
+            if !ui.dry_run {
+                let sudo = ui.run("sudo", &["-v"])?;
+                if !sudo.ok() {
+                    bail!("sudo authentication failed");
                 }
-                crate::tailscale::repair_host_name(ui, root);
-                Ok(0)
-            } else {
-                // A status 4 (applied with failed units) or a real failure
-                // returns 1 and deliberately skips the post-switch hooks.
-                Ok(1)
             }
+            let args = vec![
+                "env".to_string(),
+                "TMPDIR=/var/lib/anix-tmp".to_string(),
+                "nixos-rebuild".to_string(),
+                "switch".to_string(),
+                "--flake".to_string(),
+                flake,
+                "--option".to_string(),
+                "build-dir".to_string(),
+                "/var/lib/anix-build".to_string(),
+            ];
+            let ran = run_interactive_nix(
+                ui,
+                "sudo",
+                &args,
+                &log,
+                supports_log_format("nixos-rebuild"),
+            )?;
+            if !ran.ok() {
+                ui.fail("rebuild failed");
+                tail_failed(ui, &log);
+                rebuild_json(ui, "anix", false, ui.dry_run, "rebuild failed");
+                return Ok(1);
+            }
+            // The switch already applied, so the post-switch steps only
+            // warn. Retry a failed pre-switch Windows pass before the Linux
+            // rename so it can release `anix`; a successful pass needs no
+            // second elevated action.
+            if !windows_named
+                && crate::host::HostFlags::load(root)
+                    .unwrap_or_default()
+                    .tailscale
+            {
+                let _ = crate::tailscale::ensure_windows_node(ui, root);
+            }
+            crate::tailscale::repair_host_name(ui, root);
+            let message = if ui.dry_run {
+                "would rebuild anix"
+            } else {
+                "rebuilt anix"
+            };
+            rebuild_json(ui, "anix", true, ui.dry_run, message);
+            ui.summary(message);
+            Ok(0)
         }
         "amac" => {
             if env::consts::OS == "macos" {
@@ -144,11 +166,13 @@ pub fn rebuild(
                 if update {
                     update_lock(ui, root)?;
                 }
-                ui.info(&format!(
+                ui.detail(&format!(
                     "would check the architecture of {} and sync the checkout",
                     cfg.mac_host
                 ));
-                ui.info("would run sudo darwin-rebuild switch on the Mac");
+                ui.detail("would run sudo darwin-rebuild switch on the Mac");
+                rebuild_json(ui, "amac", true, true, "would rebuild amac");
+                ui.summary("would rebuild amac");
                 return Ok(0);
             }
             let arch = remote(
@@ -191,18 +215,104 @@ pub fn rebuild(
                     "set -e; mkdir -p \"$HOME/.config/anix\"; tar -xf - -C \"$HOME/.config/anix\"",
                 ],
             );
-            let ran = ui.run("sh", &["-c", &format!("{tar} | {ssh}")])?;
+            let ran = ui.run(
+                "bash",
+                &["-c", &format!("set -o pipefail; {tar} | {ssh}")],
+            )?;
             if !ran.ok() {
                 bail!("could not sync the checkout to amac");
             }
-            let command = format!(
-                "set -euo pipefail; cd ~/.config/anix; sudo darwin-rebuild switch --flake \"path:$HOME/.config/anix#{attr}\""
+            let use_rom = ui.progress_enabled()
+                && std::io::stdout().is_terminal()
+                && nix::on_path("rom");
+            let script = remote_rebuild_script(&attr, use_rom, ui.json);
+            let ran = ui.run("ssh", &["-t", cfg.mac_host.as_str(), &script])?;
+            if !ran.ok() {
+                ui.fail(&format!("rebuild of {} failed", cfg.mac_host));
+                // `ssh -t` puts the remote pty on this stdout, so the JSON
+                // run cannot let the remote script tail its log; name the
+                // log here on stderr instead.
+                if ui.json {
+                    ui.hint(&format!(
+                        "full log on {}: {}",
+                        cfg.mac_host,
+                        REMOTE_REBUILD_LOG_HINT
+                    ));
+                }
+                rebuild_json(
+                    ui,
+                    &cfg.mac_host,
+                    false,
+                    false,
+                    &format!("rebuild of {} failed", cfg.mac_host),
+                );
+                return Ok(1);
+            }
+            rebuild_json(
+                ui,
+                &cfg.mac_host,
+                true,
+                false,
+                &format!("rebuilt {}", cfg.mac_host),
             );
-            let ran = ui.run("ssh", &["-t", cfg.mac_host.as_str(), &command])?;
-            Ok(if ran.ok() { 0 } else { 1 })
+            ui.summary(&format!("rebuilt {}", cfg.mac_host));
+            Ok(0)
         }
         other => bail!("unknown host: {other}"),
     }
+}
+
+/// The remote Mac's rebuild log for a local hint. The remote script computes
+/// the same path (XDG_STATE_HOME, then ~/.local/state); the hint must name it
+/// rather than print a shell expression.
+const REMOTE_REBUILD_LOG_HINT: &str =
+    "$HOME/.local/state/anix/rebuild.log (or $XDG_STATE_HOME/anix/rebuild.log)";
+
+/// The script `ssh -t` runs on the Mac. `--json` suppresses its failure tail:
+/// `ssh -t` merges the remote stdout and stderr onto the caller's stdout, so
+/// the local caller names the log instead. `printenv` keeps the nested
+/// `${...}` expression out of the command line the caller echoes on failure.
+fn remote_rebuild_script(attr: &str, use_rom: bool, json: bool) -> String {
+    let failure_tail = if json {
+        ""
+    } else {
+        "if [ $status -ne 0 ]; then tail -n 30 \"$log\"; echo \"full log: $log\"; fi\n"
+    };
+    format!(
+        "set -o pipefail\n\
+         state=\"$(printenv XDG_STATE_HOME || true)\"\n\
+         [ -n \"$state\" ] || state=\"$HOME/.local/state\"\n\
+         log=\"$state/anix/rebuild.log\"\n\
+         mkdir -p \"$(dirname \"$log\")\"\n\
+         sudo -v || exit 1\n\
+         flake=\"path:$HOME/.config/anix#{attr}\"\n\
+         if {use_rom} && command -v rom >/dev/null 2>&1 && darwin-rebuild --help 2>&1 | grep -q -- '--log-format'; then\n\
+           sudo darwin-rebuild switch --flake \"$flake\" --log-format internal-json -v 2>&1 | tee \"$log.raw\" | rom | tee \"$log\"\n\
+           status=$?\n\
+         else\n\
+           sudo darwin-rebuild switch --flake \"$flake\" >\"$log\" 2>&1\n\
+           status=$?\n\
+         fi\n\
+         {failure_tail}exit $status",
+        attr = attr,
+        use_rom = if use_rom { "true" } else { "false" },
+    )
+}
+
+/// The machine-readable result of a rebuild. `--json` turns the narration off,
+/// so this is the only thing a caller gets on stdout.
+fn rebuild_json(ui: &Ui, host: &str, ok: bool, dry_run: bool, message: &str) {
+    if !ui.json {
+        return;
+    }
+    let payload = json!({
+        "host": host,
+        "ok": ok,
+        "dry_run": dry_run,
+        "exit_code": if ok { 0 } else { 1 },
+        "message": message,
+    });
+    println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
 }
 
 /// Move the flake inputs to their latest revisions. The lock is written in the
@@ -211,7 +321,7 @@ fn update_lock(ui: &Ui, root: &Path) -> Result<()> {
     let checkout = root.display().to_string();
     let args = ["flake", "update", "--flake", checkout.as_str()];
     if ui.dry_run {
-        ui.info(&format!("would run {}", ui.command("nix", &args)));
+        ui.detail(&format!("would run {}", ui.command("nix", &args)));
         return Ok(());
     }
     let ran = ui.run("nix", &args)?;
@@ -235,8 +345,124 @@ fn rebuild_mac_local(ui: &Ui, nix: &nix::Nix) -> Result<u8> {
         other => bail!("unsupported Mac architecture: {other}"),
     };
     let flake = format!("{}#{attr}", nix.flake());
-    let ran = ui.run("sudo", &["darwin-rebuild", "switch", "--flake", &flake])?;
-    Ok(if ran.ok() { 0 } else { 1 })
+    let log = rebuild_log();
+    if !ui.dry_run {
+        let sudo = ui.run("sudo", &["-v"])?;
+        if !sudo.ok() {
+            bail!("sudo authentication failed");
+        }
+    }
+    let args = vec![
+        "darwin-rebuild".to_string(),
+        "switch".to_string(),
+        "--flake".to_string(),
+        flake,
+    ];
+    let ran = run_interactive_nix(
+        ui,
+        "sudo",
+        &args,
+        &log,
+        supports_log_format("darwin-rebuild"),
+    )?;
+    if !ran.ok() {
+        ui.fail("rebuild failed");
+        tail_failed(ui, &log);
+        rebuild_json(ui, "amac", false, ui.dry_run, "rebuild failed");
+        return Ok(1);
+    }
+    let message = if ui.dry_run {
+        "would rebuild amac"
+    } else {
+        "rebuilt amac"
+    };
+    rebuild_json(ui, "amac", true, ui.dry_run, message);
+    ui.summary(message);
+    Ok(0)
+}
+
+/// A log under `$XDG_STATE_HOME/anix` (or `~/.local/state/anix`). With neither
+/// variable the temporary directory keeps the log out of the checkout and the
+/// current directory.
+pub(crate) fn state_log(name: &str) -> PathBuf {
+    let state = env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| match env::var_os("HOME") {
+            Some(home) => PathBuf::from(home).join(".local/state"),
+            None => env::temp_dir(),
+        });
+    state.join("anix").join(name)
+}
+
+/// The rom pipeline keeps the internal JSON in `<log>.raw`; replay the
+/// rom-rendered log on failure and name the raw one only for `-v`.
+pub(crate) fn tail_failed(ui: &Ui, log: &Path) {
+    ui.tail(log, 30);
+    let raw = PathBuf::from(format!("{}.raw", log.display()));
+    if raw.exists() {
+        ui.note(&format!("raw log: {}", raw.display()));
+    }
+}
+
+fn rebuild_log() -> PathBuf {
+    state_log("rebuild.log")
+}
+
+/// Whether a rebuild tool forwards `--log-format internal-json` to Nix.
+pub(crate) fn supports_log_format(program: &str) -> bool {
+    proc::run(program, &["--help"], Mode::Capture)
+        .ok()
+        .is_some_and(|output| {
+            output.stdout.contains("--log-format") || output.stderr.contains("--log-format")
+        })
+}
+
+/// Run a switch through rom when the terminal can take it, else write the log
+/// and keep the screen quiet. `sudo -v` must already have run.
+pub(crate) fn run_interactive_nix(
+    ui: &Ui,
+    program: &str,
+    args: &[String],
+    log: &Path,
+    log_format: bool,
+) -> Result<crate::ui::Ran> {
+    let use_rom = ui.progress_enabled()
+        && std::io::stdout().is_terminal()
+        && nix::on_path("rom")
+        && log_format;
+    if use_rom {
+        ui.run("bash", &["-c", &rom_pipeline(ui, program, args, log)])
+    } else {
+        ui.run_log(program, args, log)
+    }
+}
+
+/// The rom pipeline: `tee` keeps the raw `--log-format internal-json` stream
+/// for debugging, rom renders it, and the second `tee` keeps the rendered log
+/// that failure tails replay. `pipefail` makes a failed switch fail the
+/// pipeline.
+fn rom_pipeline(ui: &Ui, program: &str, args: &[String], log: &Path) -> String {
+    let log_text = log.display().to_string();
+    let raw_text = format!("{log_text}.raw");
+    let mut pipeline = String::new();
+    // `Mode::Log` creates the parent for the quiet path; the pipeline needs it
+    // for `tee`. A dry run starts no process, so this never creates a state
+    // directory for a plan.
+    if let Some(parent) = log
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        pipeline.push_str("mkdir -p ");
+        pipeline.push_str(&quote(&parent.display().to_string()));
+        pipeline.push_str("; ");
+    }
+    pipeline.push_str("set -o pipefail; ");
+    pipeline.push_str(&ui.command(program, args));
+    pipeline.push_str(" --log-format internal-json -v 2>&1 | tee ");
+    pipeline.push_str(&quote(&raw_text));
+    pipeline.push_str(" | rom | tee ");
+    pipeline.push_str(&quote(&log_text));
+    pipeline
 }
 
 fn remote(ui: &Ui, args: &[&str]) -> Result<String> {
@@ -296,22 +522,19 @@ fn add_remote_mac_recipient(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
     // personal age key. If this Mac is already a recipient, a rebuild must
     // not demand that key or re-encrypt the file.
     if text.contains(&recipient) {
-        ui.info(&format!("amac recipient: {recipient}"));
+        ui.detail(&format!("amac recipient: {recipient}"));
         return Ok(());
     }
     // A restored checkout can be missing .sops.yaml; recreate it before
     // add_recipient reads it.
     let personal = secrets.ensure_personal_key(false)?;
     secrets.ensure_sops_personal(&personal)?;
-    ui.info(&format!("amac recipient: {recipient}"));
+    ui.detail(&format!("amac recipient: {recipient}"));
     secrets.add_recipient("amac", &recipient)?;
     Ok(())
 }
 
 pub fn mount_src(ui: &Ui, cfg: &Config) -> Result<u8> {
-    if env::consts::OS != "macos" {
-        bail!("mount-src runs on macOS");
-    }
     let name = Path::new(&cfg.projects_dir)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -327,8 +550,21 @@ pub fn mount_src(ui: &Ui, cfg: &Config) -> Result<u8> {
         });
     let host = env::var("ANIX_NFS_HOST").unwrap_or_else(|_| "anix".to_string());
 
+    // A dry run is only a plan: do it before the platform check, the `mount`
+    // probe, `create_dir_all`, and the 60-second `nc` poll. The plan can be
+    // inspected anywhere; the real mount still requires macOS.
+    if ui.dry_run {
+        ui.detail(&format!("would check that {host}:2049 is reachable"));
+        ui.detail(&format!("would mount {host}:/ at {}", mount.display()));
+        return Ok(0);
+    }
+
+    if env::consts::OS != "macos" {
+        bail!("mount-src runs on macOS");
+    }
+
     if mounted(&mount) {
-        ui.info(&format!("already mounted at {}", mount.display()));
+        ui.summary(&format!("already mounted at {}", mount.display()));
         return Ok(0);
     }
 
@@ -361,7 +597,13 @@ pub fn mount_src(ui: &Ui, cfg: &Config) -> Result<u8> {
             &mount.display().to_string(),
         ],
     )?;
-    Ok(if ran.ok() { 0 } else { 1 })
+    if ran.ok() {
+        ui.summary(&format!("mounted {host}:/ at {}", mount.display()));
+        Ok(0)
+    } else {
+        ui.fail("mount failed");
+        Ok(1)
+    }
 }
 
 fn mounted(point: &Path) -> bool {
@@ -390,8 +632,7 @@ pub fn projects(ui: &Ui, cfg: &Config, names: &[String], dry_run: bool) -> Resul
         .unwrap_or_default();
 
     if names.is_empty() {
-        ui.info(&format!("candidate directories in {home} (contain .git):"));
-        let mut found = false;
+        let mut rows = Vec::new();
         for entry in fs::read_dir(&home)? {
             let entry = entry?;
             let path = entry.path();
@@ -399,17 +640,18 @@ pub fn projects(ui: &Ui, cfg: &Config, names: &[String], dry_run: bool) -> Resul
             if !path.is_dir() || candidate == name || !path.join(".git").exists() {
                 continue;
             }
-            ui.note(&candidate);
-            found = true;
+            rows.push(vec![candidate]);
         }
-        if !found {
-            ui.note("(none)");
+        if rows.is_empty() {
+            ui.detail("no candidate directories found");
+        } else {
+            ui.table(&["candidate directories in this home"], &rows);
         }
         bail!("rerun with one or more names: anix projects name...");
     }
 
     if dry_run {
-        ui.info(&format!("would create {}", root.display()));
+        ui.detail(&format!("would create {}", root.display()));
     } else {
         fs::create_dir_all(&root)?;
     }
@@ -426,12 +668,12 @@ pub fn projects(ui: &Ui, cfg: &Config, names: &[String], dry_run: bool) -> Resul
         let old = Path::new(&home).join(candidate);
         let new = root.join(candidate);
         if old.is_symlink() {
-            ui.note(&format!("skip: {} is already a symlink", old.display()));
+            ui.detail(&format!("skip: {} is already a symlink", old.display()));
             continue;
         }
         if new.exists() && !old.exists() {
             if dry_run {
-                ui.info(&format!(
+                ui.detail(&format!(
                     "would link {} -> {}",
                     old.display(),
                     new.display()
@@ -441,7 +683,7 @@ pub fn projects(ui: &Ui, cfg: &Config, names: &[String], dry_run: bool) -> Resul
             }
         } else if old.exists() && !new.exists() {
             if dry_run {
-                ui.info(&format!(
+                ui.detail(&format!(
                     "would move {} to {} and link",
                     old.display(),
                     new.display()
@@ -464,6 +706,11 @@ pub fn projects(ui: &Ui, cfg: &Config, names: &[String], dry_run: bool) -> Resul
             ));
         }
     }
+    ui.summary(if dry_run {
+        "would update projects"
+    } else {
+        "projects ready"
+    });
     Ok(0)
 }
 
@@ -505,18 +752,27 @@ if (( ${{#workspaces[@]}} > 0 )); then target_args=(-workspace "${{workspaces[0]
 elif (( ${{#xcodeproj[@]}} > 0 )); then target_args=(-project "${{xcodeproj[0]}}");
 else echo "error: no .xcworkspace or .xcodeproj at the root of $project" >&2; exit 1; fi
 derived="$(mktemp -d "${{TMPDIR:-/tmp}}/anix-ios.XXXXXX")"
+log="${{XDG_STATE_HOME:-$HOME/.local/state}}/anix/ios.log"
+mkdir -p "$(dirname "$log")"
 trap 'rm -rf "$derived"' EXIT
 common=("${{target_args[@]}}" -scheme "$scheme" -configuration "$configuration" -destination "generic/platform=iOS" -derivedDataPath "$derived")
-xcodebuild "${{common[@]}}" -allowProvisioningUpdates build
-settings="$(xcodebuild "${{common[@]}}" -showBuildSettings)"
+xcodebuild "${{common[@]}}" -allowProvisioningUpdates -quiet build >"$log" 2>&1 || {{
+  status=$?
+  tail -n 30 "$log"
+  echo "full log: $log"
+  exit $status
+}}
+settings="$(xcodebuild "${{common[@]}}" -showBuildSettings 2>>"$log")"
 build_dir="$(printf '%s\n' "$settings" | awk -F' = ' '/ TARGET_BUILD_DIR = / {{ print $2; exit }}')"
 product="$(printf '%s\n' "$settings" | awk -F' = ' '/ FULL_PRODUCT_NAME = / {{ print $2; exit }}')"
 [[ -n "$build_dir" && -n "$product" ]] || {{ echo "error: could not read the build settings" >&2; exit 1; }}
 app="$build_dir/$product"
+echo "built $app"
 if [[ $build_only -eq 1 ]]; then
-  echo "built $app"; exit 0
+  exit 0
 fi
 xcrun devicectl device install app --device "$udid" "$app"
+echo "installed $app"
 "#,
         project = quote(&args.project),
         scheme = quote(&args.scheme),
@@ -527,7 +783,12 @@ xcrun devicectl device install app --device "$udid" "$app"
 
     if env::consts::OS == "macos" {
         let ran = ui.run("bash", &["-c", &body])?;
-        return Ok(if ran.ok() { 0 } else { 1 });
+        return if ran.ok() {
+            Ok(0)
+        } else {
+            ui.fail("ios build failed");
+            Ok(1)
+        };
     }
 
     // The Mac mounts the shared export at /Users/<amac>/<last segment of
@@ -549,5 +810,70 @@ xcrun devicectl device install app --device "$udid" "$app"
     let script = format!("export ANIX_SRC_ROOT={};\n{body}", quote(&remote_root));
     let remote = Remote::with_key(ui, &cfg.mac_host, &cfg.amac, None)?;
     let ran = remote.key_run_stdin("bash -s", script.as_bytes())?;
-    Ok(if ran.ok() { 0 } else { 1 })
+    if ran.ok() {
+        Ok(0)
+    } else {
+        ui.fail("ios build failed");
+        Ok(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_json_remote_rebuild_never_tails_onto_ssh_stdout() {
+        let script = remote_rebuild_script("amac", false, true);
+        assert!(!script.contains("tail -n 30"), "{script}");
+        assert!(!script.contains("full log:"), "{script}");
+        assert!(script.contains("exit $status"), "{script}");
+
+        // The human run still tails its rom-rendered log.
+        let script = remote_rebuild_script("amac", false, false);
+        assert!(script.contains("tail -n 30 \"$log\""), "{script}");
+        assert!(script.contains("echo \"full log: $log\""), "{script}");
+    }
+
+    #[test]
+    fn the_remote_rebuild_keeps_a_human_and_a_raw_log() {
+        let script = remote_rebuild_script("amac", true, false);
+        assert!(
+            script.contains("tee \"$log.raw\" | rom | tee \"$log\""),
+            "{script}"
+        );
+        assert!(
+            script.contains("printenv XDG_STATE_HOME"),
+            "{script}"
+        );
+        assert!(
+            script.contains("log=\"$state/anix/rebuild.log\""),
+            "{script}"
+        );
+        assert!(
+            !script.contains("${XDG_STATE_HOME"),
+            "the echoed command must not show a nested shell expression: {script}"
+        );
+    }
+
+    #[test]
+    fn the_remote_failure_hint_names_a_real_path() {
+        assert!(REMOTE_REBUILD_LOG_HINT.contains("$HOME/.local/state/anix/rebuild.log"));
+        assert!(REMOTE_REBUILD_LOG_HINT.contains("$XDG_STATE_HOME/anix/rebuild.log"));
+        assert!(!REMOTE_REBUILD_LOG_HINT.contains("${XDG_STATE_HOME"));
+    }
+
+    #[test]
+    fn a_local_rom_pipeline_keeps_a_human_and_a_raw_log() {
+        let ui = Ui::new(false, true);
+        let args = vec!["switch".to_string()];
+        let log = Path::new("/tmp/anix-state/anix/rebuild.log");
+        let pipeline = rom_pipeline(&ui, "nixos-rebuild", &args, log);
+        assert!(pipeline.contains("set -o pipefail"), "{pipeline}");
+        assert!(pipeline.contains("mkdir -p /tmp/anix-state/anix"), "{pipeline}");
+        assert!(
+            pipeline.contains("tee /tmp/anix-state/anix/rebuild.log.raw | rom | tee /tmp/anix-state/anix/rebuild.log"),
+            "{pipeline}"
+        );
+    }
 }

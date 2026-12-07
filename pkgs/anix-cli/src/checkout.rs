@@ -128,7 +128,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
         let git_ref = match &target {
             Source::Github { git_ref, .. } => git_ref.clone(),
             Source::Path(_) => {
-                ui.note("ANIX_ROOT takes precedence over the path in ANIX_FLAKE");
+                ui.detail("ANIX_ROOT takes precedence over the path in ANIX_FLAKE");
                 None
             }
         };
@@ -153,7 +153,14 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
             if windows_mount(crate::probe::is_wsl(), &dir) {
                 ui.warn("the ANIX_FLAKE checkout is on a Windows mount; Nix builds may fail");
             }
-            ui.info(&format!("using the checkout at {}", dir.display()));
+            // The path is the result of a real run; on a dry run it is part of
+            // the plan, so it goes to stderr with the rest of the narration.
+            let message = format!("using the checkout at {}", dir.display());
+            if ui.dry_run {
+                ui.detail(&message);
+            } else {
+                ui.info(&message);
+            }
             return Ok(Some(dir));
         }
     };
@@ -185,7 +192,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
         bail!("HOME is not set; cannot find or clone the anix checkout");
     };
     if let Some(root) = ignored {
-        ui.note(&format!(
+        ui.detail(&format!(
             "ignoring the checkout at {} (Windows mount); using {}",
             root.display(),
             target.display()
@@ -252,7 +259,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
             Ok(Some(target))
         }
         Plan::WouldPull => {
-            ui.info(&format!("would update {}", target.display()));
+            ui.detail(&format!("would update {}", target.display()));
             Ok(Some(target))
         }
         Plan::Pull => {
@@ -261,7 +268,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
         }
         Plan::WouldCheckout => {
             if let Some(git_ref) = git_ref.as_deref() {
-                ui.info(&format!("would check out {git_ref}"));
+                ui.detail(&format!("would check out {git_ref}"));
             }
             Ok(Some(target))
         }
@@ -300,7 +307,7 @@ fn adopt(ui: &Ui, root: &Path, git_ref: Option<&str>, update_when_unpinned: bool
     let git_available = nix::on_path("git");
     if git_ref.is_none() && !update_when_unpinned {
         if is_git && !git_available {
-            ui.note("git not on PATH; not updating");
+            ui.detail("git not on PATH; not updating");
         }
         return Ok(());
     }
@@ -322,11 +329,11 @@ fn adopt(ui: &Ui, root: &Path, git_ref: Option<&str>, update_when_unpinned: bool
         }
         Plan::WouldCheckout => {
             if let Some(git_ref) = git_ref {
-                ui.info(&format!("would check out {git_ref}"));
+                ui.detail(&format!("would check out {git_ref}"));
             }
         }
         Plan::Pull => update_checkout(ui, root),
-        Plan::WouldPull => ui.info(&format!("would update {}", root.display())),
+        Plan::WouldPull => ui.detail(&format!("would update {}", root.display())),
         Plan::SkipDirty => match git_ref {
             Some(git_ref) => return Err(pin_error(true, git_available, true, git_ref)),
             None => ui.warn("checkout has local changes; not pulling"),
@@ -345,7 +352,7 @@ fn adopt(ui: &Ui, root: &Path, git_ref: Option<&str>, update_when_unpinned: bool
 /// install must not proceed on the old tree while claiming the pin.
 fn switch_to(ui: &Ui, root: &Path, git_ref: &str) -> Result<()> {
     if ui.dry_run {
-        ui.info(&format!("would check out {git_ref}"));
+        ui.detail(&format!("would check out {git_ref}"));
         return Ok(());
     }
     match gitops::switch_ref(root, git_ref) {
@@ -361,7 +368,7 @@ fn switch_to(ui: &Ui, root: &Path, git_ref: &str) -> Result<()> {
 /// would.
 fn update_checkout(ui: &Ui, root: &Path) {
     if ui.dry_run {
-        ui.info(&format!("would update {}", root.display()));
+        ui.detail(&format!("would update {}", root.display()));
         return;
     }
     match gitops::update(root) {
@@ -394,9 +401,9 @@ fn pin_error(is_git: bool, git_available: bool, dirty: bool, git_ref: &str) -> a
 /// Why a checkout was not updated: no git on the host, or no repository.
 fn skip_no_git(ui: &Ui, root: &Path, is_git: bool, git_available: bool) {
     if is_git && !git_available {
-        ui.note("git not on PATH; not updating");
+        ui.detail("git not on PATH; not updating");
     } else {
-        ui.note(&format!(
+        ui.detail(&format!(
             "{} is not a git checkout; not updating",
             root.display()
         ));
