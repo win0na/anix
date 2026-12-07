@@ -509,7 +509,10 @@ fn rom_pipeline(ui: &Ui, program: &str, args: &[String], log: &Path) -> String {
     }
     pipeline.push_str("set -o pipefail; ");
     pipeline.push_str(&ui.command(program, args));
-    pipeline.push_str(" --log-format internal-json -v 2>&1 | tee ");
+    // `-v` makes nixos-rebuild-ng log its own Python debug trace, including
+    // the full Nix argv. Nix still emits build results with internal-json at
+    // the default verbosity, so leave `-v` off and keep the trace out.
+    pipeline.push_str(" --log-format internal-json 2>&1 | tee ");
     pipeline.push_str(&quote(&raw_text));
     pipeline.push_str(" | rom | tee ");
     pipeline.push_str(&quote(&log_text));
@@ -967,6 +970,11 @@ mod tests {
         let pipeline = rom_pipeline(&ui, "nixos-rebuild", &args, log);
         assert!(pipeline.contains("set -o pipefail"), "{pipeline}");
         assert!(pipeline.contains("mkdir -p /tmp/anix-state/anix"), "{pipeline}");
+        assert!(
+            pipeline.contains("--log-format internal-json 2>&1 | tee"),
+            "{pipeline}"
+        );
+        assert!(!pipeline.contains("internal-json -v"), "{pipeline}");
         assert!(
             pipeline.contains("tee /tmp/anix-state/anix/rebuild.log.raw | rom | tee /tmp/anix-state/anix/rebuild.log"),
             "{pipeline}"

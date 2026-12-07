@@ -1023,7 +1023,7 @@ pub(crate) fn ensure_host_recipient(ui: &Ui, secrets: &Secrets) -> Result<()> {
         }
         if state == HostRecipient::Present {
             if let Some(found) = recipient.as_deref() {
-                ui.detail(&format!("host key is a sops recipient: {found}"));
+                ui.note(&format!("host key is a sops recipient: {found}"));
             }
         }
     }
