@@ -94,6 +94,10 @@ in
     tailscale.authKeyFile = lib.mkIf sopsEnabled config.sops.secrets."tailscale-authkey".path;
   };
 
+  # The vendor unit restarts on failure only, so a clean shutdown keeps the
+  # server down. A stray SIGTERM is a clean exit, and an explicit
+  # `systemctl stop` still suppresses a restart under `always`.
+  systemd.services.rex.serviceConfig.Restart = lib.mkForce "always";
   environment.etc."rex/init.lua" = lib.mkIf rexEnabled {
     source = ./rex-init.lua;
     mode = "0444";
