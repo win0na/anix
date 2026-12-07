@@ -91,6 +91,24 @@ in
     source = ./rex-init.lua;
     mode = "0444";
   };
+  environment.etc."rex/float-omo.lua" = lib.mkIf rexEnabled {
+    source = pkgs.replaceVars ./rex-float-omo.lua {
+      opencode = "${pkgs.opencode-official}/bin/opencode";
+      timeout = "${pkgs.coreutils}/bin/timeout";
+    };
+    mode = "0444";
+  };
+  systemd.user.services.rex-float-omo = lib.mkIf rexEnabled {
+    description = "Float and label OMO slim panes in Rex";
+    wantedBy = [ "default.target" ];
+    unitConfig.StartLimitIntervalSec = 0;
+    serviceConfig = {
+      ExecStart = "${config.services.rex.package}/bin/rex do --all --autostart=false /etc/rex/float-omo.lua";
+      Environment = [ "REX_SERVER=/run/rex/server.sock" ];
+      Restart = "always";
+      RestartSec = 2;
+    };
+  };
   environment.sessionVariables.REX_SERVER = lib.mkIf rexEnabled "/run/rex/server.sock";
 
   # Host Tailscale stays a separate node for SSH, NFS, and Screen Sharing.
