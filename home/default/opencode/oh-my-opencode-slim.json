@@ -3,13 +3,12 @@
   "multiplexer": {
     "type": "auto",
     "layout": "main-vertical",
-    "main_pane_size": 60,
+    "main_pane_size": 70,
     "viewer": "mini",
     "equalize_panes": true,
     "agents": [
       "*",
-      "!explorer",
-      "!librarian"
+      "!explorer"
     ]
   },
   "preset": "go-flash-claude",
