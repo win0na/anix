@@ -66,7 +66,10 @@
     {
       "package": "headroom-opencode@latest",
       "options": {
-        "proxyUrl": "http://127.0.0.1:8787"
+        "proxyUrl": "http://127.0.0.1:8787",
+        "excludeHosts": [
+          "opencode.ai"
+        ]
       }
     },
     "./dcp-fix",

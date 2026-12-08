@@ -85,6 +85,8 @@
         fi
       }
       mkdir -p "$HOME/.config/opencode/opencode-quota"
+      # opencode.ai stays off Headroom: its Responses WebSocket path dials
+      # OpenAI and returns 401 for an OpenCode token.
       install_config ${./opencode.json} "$HOME/.config/opencode/opencode.json"
       install_cli_config ${./cli.json} "$HOME/.config/opencode/cli.json"
       install_config ${./oh-my-opencode-slim.json} "$HOME/.config/opencode/oh-my-opencode-slim.json"
