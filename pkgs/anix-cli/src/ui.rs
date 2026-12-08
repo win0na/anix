@@ -525,6 +525,23 @@ impl Ui {
         eprintln!("  full log: {}", path.display());
     }
 
+    /// Print the last lines of a raw `--log-format internal-json` log, rendered
+    /// by rom. rom draws its presentation on stderr, so a pipeline that pipes
+    /// rom into `tee` leaves an empty file; replaying the raw stream through
+    /// rom reconstructs the plain lines for a failure tail. Only the last few
+    /// thousand records are replayed, so a huge build log stays cheap.
+    pub fn tail_rendered(&self, path: &Path) {
+        match proc::run("bash", &["-c", &rendered_tail(path)], Mode::Capture) {
+            Ok(output) => {
+                for line in output.stdout.lines() {
+                    eprintln!("  {line}");
+                }
+            }
+            Err(error) => self.warn(&format!("could not render {}: {error}", path.display())),
+        }
+        eprintln!("  full log: {}", path.display());
+    }
+
     /// Run a command only when its output is needed; never prints it.
     pub fn capture<S: AsRef<str>>(&self, program: &str, args: &[S]) -> Result<proc::Output> {
         let refs: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
@@ -781,6 +798,15 @@ pub fn quote(value: &str) -> String {
     }
 }
 
+/// The replay `tail_rendered` runs: the last few thousand internal-json
+/// records go through rom, and only rom's final lines reach the failure tail.
+fn rendered_tail(path: &Path) -> String {
+    format!(
+        "tail -n 5000 {} | rom 2>&1 | tail -n 30",
+        quote(&path.display().to_string())
+    )
+}
+
 /// The last `count` lines of a reader, holding only those lines in memory.
 /// A line that is not valid UTF-8 is read lossily instead of ending the tail.
 fn last_lines<R: BufRead>(mut reader: R, count: usize) -> Vec<String> {
@@ -970,6 +996,18 @@ mod tests {
         assert_eq!(quote("/home/x/a b"), "'/home/x/a b'");
         assert_eq!(quote("it's"), "'it'\\''s'");
         assert_eq!(quote(""), "''");
+    }
+
+    #[test]
+    fn the_rendered_tail_replays_the_raw_stream_through_rom() {
+        assert_eq!(
+            rendered_tail(Path::new("/home/x/rebuild.log.raw")),
+            "tail -n 5000 /home/x/rebuild.log.raw | rom 2>&1 | tail -n 30"
+        );
+        assert_eq!(
+            rendered_tail(Path::new("/home/x/a b/rebuild.log.raw")),
+            "tail -n 5000 '/home/x/a b/rebuild.log.raw' | rom 2>&1 | tail -n 30"
+        );
     }
 
     #[test]

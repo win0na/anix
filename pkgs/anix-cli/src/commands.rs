@@ -429,11 +429,18 @@ pub(crate) fn state_log(name: &str) -> PathBuf {
     state.join("anix").join(name)
 }
 
-/// The rom pipeline keeps the internal JSON in `<log>.raw`; replay the
-/// rom-rendered log on failure and name the raw one only for `-v`.
+/// rom draws its presentation on stderr, so the `tee` after it leaves `<log>`
+/// empty. When that happened and the raw stream survives, replay the raw
+/// through rom for the failure tail; otherwise tail the real log. The raw path
+/// is a `-v` note for the log a quiet run wrote.
 pub(crate) fn tail_failed(ui: &Ui, log: &Path) {
-    ui.tail(log, 30);
     let raw = PathBuf::from(format!("{}.raw", log.display()));
+    let empty = fs::metadata(log).map(|meta| meta.len() == 0).unwrap_or(true);
+    if raw.exists() && empty {
+        ui.tail_rendered(&raw);
+        return;
+    }
+    ui.tail(log, 30);
     if raw.exists() {
         ui.note(&format!("raw log: {}", raw.display()));
     }
@@ -494,10 +501,10 @@ fn rebuild_label(args: &[String]) -> Option<&'static str> {
 const REBUILD_NOISE: &str = r"^(building the system configuration[.][.][.]|Checking switch inhibitors[.][.][.] done|switching to system configuration |activating the configuration[.][.][.]|setting up /(run/booted-system|bin|sbin|etc|sbin/init shim)[.][.][.]|sops-install-secrets: Imported |reloading user units for |restarting the following user units: |restarting sysinit-reactivation[.]target$|finished switching to system configuration |Done[.] The new configuration is |debug: nixos_rebuild[.])";
 
 /// The rom pipeline: `tee` keeps the raw `--log-format internal-json` stream
-/// for debugging, awk drops nixos-rebuild's routine switch chatter while
-/// leaving errors and warnings, rom renders the build, and the second `tee`
-/// keeps the rendered log that failure tails replay. `pipefail` makes a
-/// failed switch fail the pipeline.
+/// for debugging, and awk drops nixos-rebuild's routine switch chatter while
+/// leaving errors and warnings. rom renders the build on stderr; `tail_failed`
+/// replays the raw stream on failure rather than a rendered file. `pipefail`
+/// makes a failed switch fail the pipeline.
 fn rom_pipeline(ui: &Ui, program: &str, args: &[String], log: &Path) -> String {
     let log_text = log.display().to_string();
     let raw_text = format!("{log_text}.raw");
@@ -513,6 +520,11 @@ fn rom_pipeline(ui: &Ui, program: &str, args: &[String], log: &Path) -> String {
         pipeline.push_str(&quote(&parent.display().to_string()));
         pipeline.push_str("; ");
     }
+    // rom writes to stderr, so this pipeline never fills `log`; remove a log
+    // from an earlier non-rom run so a failure cannot tail stale output.
+    pipeline.push_str("rm -f ");
+    pipeline.push_str(&quote(&log_text));
+    pipeline.push_str("; ");
     pipeline.push_str("set -o pipefail; ");
     pipeline.push_str(&ui.command(program, args));
     // `-v` makes nixos-rebuild-ng log its own Python debug trace, including
@@ -525,8 +537,7 @@ fn rom_pipeline(ui: &Ui, program: &str, args: &[String], log: &Path) -> String {
     );
     pipeline.push_str(" | awk ");
     pipeline.push_str(&quote(&filter));
-    pipeline.push_str(" | rom | tee ");
-    pipeline.push_str(&quote(&log_text));
+    pipeline.push_str(" | rom");
     pipeline
 }
 
@@ -974,13 +985,17 @@ mod tests {
     }
 
     #[test]
-    fn a_local_rom_pipeline_keeps_a_human_and_a_raw_log() {
+    fn a_local_rom_pipeline_keeps_the_raw_log() {
         let ui = Ui::new(false, true);
         let args = vec!["switch".to_string()];
         let log = Path::new("/tmp/anix-state/anix/rebuild.log");
         let pipeline = rom_pipeline(&ui, "nixos-rebuild", &args, log);
         assert!(pipeline.contains("set -o pipefail"), "{pipeline}");
         assert!(pipeline.contains("mkdir -p /tmp/anix-state/anix"), "{pipeline}");
+        assert!(
+            pipeline.contains("rm -f /tmp/anix-state/anix/rebuild.log;"),
+            "{pipeline}"
+        );
         assert!(
             pipeline.contains("--log-format internal-json 2>&1 | tee"),
             "{pipeline}"
@@ -990,10 +1005,8 @@ mod tests {
             pipeline.contains("tee /tmp/anix-state/anix/rebuild.log.raw | awk "),
             "{pipeline}"
         );
-        assert!(
-            pipeline.contains("| rom | tee /tmp/anix-state/anix/rebuild.log"),
-            "{pipeline}"
-        );
+        assert!(pipeline.ends_with("| rom"), "{pipeline}");
+        assert!(!pipeline.contains("| rom | tee"), "{pipeline}");
         assert!(pipeline.contains("fflush()"), "{pipeline}");
     }
 }
