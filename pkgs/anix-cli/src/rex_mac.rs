@@ -42,6 +42,8 @@ const ENROL_VERSION: u32 = 1;
 const LOGIN_LABEL: &str = "anix-rex-login";
 const RETRY_LABEL: &str = "anix-rex-retry";
 const REX_ENV: [(&str, &str); 1] = [("REX_AUTOSTART", "0")];
+const IDE_UNSUPPORTED: &str =
+    "anix rex ide needs the Linux Rex host; the Mac Rex config has no ttt actions";
 const PREDICATE: &str = "process == \"Rex\" OR process == \"Rex Server\"";
 // The enrolment child has a 90 s timeout and status polling can add 40 s.
 // A record older than this cannot be a live attempt.
@@ -63,11 +65,22 @@ pub(crate) fn run(ui: &Ui, args: &crate::rex::Args) -> Result<u8> {
             crate::rex::ConfigCommand::Check(args) => config_check(ui, args),
             crate::rex::ConfigCommand::Reload => config_reload(ui),
         },
+        RexCommand::Ide(options) => ide(ui, options),
         RexCommand::Doctor => doctor(ui),
         RexCommand::Repair(options) => repair(ui, options),
         RexCommand::Enable => enable(ui),
         RexCommand::Disable => disable(ui),
     }
+}
+
+fn ide(ui: &Ui, _options: &crate::rex::IdeArgs) -> Result<u8> {
+    // The Mac config has no ttt actions, so there is nothing for Rex to run.
+    if ui.json {
+        crate::print_json_error(IDE_UNSUPPORTED);
+    } else {
+        ui.fail(IDE_UNSUPPORTED);
+    }
+    Ok(2)
 }
 
 // ---------------------------------------------------------------------------
@@ -2688,6 +2701,29 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn ide_fails_before_it_can_touch_rex_or_a_ttt_action() {
+        let options = crate::rex::IdeArgs {
+            session: None,
+            cwd: None,
+        };
+        for json in [false, true] {
+            let ui = Ui::with_settings(
+                false,
+                true,
+                crate::ui::Settings {
+                    json,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(ide(&ui, &options).unwrap(), 2);
+        }
+        assert_eq!(
+            IDE_UNSUPPORTED,
+            "anix rex ide needs the Linux Rex host; the Mac Rex config has no ttt actions"
+        );
     }
 
     #[test]

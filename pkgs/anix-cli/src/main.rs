@@ -89,12 +89,13 @@ fn json_supported(command: &Command) -> bool {
     match command {
         Command::Doctor(_) | Command::Rebuild(_) => true,
         Command::Tailscale(args) => matches!(&args.command, tailscale::Command::Status),
-        Command::Rex(args) => matches!(&args.command, rex::Command::Status),
+        Command::Rex(args) => matches!(&args.command, rex::Command::Status | rex::Command::Ide(_)),
         _ => false,
     }
 }
 
-const JSON_UNSUPPORTED: &str = "--json is only supported by doctor, tailscale status, rex status, and rebuild; \
+const JSON_UNSUPPORTED: &str =
+    "--json is only supported by doctor, tailscale status, rex status, rex ide, and rebuild; \
      other commands reject it";
 
 /// The error envelope a `--json` caller sees when the command cannot produce
@@ -105,7 +106,7 @@ struct JsonError<'a> {
     error: &'a str,
 }
 
-fn print_json_error(message: &str) {
+pub(crate) fn print_json_error(message: &str) {
     let payload = JsonError {
         ok: false,
         error: message,

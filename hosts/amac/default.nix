@@ -116,6 +116,7 @@ in
     (import ../../overlays/herdr-plugins.nix {
       inherit (inputs) herdr-bar-src ttt-editor-src;
     })
+    (import ../../overlays/frex.nix { src = inputs.frex-src; })
     (import ../../overlays/default.nix)
   ];
 

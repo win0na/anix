@@ -8,6 +8,7 @@
     "pointerShapes": false
   },
   "editor": {
+    "restoreTabs": true,
     "autoClosing": {
       "brackets": false,
       "quotes": false,

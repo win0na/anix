@@ -67,6 +67,23 @@
         "type": "github"
       }
     },
+    "frex-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796662263,
+        "narHash": "sha256-7iClrkwUWP9+E0ep+vaPxabvHvWQF9y7L1680czwMdU=",
+        "owner": "antonarhipov",
+        "repo": "frex",
+        "rev": "2d8e6ec9ae71d7027e431a7b3ac95ab8e19c4a53",
+        "type": "github"
+      },
+      "original": {
+        "owner": "antonarhipov",
+        "repo": "frex",
+        "rev": "2d8e6ec9ae71d7027e431a7b3ac95ab8e19c4a53",
+        "type": "github"
+      }
+    },
     "herdr-bar-src": {
       "flake": false,
       "locked": {
@@ -299,6 +316,7 @@
       "inputs": {
         "agent-skills-src": "agent-skills-src",
         "avoid-ai-writing-src": "avoid-ai-writing-src",
+        "frex-src": "frex-src",
         "herdr-bar-src": "herdr-bar-src",
         "herdr-src": "herdr-src",
         "home-manager": "home-manager",

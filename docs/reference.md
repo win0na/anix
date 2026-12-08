@@ -24,7 +24,7 @@ anix [OPTIONS] <COMMAND>
 | `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too. ANIX_QUIET sets the same count when the flag is absent. Quiet wins when both quiet and verbose are set. |
 | `-v, --verbose` | `0` | Add detail. The flag is still a count for compatibility, but levels above one currently add nothing. ANIX_VERBOSE sets the count when the flag is absent. Quiet wins when both quiet and verbose are set. |
 | `--no-progress` |  | Disable spinners and rom |
-| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rebuild); other commands reject it |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rex ide, rebuild); other commands reject it |
 | `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 Every subcommand accepts these options.
@@ -36,7 +36,7 @@ Every subcommand accepts these options.
 | `anix mac` | Prepare the Mac over SSH and start its first switch |
 | `anix apw` | Read and write Apple Passwords through apw |
 | `anix herdr` | Herdr shortcuts, IDE layout, and plugins |
-| `anix ttt` | Open files in a Mac editor |
+| `anix ttt` | Open files in ttt, forwarding inside a Linux Rex pane |
 | `anix doctor` | Check this machine and report what is missing |
 | `anix tailscale` | Report or change host Tailscale |
 | `anix rex` | Operate the Rex server |
@@ -219,11 +219,12 @@ Link the local Herdr plugins from this checkout
 
 ### `anix ttt`
 
-Open files in a Mac editor
+Open files in ttt, forwarding inside a Linux Rex pane
 
 | Command | What it does |
 | --- | --- |
 | `anix ttt handoff` | Open a file in VS Code on the Mac over the code tunnel |
+| `anix ttt open` | Open a file in the running ttt editor |
 
 ### `anix ttt handoff`
 
@@ -235,6 +236,16 @@ Open a file in VS Code on the Mac over the code tunnel
 | `<path>` |  | File to open. Must be under the shared project root |
 | `[line]` |  | Line to place the cursor on |
 | `[col]` |  | Column to place the cursor on |
+
+### `anix ttt open`
+
+Open a file in the running ttt editor
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `<path>` |  | File to open, optionally as PATH:LINE[:COL] |
+| `[extra]` |  | Extra arguments passed to ttt after the path |
+| `--new-window` |  | Start a separate editor even when reuseWindow is enabled |
 
 ### `anix doctor`
 
@@ -285,6 +296,7 @@ Operate the Rex server
 | `anix rex logs` | Read the Rex server log |
 | `anix rex hosts` | Print the Rex CLI host list, or check it |
 | `anix rex config` | Check or reload the Rex server config |
+| `anix rex ide` | Build the ttt IDE layout in a Rex session (Linux only) |
 | `anix rex doctor` | Check Rex, tsnet, groups, and host Tailscale |
 | `anix rex repair` | Verify builtin tsnet and report the next step |
 | `anix rex enable` | Enable Rex in local/host.toml and switch |
@@ -350,6 +362,15 @@ Check a Rex Lua config file
 ### `anix rex config reload`
 
 Reload the running server's config over the local socket
+
+### `anix rex ide`
+
+Build the ttt IDE layout in a Rex session (Linux only)
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--session <ID>` |  | Rex session to build the layout in. Inside a Rex pane the layout is built in that pane's window; otherwise defaults to $REX_SESSION, then the session `rex whoami` reports. Linux only |
+| `--cwd <DIR>` |  | Working directory for the layout. Defaults to the current directory |
 
 ### `anix rex doctor`
 
@@ -425,7 +446,6 @@ Build and install an iOS app on the Mac
 | `[device]` |  | Device UDID; required unless --build-only |
 | `--build-only` |  |  |
 | `--configuration <CONFIGURATION>` | `Release` |  |
-
 <!-- cli:end -->
 
 ## Configuration

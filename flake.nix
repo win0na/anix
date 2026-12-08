@@ -58,6 +58,14 @@
       flake = false;
     };
 
+    # frex is a Rex plugin, not a Herdr one: tree, viewer and editor for the
+    # terminal. Pinned so the Rex config can load it from the store instead
+    # of cloning into the home directory at activation time.
+    frex-src = {
+      url = "github:antonarhipov/frex/2d8e6ec9ae71d7027e431a7b3ac95ab8e19c4a53";
+      flake = false;
+    };
+
     # Writing skills installed by home/default/skills.nix. Each follows `main`;
     # flake.lock pins the commit, and `anix rebuild --update` moves it.
     agent-skills-src = {
@@ -279,10 +287,12 @@
           herdrPluginsOverlay = import ./overlays/herdr-plugins.nix {
             inherit (inputs) herdr-bar-src ttt-editor-src;
           };
+          frexOverlay = import ./overlays/frex.nix { src = inputs.frex-src; };
           overlays = [
             inputs.rust-overlay.overlays.default
             herdrOverlay
             herdrPluginsOverlay
+            frexOverlay
             (import ./overlays/default.nix)
           ];
           pkgsFor = channel: system: import channel { inherit system overlays; };
@@ -290,6 +300,7 @@
         {
           x86_64-linux.anix = (pkgsFor nixpkgs "x86_64-linux").anix-cli;
           x86_64-linux.fff-mcp = (pkgsFor nixpkgs "x86_64-linux").fff-mcp;
+          x86_64-linux.frex = (pkgsFor nixpkgs "x86_64-linux").frex;
           x86_64-linux.herdr = (pkgsFor nixpkgs "x86_64-linux").herdr;
           x86_64-linux.herdr-bar = (pkgsFor nixpkgs "x86_64-linux").herdr-bar;
           x86_64-linux.herdr-sidebar = (pkgsFor nixpkgs "x86_64-linux").herdr-sidebar;
@@ -300,12 +311,14 @@
           aarch64-darwin.anix = (pkgsFor nixpkgs-2605 "aarch64-darwin").anix-cli;
           aarch64-darwin.brew-shim = (pkgsFor nixpkgs-2605 "aarch64-darwin").brew-shim;
           aarch64-darwin.fff-mcp = (pkgsFor nixpkgs-2605 "aarch64-darwin").fff-mcp;
+          aarch64-darwin.frex = (pkgsFor nixpkgs-2605 "aarch64-darwin").frex;
           aarch64-darwin.herdr = (pkgsFor nixpkgs-2605 "aarch64-darwin").herdr;
           aarch64-darwin.herdr-sidebar = (pkgsFor nixpkgs-2605 "aarch64-darwin").herdr-sidebar;
           aarch64-darwin.ttt = (pkgsFor nixpkgs-2605 "aarch64-darwin").ttt;
           x86_64-darwin.anix = (pkgsFor nixpkgs-2605 "x86_64-darwin").anix-cli;
           x86_64-darwin.brew-shim = (pkgsFor nixpkgs-2605 "x86_64-darwin").brew-shim;
           x86_64-darwin.fff-mcp = (pkgsFor nixpkgs-2605 "x86_64-darwin").fff-mcp;
+          x86_64-darwin.frex = (pkgsFor nixpkgs-2605 "x86_64-darwin").frex;
           x86_64-darwin.herdr = (pkgsFor nixpkgs-2605 "x86_64-darwin").herdr;
           x86_64-darwin.herdr-sidebar = (pkgsFor nixpkgs-2605 "x86_64-darwin").herdr-sidebar;
           x86_64-darwin.ttt = (pkgsFor nixpkgs-2605 "x86_64-darwin").ttt;

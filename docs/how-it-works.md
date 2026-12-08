@@ -68,30 +68,33 @@ The host exports the project root over NFSv4 only, to `amac`, with `all_squash` 
 
 ## Editor wiring
 
-Rootshell control mode sends raw terminal bytes, so TUI keybindings never fire. Each shortcut calls `anix herdr action` instead: `ide` builds the layout, `bar` and `ttt` open plugin panes, and `sidebar` shows the Explorer.
+Rootshell control mode sends raw terminal bytes; TUI keys never fire, so shortcuts call `anix herdr action`: `ide` builds the layout, `bar` and `ttt` open panes, and `sidebar` shows the Explorer.
 
-Activation links four plugins, and a failed link prints `herdr plugin link` but does not fail the switch.
+Activation links four plugins; a failed link prints `herdr plugin link` but does not fail the switch.
 
 sshd listens on 4597 and accepts keys only.
 
-OpenCode reads writable copies installed by activation. Headroom runs as a user service on `127.0.0.1:8787` and reaches OpenCode as an MCP server, a provider, and a plugin. Local plugins include `herdr-opencode`, `oc-title-strip`, `dcp-fix`, `rex-resume`, and `rex-status`.
+OpenCode reads writable copies installed by activation. Headroom is a user service on `127.0.0.1:8787` for OpenCode's MCP server, provider, and plugin. Local plugins include `herdr-opencode`, `oc-title-strip`, `dcp-fix`, `rex-resume`, and `rex-status`.
 
 Rex records a program's restart command through OSC 7577; the plugin strips the
 token from shell children. `rex-status` adds done and error through OSC 7501,
 while OpenCode reports working and blocked. A restart relaunches only a trusted,
 chosen record.
 
-`BROWSER` points at the vendored `xdg-open`, which intercepts only HTTP(S) under Rootshell, Herdr, or Mosh. `rootshell-open` picks the clipboard path or an iTerm2 `OpenURL`, and `ROOTSHELL_OPEN_MODE` forces one.
+Rex detects `ttt` and `ttt <dir>`, keeps `TMPDIR`; `rex-ttt` labels ttt blocks
+and rebuilds a missing frex tree every 3 seconds.
+
+`BROWSER` points at the vendored `xdg-open`, which intercepts only HTTP(S) under Rootshell, Herdr, or Mosh. `rootshell-open` picks the clipboard path or an iTerm2 `OpenURL`; `ROOTSHELL_OPEN_MODE` forces one.
 
 ## Services, apw, doctor
 
-The `code-tunnel` service starts only when `~/.vscode/cli/token.json` exists. It runs a tunnel named `anix`. Install asks for the GitHub login, and `--yes` prints the command instead.
+The `code-tunnel` service starts only when `~/.vscode/cli/token.json` exists, and runs a tunnel named `anix`. Install asks for the GitHub login; `--yes` prints the command.
 
-`apw` is Linux only, and the install fails elsewhere. `anix apw install` builds a pinned commit with cargo and zig and installs `~/.local/bin/apw`. `anix apw login` and `anix apw sync` proxy to apw, and neither pushes the age key.
+`apw` is Linux only; install fails elsewhere. `anix apw install` builds a pinned commit with cargo and zig and installs `~/.local/bin/apw`. `anix apw login` and `anix apw sync` proxy to apw, and neither pushes the age key.
 
-`anix apw backup` compares the stored `anix-sops-age-key` secret with the local key. `anix doctor` checks platform, interop, host, checkout, config, secrets, and keys. It exits 1 on a failure, 3 when a human action is needed, and 0 otherwise.
+`anix apw backup` compares the stored `anix-sops-age-key` secret with the local key. `anix doctor` checks platform, interop, host, checkout, config, secrets, and keys; it exits 1 on failure, 3 when a human must act, and 0 otherwise.
 
-`anix interop --fix` caches one gsudo elevation and restarts WSL. Over SSH it only prints `gsudo cache on`. When PowerShell is unreachable it prints the `.wslconfig` block and exits 1.
+`anix interop --fix` caches one gsudo elevation and restarts WSL. Over SSH it prints `gsudo cache on`. When PowerShell is unreachable it prints the `.wslconfig` block and exits 1.
 
 ## Plugin and skill pins
 

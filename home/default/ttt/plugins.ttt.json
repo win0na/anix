@@ -25,7 +25,9 @@
       "commands": true,
       "keybindings": true,
       "editor.read": true,
-      "system.exec": ["anix"]
+      "system.exec": [
+        "anix"
+      ]
     },
     "grantsVersion": 2
   },
@@ -38,6 +40,24 @@
     "enabled": true,
     "permissions": {
       "network.http": false
+    },
+    "grantsVersion": 2
+  },
+  {
+    "name": "rex-diff",
+    "displayName": "Rex Diff",
+    "repo": "",
+    "path": "rex-diff",
+    "version": "0.1.0",
+    "enabled": true,
+    "permissions": {
+      "fs.read": [
+        "~/.cache/anix/ttt"
+      ],
+      "fs.write": [
+        "~/.cache/anix/ttt"
+      ],
+      "system.env": true
     },
     "grantsVersion": 2
   }

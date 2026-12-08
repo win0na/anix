@@ -21,7 +21,8 @@ pub(crate) const SERVICE: &str = "rex.service";
 pub(crate) const DEFAULT_CONFIG: &str = "/etc/rex/init.lua";
 pub(crate) const SETTINGS_PATH: &str = "Rex → Settings → Server → Tailscale";
 pub(crate) const ENROL_REL: &str = "local/rex-enrol.json";
-const REX_ENV: [(&str, &str); 1] = [("REX_AUTOSTART", "0")];
+pub(crate) const REX_ENV: [(&str, &str); 1] = [("REX_AUTOSTART", "0")];
+
 /// The system service writes its machine-local state under `/run/rex`; the
 /// CLI must point at the same directory or `hosts` reports an unreachable
 /// local half even when `REX_HOME` reaches the shared socket.
@@ -31,6 +32,21 @@ const HOME_ENV: [(&str, &str); 3] = [
     ("REX_HOME", SOCKET),
     ("REX_RUNTIME_DIR", REX_RUNTIME_DIR),
 ];
+
+/// The server the CLI should address. `REX_SERVER` wins when a pane or shell
+/// sets it; otherwise use the fixed Linux service socket. A pane does not
+/// always export `REX_SERVER`, and macOS has no such socket, so callers that
+/// can run off-platform check the platform first.
+pub(crate) fn server_target() -> String {
+    server_target_from(env::var("REX_SERVER").ok().as_deref())
+}
+
+fn server_target_from(configured: Option<&str>) -> String {
+    configured
+        .filter(|value| !value.is_empty())
+        .unwrap_or(SOCKET)
+        .to_string()
+}
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -56,6 +72,8 @@ pub enum Command {
     Hosts(HostsArgs),
     /// Check or reload the Rex server config.
     Config(ConfigArgs),
+    /// Build the ttt IDE layout in a Rex session (Linux only).
+    Ide(IdeArgs),
     /// Check Rex, tsnet, groups, and host Tailscale.
     Doctor,
     /// Verify builtin tsnet and report the next step.
@@ -103,6 +121,30 @@ pub enum ConfigCommand {
 pub struct ConfigCheckArgs {
     /// Config file to check. Defaults to /etc/rex/init.lua on Linux and ~/.config/rex/init.lua on macOS.
     pub path: Option<String>,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct IdeArgs {
+    /// Rex session to build the layout in. Inside a Rex pane the layout is
+    /// built in that pane's window; otherwise defaults to $REX_SESSION, then
+    /// the session `rex whoami` reports. Linux only.
+    #[arg(
+        long,
+        value_name = "ID",
+        value_parser = clap::builder::NonEmptyStringValueParser::new()
+    )]
+    pub session: Option<String>,
+
+    /// Working directory for the layout. Defaults to the current directory.
+    #[arg(long, value_name = "DIR", value_parser = ide_cwd_value)]
+    pub cwd: Option<PathBuf>,
+}
+
+fn ide_cwd_value(value: &str) -> Result<PathBuf, String> {
+    if value.is_empty() {
+        return Err("--cwd must not be empty".to_string());
+    }
+    Ok(PathBuf::from(value))
 }
 
 #[derive(Debug, ClapArgs)]
@@ -161,6 +203,7 @@ pub fn run(ui: &Ui, args: &Args) -> Result<u8> {
         Command::Logs(options) => logs(ui, options),
         Command::Hosts(options) => hosts(ui, options),
         Command::Config(options) => config(ui, options),
+        Command::Ide(options) => ide(ui, options),
         Command::Doctor => doctor(ui),
         Command::Repair(options) => repair(ui, options),
         Command::Enable => enable(ui),
@@ -229,6 +272,75 @@ pub(crate) fn bin() -> Result<String> {
     }
 }
 
+/// The ids `rex whoami --json` reports for the block a process runs in. Rex
+/// does not export a session variable to panes, so a CLI in a plain pane
+/// learns its session and window from this answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Whoami {
+    pub(crate) session: Option<String>,
+    pub(crate) window: Option<String>,
+}
+
+impl Whoami {
+    /// Read the top-level ids of a whoami document. Missing and blank fields
+    /// are absent, and a document with neither id is not an answer.
+    fn from_json(value: &Value) -> Option<Self> {
+        fn field(value: &Value, name: &str) -> Option<String> {
+            value
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        }
+        let whoami = Self {
+            session: field(value, "session_id"),
+            window: field(value, "window_id"),
+        };
+        if whoami.session.is_none() && whoami.window.is_none() {
+            None
+        } else {
+            Some(whoami)
+        }
+    }
+}
+
+/// Ask the running server which block this process is in, keeping the reason a
+/// pane could not be resolved so a caller can explain it. The pane's server and
+/// `--autostart=false` keep a down server from starting a detached one.
+fn whoami_result() -> Result<Whoami> {
+    whoami_document().context("rex whoami")
+}
+
+fn whoami_document() -> Result<Whoami> {
+    let rex = bin()?;
+    let target = server_target();
+    let args = [
+        "-S",
+        target.as_str(),
+        "--autostart=false",
+        "whoami",
+        "--json",
+    ];
+    let output = proc::run_with(&rex, &args, proc::Mode::Capture, &REX_ENV)?;
+    if !output.status.success() {
+        let stderr = output.stderr.trim();
+        if stderr.is_empty() {
+            bail!("exit {}", output.status);
+        }
+        bail!("{stderr}");
+    }
+    let value: Value =
+        serde_json::from_str(output.stdout.trim()).context("could not parse JSON")?;
+    Whoami::from_json(&value).context("no session or window id")
+}
+
+/// Ask the running server which block this process is in. Any failure is
+/// silent; callers keep their existing fallback.
+pub(crate) fn whoami() -> Option<Whoami> {
+    whoami_result().ok()
+}
+
 struct Rex<'a> {
     ui: &'a Ui,
     program: String,
@@ -242,10 +354,17 @@ impl<'a> Rex<'a> {
         })
     }
 
+    /// Address the same server as `whoami`: `REX_SERVER` when a pane sets it,
+    /// the fixed service socket otherwise. Building this command from `SOCKET`
+    /// resolved the session on one server and sent the action to another.
     fn args(&self, tail: &[&str]) -> Vec<String> {
+        self.args_for(&server_target(), tail)
+    }
+
+    fn args_for(&self, target: &str, tail: &[&str]) -> Vec<String> {
         let mut args = vec![
             "-S".to_string(),
-            SOCKET.to_string(),
+            target.to_string(),
             "--autostart=false".to_string(),
         ];
         args.extend(tail.iter().map(|arg| arg.to_string()));
@@ -263,13 +382,8 @@ impl<'a> Rex<'a> {
     }
 
     fn capture_target(&self, target: &str, tail: &[&str]) -> Result<Output> {
-        let mut args = vec![
-            "-S".to_string(),
-            target.to_string(),
-            "--autostart=false".to_string(),
-        ];
-        args.extend(tail.iter().map(|arg| arg.to_string()));
-        self.ui.capture_env(&self.program, &args, &REX_ENV)
+        self.ui
+            .capture_env(&self.program, &self.args_for(target, tail), &REX_ENV)
     }
 
     fn home_args(&self, tail: &[&str]) -> Vec<String> {
@@ -301,6 +415,188 @@ pub(crate) fn server_status_json(ui: &Ui) -> Result<Value> {
     let rex = Rex::new(ui)?;
     let output = rex.capture(&["server", "status", "--json"])?;
     parse_json(&output)
+}
+
+/// Where `rex do` should build the layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IdeTarget {
+    /// Name the session with `-s`.
+    Session(String),
+    /// Omit `-s` and let `rex do` resolve the caller's own block, and so its
+    /// window, from the pane's REX_BLOCK.
+    Pane,
+}
+
+/// The `rex do` target, in precedence order: `--session`, the pane this
+/// process runs in when REX_BLOCK is set, `REX_SESSION`, then the session
+/// `rex whoami` reports. `rex do` has no focused session of its own and a
+/// session alone would put the layout in its first window; naming no session
+/// from inside a pane keeps the layout in the caller's window.
+fn ide_target(
+    option: Option<&str>,
+    block: Option<&str>,
+    environment: Option<&str>,
+    whoami: impl FnOnce() -> Result<Option<String>>,
+) -> Result<IdeTarget> {
+    fn value(raw: &str) -> Option<String> {
+        let value = raw.trim();
+        if value.is_empty() {
+            None
+        } else {
+            Some(value.to_string())
+        }
+    }
+
+    // An explicit but blank --session is a typo, not a request to fall back.
+    if let Some(raw) = option {
+        if let Some(value) = value(raw) {
+            return Ok(IdeTarget::Session(value));
+        }
+        bail!("no session: pass --session or run inside a Rex pane");
+    }
+    if block.and_then(value).is_some() {
+        return Ok(IdeTarget::Pane);
+    }
+    if let Some(value) = environment.and_then(value) {
+        return Ok(IdeTarget::Session(value));
+    }
+    match whoami() {
+        Ok(answer) => match answer.as_deref().and_then(value) {
+            Some(value) => Ok(IdeTarget::Session(value)),
+            None => bail!("no session: pass --session or run inside a Rex pane"),
+        },
+        Err(error) => bail!(
+            "no session: pass --session or run inside a Rex pane ({error:#})"
+        ),
+    }
+}
+
+/// The `rex do` arguments for the `ttt_ide` action. The caller prepends the
+/// platform's global flags and server target. Rex only appends its JSON
+/// document when the caller asked for one.
+pub(crate) fn ide_tail(options: &IdeArgs, json: bool) -> Result<Vec<String>> {
+    let block = env::var("REX_BLOCK").ok();
+    let environment = env::var("REX_SESSION").ok();
+    ide_tail_with(
+        options,
+        json,
+        block.as_deref(),
+        environment.as_deref(),
+        || whoami_result().map(|who| who.session),
+    )
+}
+
+fn ide_tail_with(
+    options: &IdeArgs,
+    json: bool,
+    block: Option<&str>,
+    environment: Option<&str>,
+    whoami: impl FnOnce() -> Result<Option<String>>,
+) -> Result<Vec<String>> {
+    let cwd = match options.cwd.as_deref() {
+        None => env::current_dir()?,
+        Some(path) if path.as_os_str().is_empty() => bail!("--cwd must not be empty"),
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => env::current_dir()?.join(path),
+    };
+    let cwd = std::fs::canonicalize(&cwd).unwrap_or_else(|_| normalize_cwd(&cwd));
+    let target = ide_target(options.session.as_deref(), block, environment, whoami)?;
+    let mut tail = vec!["do".to_string()];
+    if let IdeTarget::Session(session) = target {
+        tail.push("-s".to_string());
+        tail.push(session);
+    }
+    tail.push("ttt_ide".to_string());
+    tail.push(format!("cwd={}", cwd.display()));
+    if json {
+        tail.push("--json".to_string());
+    }
+    Ok(tail)
+}
+
+/// Collapse `.` and `..` without touching the disk, so the action receives a
+/// clean absolute path even when it does not exist yet.
+fn normalize_cwd(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Print the action's document on stdout and its diagnostics on stderr, then
+/// hand back Rex's own exit status. With `json`, a failed run becomes the same
+/// error envelope every other `--json` command uses instead of leaking Rex's
+/// human diagnostics on stderr.
+pub(crate) fn ide_finish(output: &Output, json: bool) -> u8 {
+    let code = output
+        .status
+        .code()
+        .map(|code| code.clamp(0, 255) as u8)
+        .unwrap_or(1);
+    if json && !output.status.success() {
+        let message = if !output.stderr.trim().is_empty() {
+            output.stderr.trim()
+        } else if !output.stdout.trim().is_empty() {
+            output.stdout.trim()
+        } else {
+            "rex ide failed"
+        };
+        crate::print_json_error(message);
+        return code.max(1);
+    }
+    print!("{}", output.stdout);
+    eprint!("{}", output.stderr);
+    code
+}
+
+/// The document `rex ide --json --dry-run` prints: the command it would have
+/// run and nothing else, so a caller can parse stdout like any other `--json`
+/// result.
+pub(crate) fn ide_dry_run_document(program: &str, args: &[String]) -> Value {
+    let mut command = Vec::with_capacity(args.len() + 1);
+    command.push(program.to_string());
+    command.extend(args.iter().cloned());
+    json!({
+        "dry_run": true,
+        "command": command,
+    })
+}
+
+fn ide(ui: &Ui, options: &IdeArgs) -> Result<u8> {
+    let tail = match ide_tail(options, ui.json) {
+        Ok(tail) => tail,
+        Err(error) => {
+            if ui.json {
+                crate::print_json_error(&format!("{error:#}"));
+            } else {
+                ui.fail(&format!("{error:#}"));
+            }
+            return Ok(2);
+        }
+    };
+    let rex = Rex::new(ui)?;
+    let refs: Vec<&str> = tail.iter().map(String::as_str).collect();
+    let args = rex.args(&refs);
+    if ui.dry_run {
+        if ui.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&ide_dry_run_document(&rex.program, &args))?
+            );
+        } else {
+            ui.would(&format!("run {}", ui.command(&rex.program, &args)));
+        }
+        return Ok(0);
+    }
+    let output = ui.capture_env(&rex.program, &args, &REX_ENV)?;
+    Ok(ide_finish(&output, ui.json))
 }
 
 pub(crate) fn parse_json(output: &Output) -> Result<Value> {
@@ -1587,6 +1883,41 @@ mod tests {
         dir
     }
 
+    /// `REX_SERVER` is process-wide state and `Rex::args` resolves it, so the
+    /// tests that set it hold this lock and restore the old value on drop.
+    static REX_SERVER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct RexServerGuard {
+        previous: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl RexServerGuard {
+        fn set(value: Option<&str>) -> Self {
+            let lock = REX_SERVER_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous = env::var_os("REX_SERVER");
+            match value {
+                Some(value) => env::set_var("REX_SERVER", value),
+                None => env::remove_var("REX_SERVER"),
+            }
+            Self {
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for RexServerGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => env::set_var("REX_SERVER", value),
+                None => env::remove_var("REX_SERVER"),
+            }
+        }
+    }
+
     #[test]
     fn disabling_follows_a_symlinked_enrolment_record() {
         let dir = tempdir();
@@ -1815,17 +2146,36 @@ mod tests {
     }
 
     #[test]
-    fn server_args_use_the_fixed_socket_and_no_autostart() {
+    fn server_target_prefers_the_pane_server() {
+        assert_eq!(server_target_from(Some("/tmp/rex.sock")), "/tmp/rex.sock");
+        assert_eq!(server_target_from(Some("")), SOCKET);
+        assert_eq!(server_target_from(None), SOCKET);
+        assert_eq!(SOCKET, "/run/rex/server.sock");
+    }
+
+    #[test]
+    fn server_args_use_the_server_target_and_no_autostart() {
         let ui = Ui::new(false, true);
         let rex = Rex {
             ui: &ui,
             program: "rex".to_string(),
         };
         assert_eq!(
-            rex.args(&["server", "status", "--json"]),
+            rex.args_for("/tmp/pane.sock", &["server", "status", "--json"]),
             vec![
                 "-S",
-                "/run/rex/server.sock",
+                "/tmp/pane.sock",
+                "--autostart=false",
+                "server",
+                "status",
+                "--json"
+            ]
+        );
+        assert_eq!(
+            rex.args_for(SOCKET, &["server", "status", "--json"]),
+            vec![
+                "-S",
+                SOCKET,
                 "--autostart=false",
                 "server",
                 "status",
@@ -1836,6 +2186,289 @@ mod tests {
             rex.home_args(&["hosts", "--json"]),
             vec!["--autostart=false", "hosts", "--json"]
         );
+    }
+
+    #[test]
+    fn server_args_honor_rex_server_and_fall_back_to_the_socket() {
+        let ui = Ui::new(false, true);
+        let rex = Rex {
+            ui: &ui,
+            program: "rex".to_string(),
+        };
+        let tail = ["server", "status", "--json"];
+
+        {
+            let _guard = RexServerGuard::set(Some("/tmp/pane.sock"));
+            assert_eq!(
+                rex.args(&tail),
+                vec![
+                    "-S",
+                    "/tmp/pane.sock",
+                    "--autostart=false",
+                    "server",
+                    "status",
+                    "--json"
+                ]
+            );
+        }
+        for unset in [Some(""), None] {
+            let _guard = RexServerGuard::set(unset);
+            assert_eq!(
+                rex.args(&tail),
+                vec![
+                    "-S",
+                    SOCKET,
+                    "--autostart=false",
+                    "server",
+                    "status",
+                    "--json"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn ide_request_targets_the_action_with_an_absolute_cwd() {
+        let options = IdeArgs {
+            session: Some("s1".to_string()),
+            cwd: Some(PathBuf::from("/tmp/proj")),
+        };
+        assert_eq!(
+            ide_tail(&options, false).unwrap(),
+            vec!["do", "-s", "s1", "ttt_ide", "cwd=/tmp/proj"]
+        );
+    }
+
+    #[test]
+    fn ide_request_appends_json_only_when_it_is_asked_for() {
+        let options = IdeArgs {
+            session: Some("s1".to_string()),
+            cwd: Some(PathBuf::from("/tmp/proj")),
+        };
+        assert_eq!(
+            ide_tail(&options, true).unwrap(),
+            vec!["do", "-s", "s1", "ttt_ide", "cwd=/tmp/proj", "--json"]
+        );
+    }
+
+    #[test]
+    fn whoami_reads_top_level_ids_and_ignores_blank_ones() {
+        let cases = [
+            (
+                json!({
+                    "session_id": "session:1",
+                    "window_id": "window:2",
+                    "block_id": "block:3"
+                }),
+                Some(Whoami {
+                    session: Some("session:1".to_string()),
+                    window: Some("window:2".to_string()),
+                }),
+            ),
+            (
+                json!({"session_id": " session:1 ", "window_id": "  "}),
+                Some(Whoami {
+                    session: Some("session:1".to_string()),
+                    window: None,
+                }),
+            ),
+            (json!({"session_id": "", "window_id": ""}), None),
+            (json!({"result": {"session_id": "nested"}}), None),
+            (json!([]), None),
+        ];
+        for (document, want) in cases {
+            assert_eq!(Whoami::from_json(&document), want);
+        }
+    }
+
+    #[test]
+    fn ide_target_prefers_the_flag_then_the_pane_then_environment_then_whoami() {
+        let cases = [
+            (
+                Some(" s1 "),
+                Some("block:1"),
+                Some("session:env"),
+                Some("session:who"),
+                IdeTarget::Session("s1".to_string()),
+            ),
+            (
+                None,
+                Some(" block:1 "),
+                Some("session:env"),
+                Some("session:who"),
+                IdeTarget::Pane,
+            ),
+            (
+                None,
+                None,
+                Some(" session:env "),
+                Some("session:who"),
+                IdeTarget::Session("session:env".to_string()),
+            ),
+            (
+                None,
+                None,
+                None,
+                Some(" session:who "),
+                IdeTarget::Session("session:who".to_string()),
+            ),
+        ];
+        for (option, block, environment, whoami, want) in cases {
+            assert_eq!(
+                ide_target(option, block, environment, || Ok(whoami.map(str::to_string))).unwrap(),
+                want
+            );
+        }
+    }
+
+    #[test]
+    fn ide_target_uses_whoami_when_no_pane_or_environment_names_a_session() {
+        let cases = [(None, None), (None, Some("")), (None, Some("   "))];
+        for (option, environment) in cases {
+            assert_eq!(
+                ide_target(option, None, environment, || {
+                    Ok(Some(" session:who ".to_string()))
+                })
+                .unwrap(),
+                IdeTarget::Session("session:who".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn ide_target_reports_the_clear_error_when_whoami_has_no_answer() {
+        let cases = [None, Some(""), Some("   ")];
+        for whoami in cases {
+            let error =
+                ide_target(None, None, None, || Ok(whoami.map(str::to_string))).unwrap_err();
+            assert_eq!(
+                format!("{error:#}"),
+                "no session: pass --session or run inside a Rex pane"
+            );
+        }
+    }
+
+    #[test]
+    fn ide_target_includes_the_whoami_error_in_the_no_session_message() {
+        let error = ide_target(None, None, None, || {
+            Err(anyhow::anyhow!("rex whoami: connection refused"))
+        })
+        .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "no session: pass --session or run inside a Rex pane (rex whoami: connection refused)"
+        );
+    }
+
+    #[test]
+    fn ide_target_rejects_an_empty_session() {
+        for option in ["", " ", "\t"] {
+            assert!(ide_target(Some(option), Some("block:1"), Some("session:env"), || {
+                Ok(Some("session:who".to_string()))
+            })
+            .is_err());
+        }
+        assert!(ide_target(None, None, Some(" "), || {
+            Ok(Some(" ".to_string()))
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn ide_from_a_pane_omits_the_session_so_rex_builds_in_the_caller_window() {
+        let options = IdeArgs {
+            session: None,
+            cwd: Some(PathBuf::from("/tmp/proj")),
+        };
+        let tail = ide_tail_with(&options, false, Some("block:1"), None, || {
+            panic!("a pane needs no whoami lookup")
+        })
+        .unwrap();
+        assert_eq!(tail, vec!["do", "ttt_ide", "cwd=/tmp/proj"]);
+        assert!(!tail.iter().any(|arg| arg == "-s"));
+    }
+
+    #[test]
+    fn ide_cwd_collapses_dot_segments_without_touching_the_disk() {
+        assert_eq!(
+            normalize_cwd(Path::new("/home/x/src/../proj/./app")),
+            PathBuf::from("/home/x/proj/app")
+        );
+    }
+
+    #[test]
+    fn ide_runs_through_the_server_target() {
+        let ui = Ui::new(false, true);
+        let rex = Rex {
+            ui: &ui,
+            program: "rex".to_string(),
+        };
+        let options = IdeArgs {
+            session: Some("s1".to_string()),
+            cwd: Some(PathBuf::from("/tmp/proj")),
+        };
+        let tail = ide_tail(&options, false).unwrap();
+        let refs: Vec<&str> = tail.iter().map(String::as_str).collect();
+        let _guard = RexServerGuard::set(Some("/tmp/pane.sock"));
+        assert_eq!(
+            rex.args(&refs),
+            vec![
+                "-S",
+                "/tmp/pane.sock",
+                "--autostart=false",
+                "do",
+                "-s",
+                "s1",
+                "ttt_ide",
+                "cwd=/tmp/proj"
+            ]
+        );
+    }
+
+    #[test]
+    fn ide_json_dry_run_prints_the_command_document() {
+        let ui = Ui::new(false, true);
+        let rex = Rex {
+            ui: &ui,
+            program: "rex".to_string(),
+        };
+        let options = IdeArgs {
+            session: Some("s1".to_string()),
+            cwd: Some(PathBuf::from("/tmp/proj")),
+        };
+        let tail = ide_tail(&options, true).unwrap();
+        let refs: Vec<&str> = tail.iter().map(String::as_str).collect();
+        let _guard = RexServerGuard::set(None);
+        let document = ide_dry_run_document(&rex.program, &rex.args(&refs));
+        assert_eq!(document["dry_run"], json!(true));
+        let command = document["command"].as_array().unwrap();
+        assert_eq!(command[0], json!("rex"));
+        assert_eq!(command[1], json!("-S"));
+        assert_eq!(command[2], json!(SOCKET));
+        assert!(command.iter().any(|arg| arg == "--json"));
+    }
+
+    #[test]
+    fn rex_ide_parses_the_session_and_cwd() {
+        use clap::Parser as _;
+        let cli = crate::cli::Cli::try_parse_from([
+            "anix",
+            "rex",
+            "ide",
+            "--session",
+            "s1",
+            "--cwd",
+            "/tmp/proj",
+        ])
+        .unwrap();
+        let crate::cli::Command::Rex(args) = cli.command else {
+            panic!("not anix rex");
+        };
+        let Command::Ide(options) = args.command else {
+            panic!("not anix rex ide");
+        };
+        assert_eq!(options.session.as_deref(), Some("s1"));
+        assert_eq!(options.cwd.as_deref(), Some(Path::new("/tmp/proj")));
     }
 
     #[test]

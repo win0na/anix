@@ -37,7 +37,7 @@ pub struct Cli {
     pub no_progress: bool,
 
     /// Print machine-readable JSON on stdout (doctor, tailscale status, rex
-    /// status, rebuild); other commands reject it.
+    /// status, rex ide, rebuild); other commands reject it.
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -72,7 +72,7 @@ pub enum Command {
     Apw(crate::apw::Args),
     /// Herdr shortcuts, IDE layout, and plugins.
     Herdr(crate::editor::HerdrArgs),
-    /// Open files in a Mac editor.
+    /// Open files in ttt, forwarding inside a Linux Rex pane.
     Ttt(crate::editor::TttArgs),
     /// Check this machine and report what is missing.
     Doctor(DoctorArgs),

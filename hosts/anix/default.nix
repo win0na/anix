@@ -27,6 +27,25 @@ let
     opencode = "${pkgs.opencode-official}/bin/opencode";
     timeout = "${pkgs.coreutils}/bin/timeout";
   };
+  # The ttt actions and the daemon share /etc/rex/rex-ttt-lib.lua. The two
+  # entry files get absolute paths substituted; the library is plain Lua.
+  rexInit = pkgs.replaceVars ./rex-init.lua {
+    tttBin = "${pkgs.ttt}/bin";
+    opencode = "${pkgs.opencode-official}/bin/opencode";
+    frexPython = "${pkgs.frex}/bin/frex-python";
+    frexTree = "${pkgs.frex}/share/frex/frex/tree.py";
+    mkdir = "${pkgs.coreutils}/bin/mkdir";
+    chmod = "${pkgs.coreutils}/bin/chmod";
+    test = "${pkgs.coreutils}/bin/test";
+  };
+  rexTtt = pkgs.replaceVars ./rex-ttt.lua {
+    frexPython = "${pkgs.frex}/bin/frex-python";
+    frexTree = "${pkgs.frex}/share/frex/frex/tree.py";
+    tttBin = "${pkgs.ttt}/bin";
+    mkdir = "${pkgs.coreutils}/bin/mkdir";
+    chmod = "${pkgs.coreutils}/bin/chmod";
+  };
+  rexTttLib = ./rex-ttt-lib.lua;
 in
 {
   imports = [
@@ -47,6 +66,7 @@ in
     (import ../../overlays/herdr-plugins.nix {
       inherit (inputs) herdr-bar-src ttt-editor-src;
     })
+    (import ../../overlays/frex.nix { src = inputs.frex-src; })
     (import ../../overlays/default.nix)
   ];
 
@@ -96,10 +116,33 @@ in
 
   # The vendor unit restarts on failure only, so a clean shutdown keeps the
   # server down. A stray SIGTERM is a clean exit, and an explicit
-  # `systemctl stop` still suppresses a restart under `always`.
-  systemd.services.rex.serviceConfig.Restart = lib.mkForce "always";
+  # `systemctl stop` still suppresses a restart under `always`. The stepped
+  # delay keeps a broken config from restarting every five seconds forever.
+  systemd.services = lib.mkIf rexEnabled {
+    rex.serviceConfig = {
+      Restart = lib.mkForce "always";
+      RestartSteps = 5;
+      RestartMaxDelaySec = "120s";
+    };
+  };
+
+  # Each window gets a runtime directory for ttt and frex sockets; programs
+  # also write temp files there. Drop the ones a window stopped updating for
+  # three months, so the cache does not grow without bound.
+  systemd.user.tmpfiles.rules = lib.mkIf rexEnabled [
+    "e %h/.cache/anix/ttt - - - 90d"
+  ];
+
   environment.etc."rex/init.lua" = lib.mkIf rexEnabled {
-    source = ./rex-init.lua;
+    source = rexInit;
+    mode = "0444";
+  };
+  environment.etc."rex/ttt.lua" = lib.mkIf rexEnabled {
+    source = rexTtt;
+    mode = "0444";
+  };
+  environment.etc."rex/rex-ttt-lib.lua" = lib.mkIf rexEnabled {
+    source = rexTttLib;
     mode = "0444";
   };
   environment.etc."rex/float-omo.lua" = lib.mkIf rexEnabled {
@@ -110,16 +153,31 @@ in
     description = "Float and label OMO slim panes in Rex";
     wantedBy = [ "default.target" ];
     restartTriggers = [ rexFloatOmo ];
-    # Recovery after a Rex restart matters more than fast failure: keep
-    # retrying, but 30 starts at one every 10s still stops a broken Lua or
-    # config after about five minutes.
-    startLimitBurst = 30;
-    startLimitIntervalSec = 600;
+    # No start limit, for the same reason as rex-ttt: Restart=always must
+    # outlive a Rex outage, or subagent panes stop being minimized after it.
+    startLimitIntervalSec = 0;
     serviceConfig = {
       ExecStart = "${config.services.rex.package}/bin/rex do --all --autostart=false /etc/rex/float-omo.lua";
       Environment = [ "REX_SERVER=/run/rex/server.sock" ];
       Restart = "always";
       RestartSec = 10;
+      RestartSteps = 5;
+      RestartMaxDelaySec = "120s";
+    };
+  };
+  systemd.user.services.rex-ttt = lib.mkIf rexEnabled {
+    description = "Rebuild the ttt IDE layout in Rex";
+    wantedBy = [ "default.target" ];
+    restartTriggers = [ rexTtt rexTttLib ];
+    # No start limit: Restart=always must outlive a Rex outage of any length.
+    startLimitIntervalSec = 0;
+    serviceConfig = {
+      ExecStart = "${config.services.rex.package}/bin/rex do --all --autostart=false /etc/rex/ttt.lua";
+      Environment = [ "REX_SERVER=/run/rex/server.sock" ];
+      Restart = "always";
+      RestartSec = 10;
+      RestartSteps = 5;
+      RestartMaxDelaySec = "120s";
     };
   };
   environment.sessionVariables.REX_SERVER = lib.mkIf rexEnabled "/run/rex/server.sock";

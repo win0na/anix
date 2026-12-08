@@ -1,7 +1,7 @@
 # Editor
 
 Herdr runs the terminal workspace, ttt opens files, and Rootshell is the iOS and
-iPadOS client. The Rootshell and Herdr wiring is in [How it works](how-it-works.md).
+iPadOS client. Rex serves the same layout; see [Rex editor](rex.md#editor).
 
 ## Herdr keys
 
@@ -12,18 +12,17 @@ iPadOS client. The Rootshell and Herdr wiring is in [How it works](how-it-works.
 | `prefix+s` | sidebar docked on a wide tab, overlay on a narrow one |
 | `prefix+e` | ttt in a new pane |
 
-If a plugin link failed at activation, run `herdr plugin link` and try the key
-again.
+If a plugin link failed at activation, run `herdr plugin link` and retry the key.
 
 ## OpenCode
 
-When OpenCode runs in a Herdr pane, Herdr shows its session and working,
-blocked, or idle state. OMO Slim opens a mini viewer pane per subagent in
-Herdr or Rex, except explorer and librarian; the scrollbar hides in a narrow or portrait terminal.
+Herdr shows OpenCode's state in its pane. OMO Slim opens
+a viewer per subagent in Herdr or Rex (minimized in Rex), except explorer
+and librarian.
 
 ## Rootshell control mode
 
-Create these profiles in Rootshell by hand:
+Create these Rootshell profiles by hand:
 
 - `anix`: `<ANIX_USER>@anix`, port 4597
 - `apc`: `winni@apc`, port 3695
@@ -40,36 +39,36 @@ In control mode, Herdr keybindings do not fire. Set the profile's command to
 | `ttt` | open ttt in a new pane |
 
 If `anix herdr action` reports `herdr is not on PATH`, set `HERDR_BIN_PATH` to
-the Herdr binary.
+the binary.
 
 ## tssh
 
 - Add a tssh profile named `anix` for `<ANIX_USER>@anix` on port 4597.
-- Run `tssh`.
-- Pick `anix`. You land in a shell on the host.
+- Run `tssh`, pick `anix`, and land in a shell on the host.
 - Keep tssh-only options in `~/.ssh/password`, not `~/.ssh/config`. OpenSSH
-  does not read that file.
+  ignores `~/.ssh/password`.
 - Use `ssh` for scripts and builds.
 
 ## ttt
 
-- `anix ttt handoff vscode <PATH> [LINE] [COL]` opens that file in VS Code on
-  the Mac at the line and column.
-- `<PATH>` must be under the shared project root, or the command exits 2.
-- The file must exist and the code tunnel must be running, or the command exits
-  1.
+- On Linux, Rex uses `cmd+e` for ttt, `cmd+shift+i` for the IDE layout, and
+  `cmd+shift+e` for the tree. See [Rex](rex.md#editor).
+- `anix ttt open PATH[:LINE[:COL]]` forwards to this window's ttt on Linux,
+  refusing when none runs (`--new-window` starts one); elsewhere it starts ttt.
+- `Enter` and double-click in frex open ttt too; `d` there opens ttt's diff
+  through the Rex plugin, or the viewer below when ttt cannot.
+- `anix ttt handoff vscode <PATH> [LINE] [COL]` opens a file in VS Code on the
+  Mac, exiting 2 outside the root, 1 when either is missing.
 
 ## VS Code handoff
 
-1. Install VS Code on the Mac at
-   `/Applications/Visual Studio Code.app`.
+1. Install VS Code on the Mac at `/Applications/Visual Studio Code.app`.
 2. Sign in to the tunnel once with
    `VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github`.
-3. Run `anix ttt handoff vscode src/app/Main.swift 12`. VS Code opens that file at
-   line 12 in the shared root.
+3. Run `anix ttt handoff vscode src/app/Main.swift 12`; VS Code opens line 12
+   in the shared root.
 
 ## What stays manual
 
-- Sign in to Xcode with an Apple ID.
-- Select a team in Xcode.
+- Sign in to Xcode with an Apple ID and select a team.
 - Approve App Management for Terminal on the first Mac switch.

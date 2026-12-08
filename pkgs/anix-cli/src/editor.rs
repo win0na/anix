@@ -299,6 +299,8 @@ pub struct TttArgs {
 pub enum TttCommand {
     /// Open a file in VS Code on the Mac over the code tunnel.
     Handoff(HandoffArgs),
+    /// Open a file in the running ttt editor.
+    Open(OpenArgs),
 }
 
 #[derive(Debug, Args)]
@@ -311,6 +313,18 @@ pub struct HandoffArgs {
     pub line: Option<u32>,
     /// Column to place the cursor on.
     pub col: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+pub struct OpenArgs {
+    /// File to open, optionally as PATH:LINE[:COL].
+    pub path: String,
+    /// Start a separate editor even when reuseWindow is enabled.
+    #[arg(long)]
+    pub new_window: bool,
+    /// Extra arguments passed to ttt after the path.
+    #[arg(last = true)]
+    pub extra: Vec<String>,
 }
 
 const REMOTE_HANDOFF: &str = r#"set -euo pipefail
@@ -331,7 +345,349 @@ exec "$cli" --reuse-window --remote tunnel+anix \
 pub fn run_ttt(ui: &Ui, args: TttArgs) -> Result<u8> {
     match args.command {
         TttCommand::Handoff(args) => handoff(ui, args),
+        TttCommand::Open(args) => open(ui, args),
     }
+}
+
+fn ttt_bin() -> Result<String> {
+    if nix::on_path("ttt") {
+        return Ok("ttt".to_string());
+    }
+    bail!("ttt is not on PATH")
+}
+
+/// The arguments for `ttt`: the window flag, then the path exactly as given,
+/// then the arguments after `--`.
+fn open_args(args: &OpenArgs) -> Vec<String> {
+    let mut tail = Vec::with_capacity(args.extra.len() + 2);
+    if args.new_window {
+        tail.push("--new-window".to_string());
+    }
+    tail.push(args.path.clone());
+    tail.extend(args.extra.iter().cloned());
+    tail
+}
+
+/// The last 8 hex digits of a Rex ID. A session and its window are UUIDv7 and
+/// share the timestamp prefix, so the random tail keeps the pair distinct.
+fn path_token(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let start = chars
+        .iter()
+        .rposition(|c| !c.is_ascii_hexdigit())
+        .map_or(0, |index| index + 1);
+    if chars.len() - start >= 8 {
+        return chars[chars.len() - 8..].iter().collect();
+    }
+    // Not a UUID this scheme knows. Keep both ends so two values cannot
+    // collapse to the same token just because they share a prefix.
+    let clean: String = value
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if clean.is_empty() {
+        return "anonanon".to_string();
+    }
+    let head: String = clean.chars().take(4).collect();
+    let tail: String = clean
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{head}{tail}")
+}
+
+/// The cache directory a Rex window's ttt pane uses for its forward socket.
+/// Mirrors `M.runtime_dir` in `hosts/anix/rex-ttt-lib.lua`.
+fn runtime_dir_for(cache: &Path, session: &str, window: &str) -> PathBuf {
+    cache
+        .join("anix")
+        .join("ttt")
+        .join(format!("{}-{}", path_token(session), path_token(window)))
+}
+
+/// `$HOME/.cache`, or none when HOME is unset. `XDG_CACHE_HOME` is
+/// deliberately ignored: the Rex ttt plugin's fs.read grant is pinned to
+/// `$HOME/.cache`, so any other root would name a directory the plugin cannot
+/// read.
+fn cache_home() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".cache"))
+}
+
+/// Whether `value` holds `block` anywhere in its `block_id` fields: a
+/// window's block list, a layer's, or a layout node.
+fn has_block(value: &Value, block: &str) -> bool {
+    match value {
+        Value::Object(fields) => {
+            if fields.get("block_id").and_then(Value::as_str) == Some(block) {
+                return true;
+            }
+            fields.values().any(|child| has_block(child, block))
+        }
+        Value::Array(items) => items.iter().any(|item| has_block(item, block)),
+        _ => false,
+    }
+}
+
+/// The window holding `block`, from a `session.view` document.
+fn view_window(view: &Value, block: &str) -> Option<String> {
+    if let Some(windows) = view.get("windows").and_then(Value::as_array) {
+        for window in windows {
+            if has_block(window, block) {
+                if let Some(id) = window.get("window_id").and_then(Value::as_str) {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    // Some payloads carry a flat block list instead of windows.
+    if let Some(blocks) = view.get("blocks").and_then(Value::as_array) {
+        for candidate in blocks {
+            if candidate.get("block_id").and_then(Value::as_str) == Some(block) {
+                if let Some(id) = candidate.get("window_id").and_then(Value::as_str) {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Ask the running server for its session view. Any failure is silent; the
+/// caller falls back to inheriting the current environment.
+fn rex_session_view(session: &str) -> Option<Value> {
+    let rex = crate::rex::bin().ok()?;
+    let target = crate::rex::server_target();
+    let args = [
+        "-S",
+        target.as_str(),
+        "--autostart=false",
+        "api",
+        "call",
+        "session.view",
+        "-s",
+        session,
+    ];
+    let output = proc::run_with(&rex, &args, Mode::Capture, &crate::rex::REX_ENV).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_str(output.stdout.trim()).ok()
+}
+
+/// The session and window holding `block`. `REX_SESSION` and its view lookup
+/// win; otherwise the server's whoami names both ids directly, which is how a
+/// fresh Rex pane is resolved because it exports no session variable.
+fn pane_ids(
+    env_session: Option<&str>,
+    block: &str,
+    whoami: impl FnOnce() -> Option<crate::rex::Whoami>,
+    view: impl FnOnce(&str) -> Option<Value>,
+) -> (Option<String>, Option<String>) {
+    let env_session = env_session
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let whoami = if env_session.is_none() {
+        whoami()
+    } else {
+        None
+    };
+    let session = env_session.or_else(|| whoami.as_ref().and_then(|who| who.session.clone()));
+    let window = whoami
+        .as_ref()
+        .and_then(|who| who.window.clone())
+        .or_else(|| {
+            let session = session.as_deref()?;
+            view(session).and_then(|document| view_window(&document, block))
+        });
+    (session, window)
+}
+
+/// The focused Rex block and the session and window that hold it. Everything
+/// is absent outside Rex, where REX_BLOCK is unset. A macOS Rex pane does set
+/// REX_BLOCK, but the app exports no REX_SERVER and runs no local server
+/// socket, and the per-window TMPDIR scheme is Linux-only, so there is nothing
+/// to resolve there either.
+fn rex_pane(platform: Platform) -> (Option<String>, Option<String>, Option<String>) {
+    if platform == Platform::Macos {
+        return (None, None, None);
+    }
+    let block = env::var("REX_BLOCK")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let Some(block) = block else {
+        return (None, None, None);
+    };
+    let env_session = env::var("REX_SESSION").ok();
+    let (session, window) = pane_ids(
+        env_session.as_deref(),
+        &block,
+        crate::rex::whoami,
+        rex_session_view,
+    );
+    (Some(block), session, window)
+}
+
+/// The directory ttt binds its per-user forward sockets under.
+fn ttt_socket_dir(tmpdir: &Path, uid: u32) -> PathBuf {
+    tmpdir.join(format!("ttt-{uid}"))
+}
+
+/// Whether a live ttt is listening in `dir`. A socket file left behind by a
+/// ttt that exited still passes a stat check, so every candidate must accept a
+/// real connect; a refused or missing socket counts as stale.
+fn live_ttt_socket(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.file_name().to_string_lossy().ends_with(".sock")
+            && UnixStream::connect(entry.path()).is_ok()
+    })
+}
+
+/// What `ttt open` does with the editor once the pane is known.
+#[derive(Debug, PartialEq, Eq)]
+enum OpenAction {
+    /// Reuse the running ttt through this window's TMPDIR.
+    Forward(PathBuf),
+    /// Start ttt with the caller's environment.
+    Inherit,
+    /// Inside Rex with no running ttt: do not spawn a second editor.
+    Refuse,
+}
+
+/// The ttt forwarding rules of a platform. Passed into the pure resolver so
+/// both branches are exercised wherever the tests run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Platform {
+    /// Rex forwards through the window TMPDIR, or refuses when no ttt listens.
+    Linux,
+    /// Everything runs with the inherited environment; ttt's own reuseWindow
+    /// forwards when an editor is already running.
+    Macos,
+}
+
+/// The platform this binary was built for.
+#[cfg(target_os = "macos")]
+const PLATFORM: Platform = Platform::Macos;
+#[cfg(not(target_os = "macos"))]
+const PLATFORM: Platform = Platform::Linux;
+
+/// Decide how `ttt open` starts. On macOS the only sensible path is the
+/// inherited environment: Rex panes have no server socket and no per-window
+/// TMPDIR, so ttt's own reuseWindow does the forwarding. On Linux inside Rex
+/// the window's runtime directory is only useful when a ttt socket is already
+/// live there: running plain `ttt` would start another editor in the caller's
+/// pane, and a `/tmp` fallback could forward into another window's editor with
+/// no feedback. Outside Rex there is no window TMPDIR to reuse, so it keeps
+/// the inherited environment.
+fn open_action(
+    platform: Platform,
+    new_window: bool,
+    block: Option<&str>,
+    session: Option<&str>,
+    window: Option<&str>,
+    cache: Option<&Path>,
+    uid: u32,
+    has_socket: impl Fn(&Path) -> bool,
+) -> Result<OpenAction, &'static str> {
+    match platform {
+        Platform::Macos => return Ok(OpenAction::Inherit),
+        Platform::Linux => {}
+    }
+    if new_window {
+        return Ok(OpenAction::Inherit);
+    }
+    if block
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_none()
+    {
+        return Ok(OpenAction::Inherit);
+    }
+    // The window's runtime path is derived from `$HOME/.cache`; without HOME
+    // there is nothing to derive, which is a configuration error rather than a
+    // missing ttt.
+    let Some(cache) = cache else {
+        return Err(NO_TTT_RUNTIME_PATH);
+    };
+    let session = session.map(str::trim).filter(|value| !value.is_empty());
+    let window = window.map(str::trim).filter(|value| !value.is_empty());
+    let (Some(session), Some(window)) = (session, window) else {
+        return Ok(OpenAction::Refuse);
+    };
+    let tmpdir = runtime_dir_for(cache, session, window);
+    if has_socket(&ttt_socket_dir(&tmpdir, uid)) {
+        return Ok(OpenAction::Forward(tmpdir));
+    }
+    Ok(OpenAction::Refuse)
+}
+
+const NO_TTT_IN_REX_WINDOW: &str =
+    "anix: no running ttt in this Rex window; rerun with --new-window to start one";
+const NO_TTT_RUNTIME_PATH: &str =
+    "anix: no home directory to derive the ttt runtime path from";
+
+fn open(ui: &Ui, args: OpenArgs) -> Result<u8> {
+    if args.path.is_empty() || args.path.contains('\n') || args.path.contains('\r') {
+        ui.fail("ttt-open: invalid path");
+        return Ok(2);
+    }
+    let ttt = match ttt_bin() {
+        Ok(ttt) => ttt,
+        Err(error) => {
+            ui.fail(&format!("{error:#}"));
+            return Ok(1);
+        }
+    };
+    // A dry run never probes the pane or the filesystem; it shows the command
+    // it would run with the environment it would inherit.
+    let (block, session, window) = if args.new_window || ui.dry_run {
+        (None, None, None)
+    } else {
+        rex_pane(PLATFORM)
+    };
+    let uid = if block.is_some() && !args.new_window {
+        crate::install::current_uid()
+    } else {
+        0
+    };
+    let action = match open_action(
+        PLATFORM,
+        args.new_window,
+        block.as_deref(),
+        session.as_deref(),
+        window.as_deref(),
+        cache_home().as_deref(),
+        uid,
+        live_ttt_socket,
+    ) {
+        Ok(action) => action,
+        Err(message) => {
+            eprintln!("{message}");
+            return Ok(1);
+        }
+    };
+    let ran = match action {
+        OpenAction::Forward(dir) => {
+            let dir = dir.display().to_string();
+            ui.run_env(&ttt, &open_args(&args), &[("TMPDIR", dir.as_str())])?
+        }
+        OpenAction::Inherit => ui.run(&ttt, &open_args(&args))?,
+        OpenAction::Refuse => {
+            eprintln!("{NO_TTT_IN_REX_WINDOW}");
+            return Ok(1);
+        }
+    };
+    Ok(if ran.ok() { 0 } else { 1 })
 }
 
 fn handoff(ui: &Ui, args: HandoffArgs) -> Result<u8> {
@@ -459,6 +815,466 @@ fn shell_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_ttt_open(argv: &[&str]) -> OpenArgs {
+        use clap::Parser as _;
+        let cli = crate::cli::Cli::try_parse_from(argv).expect("the arguments parse");
+        let crate::cli::Command::Ttt(args) = cli.command else {
+            panic!("not anix ttt");
+        };
+        let TttCommand::Open(args) = args.command else {
+            panic!("not anix ttt open");
+        };
+        args
+    }
+
+    /// The environment tests mutate process-wide variables, so they take turns.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Restores an environment variable when the test ends, even on panic.
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = env::var_os(key);
+            env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let previous = env::var_os(key);
+            env::remove_var(key);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => env::set_var(self.key, value),
+                None => env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn ttt_open_keeps_the_path_as_given() {
+        let args = parse_ttt_open(&["anix", "ttt", "open", "src/main.rs:12:4"]);
+        assert_eq!(args.path, "src/main.rs:12:4");
+        assert!(!args.new_window);
+        assert!(args.extra.is_empty());
+        assert_eq!(open_args(&args), vec!["src/main.rs:12:4"]);
+    }
+
+    #[test]
+    fn ttt_open_puts_new_window_before_the_path_and_extras_after() {
+        let args = parse_ttt_open(&[
+            "anix",
+            "ttt",
+            "open",
+            "--new-window",
+            "notes.md",
+            "--",
+            "--config",
+            "ttt.json",
+        ]);
+        assert_eq!(
+            open_args(&args),
+            vec!["--new-window", "notes.md", "--config", "ttt.json"]
+        );
+    }
+
+    #[test]
+    fn ttt_open_rejects_a_multiline_path() {
+        let ui = Ui::new(false, true);
+        let args = OpenArgs {
+            path: "notes.md\nnew".to_string(),
+            new_window: false,
+            extra: Vec::new(),
+        };
+        assert_eq!(open(&ui, args).unwrap(), 2);
+    }
+
+    #[test]
+    fn runtime_tokens_use_the_random_tail_of_uuid_ids() {
+        let session = "session:0198c7e2-1111-7000-8000-12345678abcd";
+        let window = "window:0198c7e2-1111-7000-8000-12345678abce";
+        assert_eq!(path_token(session), "5678abcd");
+        assert_eq!(path_token(window), "5678abce");
+        assert_eq!(
+            runtime_dir_for(Path::new("/cache"), session, window),
+            PathBuf::from("/cache/anix/ttt/5678abcd-5678abce")
+        );
+    }
+
+    #[test]
+    fn runtime_tokens_keep_non_uuid_ids_from_colliding() {
+        assert_eq!(path_token("block:test"), "bloctest");
+        assert_eq!(path_token("!!"), "anonanon");
+        assert_ne!(path_token("session:alpha"), path_token("session:alpine"));
+        assert_eq!(
+            runtime_dir_for(Path::new("/cache"), "session:alpha", "window:beta"),
+            PathBuf::from("/cache/anix/ttt/sesslpha-windbeta")
+        );
+    }
+
+    #[test]
+    fn session_view_finds_the_window_with_the_block() {
+        let view = serde_json::json!({
+            "windows": [
+                {
+                    "window_id": "window:0198c7e2-1111-7000-8000-aaaaaaaaaaaa",
+                    "layers": [{
+                        "kind": "tiled",
+                        "blocks": [{
+                            "block_id": "block:0198c7e2-1111-7000-8000-bbbbbbbbbbbb"
+                        }]
+                    }]
+                },
+                {
+                    "window_id": "window:0198c7e2-1111-7000-8000-cccccccccccc",
+                    "layers": [{
+                        "kind": "tiled",
+                        "blocks": [{
+                            "block_id": "block:0198c7e2-1111-7000-8000-dddddddddddd"
+                        }]
+                    }]
+                }
+            ]
+        });
+        assert_eq!(
+            view_window(&view, "block:0198c7e2-1111-7000-8000-dddddddddddd").as_deref(),
+            Some("window:0198c7e2-1111-7000-8000-cccccccccccc")
+        );
+        assert_eq!(view_window(&view, "block:missing"), None);
+    }
+
+    #[test]
+    fn session_view_reads_the_layout_tree_and_a_flat_block_list() {
+        let layout = serde_json::json!({
+            "windows": [{
+                "window_id": "window:1",
+                "layers": [{
+                    "layout": {
+                        "split": {
+                            "before": { "block_id": "block:x" },
+                            "after": { "block_id": "block:y" }
+                        }
+                    }
+                }]
+            }]
+        });
+        assert_eq!(
+            view_window(&layout, "block:y").as_deref(),
+            Some("window:1")
+        );
+        let flat = serde_json::json!({
+            "blocks": [
+                { "block_id": "block:x", "window_id": "window:2" }
+            ]
+        });
+        assert_eq!(
+            view_window(&flat, "block:x").as_deref(),
+            Some("window:2")
+        );
+    }
+
+    #[test]
+    fn pane_ids_use_whoami_for_a_fresh_rex_pane() {
+        let who = crate::rex::Whoami {
+            session: Some("session:who".to_string()),
+            window: Some("window:who".to_string()),
+        };
+        let (session, window) = pane_ids(None, "block:1", || Some(who.clone()), |_| {
+            panic!("whoami already names the window")
+        });
+        assert_eq!(session.as_deref(), Some("session:who"));
+        assert_eq!(window.as_deref(), Some("window:who"));
+    }
+
+    #[test]
+    fn pane_ids_keep_the_environment_session_and_look_up_its_window() {
+        let view = serde_json::json!({
+            "windows": [{
+                "window_id": "window:env",
+                "blocks": [{ "block_id": "block:1" }]
+            }]
+        });
+        let (session, window) = pane_ids(
+            Some(" session:env "),
+            "block:1",
+            || panic!("the environment names the session"),
+            |session| {
+                assert_eq!(session, "session:env");
+                Some(view)
+            },
+        );
+        assert_eq!(session.as_deref(), Some("session:env"));
+        assert_eq!(window.as_deref(), Some("window:env"));
+    }
+
+    #[test]
+    fn pane_ids_are_empty_when_whoami_and_the_view_fail() {
+        let (session, window) = pane_ids(None, "block:1", || None, |_| None);
+        assert_eq!(session, None);
+        assert_eq!(window, None);
+    }
+
+    #[test]
+    fn ttt_open_forwards_only_to_a_socket_in_a_rex_window() {
+        let cache = Path::new("/cache");
+        let session = "session:0198c7e2-1111-7000-8000-12345678abcd";
+        let window = "window:0198c7e2-1111-7000-8000-12345678abce";
+        let dir = PathBuf::from("/cache/anix/ttt/5678abcd-5678abce");
+        let socket_dir = dir.join("ttt-1000");
+
+        let cases: Vec<(
+            bool,
+            Option<&str>,
+            Option<&str>,
+            Option<&str>,
+            Option<&Path>,
+            bool,
+            OpenAction,
+        )> = vec![
+            (
+                true,
+                Some("block:1"),
+                Some(session),
+                Some(window),
+                Some(cache),
+                true,
+                OpenAction::Inherit,
+            ),
+            (
+                false,
+                None,
+                Some(session),
+                Some(window),
+                Some(cache),
+                true,
+                OpenAction::Inherit,
+            ),
+            (
+                false,
+                Some("block:1"),
+                Some(session),
+                Some(window),
+                Some(cache),
+                true,
+                OpenAction::Forward(dir.clone()),
+            ),
+            (
+                false,
+                Some("block:1"),
+                Some(session),
+                Some(window),
+                Some(cache),
+                false,
+                OpenAction::Refuse,
+            ),
+            (
+                false,
+                Some("block:1"),
+                None,
+                Some(window),
+                Some(cache),
+                true,
+                OpenAction::Refuse,
+            ),
+            (
+                false,
+                Some("block:1"),
+                Some(session),
+                None,
+                Some(cache),
+                true,
+                OpenAction::Refuse,
+            ),
+        ];
+        for (new_window, block, session, window, cache, socket, want) in cases {
+            let expected = socket_dir.clone();
+            let got = open_action(
+                Platform::Linux,
+                new_window,
+                block,
+                session,
+                window,
+                cache,
+                1000,
+                |path| socket && path == expected,
+            )
+            .unwrap();
+            assert_eq!(
+                got, want,
+                "new_window={new_window} block={block:?} socket={socket}"
+            );
+        }
+    }
+
+    #[test]
+    fn ttt_open_does_not_use_a_socket_only_in_the_default_tmpdir() {
+        // A hand-started ttt in the pane leaves its socket in the shared
+        // /tmp/ttt-<uid>; forwarding there could land in another window with no
+        // feedback, so only the derived per-window directory may be used.
+        let action = open_action(
+            Platform::Linux,
+            false,
+            Some("block:1"),
+            Some("session:1"),
+            Some("window:1"),
+            Some(Path::new("/cache")),
+            1000,
+            |dir| dir == Path::new("/tmp/ttt-1000"),
+        )
+        .unwrap();
+        assert_eq!(action, OpenAction::Refuse);
+    }
+
+    #[test]
+    fn ttt_open_without_a_home_directory_names_the_runtime_path_problem() {
+        let error = open_action(
+            Platform::Linux,
+            false,
+            Some("block:1"),
+            Some("session:1"),
+            Some("window:1"),
+            None,
+            1000,
+            |_| panic!("there is no runtime path to probe"),
+        )
+        .unwrap_err();
+        assert_eq!(error, NO_TTT_RUNTIME_PATH);
+        assert_eq!(
+            NO_TTT_RUNTIME_PATH,
+            "anix: no home directory to derive the ttt runtime path from"
+        );
+    }
+
+    #[test]
+    fn cache_root_is_home_dot_cache_even_when_xdg_cache_home_is_set() {
+        let _lock = env_lock();
+        let _home = EnvGuard::set("HOME", "/home/rex");
+        let _xdg = EnvGuard::set("XDG_CACHE_HOME", "/var/cache/rex");
+        let cache = cache_home().expect("HOME names the cache root");
+        assert_eq!(cache, PathBuf::from("/home/rex/.cache"));
+        assert_eq!(
+            runtime_dir_for(
+                &cache,
+                "session:0198c7e2-1111-7000-8000-12345678abcd",
+                "window:0198c7e2-1111-7000-8000-12345678abce",
+            ),
+            PathBuf::from("/home/rex/.cache/anix/ttt/5678abcd-5678abce")
+        );
+    }
+
+    #[test]
+    fn cache_root_is_missing_without_home_even_when_xdg_cache_home_is_set() {
+        let _lock = env_lock();
+        let _home = EnvGuard::unset("HOME");
+        let _xdg = EnvGuard::set("XDG_CACHE_HOME", "/var/cache/rex");
+        assert_eq!(cache_home(), None);
+        let error = open_action(
+            Platform::Linux,
+            false,
+            Some("block:1"),
+            Some("session:1"),
+            Some("window:1"),
+            cache_home().as_deref(),
+            1000,
+            |_| panic!("there is no runtime path to probe"),
+        )
+        .unwrap_err();
+        assert_eq!(error, NO_TTT_RUNTIME_PATH);
+    }
+
+    #[test]
+    fn a_stale_ttt_socket_file_is_not_live() {
+        let dir = env::temp_dir().join(format!(
+            "anix-ttt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ttt-test.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(live_ttt_socket(&dir));
+        drop(listener);
+        // The socket file remains, but nothing accepts a connection.
+        assert!(path.exists());
+        assert!(!live_ttt_socket(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ttt_open_refuses_a_rex_window_without_a_socket_and_names_the_escape() {
+        assert_eq!(
+            NO_TTT_IN_REX_WINDOW,
+            "anix: no running ttt in this Rex window; rerun with --new-window to start one"
+        );
+        let action = open_action(
+            Platform::Linux,
+            false,
+            Some("block:1"),
+            Some("session:1"),
+            Some("window:1"),
+            Some(Path::new("/cache")),
+            1000,
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(action, OpenAction::Refuse);
+    }
+
+    #[test]
+    fn ttt_open_on_macos_inherits_without_probing_the_pane_or_the_socket() {
+        let cache = Path::new("/cache");
+        for new_window in [false, true] {
+            let action = open_action(
+                Platform::Macos,
+                new_window,
+                Some("block:1"),
+                Some("session:1"),
+                Some("window:1"),
+                Some(cache),
+                1000,
+                |_| panic!("macOS has no Rex ttt socket to probe"),
+            )
+            .unwrap();
+            assert_eq!(action, OpenAction::Inherit, "new_window={new_window}");
+        }
+        // No cache home is not an error on macOS: the inherited environment is
+        // all the plain path needs.
+        let action = open_action(
+            Platform::Macos,
+            false,
+            Some("block:1"),
+            Some("session:1"),
+            Some("window:1"),
+            None,
+            1000,
+            |_| panic!("macOS has no Rex ttt socket to probe"),
+        )
+        .unwrap();
+        assert_eq!(action, OpenAction::Inherit);
+    }
+
+    #[test]
+    fn rex_pane_is_empty_on_macos_without_looking_up_the_window() {
+        assert_eq!(rex_pane(Platform::Macos), (None, None, None));
+    }
 
     #[test]
     fn normalize_collapses_dot_dot_without_touching_the_disk() {

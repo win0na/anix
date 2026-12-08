@@ -1,0 +1,14 @@
+{
+  "name": "rex-diff",
+  "displayName": "Rex Diff",
+  "description": "Open frex diffs in ttt's native diff tab",
+  "version": "0.1.0",
+  "author": "winona",
+  "entry": "plugin.lua",
+  "api": 1,
+  "permissions": {
+    "fs.read": ["~/.cache/anix/ttt"],
+    "fs.write": ["~/.cache/anix/ttt"],
+    "system.env": true
+  }
+}
