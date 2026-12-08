@@ -52,9 +52,9 @@ the binary.
 ## ttt
 
 - On Linux, Rex uses `cmd+e` for ttt, `cmd+shift+i` for the IDE layout, and
-  `cmd+shift+e` for the tree. See [Rex](rex.md#editor).
+  `cmd+shift+e`/`ctrl+shift+e` for the tree. See [Rex](rex.md#editor).
 - `anix ttt open PATH[:LINE[:COL]]` forwards to this window's ttt on Linux,
-  refusing when none runs (`--new-window` starts one); elsewhere it starts ttt.
+  refusing without one (`--new-window` starts one); elsewhere it starts ttt.
 - `Enter` and double-click in frex open ttt too; `d` there opens ttt's diff
   through the Rex plugin, or the viewer below when ttt cannot.
 - `anix ttt handoff vscode <PATH> [LINE] [COL]` opens a file in VS Code on the

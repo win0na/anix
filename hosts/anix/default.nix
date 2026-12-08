@@ -118,11 +118,18 @@ in
   # server down. A stray SIGTERM is a clean exit, and an explicit
   # `systemctl stop` still suppresses a restart under `always`. The stepped
   # delay keeps a broken config from restarting every five seconds forever.
+  # A switch replaces /etc/rex/init.lua but the server loads it once, so a
+  # changed file must reload the running server or the app keeps the old
+  # keymap until someone runs `rex config reload` by hand.
   systemd.services = lib.mkIf rexEnabled {
-    rex.serviceConfig = {
-      Restart = lib.mkForce "always";
-      RestartSteps = 5;
-      RestartMaxDelaySec = "120s";
+    rex = {
+      reloadTriggers = [ config.environment.etc."rex/init.lua".source ];
+      serviceConfig = {
+        Restart = lib.mkForce "always";
+        RestartSteps = 5;
+        RestartMaxDelaySec = "120s";
+        ExecReload = "${pkgs.coreutils}/bin/env REX_SERVER=${config.services.rex.socketPath} ${lib.getExe config.services.rex.package} config reload";
+      };
     };
   };
 

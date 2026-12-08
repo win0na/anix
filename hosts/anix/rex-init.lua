@@ -735,5 +735,7 @@ rex.action{
 rex.bind("cmd+e", "ttt_open")
 rex.bind("ctrl+b>e", "ttt_open")
 rex.bind("cmd+shift+i", "ttt_ide")
+rex.bind("ctrl+shift+i", "ttt_ide")
 rex.bind("cmd+shift+e", "ttt_sidebar")
+rex.bind("ctrl+shift+e", "ttt_sidebar")
 rex.bind("ctrl+b>f", "ttt_sidebar")

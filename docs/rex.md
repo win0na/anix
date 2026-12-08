@@ -120,9 +120,7 @@ both; no setup is needed.
 
 ## Editor
 
-On Linux Rex binds `cmd+e` and `ctrl+b>e` to `ttt_open`, which splits the focused block, opens ttt at its directory, and
-labels it `ttt · <repo>`. `cmd+shift+i` runs `ttt_ide`: `Files | agent | ttt` 20/52/28% for an adopted shell. `cmd+shift+e`
-and `ctrl+b>f` run `ttt_sidebar`: toggle the tree, opening it at the window root when absent. The Mac config is separate.
+On Linux, `cmd+e` and `ctrl+b>e` run `ttt_open`: split the focused block, open ttt at its directory, label it `ttt · <repo>`. `cmd+shift+i` (or `ctrl+shift+i`) runs `ttt_ide`: `Files | agent | ttt` 20/52/28% for an adopted shell. `cmd+shift+e` (or `ctrl+shift+e`) and `ctrl+b>f` run `ttt_sidebar`: toggle the tree, opening it at the window root when absent. The Mac config is separate.
 
 `anix rex ide [--session ID] [--cwd DIR]` builds the layout. Session comes from `--session`, the pane (`rex whoami`), or
 `REX_SESSION`; `--cwd` defaults to `.`. It reuses an agent or ttt, or replaces a focused shell at its prompt with
