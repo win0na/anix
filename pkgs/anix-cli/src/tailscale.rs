@@ -265,7 +265,7 @@ fn mac_status(ui: &Ui) -> Result<u8> {
     let rex = summary.magic_dns_suffix.as_ref().map(|suffix| {
         format!(
             "https://{}",
-            crate::rex::rex_peer_dns(&status, suffix, "amac-rex")
+            crate::rex::rex_peer_dns(&status, suffix, "rex-amac")
         )
     });
     let running = summary.backend_state.as_deref() == Some("Running");
@@ -689,7 +689,7 @@ fn status(ui: &Ui) -> Result<u8> {
     let rex = summary.magic_dns_suffix.as_ref().map(|suffix| {
         format!(
             "https://{}",
-            crate::rex::rex_peer_dns(&status, suffix, "anix-rex")
+            crate::rex::rex_peer_dns(&status, suffix, "rex-anix")
         )
     });
     let running = summary.backend_state.as_deref() == Some("Running");
@@ -1133,7 +1133,7 @@ pub(crate) fn host_identity_mac_ok(status: &Value) -> bool {
 }
 
 /// Host nodes use their exact shared name. Only the Rex tsnet node accepts a
-/// numeric collision suffix (`amac-rex-1`), because two Macs may run Rex while
+/// numeric collision suffix (`rex-amac-1`), because two Macs may run Rex while
 /// only one is expected to own the host node.
 fn host_named(summary: &Summary, wanted: &str) -> bool {
     // The tailnet name is the DNS label. On a collision Tailscale can keep
@@ -1357,7 +1357,7 @@ fn first_label(dns_name: &str) -> Option<&str> {
 
 #[cfg(test)]
 fn rex_url(summary: &Summary) -> Option<String> {
-    rex_url_named(summary, "anix-rex")
+    rex_url_named(summary, "rex-anix")
 }
 
 #[cfg(test)]
@@ -2152,7 +2152,7 @@ mod tests {
         assert_eq!(summary.hostname.as_deref(), Some("anix"));
         assert_eq!(
             rex_url(&summary).as_deref(),
-            Some("https://anix-rex.tailnet.ts.net")
+            Some("https://rex-anix.tailnet.ts.net")
         );
         let windows = summary.windows.unwrap();
         assert_eq!(windows.hostname, "apc");

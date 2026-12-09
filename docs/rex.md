@@ -4,9 +4,9 @@ Rex keeps terminal sessions running across disconnects and reaches them through
 your tailnet. Anix runs the Linux server, installs the macOS app, and wires the
 OpenCode hooks.
 
-Rex has its own node: `anix-rex` on Linux, `amac-rex` on Mac. The host nodes
+Rex has its own node: `rex-anix` on Linux, `rex-amac` on Mac. The host nodes
 `anix` and `amac` stay separate and carry SSH, NFS, and Screen Sharing. A second
-Mac Rex claims `amac-rex-1`; the CLI accepts the suffix. No host runs Tailscale
+Mac Rex claims `rex-amac-1`; the CLI accepts the suffix. No host runs Tailscale
 Serve for Rex.
 
 ## Enable Rex
@@ -54,7 +54,7 @@ anix rex hosts check
 
 `anix rex hosts check` asks the Rex server to test the listed hosts. It needs
 the host Tailscale node for the MagicDNS suffix, but the probe goes through
-Rex. The built-in endpoint is `https://anix-rex.<tailnet>.ts.net`; the CLI
+Rex. The built-in endpoint is `https://rex-anix.<tailnet>.ts.net`; the CLI
 prints the exact URL.
 
 A host switch that changes the Rex unit restarts `rex.service`. Trusted resume

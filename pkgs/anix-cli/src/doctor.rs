@@ -628,7 +628,7 @@ fn rex_checks(checks: &mut Vec<Check>, flags: &HostFlags) {
             Ok(raw) => {
                 let ts = rex::tsnet(&raw);
                 if rex::healthy(&ts) {
-                    if rex::identity_ok(&ts, "anix-rex") {
+                    if rex::identity_ok(&ts, "rex-anix") {
                         checks.push(Check::ok("rex-tsnet", "builtin tsnet is healthy"));
                     } else {
                         checks.push(
@@ -637,7 +637,7 @@ fn rex_checks(checks: &mut Vec<Check>, flags: &HostFlags) {
                                 "builtin tsnet uses an unexpected DNS name",
                             )
                             .detail(format!(
-                                "expected anix-rex or anix-rex-<n>, got {}",
+                                "expected rex-anix or rex-anix-<n>, got {}",
                                 ts.dns_name.as_deref().unwrap_or("none")
                             ))
                             .fix("check /etc/rex/init.lua and the tailnet DNS name"),

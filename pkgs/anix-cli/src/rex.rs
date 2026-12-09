@@ -774,7 +774,7 @@ fn status(ui: &Ui) -> Result<u8> {
         }
     };
     let ts = tsnet(&raw);
-    let identity_ok = identity_ok(&ts, "anix-rex");
+    let identity_ok = identity_ok(&ts, "rex-anix");
     let code = if healthy(&ts) && identity_ok {
         0
     } else if needs_action(&ts)
@@ -850,7 +850,7 @@ fn status(ui: &Ui) -> Result<u8> {
             ui.hint("the server is running without tsnet; run `anix rebuild` to apply Rex");
         }
         if healthy(&ts) && !identity_ok {
-            ui.hint("the tsnet node is not anix-rex or anix-rex-<n>; rerun the host switch");
+            ui.hint("the tsnet node is not rex-anix or rex-anix-<n>; rerun the host switch");
         }
         if code == 1 {
             ui.hint("start it with `anix rex start`, or run the host switch");
@@ -965,7 +965,7 @@ pub(crate) fn rex_peer_dns(status: &Value, suffix: &str, preferred: &str) -> Str
                         .map(|name| name.trim_end_matches('.'))
                         .and_then(|name| name.split('.').next());
                     // The DNS label is the identity that can collide
-                    // (`HostName = amac-rex`, `DNSName = amac-rex-1`). Rank
+                    // (`HostName = rex-amac`, `DNSName = rex-amac-1`). Rank
                     // on it when present so a suffixed DNS name never ties
                     // the exact peer; fall back to HostName only without DNS.
                     let name = label
@@ -1035,7 +1035,7 @@ fn host_fallback(ui: &Ui) -> Result<u8> {
         ui.fail("Rex is down; host Tailscale reports no MagicDNS suffix");
         return Ok(3);
     };
-    let name = rex_peer_dns(&status, suffix, "anix-rex");
+    let name = rex_peer_dns(&status, suffix, "rex-anix");
     let url = format!("https://{name}");
     ui.result(&format!("Rex service is down; Rex-node fallback (unverified): {url}"));
     ui.hint("start Rex with `anix rex start`, then verify with `anix rex endpoint`");
@@ -1276,7 +1276,7 @@ fn probe_builtin(ui: &Ui, rex: &Rex, route: &Value) -> Result<u8> {
         ui.would("probe the builtin Rex endpoint with `whoami`");
         return Ok(0);
     }
-    let name = rex_peer_dns(route, suffix, "anix-rex");
+    let name = rex_peer_dns(route, suffix, "rex-anix");
     let url = format!("https://{name}");
     ui.result(&format!("no hosts; probing {url}"));
     let output = rex.capture_target(&url, &["whoami"])?;
@@ -1577,12 +1577,12 @@ fn doctor(ui: &Ui) -> Result<u8> {
     if let Some(raw) = &raw {
         let ts = tsnet(raw);
         if healthy(&ts) {
-            if identity_ok(&ts, "anix-rex") {
+            if identity_ok(&ts, "rex-anix") {
                 ui.result("builtin tsnet: healthy");
             } else {
                 ui.result("builtin tsnet: unexpected DNS name");
                 ui.result(&format!(
-                    "expected anix-rex or anix-rex-<n>, got {}",
+                    "expected rex-anix or rex-anix-<n>, got {}",
                     ts.dns_name.as_deref().unwrap_or("none")
                 ));
                 ui.hint("check /etc/rex/init.lua and the tailnet DNS name");
@@ -1871,7 +1871,7 @@ mod tests {
 
     fn tempdir() -> PathBuf {
         let dir = env::temp_dir().join(format!(
-            "anix-rex-{}-{}",
+            "rex-anix-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1949,16 +1949,16 @@ mod tests {
             r#"{
                 "tailscale": {
                     "state": "running",
-                    "dns_name": "anix-rex.tailnet.ts.net.",
+                    "dns_name": "rex-anix.tailnet.ts.net.",
                     "allow_tailnet_members": false,
-                    "https": {"state": "available", "url": "https://anix-rex.tailnet.ts.net"}
+                    "https": {"state": "available", "url": "https://rex-anix.tailnet.ts.net"}
                 }
             }"#,
         )
         .unwrap();
         let ts = tsnet(&raw);
         assert!(healthy(&ts));
-        assert_eq!(ts.dns_name.as_deref(), Some("anix-rex.tailnet.ts.net."));
+        assert_eq!(ts.dns_name.as_deref(), Some("rex-anix.tailnet.ts.net."));
     }
 
     #[test]
@@ -1967,8 +1967,8 @@ mod tests {
             r#"{
                 "tailscale": {
                     "state": "running",
-                    "dns_name": "anix-rex.tailnet.ts.net.",
-                    "https": {"state": "available", "url": "https://anix-rex.tailnet.ts.net"}
+                    "dns_name": "rex-anix.tailnet.ts.net.",
+                    "https": {"state": "available", "url": "https://rex-anix.tailnet.ts.net"}
                 }
             }"#,
         )
@@ -1977,16 +1977,16 @@ mod tests {
         assert!(healthy(&ts));
         assert!(!healthy_mac(&ts));
         let allowed: Value = serde_json::from_str(
-            r#"{"tailscale":{"state":"running","dns_name":"anix-rex.tailnet.ts.net.",
+            r#"{"tailscale":{"state":"running","dns_name":"rex-anix.tailnet.ts.net.",
                 "allow_tailnet_members":true,
-                "https":{"state":"available","url":"https://anix-rex.tailnet.ts.net"}}}"#,
+                "https":{"state":"available","url":"https://rex-anix.tailnet.ts.net"}}}"#,
         )
         .unwrap();
         assert!(!healthy(&tsnet(&allowed)));
         let falsey: Value = serde_json::from_str(
-            r#"{"tailscale":{"state":"running","dns_name":"amac-rex.tailnet.ts.net.",
+            r#"{"tailscale":{"state":"running","dns_name":"rex-amac.tailnet.ts.net.",
                 "allow_tailnet_members":false,
-                "https":{"state":"available","url":"https://amac-rex.tailnet.ts.net"}}}"#,
+                "https":{"state":"available","url":"https://rex-amac.tailnet.ts.net"}}}"#,
         )
         .unwrap();
         assert!(healthy_mac(&tsnet(&falsey)));
@@ -2016,16 +2016,16 @@ mod tests {
     fn a_collided_rex_peer_name_is_used_for_the_fallback() {
         let status = json!({
             "Peer": {
-                "n1": {"HostName": "anix-rex-1", "DNSName": "anix-rex-1.tailnet.ts.net."}
+                "n1": {"HostName": "rex-anix-1", "DNSName": "rex-anix-1.tailnet.ts.net."}
             }
         });
         assert_eq!(
-            rex_peer_dns(&status, "tailnet.ts.net", "anix-rex"),
-            "anix-rex-1.tailnet.ts.net"
+            rex_peer_dns(&status, "tailnet.ts.net", "rex-anix"),
+            "rex-anix-1.tailnet.ts.net"
         );
         assert_eq!(
-            rex_peer_dns(&json!({"Peer": {}}), "tailnet.ts.net", "anix-rex"),
-            "anix-rex.tailnet.ts.net"
+            rex_peer_dns(&json!({"Peer": {}}), "tailnet.ts.net", "rex-anix"),
+            "rex-anix.tailnet.ts.net"
         );
     }
 
@@ -2034,20 +2034,20 @@ mod tests {
         let status = json!({
             "Peer": {
                 "collided": {
-                    "HostName": "anix-rex",
-                    "DNSName": "anix-rex-1.tailnet.ts.net.",
+                    "HostName": "rex-anix",
+                    "DNSName": "rex-anix-1.tailnet.ts.net.",
                     "Online": true
                 },
                 "exact": {
-                    "HostName": "anix-rex",
-                    "DNSName": "anix-rex.tailnet.ts.net.",
+                    "HostName": "rex-anix",
+                    "DNSName": "rex-anix.tailnet.ts.net.",
                     "Online": true
                 }
             }
         });
         assert_eq!(
-            rex_peer_dns(&status, "tailnet.ts.net", "anix-rex"),
-            "anix-rex.tailnet.ts.net"
+            rex_peer_dns(&status, "tailnet.ts.net", "rex-anix"),
+            "rex-anix.tailnet.ts.net"
         );
     }
 
@@ -2055,13 +2055,13 @@ mod tests {
     fn the_exact_rex_peer_beats_a_suffix() {
         let status = json!({
             "Peer": {
-                "suffixed": {"HostName": "anix-rex-2", "DNSName": "anix-rex-2.tailnet.ts.net.", "Online": true},
-                "exact": {"HostName": "anix-rex", "DNSName": "anix-rex.tailnet.ts.net.", "Online": false}
+                "suffixed": {"HostName": "rex-anix-2", "DNSName": "rex-anix-2.tailnet.ts.net.", "Online": true},
+                "exact": {"HostName": "rex-anix", "DNSName": "rex-anix.tailnet.ts.net.", "Online": false}
             }
         });
         assert_eq!(
-            rex_peer_dns(&status, "tailnet.ts.net", "anix-rex"),
-            "anix-rex.tailnet.ts.net"
+            rex_peer_dns(&status, "tailnet.ts.net", "rex-anix"),
+            "rex-anix.tailnet.ts.net"
         );
     }
 
@@ -2069,13 +2069,13 @@ mod tests {
     fn an_online_suffixed_rex_peer_beats_an_offline_one() {
         let status = json!({
             "Peer": {
-                "offline": {"HostName": "anix-rex-2", "DNSName": "anix-rex-2.tailnet.ts.net.", "Online": false},
-                "online": {"HostName": "anix-rex-1", "DNSName": "anix-rex-1.tailnet.ts.net.", "Online": true}
+                "offline": {"HostName": "rex-anix-2", "DNSName": "rex-anix-2.tailnet.ts.net.", "Online": false},
+                "online": {"HostName": "rex-anix-1", "DNSName": "rex-anix-1.tailnet.ts.net.", "Online": true}
             }
         });
         assert_eq!(
-            rex_peer_dns(&status, "tailnet.ts.net", "anix-rex"),
-            "anix-rex-1.tailnet.ts.net"
+            rex_peer_dns(&status, "tailnet.ts.net", "rex-anix"),
+            "rex-anix-1.tailnet.ts.net"
         );
     }
 
@@ -2094,7 +2094,7 @@ mod tests {
         assert!(entry_local(&json!({"local": true})));
         assert!(entry_local(&json!({"endpoint": "unix:///run/rex/server.sock"})));
         assert!(entry_local(&json!({"endpoint": "https://127.0.0.1:443"})));
-        assert!(!entry_local(&json!({"endpoint": "https://anix-rex.tailnet.ts.net"})));
+        assert!(!entry_local(&json!({"endpoint": "https://rex-anix.tailnet.ts.net"})));
         assert!(!entry_local(&json!({})));
 
         // The preview CLI nests the host and puts the reachable endpoint in

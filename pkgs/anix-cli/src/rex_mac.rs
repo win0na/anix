@@ -35,7 +35,7 @@ const PREF_DOMAIN: &str = "com.superlogical.rex";
 const PREF_ENABLED: &str = "rex.server.tailnet-enabled";
 const PREF_HOSTNAME: &str = "rex.server.tailnet-hostname";
 const PREF_MEMBERS: &str = "rex.server.tailnet-allow-tailnet-members";
-const HOSTNAME: &str = "amac-rex";
+const HOSTNAME: &str = "rex-amac";
 const MIN_VERSION: u32 = 2275;
 const LOCK_REL: &str = "local/rex-enrol.lock";
 const ENROL_VERSION: u32 = 1;
@@ -1177,7 +1177,7 @@ fn doctor(ui: &Ui) -> Result<u8> {
                     "Rex tsnet identity: {}",
                     ts.dns_name.as_deref().unwrap_or("not reported")
                 ));
-                ui.hint("expect amac-rex (a -1 suffix is accepted)");
+                ui.hint("expect rex-amac (a -1 suffix is accepted)");
                 actions = true;
             }
             if ts.https_state.as_deref() == Some("available") && ts.https_url.is_some() {
@@ -1523,8 +1523,8 @@ fn apply_prefs_values(ui: &Ui, include_enabled: bool) -> Result<u8> {
         wanted.push((PREF_ENABLED, "true", Some("-bool")));
     }
     for (key, value, kind) in &wanted {
-        // Keep an effective collision name (`amac-rex-1`) instead of rewriting
-        // it to `amac-rex` on every login. `pref_value_matches` accepts both.
+        // Keep an effective collision name (`rex-amac-1`) instead of rewriting
+        // it to `rex-amac` on every login. `pref_value_matches` accepts both.
         if *key == PREF_HOSTNAME
             && pref(key).is_some_and(|actual| identity_ok(Some(&actual), HOSTNAME))
         {
@@ -1561,7 +1561,7 @@ fn apply_prefs_values(ui: &Ui, include_enabled: bool) -> Result<u8> {
 }
 
 fn pref_value_matches(key: &str, expected: &str, kind: Option<&str>, actual: &str) -> bool {
-    // The app may store the effective collision name (`amac-rex-1`).
+    // The app may store the effective collision name (`rex-amac-1`).
     if key == PREF_HOSTNAME {
         return identity_ok(Some(actual), expected);
     }
@@ -2697,7 +2697,7 @@ mod tests {
     fn tempdir() -> PathBuf {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("anix-rex-mac-{}-{}", std::process::id(), n));
+        let dir = env::temp_dir().join(format!("rex-anix-mac-{}-{}", std::process::id(), n));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -2795,9 +2795,9 @@ mod tests {
     #[test]
     fn the_nested_status_shape_maps_to_exit_codes() {
         let healthy: Value = serde_json::from_str(
-            r#"{"tailscale":{"state":"running","dns_name":"amac-rex.tailnet.ts.net.",
+            r#"{"tailscale":{"state":"running","dns_name":"rex-amac.tailnet.ts.net.",
                 "allow_tailnet_members":false,
-                "https":{"state":"available","url":"https://amac-rex.tailnet.ts.net"}}}"#,
+                "https":{"state":"available","url":"https://rex-amac.tailnet.ts.net"}}}"#,
         )
         .unwrap();
         assert_eq!(status_code(&rex::tsnet(&healthy)), 0);
@@ -2813,14 +2813,14 @@ mod tests {
             serde_json::from_str(r#"{"tailscale":{"state":"starting"}}"#).unwrap();
         assert_eq!(status_code(&rex::tsnet(&starting)), 1);
         let missing_members: Value = serde_json::from_str(
-            r#"{"tailscale":{"state":"running","dns_name":"amac-rex.tailnet.ts.net.",
-                "https":{"state":"available","url":"https://amac-rex.tailnet.ts.net"}}}"#,
+            r#"{"tailscale":{"state":"running","dns_name":"rex-amac.tailnet.ts.net.",
+                "https":{"state":"available","url":"https://rex-amac.tailnet.ts.net"}}}"#,
         )
         .unwrap();
         assert_eq!(status_code(&rex::tsnet(&missing_members)), 3);
-        assert!(identity_ok(Some("amac-rex.tailnet.ts.net."), HOSTNAME));
-        assert!(identity_ok(Some("amac-rex-1.tailnet.ts.net."), HOSTNAME));
-        assert!(!identity_ok(Some("anix-rex.tailnet.ts.net."), HOSTNAME));
+        assert!(identity_ok(Some("rex-amac.tailnet.ts.net."), HOSTNAME));
+        assert!(identity_ok(Some("rex-amac-1.tailnet.ts.net."), HOSTNAME));
+        assert!(!identity_ok(Some("rex-anix.tailnet.ts.net."), HOSTNAME));
         assert!(!identity_ok(None, HOSTNAME));
     }
 
@@ -3042,7 +3042,7 @@ mod tests {
             None
         );
         assert_eq!(
-            prefs_mismatch_values(Some("1"), Some("amac-rex-1"), Some("0")),
+            prefs_mismatch_values(Some("1"), Some("rex-amac-1"), Some("0")),
             None
         );
     }
@@ -3052,7 +3052,7 @@ mod tests {
         assert!(host_identity(Some("amac"), Some(""), "amac"));
         assert!(host_identity(Some("amac"), None, "amac"));
         assert!(!host_identity(Some("amac"), Some("amac-1.tailnet.ts.net."), "amac"));
-        assert!(identity_ok(Some("AMAC-REX-1"), "amac-rex"));
+        assert!(identity_ok(Some("REX-AMAC-1"), "rex-amac"));
     }
 
     #[test]

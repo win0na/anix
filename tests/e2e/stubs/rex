@@ -12,9 +12,9 @@ case "${*:-}" in
     "state": "running",
     "https": {
       "state": "available",
-      "url": "https://anix-rex.tailnet.ts.net"
+      "url": "https://rex-anix.tailnet.ts.net"
     },
-    "dns_name": "anix-rex.tailnet.ts.net.",
+    "dns_name": "rex-anix.tailnet.ts.net.",
     "allow_tailnet_members": false
   }
 }

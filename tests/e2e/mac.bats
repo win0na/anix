@@ -154,7 +154,7 @@ mac() {
   mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local" \
     "$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin"
   printf 'tailscale = false\nrex = true\n' >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
-  printf '{"version":1,"hostname":"amac-rex","attempts":2}\n' \
+  printf '{"version":1,"hostname":"rex-amac","attempts":2}\n' \
     >"$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json"
   cat >"$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin/anix" <<'EOF'
 #!/bin/sh
@@ -171,7 +171,7 @@ EOF
   assert_contains "$output" "Mac host flags preserved"
   assert_contains "$output" "Mac Rex enrolment state preserved"
   [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = $'tailscale = false\nrex = true' ]
-  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json")" = '{"version":1,"hostname":"amac-rex","attempts":2}' ]
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json")" = '{"version":1,"hostname":"rex-amac","attempts":2}' ]
   grep -q '^rex repair --login$' "$ANIX_E2E_MAC_HOME/anix-calls.log"
 }
 
@@ -211,14 +211,14 @@ EOF
   mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
   printf 'tailscale = false\nrex = true\n' \
     >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
-  printf '{"version":1,"hostname":"amac-rex","attempts":2}\n' \
+  printf '{"version":1,"hostname":"rex-amac","attempts":2}\n' \
     >"$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json"
   run "$ANIX_CLI" rebuild amac
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = \
     $'tailscale = false\nrex = true' ]
   [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json")" = \
-    '{"version":1,"hostname":"amac-rex","attempts":2}' ]
+    '{"version":1,"hostname":"rex-amac","attempts":2}' ]
   recipient=$(ssh-to-age <"$ANIX_E2E_MAC_SYSTEM/etc/ssh/ssh_host_ed25519_key.pub")
   grep -q "$recipient" local/.sops.yaml
   assert_file "$ANIX_E2E_MAC_HOME/darwin-rebuild.log"
@@ -384,7 +384,7 @@ EOF
   mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
   printf 'tailscale = false\nrex = true\n' \
     >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
-  printf '{"version":1,"hostname":"amac-rex","attempts":2}\n' \
+  printf '{"version":1,"hostname":"rex-amac","attempts":2}\n' \
     >"$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json"
   run mac --yes
   [ "$status" -ne 0 ] || { echo "$output"; return 1; }
@@ -392,7 +392,7 @@ EOF
   [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = \
     $'tailscale = false\nrex = true' ]
   [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json")" = \
-    '{"version":1,"hostname":"amac-rex","attempts":2}' ]
+    '{"version":1,"hostname":"rex-amac","attempts":2}' ]
   [[ ! -e "$ANIX_E2E_MAC_HOME/.config/anix.new" ]]
   [[ -z $(compgen -G "$ANIX_E2E_MAC_HOME/.config/anix.bak.*" || true) ]]
 }

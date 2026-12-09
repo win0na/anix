@@ -118,7 +118,7 @@ SH
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "Rex"
   assert_contains "$output" "healthy"
-  assert_contains "$output" "anix-rex.tailnet.ts.net"
+  assert_contains "$output" "rex-anix.tailnet.ts.net"
 }
 
 @test "rex status --json without a checkout still prints JSON" {
@@ -570,7 +570,7 @@ SH
   e2e_run_split "$ANIX_CLI" rex status -q
   [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
   assert_contains "$output" "healthy"
-  assert_contains "$output" "anix-rex.tailnet.ts.net"
+  assert_contains "$output" "rex-anix.tailnet.ts.net"
 }
 
 @test "rex doctor -q still prints the check report" {
@@ -612,7 +612,7 @@ SH
   export ANIX_REX_BIN=$ANIX_E2E_STUBS/rex
   e2e_run_split "$ANIX_CLI" rex endpoint -q
   [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
-  assert_contains "$output" "Rex endpoint: https://anix-rex.tailnet.ts.net"
+  assert_contains "$output" "Rex endpoint: https://rex-anix.tailnet.ts.net"
 }
 
 @test "NO_COLOR overrides CLICOLOR_FORCE" {

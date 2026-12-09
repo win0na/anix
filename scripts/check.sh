@@ -366,8 +366,8 @@ echo "==> nix eval (flags on)"
   fail "flags-on anix does not enable services.tailscale"
 [[ $(jq_cli -r '.anix.rex.socketPath' "$values_on") == "/run/rex/server.sock" ]] ||
   fail "flags-on anix does not use /run/rex/server.sock"
-[[ $(jq_cli -r '.anix.rex.tailscale.hostname' "$values_on") == "anix-rex" ]] ||
-  fail "flags-on anix does not name the Rex node anix-rex"
+[[ $(jq_cli -r '.anix.rex.tailscale.hostname' "$values_on") == "rex-anix" ]] ||
+  fail "flags-on anix does not name the Rex node rex-anix"
 [[ $(jq_cli -r '.anix.rex.user' "$values_on") != "root" ]] ||
   fail "flags-on anix runs Rex as root"
 [[ $(jq_cli -r '.anix.rex.socketMode' "$values_on") == "0660" ]] ||
@@ -382,8 +382,8 @@ jq_cli -r '.anix.resolvedDns[]' "$values_on" >"$tmp_dir/dns.json" ||
   fail "could not evaluate the flags-on resolved DNS"
 grep -q '10.255.255.254' "$tmp_dir/dns.json" ||
   fail "flags-on anix does not use the WSL DNS-tunnelling gateway"
-grep -Eq '^const HOSTNAME: &str = "amac-rex";$' "$repo_root/pkgs/anix-cli/src/rex_mac.rs" ||
-  fail "rex_mac HOSTNAME is not amac-rex"
+grep -Eq '^const HOSTNAME: &str = "rex-amac";$' "$repo_root/pkgs/anix-cli/src/rex_mac.rs" ||
+  fail "rex_mac HOSTNAME is not rex-amac"
 [[ $(jq_cli -r '.anix.rex.allowAnonymous' "$values_on") == false ]] ||
   fail "flags-on anix allows anonymous Rex clients"
 [[ $(jq_cli -r '.anix.rex.tailnetAllowIdentified' "$values_on") == false ]] ||

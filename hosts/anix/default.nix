@@ -106,7 +106,7 @@ in
     environment.REX_CONFIG = "/etc/rex/init.lua";
     tailscale = {
       enable = true;
-      hostname = "anix-rex";
+      hostname = "rex-anix";
       allowTailnetMembers = false;
     };
     # With no secrets file the node starts in needs_login and prints an

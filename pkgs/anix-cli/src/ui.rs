@@ -1132,7 +1132,7 @@ mod tests {
         let table = render_key_values(
             &[
                 ("Rex", "healthy".to_string()),
-                ("MagicDNS", "anix-rex.tailnet.ts.net".to_string()),
+                ("MagicDNS", "rex-anix.tailnet.ts.net".to_string()),
             ],
             true,
             false,
@@ -1140,7 +1140,7 @@ mod tests {
         assert!(table.contains("Rex"));
         assert!(table.contains("healthy"));
         assert!(table.contains("MagicDNS"));
-        assert!(table.contains("anix-rex.tailnet.ts.net"));
+        assert!(table.contains("rex-anix.tailnet.ts.net"));
     }
 
     #[test]
