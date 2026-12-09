@@ -1,6 +1,5 @@
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
@@ -330,22 +329,6 @@ fn ttt_open(ui: &Ui) -> Result<u8> {
     }
     open_ttt_split(ui, &herdr, &ctx, true)?;
     Ok(0)
-}
-
-fn focus_over_socket(socket: &Path, pane: &str) -> Result<()> {
-    let mut stream = UnixStream::connect(socket)?;
-    let message = format!(
-        "{}\n",
-        serde_json::json!({
-            "id": "anix-ide-focus",
-            "method": "pane.focus",
-            "params": { "pane_id": pane },
-        })
-    );
-    stream.write_all(message.as_bytes())?;
-    let mut reply = [0u8; 4096];
-    let _ = stream.read(&mut reply)?;
-    Ok(())
 }
 
 fn runtime_dir() -> PathBuf {
