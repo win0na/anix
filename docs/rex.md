@@ -120,7 +120,10 @@ both; no setup is needed.
 
 ## Editor
 
-On Linux, `cmd+e` and `ctrl+b>e` run `ttt_open`: split the focused block, open ttt at its directory, label it `ttt · <repo>`. `cmd+shift+i` (or `ctrl+shift+i`) runs `ttt_ide`: `Files | agent | ttt` 20/52/28% for an adopted shell. `cmd+shift+e` (or `ctrl+shift+e`) and `ctrl+b>f` run `ttt_sidebar`: toggle the tree, opening it at the window root when absent. The Mac config is separate.
+On Linux, `cmd+e` or `ctrl+shift+e` runs `ttt_open`: split the block and open ttt there, labelled
+`ttt · <repo>`. `cmd+shift+i` or `ctrl+shift+i` runs `ttt_ide`: `Files | agent | ttt` 20/52/28%. `cmd+shift+e`,
+`ctrl+shift+f` and `ctrl+b>f` run `ttt_sidebar`, toggling the tree at the window root. The iPad app keeps
+`cmd+e` (Find) and `cmd+shift+i`; use the Ctrl forms. The Mac config differs.
 
 `anix rex ide [--session ID] [--cwd DIR]` builds the layout. Session comes from `--session`, the pane (`rex whoami`), or
 `REX_SESSION`; `--cwd` defaults to `.`. It reuses an agent or ttt, or replaces a focused shell at its prompt with

@@ -51,8 +51,9 @@ the binary.
 
 ## ttt
 
-- On Linux, Rex uses `cmd+e` for ttt, `cmd+shift+i` for the IDE layout, and
-  `cmd+shift+e`/`ctrl+shift+e` for the tree. See [Rex](rex.md#editor).
+- On Linux, ttt uses `cmd+e`/`ctrl+shift+e`, the IDE `cmd+shift+i`/`ctrl+shift+i`,
+  and the tree `cmd+shift+e`/`ctrl+shift+f`. The iPad app keeps `cmd+e` and
+  `cmd+shift+i`. See [Rex](rex.md#editor).
 - `anix ttt open PATH[:LINE[:COL]]` forwards to this window's ttt on Linux,
   refusing without one (`--new-window` starts one); elsewhere it starts ttt.
 - `Enter` and double-click in frex open ttt too; `d` there opens ttt's diff

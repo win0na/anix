@@ -732,10 +732,30 @@ rex.action{
   end,
 }
 
-rex.bind("cmd+e", "ttt_open")
-rex.bind("ctrl+b>e", "ttt_open")
-rex.bind("cmd+shift+i", "ttt_ide")
-rex.bind("ctrl+shift+i", "ttt_ide")
-rex.bind("cmd+shift+e", "ttt_sidebar")
-rex.bind("ctrl+shift+e", "ttt_sidebar")
-rex.bind("ctrl+b>f", "ttt_sidebar")
+-- A binding to a named action is only a name in the keymap: the client has to
+-- run that action itself. Some clients, the iOS app among them, drop a
+-- configuration action they do not own, so the key falls through to the
+-- terminal and nothing happens. A binding to a function instead comes back as
+-- `client.key.forward`, which every client sends to `client.key`, and the
+-- server runs. Invoking the named action from here keeps it in the palette
+-- while making the key work everywhere. The iPad app never receives `cmd+e`
+-- (iPadOS takes it for Find) or `cmd+shift+i` (the app's composer), so the
+-- Ctrl forms are the ones that reach it.
+local function bind_action(key, name)
+  rex.bind(key, function(ctx, ev)
+    local _, err = rex.invoke(name)
+    if err then
+      rex.log("warn", "ttt: " .. key .. " could not run " .. name .. ": " .. tostring(err))
+    end
+    return true
+  end)
+end
+
+bind_action("cmd+e", "ttt_open")
+bind_action("ctrl+shift+e", "ttt_open")
+bind_action("ctrl+b>e", "ttt_open")
+bind_action("cmd+shift+i", "ttt_ide")
+bind_action("ctrl+shift+i", "ttt_ide")
+bind_action("cmd+shift+e", "ttt_sidebar")
+bind_action("ctrl+shift+f", "ttt_sidebar")
+bind_action("ctrl+b>f", "ttt_sidebar")
