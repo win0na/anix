@@ -773,7 +773,7 @@ README.md 65 330
 docs/install.md 65 630
 docs/migration.md 60 500
 docs/operate.md 95 550
-docs/editor.md 75 450
+docs/herdr.md 75 450
 docs/troubleshooting.md 110 660
 docs/how-it-works.md 200 1400
 docs/rex.md 182 1400

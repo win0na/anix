@@ -149,6 +149,14 @@ function M.find(blocks, predicate)
   return nil
 end
 
+-- The first pane in `blocks` that is actually running ttt. `ttt_open` and
+-- `ttt_ide` share this so a second ttt never hides behind the first.
+function M.find_live_ttt(session_id, blocks)
+  return M.find(blocks, function(block)
+    return M.live_ttt(session_id, block)
+  end)
+end
+
 -- The tiled layer's root is a split, or the only block, and spans the whole
 -- window. Splitting it puts a sidebar beside every pane, not inside one pane.
 -- Floating layers are not part of that layout, but their blocks are visible

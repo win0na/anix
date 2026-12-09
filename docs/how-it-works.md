@@ -106,4 +106,4 @@ The OpenCode plugin list is in `home/default/opencode/opencode.json`.
 
 ## See also
 
-[Install](install.md) · [Migration](migration.md) · [Operate](operate.md) · [Editor](editor.md) · [Troubleshooting](troubleshooting.md) · [Reference](reference.md)
+[Install](install.md) · [Migration](migration.md) · [Operate](operate.md) · [Herdr](herdr.md) · [Troubleshooting](troubleshooting.md) · [Reference](reference.md)

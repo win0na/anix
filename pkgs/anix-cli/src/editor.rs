@@ -28,6 +28,8 @@ pub enum HerdrCommand {
     Action(ActionArgs),
     /// Build the IDE layout in the focused workspace.
     Ide(IdeArgs),
+    /// Open or focus ttt below the focused pane.
+    Ttt,
     /// Link the local Herdr plugins from this checkout.
     Plugins,
 }
@@ -46,7 +48,7 @@ pub enum Action {
     Bar,
     /// Open or focus the explorer sidebar.
     Sidebar,
-    /// Open ttt in a new pane.
+    /// Open or focus ttt below the focused pane.
     Ttt,
 }
 
@@ -61,6 +63,7 @@ pub fn run_herdr(ui: &Ui, args: HerdrArgs) -> Result<u8> {
     match args.command {
         HerdrCommand::Action(args) => action(ui, args.action),
         HerdrCommand::Ide(args) => ide(ui, args.pane.as_deref()),
+        HerdrCommand::Ttt => ttt_open(ui),
         HerdrCommand::Plugins => plugins(ui),
     }
 }
@@ -105,33 +108,29 @@ fn action(ui: &Ui, action: Action) -> Result<u8> {
             &herdr,
             &["plugin", "action", "invoke", "herdr-sidebar.show-explorer"],
         )?,
-        Action::Ttt => ui.run(
-            &herdr,
-            &[
-                "plugin",
-                "pane",
-                "open",
-                "--plugin",
-                "ttt.editor",
-                "--entrypoint",
-                "editor",
-            ],
-        )?,
+        Action::Ttt => return ttt_open(ui),
     };
     Ok(if ran.ok() { 0 } else { 1 })
 }
 
-fn ide(ui: &Ui, pane: Option<&str>) -> Result<u8> {
-    let herdr = herdr_bin()?;
-    let state = ui.capture(&herdr, &["pane", "list"])?;
+struct PaneContext {
+    agent: String,
+    workspace: String,
+    cwd: String,
+}
+
+fn pane_state(ui: &Ui, herdr: &str, pane: Option<&str>) -> Result<(PaneContext, Vec<Value>)> {
+    let state = ui.capture(herdr, &["pane", "list"])?;
     if !state.success() {
         bail!("herdr pane list failed: {}", state.stderr.trim());
     }
-    let state: Value = serde_json::from_str(&state.stdout).context("could not parse herdr panes")?;
+    let state: Value =
+        serde_json::from_str(&state.stdout).context("could not parse herdr panes")?;
     let panes = state
         .pointer("/result/panes")
         .and_then(Value::as_array)
-        .context("herdr pane list has no panes")?;
+        .context("herdr pane list has no panes")?
+        .clone();
 
     let agent = match pane.map(str::to_string).or_else(|| env::var("HERDR_PANE_ID").ok()) {
         Some(id) if !id.is_empty() => id,
@@ -151,7 +150,8 @@ fn ide(ui: &Ui, pane: Option<&str>) -> Result<u8> {
     let workspace = current
         .get("workspace_id")
         .and_then(Value::as_str)
-        .context("the pane has no workspace")?;
+        .context("the pane has no workspace")?
+        .to_string();
     let cwd = current
         .get("cwd")
         .and_then(Value::as_str)
@@ -159,7 +159,18 @@ fn ide(ui: &Ui, pane: Option<&str>) -> Result<u8> {
         .map(str::to_string)
         .unwrap_or_else(|| env::current_dir().unwrap_or_default().display().to_string());
 
-    let ttt = panes.iter().find_map(|pane| {
+    Ok((
+        PaneContext {
+            agent,
+            workspace,
+            cwd,
+        },
+        panes,
+    ))
+}
+
+fn find_ttt_pane(panes: &[Value], workspace: &str) -> Option<String> {
+    panes.iter().find_map(|pane| {
         let in_workspace = pane.get("workspace_id").and_then(Value::as_str) == Some(workspace);
         let token = pane
             .get("tokens")
@@ -167,80 +178,124 @@ fn ide(ui: &Ui, pane: Option<&str>) -> Result<u8> {
             .and_then(Value::as_str)
             == Some(workspace);
         if in_workspace && token {
-            pane.get("pane_id").and_then(Value::as_str).map(str::to_string)
+            pane.get("pane_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
         } else {
             None
         }
-    });
+    })
+}
 
-    if ttt.is_none() {
-        if !nix::on_path("ttt") {
-            bail!("ttt is not on PATH");
-        }
-        let tmpdir = runtime_dir().join(format!("herdr-ttt-{workspace}"));
-        let split_args = vec![
-            "pane".to_string(),
-            "split".to_string(),
-            agent.clone(),
-            "--direction".to_string(),
-            "down".to_string(),
-            "--ratio".to_string(),
-            "0.65".to_string(),
-            "--cwd".to_string(),
-            cwd.clone(),
-            "--env".to_string(),
-            format!("TMPDIR={}", tmpdir.display()),
-            "--no-focus".to_string(),
-        ];
-        if ui.dry_run {
-            ui.would(&format!("prepare {}", tmpdir.display()));
-            ui.would(&format!("run: {}", ui.command(&herdr, &split_args)));
-        } else {
-            fs::create_dir_all(&tmpdir)?;
-            fs::set_permissions(&tmpdir, fs::Permissions::from_mode(0o700))?;
-            let split = ui.capture(&herdr, &split_args)?;
-            if !split.success() {
-                bail!("herdr pane split failed: {}", split.stderr.trim());
-            }
-            let split: Value =
-                serde_json::from_str(&split.stdout).context("could not parse the split pane")?;
-            let new_pane = split
-                .pointer("/result/pane/pane_id")
-                .and_then(Value::as_str)
-                .context("split returned no pane")?
-                .to_string();
-            let ran = ui.run(&herdr, &["pane", "run", &new_pane, "ttt"])?;
-            if !ran.ok() {
-                bail!("could not start ttt in the new pane");
-            }
-            ui.run(
-                &herdr,
-                &[
-                    "pane",
-                    "report-metadata",
-                    &new_pane,
-                    "--source",
-                    "herdr-sidebar-ttt",
-                    "--token",
-                    &format!("hs-ttt-workspace={workspace}"),
-                    "--token",
-                    &format!("hs-ttt-tmpdir={}", tmpdir.display()),
-                ],
-            )?;
-        }
+fn open_ttt_split(ui: &Ui, herdr: &str, ctx: &PaneContext, focus: bool) -> Result<String> {
+    if !nix::on_path("ttt") {
+        bail!("ttt is not on PATH");
+    }
+    let tmpdir = runtime_dir().join(format!("herdr-ttt-{}", ctx.workspace));
+    let mut split_args = vec![
+        "pane".to_string(),
+        "split".to_string(),
+        ctx.agent.clone(),
+        "--direction".to_string(),
+        "down".to_string(),
+        "--ratio".to_string(),
+        "0.65".to_string(),
+        "--cwd".to_string(),
+        ctx.cwd.clone(),
+        "--env".to_string(),
+        format!("TMPDIR={}", tmpdir.display()),
+        "--right-click".to_string(),
+        "pane".to_string(),
+    ];
+    split_args.push(if focus { "--focus" } else { "--no-focus" }.to_string());
+
+    if ui.dry_run {
+        ui.would(&format!("prepare {}", tmpdir.display()));
+        ui.would(&format!("run: {}", ui.command(herdr, &split_args)));
+        return Ok(String::new());
     }
 
+    fs::create_dir_all(&tmpdir)?;
+    fs::set_permissions(&tmpdir, fs::Permissions::from_mode(0o700))?;
+    let split = ui.capture(herdr, &split_args)?;
+    if !split.success() {
+        bail!("herdr pane split failed: {}", split.stderr.trim());
+    }
+    let split: Value =
+        serde_json::from_str(&split.stdout).context("could not parse the split pane")?;
+    let new_pane = split
+        .pointer("/result/pane/pane_id")
+        .and_then(Value::as_str)
+        .context("split returned no pane")?
+        .to_string();
+    let ran = ui.run(herdr, &["pane", "run", &new_pane, "ttt"])?;
+    if !ran.ok() {
+        bail!("could not start ttt in the new pane");
+    }
+    ui.run(
+        herdr,
+        &[
+            "pane",
+            "report-metadata",
+            &new_pane,
+            "--source",
+            "herdr-sidebar-ttt",
+            "--token",
+            &format!("hs-ttt-workspace={}", ctx.workspace),
+            "--token",
+            &format!("hs-ttt-tmpdir={}", tmpdir.display()),
+        ],
+    )?;
+    Ok(new_pane)
+}
+
+fn focus_pane(ui: &Ui, herdr: &str, ctx: &PaneContext, pane: &str) -> Result<()> {
+    if let Some(socket) = env::var_os("HERDR_SOCKET_PATH") {
+        if focus_over_socket(Path::new(&socket), pane).is_ok() {
+            return Ok(());
+        }
+    }
+    let _ = ui.run(
+        herdr,
+        &[
+            "pane",
+            "focus",
+            "--pane",
+            &ctx.agent,
+            "--direction",
+            "down",
+        ],
+    );
+    Ok(())
+}
+
+fn ide(ui: &Ui, pane: Option<&str>) -> Result<u8> {
+    let herdr = herdr_bin()?;
+    let (ctx, panes) = pane_state(ui, &herdr, pane)?;
+    if find_ttt_pane(&panes, &ctx.workspace).is_none() {
+        open_ttt_split(ui, &herdr, &ctx, false)?;
+    }
     let _ = ui.run(
         &herdr,
         &["plugin", "action", "invoke", "herdr-sidebar.show-explorer"],
     );
-
     if let Some(socket) = env::var_os("HERDR_SOCKET_PATH") {
-        if focus_over_socket(Path::new(&socket), &agent).is_ok() {
+        if focus_over_socket(Path::new(&socket), &ctx.agent).is_ok() {
             return Ok(0);
         }
     }
-    let _ = ui.run(&herdr, &["plugin", "pane", "focus", &agent]);
+    let _ = ui.run(&herdr, &["plugin", "pane", "focus", &ctx.agent]);
+    Ok(0)
+}
+
+fn ttt_open(ui: &Ui) -> Result<u8> {
+    let herdr = herdr_bin()?;
+    let (ctx, panes) = pane_state(ui, &herdr, None)?;
+    if let Some(ttt) = find_ttt_pane(&panes, &ctx.workspace) {
+        focus_pane(ui, &herdr, &ctx, &ttt)?;
+        return Ok(0);
+    }
+    open_ttt_split(ui, &herdr, &ctx, true)?;
     Ok(0)
 }
 
@@ -864,6 +919,30 @@ mod tests {
                 None => env::remove_var(self.key),
             }
         }
+    }
+
+    #[test]
+    fn find_ttt_pane_selects_the_workspace_token() {
+        let panes = vec![
+            serde_json::json!({
+                "pane_id": "w3:p1",
+                "workspace_id": "w3",
+                "tokens": {"herdr-sidebar-explorer": "1"}
+            }),
+            serde_json::json!({
+                "pane_id": "w4:p2",
+                "workspace_id": "w4",
+                "tokens": {"hs-ttt-workspace": "w4"}
+            }),
+            serde_json::json!({
+                "pane_id": "w3:p16",
+                "workspace_id": "w3",
+                "tokens": {"hs-ttt-workspace": "w3", "hs-ttt-tmpdir": "/run/rex/herdr-ttt-w3"}
+            }),
+        ];
+        assert_eq!(find_ttt_pane(&panes, "w3").as_deref(), Some("w3:p16"));
+        assert_eq!(find_ttt_pane(&panes, "w4").as_deref(), Some("w4:p2"));
+        assert_eq!(find_ttt_pane(&panes, "w5"), None);
     }
 
     #[test]

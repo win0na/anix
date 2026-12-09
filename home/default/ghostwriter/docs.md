@@ -56,7 +56,7 @@ No "simply", "just", or "easy".
 | `install.md` | 60 | 490 |
 | `migration.md` | 60 | 500 |
 | `operate.md` | 90 | 500 |
-| `editor.md` | 75 | 450 |
+| `herdr.md` | 75 | 450 |
 | `troubleshooting.md` | 100 | 600 |
 | `how-it-works.md` | 200 | 1200 |
 | `reference.md` | generated | - |

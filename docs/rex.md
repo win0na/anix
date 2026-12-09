@@ -121,9 +121,9 @@ both; no setup is needed.
 ## Editor
 
 On Linux and macOS hosts, and on remote clients such as Rex on iPad, `ctrl+shift+e` runs
-`ttt_open` (split below, open ttt, label `ttt · <repo>`). `ctrl+shift+i` runs `ttt_ide`
-(`Files` 20% | agent over ttt); `ctrl+shift+f` runs `ttt_sidebar` (tree at the window root).
-No client relies on key sequences; Herdr uses `prefix+i`.
+`ttt_open` (focus an existing ttt, or split one below; label `ttt · <repo>`). `ctrl+shift+i` runs `ttt_ide`
+(`Files` 20% | agent over ttt); `ctrl+shift+s` runs `ttt_sidebar` (tree at the window root).
+No client relies on key sequences; Herdr uses the same `ctrl+shift` chords.
 
 `anix rex ide [--session ID] [--cwd DIR]` builds the layout. Session comes from `--session`, the pane (`rex whoami`), or
 `REX_SESSION`; `--cwd` defaults to `.`. It reuses an agent or ttt, or replaces a focused shell at its prompt with

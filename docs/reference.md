@@ -195,6 +195,7 @@ Herdr shortcuts, IDE layout, and plugins
 | --- | --- |
 | `anix herdr action` | Run one Rootshel profile shortcut |
 | `anix herdr ide` | Build the IDE layout in the focused workspace |
+| `anix herdr ttt` | Open or focus ttt below the focused pane |
 | `anix herdr plugins` | Link the local Herdr plugins from this checkout |
 
 ### `anix herdr action`
@@ -212,6 +213,10 @@ Build the IDE layout in the focused workspace
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `--pane <PANE>` |  | Pane to build the layout around. Defaults to the focused pane |
+
+### `anix herdr ttt`
+
+Open or focus ttt below the focused pane
 
 ### `anix herdr plugins`
 
@@ -264,7 +269,7 @@ Report or change host Tailscale
 | `anix tailscale status` | Report the host node, MagicDNS, builtin Rex path, and Windows node |
 | `anix tailscale enable` | Enable host Tailscale and apply the switch |
 | `anix tailscale disable` | Disable host Tailscale in local/host.toml only |
-| `anix tailscale key` | Set or rotate the sops tailscale-authkey (macOS is read-only; WSL may need a restart) |
+| `anix tailscale key` | Set or rotate the sops tailscale-authkey (WSL may need a restart) |
 
 ### `anix tailscale status`
 
@@ -280,7 +285,7 @@ Disable host Tailscale in local/host.toml only
 
 ### `anix tailscale key`
 
-Set or rotate the sops tailscale-authkey (macOS is read-only; WSL may need a restart)
+Set or rotate the sops tailscale-authkey (WSL may need a restart)
 
 ### `anix rex`
 

@@ -168,6 +168,24 @@ rex.action{
     local dir = runtime_dir(ctx.session_id, window_id)
     local label = lib.label(lib.TTT_PREFIX, lib.repo_name(cwd))
 
+    -- Reuse a live ttt before splitting another. `ttt_ide` does the same
+    -- through `find_live_ttt`, so both entry points keep one editor per
+    -- window instead of stacking copies.
+    local view = view_of(ctx.session_id)
+    local win = lib.window(view, window_id)
+    local existing = win and lib.find_live_ttt(ctx.session_id, lib.active(win))
+    if existing then
+      rex.session.focus_block{
+        session_id = ctx.session_id,
+        block_id = existing.block_id,
+      }
+      return {
+        block_id = existing.block_id,
+        window_id = window_id,
+        cwd = cwd_of(ctx.session_id, existing.block_id) or cwd,
+      }
+    end
+
     -- Rex keeps the label when a pane's program cannot resume, so a restored
     -- ttt comes back as a shell named `ttt · repo`. Start ttt in that pane
     -- instead of leaving it beside a second one. A shell the line does not
@@ -410,9 +428,7 @@ rex.action{
     end
 
     local dir = request_dir
-    local ttt = lib.find(layout_scope(win), function(block)
-      return lib.live_ttt(ctx.session_id, block)
-    end)
+    local ttt = lib.find_live_ttt(ctx.session_id, layout_scope(win))
     if not ttt then
       if clear_stale(ctx.session_id, lib.visible(win), lib.is_ttt, lib.live_ttt) > 0 then
         view = view_of(ctx.session_id)
@@ -806,4 +822,4 @@ end
 
 bind_action("ctrl+shift+e", "ttt_open")
 bind_action("ctrl+shift+i", "ttt_ide")
-bind_action("ctrl+shift+f", "ttt_sidebar")
+bind_action("ctrl+shift+s", "ttt_sidebar")

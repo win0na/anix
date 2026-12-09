@@ -22,25 +22,25 @@ kitty_graphics = true
 palette = "~/.config/herdr/catppuccin-mocha.xresources"
 
 [[keys.command]]
-key = "prefix+k"
+key = "ctrl+shift+k"
 type = "plugin_action"
 command = "herdr-bar.open"
 description = "command bar"
 
 [[keys.command]]
-key = "prefix+s"
+key = "ctrl+shift+s"
 type = "plugin_action"
 command = "responsive-sidebar.toggle"
 description = "sidebar (dock wide, overlay narrow)"
 
 [[keys.command]]
-key = "prefix+e"
+key = "ctrl+shift+e"
 type = "shell"
-command = "herdr plugin pane open --plugin ttt.editor --entrypoint editor"
-description = "open TTT editor"
+command = "anix herdr ttt"
+description = "ttt below the focused pane"
 
 [[keys.command]]
-key = "prefix+i"
+key = "ctrl+shift+i"
 type = "shell"
 command = "anix herdr ide"
 description = "IDE layout: sidebar, agent, ttt"

@@ -1,4 +1,4 @@
-# Editor
+# Herdr
 
 Herdr runs the terminal workspace, ttt opens files, and Rootshell is the iOS and
 iPadOS client. Rex serves the same layout; see [Rex editor](rex.md#editor).
@@ -7,10 +7,10 @@ iPadOS client. Rex serves the same layout; see [Rex editor](rex.md#editor).
 
 | Key | Result |
 | --- | --- |
-| `prefix+i` | IDE layout: sidebar, agent pane, ttt at 35% |
-| `prefix+k` | command bar as a full-tab overlay |
-| `prefix+s` | sidebar docked on a wide tab, overlay on a narrow one |
-| `prefix+e` | ttt in a new pane |
+| `ctrl+shift+i` | IDE layout: sidebar, agent pane, ttt at 35% |
+| `ctrl+shift+k` | command bar as a full-tab overlay |
+| `ctrl+shift+s` | sidebar docked on a wide tab, overlay on a narrow one |
+| `ctrl+shift+e` | ttt below the focused pane |
 
 Run `herdr plugin link` if a key fails.
 
@@ -36,7 +36,7 @@ In control mode, Herdr keybindings do not fire. Set the profile's command to
 | `ide` | build the IDE layout |
 | `bar` | open the command bar as an overlay |
 | `sidebar` | show or focus the Explorer |
-| `ttt` | open ttt in a new pane |
+| `ttt` | open or focus ttt below the focused pane |
 
 If `anix herdr action` reports `herdr is not on PATH`, set `HERDR_BIN_PATH` to
 the binary.
@@ -51,9 +51,6 @@ the binary.
 
 ## ttt
 
-- ttt: `ctrl+shift+e` opens below, `ctrl+shift+i` builds `Files | agent over ttt`,
-  `ctrl+shift+f` toggles tree. Linux/macOS hosts and remote clients (Rex on
-  iPad included) share them; Herdr `prefix+i`. [Rex](rex.md#editor).
 - `anix ttt open PATH[:LINE[:COL]]` forwards to this window's ttt on Linux,
   refusing without one (`--new-window` starts one); elsewhere it starts ttt.
 - `Enter` and double-click in frex open ttt too; `d` there opens ttt's diff
