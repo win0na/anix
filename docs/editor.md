@@ -12,7 +12,7 @@ iPadOS client. Rex serves the same layout; see [Rex editor](rex.md#editor).
 | `prefix+s` | sidebar docked on a wide tab, overlay on a narrow one |
 | `prefix+e` | ttt in a new pane |
 
-If a plugin link failed at activation, run `herdr plugin link` and retry the key.
+Run `herdr plugin link` if a key fails.
 
 ## OpenCode
 
@@ -51,9 +51,9 @@ the binary.
 
 ## ttt
 
-- ttt: `cmd+e`/`ctrl+shift+e` opens, `ctrl+shift+i` IDE, and
-  `cmd+shift+e`/`ctrl+shift+f` tree. iPad uses these `ctrl+shift` chords
-  (no sequences); Herdr `prefix+i`. See [Rex](rex.md#editor).
+- ttt: `ctrl+shift+e` opens below, `ctrl+shift+i` builds `Files | agent over ttt`,
+  `ctrl+shift+f` toggles tree. Linux/macOS hosts and remote clients (Rex on
+  iPad included) share them; Herdr `prefix+i`. [Rex](rex.md#editor).
 - `anix ttt open PATH[:LINE[:COL]]` forwards to this window's ttt on Linux,
   refusing without one (`--new-window` starts one); elsewhere it starts ttt.
 - `Enter` and double-click in frex open ttt too; `d` there opens ttt's diff

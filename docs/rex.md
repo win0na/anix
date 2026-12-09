@@ -120,10 +120,10 @@ both; no setup is needed.
 
 ## Editor
 
-On Linux, `cmd+e`/`ctrl+shift+e` runs `ttt_open` (split, open ttt, label `ttt · <repo>`).
-`ctrl+shift+i` runs `ttt_ide` (`Files | agent | ttt` 20/52/28%); `cmd+shift+e`/`ctrl+shift+f`
-runs `ttt_sidebar` (tree at the window root). iPad uses the same `ctrl+shift` chords: no key
-sequences, `cmd+e` is Find, `cmd+shift+i` is the composer. Herdr uses `prefix+i`; the Mac config differs.
+On Linux and macOS hosts, and on remote clients such as Rex on iPad, `ctrl+shift+e` runs
+`ttt_open` (split below, open ttt, label `ttt · <repo>`). `ctrl+shift+i` runs `ttt_ide`
+(`Files` 20% | agent over ttt); `ctrl+shift+f` runs `ttt_sidebar` (tree at the window root).
+No client relies on key sequences; Herdr uses `prefix+i`.
 
 `anix rex ide [--session ID] [--cwd DIR]` builds the layout. Session comes from `--session`, the pane (`rex whoami`), or
 `REX_SESSION`; `--cwd` defaults to `.`. It reuses an agent or ttt, or replaces a focused shell at its prompt with

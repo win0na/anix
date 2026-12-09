@@ -107,6 +107,16 @@ local function tree_layout(cwd, dir, follow)
   return lib.tree_layout(FREX_PYTHON, FREX_TREE, cwd, lib.tree_env(dir), follow, 0.2, { TTT_BIN })
 end
 
+-- True when `below` shares `above`'s column and starts lower in it. The
+-- rectangles come from `lib.rect`; a floating or detached block has none.
+local function is_below(above, below)
+  return above
+    and below
+    and math.abs(below[1] - above[1]) < 0.001
+    and math.abs(below[3] - above[3]) < 0.001
+    and below[2] > above[2]
+end
+
 -- A label outlives the program it named: Rex restores a pane whose program
 -- could not resume as a shell and keeps the label, so a stale ttt or Files
 -- pane still occupies space. Close it instead of relabelling, with the same
@@ -202,14 +212,14 @@ rex.action{
       end
     end
 
-    -- Rex's ratio is the before part's share: the anchor keeps 35% and the
-    -- new ttt block takes the remaining 65%.
+    -- Rex's ratio is the before part's share: the focused pane keeps 65% on
+    -- top and the new ttt block takes the lower 35%.
     local result, err = rex.session.new_split{
       session_id = ctx.session_id,
       anchor_id = focused.block_id,
-      direction = "horizontal",
+      direction = "vertical",
       side = "after",
-      ratio = 0.35,
+      ratio = 0.65,
       focus = true,
       layout = ttt_layout(cwd, label, dir),
     }
@@ -414,9 +424,9 @@ rex.action{
       local ttt_label = lib.label(lib.TTT_PREFIX, lib.repo_name(agent_cwd))
       local split = {
         session_id = ctx.session_id,
-        direction = "horizontal",
+        direction = "vertical",
         side = "after",
-        ratio = 0.65, -- the agent keeps 65%, ttt takes 35%
+        ratio = 0.65, -- the agent keeps 65% on top, ttt takes the lower 35%
         focus = false,
         layout = ttt_layout(agent_cwd, ttt_label, dir),
       }
@@ -437,6 +447,30 @@ rex.action{
       win = lib.window(view, window_id)
       if not win then
         fail("ttt left the window")
+      end
+    end
+
+    -- An existing ttt may be to the right of the agent. Move it below so the
+    -- IDE is Files | agent over ttt, not Files | agent | ttt.
+    local agent_rect = lib.rect(view, agent.block_id)
+    local ttt_rect = lib.rect(view, ttt.block_id)
+    if ttt_rect and agent_rect and not is_below(agent_rect, ttt_rect) then
+      local moved, move_err = rex.call("session.move_block", {
+        session_id = ctx.session_id,
+        block_id = ttt.block_id,
+        anchor_block_id = agent.block_id,
+        direction = "vertical",
+        side = "after",
+        ratio = 0.65,
+      })
+      if moved then
+        view = view_of(ctx.session_id)
+        win = lib.window(view, window_id)
+        if not win then
+          fail("ttt left the window")
+        end
+      else
+        rex.log("ttt_ide: could not move ttt below the agent: " .. tostring(move_err))
       end
     end
 
@@ -524,6 +558,24 @@ rex.action{
         end
       end
     end
+
+    -- Reshape a layout the person already had: Files left at 20%, agent above
+    -- ttt with the agent keeping 65%. This is best-effort; a floating pane or
+    -- a failed move leaves the existing geometry alone.
+    local function resize(before_id, after_id, direction, ratio, label)
+      local resized, resize_err = rex.call("session.resize_pane", {
+        session_id = ctx.session_id,
+        before_block_id = before_id,
+        after_block_id = after_id,
+        direction = direction,
+        ratio = ratio,
+      })
+      if not resized then
+        rex.log("ttt_ide: could not resize " .. label .. ": " .. tostring(resize_err))
+      end
+    end
+    resize(files.block_id, agent.block_id, "horizontal", 0.2, "Files")
+    resize(agent.block_id, ttt.block_id, "vertical", 0.65, "agent/ttt")
 
     rex.session.focus_block{
       session_id = ctx.session_id,
@@ -738,10 +790,10 @@ rex.action{
 -- terminal and nothing happens. A binding to a function instead comes back as
 -- `client.key.forward`, which every client sends to `client.key`, and the
 -- server runs. Invoking the named action from here keeps it in the palette
--- while making the key work everywhere. The iPad app never receives `cmd+e`
--- (iPadOS takes it for Find) or `cmd+shift+i` (the app's composer), and it does
--- not implement multi-key sequences, so the Ctrl+Shift single chords are the
--- iPad-safe form.
+-- while making the key work everywhere. Every host and remote client uses the
+-- Ctrl+Shift single chords: clients cannot rely on multi-key sequences, the
+-- iOS app takes `cmd+e` for Find and `cmd+shift+i` for its composer, and the
+-- Mac host config is built separately.
 local function bind_action(key, name)
   rex.bind(key, function(ctx, ev)
     local _, err = rex.invoke(name)
@@ -752,8 +804,6 @@ local function bind_action(key, name)
   end)
 end
 
-bind_action("cmd+e", "ttt_open")
 bind_action("ctrl+shift+e", "ttt_open")
 bind_action("ctrl+shift+i", "ttt_ide")
-bind_action("cmd+shift+e", "ttt_sidebar")
 bind_action("ctrl+shift+f", "ttt_sidebar")
