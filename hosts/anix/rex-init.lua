@@ -740,7 +740,7 @@ rex.action{
 -- server runs. Invoking the named action from here keeps it in the palette
 -- while making the key work everywhere. The iPad app never receives `cmd+e`
 -- (iPadOS takes it for Find) or `cmd+shift+i` (the app's composer), so the
--- Ctrl forms are the ones that reach it.
+-- Ctrl and `ctrl+b>` forms are the ones that reach it.
 local function bind_action(key, name)
   rex.bind(key, function(ctx, ev)
     local _, err = rex.invoke(name)
@@ -754,8 +754,7 @@ end
 bind_action("cmd+e", "ttt_open")
 bind_action("ctrl+shift+e", "ttt_open")
 bind_action("ctrl+b>e", "ttt_open")
-bind_action("cmd+shift+i", "ttt_ide")
-bind_action("ctrl+shift+i", "ttt_ide")
+bind_action("ctrl+b>i", "ttt_ide")
 bind_action("cmd+shift+e", "ttt_sidebar")
 bind_action("ctrl+shift+f", "ttt_sidebar")
 bind_action("ctrl+b>f", "ttt_sidebar")
