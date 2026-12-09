@@ -116,6 +116,7 @@ fn action(ui: &Ui, action: Action) -> Result<u8> {
 struct PaneContext {
     agent: String,
     workspace: String,
+    tab_id: String,
     cwd: String,
 }
 
@@ -152,6 +153,11 @@ fn pane_state(ui: &Ui, herdr: &str, pane: Option<&str>) -> Result<(PaneContext, 
         .and_then(Value::as_str)
         .context("the pane has no workspace")?
         .to_string();
+    let tab_id = current
+        .get("tab_id")
+        .and_then(Value::as_str)
+        .context("the pane has no tab")?
+        .to_string();
     let cwd = current
         .get("cwd")
         .and_then(Value::as_str)
@@ -163,6 +169,7 @@ fn pane_state(ui: &Ui, herdr: &str, pane: Option<&str>) -> Result<(PaneContext, 
         PaneContext {
             agent,
             workspace,
+            tab_id,
             cwd,
         },
         panes,
@@ -249,12 +256,8 @@ fn open_ttt_split(ui: &Ui, herdr: &str, ctx: &PaneContext, focus: bool) -> Resul
     Ok(new_pane)
 }
 
-fn focus_pane(ui: &Ui, herdr: &str, ctx: &PaneContext, pane: &str) -> Result<()> {
-    if let Some(socket) = env::var_os("HERDR_SOCKET_PATH") {
-        if focus_over_socket(Path::new(&socket), pane).is_ok() {
-            return Ok(());
-        }
-    }
+fn focus_pane(ui: &Ui, herdr: &str, ctx: &PaneContext, _pane: &str) -> Result<()> {
+    // The token-marked ttt is the pane directly below its agent.
     let _ = ui.run(
         herdr,
         &[
@@ -269,6 +272,41 @@ fn focus_pane(ui: &Ui, herdr: &str, ctx: &PaneContext, pane: &str) -> Result<()>
     Ok(())
 }
 
+fn focus_agent(ui: &Ui, herdr: &str, ctx: &PaneContext) -> Result<()> {
+    // `show-explorer` focuses the sidebar. Focus it by ID if it is visible,
+    // then move right to the agent; `pane focus` only takes a direction.
+    let state = ui.capture(herdr, &["pane", "list"])?;
+    if state.success() {
+        if let Ok(state) = serde_json::from_str::<Value>(&state.stdout) {
+            let sidebar = state
+                .pointer("/result/panes")
+                .and_then(Value::as_array)
+                .and_then(|panes| {
+                    panes.iter().find(|pane| {
+                        pane.get("workspace_id").and_then(Value::as_str)
+                            == Some(ctx.workspace.as_str())
+                            && pane.get("tab_id").and_then(Value::as_str)
+                                == Some(ctx.tab_id.as_str())
+                            && pane
+                                .get("tokens")
+                                .and_then(|tokens| tokens.get("herdr-sidebar-explorer"))
+                                .is_some()
+                    })
+                });
+            if let Some(id) = sidebar
+                .and_then(|pane| pane.get("pane_id"))
+                .and_then(Value::as_str)
+            {
+                let _ = ui.run(
+                    herdr,
+                    &["pane", "focus", "--pane", id, "--direction", "right"],
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ide(ui: &Ui, pane: Option<&str>) -> Result<u8> {
     let herdr = herdr_bin()?;
     let (ctx, panes) = pane_state(ui, &herdr, pane)?;
@@ -279,12 +317,7 @@ fn ide(ui: &Ui, pane: Option<&str>) -> Result<u8> {
         &herdr,
         &["plugin", "action", "invoke", "herdr-sidebar.show-explorer"],
     );
-    if let Some(socket) = env::var_os("HERDR_SOCKET_PATH") {
-        if focus_over_socket(Path::new(&socket), &ctx.agent).is_ok() {
-            return Ok(0);
-        }
-    }
-    let _ = ui.run(&herdr, &["plugin", "pane", "focus", &ctx.agent]);
+    focus_agent(ui, &herdr, &ctx)?;
     Ok(0)
 }
 
