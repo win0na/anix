@@ -269,7 +269,7 @@ Report or change host Tailscale
 | `anix tailscale status` | Report the host node, MagicDNS, builtin Rex path, and Windows node |
 | `anix tailscale enable` | Enable host Tailscale and apply the switch |
 | `anix tailscale disable` | Disable host Tailscale in local/host.toml only |
-| `anix tailscale key` | Set or rotate the sops tailscale-authkey (WSL may need a restart) |
+| `anix tailscale key` | Set or rotate the sops tailscale-authkey (macOS is read-only; WSL may need a restart) |
 
 ### `anix tailscale status`
 
@@ -285,7 +285,7 @@ Disable host Tailscale in local/host.toml only
 
 ### `anix tailscale key`
 
-Set or rotate the sops tailscale-authkey (WSL may need a restart)
+Set or rotate the sops tailscale-authkey (macOS is read-only; WSL may need a restart)
 
 ### `anix rex`
 

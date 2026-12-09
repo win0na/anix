@@ -8,7 +8,7 @@ setup() {
   cat >"$bin/herdr" <<'SH'
 #!/usr/bin/env bash
 if [[ ${1:-} == pane && ${2:-} == list ]]; then
-  printf '%s\n' '{"result":{"panes":[{"pane_id":"pane-1","focused":true,"workspace_id":"ws-1","cwd":"/tmp"}]}}'
+  printf '%s\n' '{"result":{"panes":[{"pane_id":"pane-1","focused":true,"workspace_id":"ws-1","tab_id":"tab-1","cwd":"/tmp"}]}}'
   exit 0
 fi
 if [[ ${1:-} == pane && ${2:-} == split ]]; then
@@ -44,11 +44,12 @@ SH
   [ "$(cat "$HERDR_TEST_ARGS")" = "plugin action invoke herdr-sidebar.show-explorer" ]
 }
 
-@test "ttt opens the editor entrypoint" {
+@test "ttt opens a split below the focused pane" {
   run "$ANIX_CLI" herdr action ttt
   [ "$status" -eq 0 ]
-  [ "$(cat "$HERDR_TEST_ARGS")" = \
-    "plugin pane open --plugin ttt.editor --entrypoint editor" ]
+  grep -q '^pane split pane-1 --direction down --ratio 0.65' "$HERDR_TEST_ARGS"
+  grep -q '^pane run pane-2 ttt$' "$HERDR_TEST_ARGS"
+  grep -q '^pane report-metadata pane-2 --source herdr-sidebar-ttt' "$HERDR_TEST_ARGS"
 }
 
 @test "ide splits the focused pane and starts ttt" {
