@@ -1,6 +1,6 @@
 # Migration
 
-These steps move an existing Ubuntu WSL install to NixOS-WSL. The migration copies the files into NixOS, and the old distro stays until you unregister it. Run it from Windows. The state machine and the inner install are in [How it works](how-it-works.md).
+These steps move an existing Ubuntu WSL install to NixOS-WSL. The migration copies the files into NixOS, and the old distro stays until you unregister it. Run it from Windows. The state machine and inner install are in [How it works](how-it-works.md).
 
 ## Before you start
 
@@ -19,8 +19,8 @@ A running distro cannot export itself, so the export runs from Windows. `anix in
    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Migrate
    ```
 2. Approve the elevation prompt. The run stops Ubuntu and exports it to `%TEMP%\anix-ubuntu-backup.tar`.
-3. It encrypts the tar with age to `%USERPROFILE%\anix-ubuntu-backup.tar.age` and starts the import.
-4. The Ubuntu launcher decides: non-zero keeps the tar; 0 removes it after only starting the tmux switch. The `.age` copy is the recovery path.
+3. The run encrypts the tar with age to `%USERPROFILE%\anix-ubuntu-backup.tar.age` and starts the import.
+4. The Ubuntu launcher decides. A non-zero exit keeps the tar. Exit 0 removes it after only starting the tmux switch. The `.age` copy is the recovery path.
 
 To export by hand:
 
@@ -34,14 +34,14 @@ Without `ANIX_BACKUP_TAR` the run refuses and prints these steps.
 
 ## Copy
 
-The migration copies these into NixOS:
+The migration copies these:
 
 - the checkout, including `.git`
 - `local/` and `~/.config/sops/age/keys.txt`
 - `~/.ssh/mac-builder` and its `.pub`
 - the project directories
 
-Check `local/` and the age key in NixOS after the import. The originals stay in Ubuntu until you unregister it. An `authorized_keys` that already exists in NixOS is kept. The migration keeps an existing checkout with `.git/HEAD` or `local/`.
+Check `local/` and the age key in NixOS after the import. The originals stay in Ubuntu until you unregister it. An existing `authorized_keys` in NixOS is kept. The migration keeps an existing checkout with `.git/HEAD` or `local/`.
 
 ## Import
 
@@ -54,5 +54,5 @@ Check `local/` and the age key in NixOS after the import. The originals stay in 
 ## Cleanup
 
 1. Keep Ubuntu until NixOS works. Unregistering deletes its projects, and the copies are the only ones left. The migration prints the exact command: `wsl --unregister Ubuntu`.
-2. Rerun the migration if the install failed; a `.age` newer than the Ubuntu disk is reused.
-3. Delete `%TEMP%\anix-ubuntu-backup.tar` yourself if you supplied one from another path; a successful run removes only its own export and a supplied tar at that same path. Keep the `.age` file until `anix doctor` passes.
+2. Rerun the migration if the install failed. A `.age` newer than the Ubuntu disk is reused.
+3. Delete `%TEMP%\anix-ubuntu-backup.tar` yourself if you supplied one from another path. A successful run removes only its own export and a supplied tar at that same path. Keep the `.age` file until `anix doctor` passes.

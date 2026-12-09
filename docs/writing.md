@@ -14,7 +14,7 @@ after a draft.
 
 | Page | Carries | Never carries |
 | --- | --- | --- |
-| how-to: `install`, `migration`, `operate`, `editor` | the action, the result, the stop condition | what a script or command does inside |
+| how-to: `install`, `migration`, `operate`, `herdr` | the action, the result, the stop condition | what a script or command does inside |
 | explanation: `how-it-works` | why and how it works | a procedure |
 | reference: `reference.md` | flags, defaults, paths, exit codes | instructions |
 
@@ -29,7 +29,7 @@ behavior belongs. A how-to links to it instead of explaining it.
 | a how-to: `install` | 65 | 630 |
 | a how-to: `migration` | 60 | 500 |
 | a runbook: `operate` | 95 | 550 |
-| a how-to: `editor` | 75 | 450 |
+| a how-to: `herdr` | 75 | 450 |
 | an explanation: `how-it-works` | 200 | 1400 |
 | `troubleshooting.md` | 110 | 660 |
 | `rex.md` | 182 | 1400 |

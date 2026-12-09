@@ -7,7 +7,7 @@ plan. Not a sample of the author's personal writing.
 
 Models:
 - README: what it is, install, first run, command line, requirements, docs.
-- How-to: `install`, `migration`, `operate`, `editor`. Action, result, stop.
+- How-to: `install`, `migration`, `operate`, `herdr`. Action, result, stop.
 - Explanation: `how-it-works`. About the mechanism, no procedure.
 - Reference: `reference.md`. Neutral, generated, no instructions.
 

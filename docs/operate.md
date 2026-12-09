@@ -1,7 +1,7 @@
 # Operate
 
-Run these commands from the checkout at `~/.config/anix`. Flags and exit codes
-are in [Reference](reference.md). The behavior behind each command is in
+Run these from the checkout at `~/.config/anix`. Flags and exit codes are in
+[Reference](reference.md). The behavior behind each command is in
 [How it works](how-it-works.md). Rex endpoints and host Tailscale are in
 [Rex](rex.md).
 
@@ -9,6 +9,10 @@ are in [Reference](reference.md). The behavior behind each command is in
 
 - `anix rebuild` switches the current host.
 - `anix rebuild amac` switches the Mac over SSH from anix.
+- On the Mac, `anix rebuild anix` syncs this checkout to anix over SSH,
+  excluding `local/`, `.git`, `result*`, `target`, and `node_modules`. It then
+  runs `nixos-rebuild switch` on anix. The anix checkout's `local/` is not
+  overwritten.
 - `anix rebuild --update` updates every flake input to its latest revision,
   nixpkgs included, then rebuilds.
 - `--update` leaves `flake.lock` modified. Commit it with the change that needs
@@ -23,8 +27,8 @@ Rebuild both hosts after you change `local/anix.toml` or a shared module.
 - `anix projects NAME...` moves each directory under the project root and
   leaves a symlink in the home directory.
 - The host exports the project root over NFSv4 on port 2049.
-- On the Mac, run `sudo "$(command -v anix)" mount-src` from the checkout. The root mounts at
-  `/Users/<MAC_USER>/<basename>`.
+- On the Mac, run `sudo "$(command -v anix)" mount-src` from the checkout. The
+  root mounts at `/Users/<MAC_USER>/<basename>`.
 - The launchd daemon remounts it and logs to `/var/log/anix-nfs.log`.
 - `ANIX_NFS_HOST` and `ANIX_MOUNT_POINT` override the host and mount point.
 
@@ -46,15 +50,16 @@ must sit under the anix home or `/mnt/<drive>/<path>`.
 - `--build-only` stops after the build and needs no UDID.
 - `--configuration NAME` picks the Xcode configuration. The default is
   `Release`.
-- From anix, `<PROJECT>` names a directory under the shared root, and the build
+- From anix, `<PROJECT>` names a directory under the shared root. The build
   runs on the Mac over SSH.
 
 ## Services
 
 - Log in once with
-  `VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github`. The
-  `code-tunnel` service starts when `~/.vscode/cli/token.json` exists.
-- `systemctl status code-tunnel` shows the state.
+  `VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github`. On
+  Linux the `code-tunnel` service starts when `~/.vscode/cli/token.json`
+  exists; on the Mac the launchd agent starts at login.
+- `systemctl status code-tunnel` shows the state on Linux.
 - `anix mac screen-sharing` reports Screen Sharing on port 5900. `--enable`
   turns it on and `--disable` turns it off.
 
