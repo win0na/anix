@@ -727,6 +727,27 @@ fn self_test(ui: &Ui) -> Result<u8> {
         ui.fail("self-test: name validation is wrong");
         return Ok(MISMATCH);
     }
+
+    let payload = r#"{"version":1,"age_key":"AGE-SECRET-KEY-1TEST","bundle":"sops: {}"}"#;
+    let file = dir.path.join("sops-bootstrap.json");
+    fs::write(&file, payload)?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    let _no_env = EnvGuard::remove("ANIX_SOPS_BOOTSTRAP");
+    let _file_env = EnvGuard::set(crate::keychain::BOOTSTRAP_FILE_ENV, &file);
+    match crate::keychain::bootstrap() {
+        Ok(Some(bootstrap))
+            if bootstrap.age_key == "AGE-SECRET-KEY-1TEST"
+                && bootstrap.bundle.as_deref() == Some("sops: {}") => {}
+        _ => {
+            ui.fail("self-test: the bootstrap file was not read");
+            return Ok(MISMATCH);
+        }
+    }
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+    if !matches!(crate::keychain::bootstrap(), Err(_)) {
+        ui.fail("self-test: a shared bootstrap file was accepted");
+        return Ok(MISMATCH);
+    }
     ui.info("apw self-test: ok");
     Ok(OK)
 }
@@ -780,6 +801,12 @@ impl EnvGuard {
     fn set(key: &'static str, value: &Path) -> Self {
         let previous = env::var_os(key);
         env::set_var(key, value);
+        Self { key, previous }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let previous = env::var_os(key);
+        env::remove_var(key);
         Self { key, previous }
     }
 }
