@@ -12,6 +12,7 @@ use crate::ui::Ui;
 
 const NOT_INSTALLED: &str = "apw not installed or cannot start; run `anix apw install`";
 const DEFAULT_BACKUP_NAME: &str = "anix-sops-age-key";
+const BOOTSTRAP_NAME: &str = "anix-sops-bootstrap";
 const DEFAULT_LOGIN_HOST: &str = "https://anix.invalid";
 const USERNAME: &str = "anix";
 
@@ -39,6 +40,8 @@ pub enum Command {
     Sync,
     /// Check the local backup state.
     Backup,
+    /// Back up the age key and secrets bundle for a Mac install.
+    Bootstrap,
     /// Inspect or change one secret.
     Secret(SecretArgs),
     /// Build and install the pinned apw binary (Linux only).
@@ -92,6 +95,7 @@ pub fn run(ui: &Ui, args: Args) -> Result<u8> {
         Command::Login => check_login(ui),
         Command::Sync => check_sync(ui),
         Command::Backup => check_backup(ui),
+        Command::Bootstrap => bootstrap(ui),
         Command::Secret(args) => run_secret(ui, args),
         Command::Install(args) => crate::apw_install::run(ui, args),
         Command::SelfTest => self_test(ui),
@@ -257,6 +261,12 @@ fn check_backup(ui: &Ui) -> Result<u8> {
         return Ok(UNAVAILABLE);
     };
     let stored = lookup(ui, &program, &name)?;
+    let bootstrap = lookup(ui, &program, BOOTSTRAP_NAME)?;
+    if matches!(bootstrap, Lookup::Absent) {
+        ui.warn(&format!(
+            "{BOOTSTRAP_NAME} missing; run `anix apw bootstrap` so a Mac can install without copied files"
+        ));
+    }
     if matches!(stored, Lookup::Unavailable) {
         ui.fail("cannot read Apple Passwords snapshot");
         return Ok(UNAVAILABLE);
@@ -291,6 +301,41 @@ fn check_backup(ui: &Ui) -> Result<u8> {
         }
         Lookup::Unavailable => Ok(UNAVAILABLE),
     }
+}
+
+/// Store one item that carries both the age key and the encrypted bundle.
+/// A fresh Mac reads it from the native keychain, so it needs no copied files.
+fn bootstrap(ui: &Ui) -> Result<u8> {
+    if env::consts::OS != "linux" {
+        ui.fail("apw runs on Linux only");
+        return Ok(UNAVAILABLE);
+    }
+    let Some(age_key) = local_age_key() else {
+        ui.fail("no age key at ~/.config/sops/age/keys.txt");
+        return Ok(ABSENT);
+    };
+    let cwd = env::current_dir().context("could not read the current directory")?;
+    let root = crate::config::checkout_root(&cwd).context("run this from the anix checkout")?;
+    let path = root.join(crate::secrets::SECRETS_REL);
+    let bundle =
+        fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    if bundle.trim().is_empty() {
+        ui.fail(&format!("{} is empty", path.display()));
+        return Ok(ABSENT);
+    }
+    let payload = serde_json::to_string(&serde_json::json!({
+        "version": 1,
+        "age_key": age_key,
+        "bundle": bundle,
+    }))?;
+    if ui.dry_run {
+        ui.would("store anix-sops-bootstrap in Apple Passwords");
+        return Ok(OK);
+    }
+    let Some(program) = require(ui) else {
+        return Ok(UNAVAILABLE);
+    };
+    store_secret(ui, &program, BOOTSTRAP_NAME, &payload, None)
 }
 
 fn local_age_key() -> Option<String> {
@@ -373,8 +418,18 @@ fn secret_set(ui: &Ui, name: &str, value_stdin: bool, url: Option<&str>) -> Resu
     let Some(program) = require(ui) else {
         return Ok(UNAVAILABLE);
     };
+    store_secret(ui, &program, name, &value, url)
+}
+
+fn store_secret(
+    ui: &Ui,
+    program: &str,
+    name: &str,
+    value: &str,
+    url: Option<&str>,
+) -> Result<u8> {
     let login = login_url(name, url);
-    let (arguments, action) = match lookup(ui, &program, name)? {
+    let (arguments, action) = match lookup(ui, program, name)? {
         Lookup::Found(_) => (vec!["edit", name, "--password-stdin"], "update"),
         Lookup::Absent => (
             vec![
@@ -400,12 +455,12 @@ fn secret_set(ui: &Ui, name: &str, value_stdin: bool, url: Option<&str>) -> Resu
     };
 
     let input = format!("{value}\n");
-    let output = proc::run_capture_stdin(&program, &arguments, &[], input.as_bytes())?;
+    let output = proc::run_capture_stdin(program, &arguments, &[], input.as_bytes())?;
     if !output.success() {
         ui.fail(&failure(&format!("could not {action} {name}"), &output));
         return Ok(UNAVAILABLE);
     }
-    if !ui.capture(&program, &["sync"])?.success() {
+    if !ui.capture(program, &["sync"])?.success() {
         ui.warn(&format!("saved {name} locally; run `apw sync` to push it"));
         return Ok(UNAVAILABLE);
     }

@@ -27,15 +27,14 @@ With Tailscale on, the installer also installs it and names the Windows node
 
 ## macOS
 
-Copy `~/.config/sops/age/keys.txt`, `~/.config/anix/local/`, and
-`~/.ssh/mac-builder` with its `.pub` to the same paths on the Mac first.
+Nothing needs copying. Run `anix apw bootstrap` on anix once to store the sops
+age key and bundle in Apple Passwords; the installer reads both.
 
 1. Run `bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")`.
 2. Answer the prompts, then wait for the switch.
 
-The installer adds Command Line Tools. The Mac step disables FileVault by
-default so auto-login can work. `--keep-filevault` keeps it on and leaves
-auto-login broken. Remove the old Tailscale app and delete or rename its `amac`
+FileVault is disabled by default so auto-login can work. `--keep-filevault`
+keeps it on and breaks auto-login. Remove the old Tailscale app and its `amac`
 node before the switch. `--minimal` seeds Tailscale and Rex off.
 
 ## Ubuntu WSL

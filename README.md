@@ -27,7 +27,8 @@ Mac identity, asks you to confirm them, and shows one plan before the switch.
 It writes `local/anix.toml`, `local/.sops.yaml`, `local/secrets/secrets.yaml`,
 `local/host.toml`, and `local/mac-builder.pub`, all gitignored.
 
-Back up `~/.config/sops/age/keys.txt`. Without it, secrets do not decrypt.
+Run `anix apw bootstrap` on anix to store the age key and secrets bundle in
+Apple Passwords. The Mac installer reads both.
 
 ## Command line
 

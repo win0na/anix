@@ -719,15 +719,22 @@ fn mac(
 
     ensure_mac_host_key(ui)?;
     ensure_authorized_keys(ui)?;
+    if !secrets.personal_key_present() || !secrets.secrets_present() {
+        if let Some(bootstrap) = crate::keychain::bootstrap()? {
+            secrets.restore_bootstrap(&bootstrap.age_key, bootstrap.bundle.as_deref())?;
+            ui.ok("read the sops bootstrap from Apple Passwords");
+        }
+    }
     let public = secrets.ensure_personal_key(true)?;
-    if !secrets.file().exists() {
+    if !secrets.secrets_present() {
         bail!(
-            "{} is missing; run the anix install first, then copy local/ over",
+            "{} is missing; run `anix apw bootstrap` on anix, or copy local/secrets/secrets.yaml",
             secrets.file().display()
         );
     }
-    secrets.ensure_secrets(true)?;
     secrets.ensure_sops_personal(&public)?;
+    secrets.ensure_secrets(true)?;
+    secrets.restore_builder_key()?;
 
     if minimal {
         let path = nix.root.join("local/host.toml");

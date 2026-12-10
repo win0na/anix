@@ -101,6 +101,7 @@ Read and write Apple Passwords through apw (Linux; macOS stub)
 | `anix apw login` | Sign in to Apple Passwords |
 | `anix apw sync` | Force a sync |
 | `anix apw backup` | Check the local backup state |
+| `anix apw bootstrap` | Back up the age key and secrets bundle for a Mac install |
 | `anix apw secret` | Inspect or change one secret |
 | `anix apw install` | Build and install the pinned apw binary (Linux only) |
 | `anix apw self-test` | Run the adapter self-test |
@@ -124,6 +125,10 @@ Force a sync
 ### `anix apw backup`
 
 Check the local backup state
+
+### `anix apw bootstrap`
+
+Back up the age key and secrets bundle for a Mac install
 
 ### `anix apw secret`
 

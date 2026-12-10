@@ -19,6 +19,7 @@ mod help;
 mod host;
 mod install;
 mod interop;
+mod keychain;
 mod mac;
 mod nix;
 mod probe;

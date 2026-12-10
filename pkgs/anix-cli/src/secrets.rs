@@ -172,13 +172,107 @@ impl<'a> Secrets<'a> {
         self.ssh_to_age(&public).ok()
     }
 
+    pub fn personal_key_present(&self) -> bool {
+        personal_key()
+            .ok()
+            .and_then(|path| path.metadata().ok().map(|meta| meta.len() > 0))
+            .unwrap_or(false)
+    }
+
+    pub fn secrets_present(&self) -> bool {
+        self.file_metadata_present()
+    }
+
+    fn file_metadata_present(&self) -> bool {
+        self.file()
+            .metadata()
+            .map(|meta| meta.len() > 0)
+            .unwrap_or(false)
+    }
+
+    /// Write the age key and encrypted bundle fetched from the macOS
+    /// keychain. Never replace a file that already has content.
+    pub fn restore_bootstrap(&self, age_key: &str, bundle: Option<&str>) -> Result<()> {
+        let key = personal_key()?;
+        if !(key.metadata().map(|meta| meta.len() > 0).unwrap_or(false)) {
+            let value = age_key
+                .lines()
+                .find(|line| line.starts_with("AGE-SECRET-KEY-"))
+                .context("the keychain item has no age key")?;
+            if let Some(parent) = key.parent() {
+                fs::create_dir_all(parent)?;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            }
+            write_text(&key, &format!("{value}\n"))?;
+            self.ui().info(&format!("restored {}", key.display()));
+        }
+
+        if let Some(text) = bundle {
+            let file = self.file();
+            if !(file.metadata().map(|meta| meta.len() > 0).unwrap_or(false)) {
+                write_text(&file, text)?;
+                self.ui().info(&format!("restored {}", file.display()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Install the builder key from the decrypted bundle and record its public
+    /// half. A Mac needs both for `anix rebuild anix` and for the Nix eval.
+    pub fn restore_builder_key(&self) -> Result<()> {
+        let Some(private) = self.get("mac-builder-key") else {
+            self.ui().warn(
+                "mac-builder-key is missing from the sops bundle; remote builds will not work",
+            );
+            return Ok(());
+        };
+        let private = private.trim_end().to_string();
+        if private.is_empty() {
+            self.ui().warn(
+                "mac-builder-key is empty in the sops bundle; remote builds will not work",
+            );
+            return Ok(());
+        }
+
+        let key = builder_key()?;
+        let current = fs::read_to_string(&key).unwrap_or_default();
+        if current.trim_end() != private {
+            if let Some(parent) = key.parent() {
+                fs::create_dir_all(parent)?;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            }
+            write_text(&key, &format!("{private}\n"))?;
+            self.ui().info(&format!("restored {}", key.display()));
+        }
+
+        let output = self
+            .ui()
+            .capture("ssh-keygen", &["-y", "-f", &key.display().to_string()])?;
+        if !output.success() {
+            bail!(
+                "could not derive the builder public key from {}",
+                key.display()
+            );
+        }
+        let public = output.stdout.trim().to_string();
+        let record = self.nix.root.join(BUILDER_PUB_REL);
+        let current_public = fs::read_to_string(&record).unwrap_or_default();
+        if current_public.trim() != public {
+            write_text(&record, &format!("{public}\n"))?;
+        }
+        Ok(())
+    }
+
     pub fn ensure_personal_key(&self, mac_side: bool) -> Result<String> {
         let key = personal_key()?;
         let exists = key.metadata().map(|m| m.len() > 0).unwrap_or(false);
 
         if !exists {
             if mac_side {
-                bail!("restore the personal age key to {} first", key.display());
+                bail!(
+                    "restore the personal age key to {} first, or store it with `anix apw bootstrap` on anix",
+                    key.display()
+                );
             }
             if self.file_has_content() {
                 bail!(
@@ -594,7 +688,10 @@ impl<'a> Secrets<'a> {
 
         if !exists {
             if mac_side {
-                bail!("{} is missing; run the anix install first", file.display());
+                bail!(
+                    "{} is missing; run `anix apw bootstrap` on anix, or copy the file first",
+                    file.display()
+                );
             }
             if self.ui().dry_run {
                 self.ui().would("create the encrypted secrets file");
