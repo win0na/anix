@@ -750,7 +750,9 @@ pub fn mount_src(ui: &Ui, cfg: &Config) -> Result<u8> {
     }
 
     if env::consts::OS != "macos" {
-        bail!("mount-src runs on macOS");
+        ui.fail("anix mount-src runs on the Mac");
+        ui.hint("run it on amac; anix exports the project root over NFS");
+        return Ok(2);
     }
 
     if mounted(&mount) {

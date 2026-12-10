@@ -24,7 +24,11 @@ jobs:
       - run: ./scripts/check.sh
       - run: nix flake check --no-build --all-systems --extra-experimental-features 'nix-command flakes'
   macos:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5

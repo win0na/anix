@@ -75,7 +75,7 @@ cargo_cli() {
   if command -v cargo >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
     cargo "$@"
   else
-    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc -c \
+    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#cargo" "${tool_nixpkgs}#rustc" "${tool_nixpkgs}#gcc" -c \
       cargo "$@"
   fi
 }
@@ -90,6 +90,13 @@ tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/anix-check.XXXXXX")
 trap 'rm -rf "$tmp_dir"' EXIT
 
 nix_flags=(--extra-experimental-features "nix-command flakes")
+
+# Intel macOS has no unstable 26.11 packages. The Darwin configurations follow
+# the repo's 26.05 pin, so use it for every tool fallback on a Mac.
+tool_nixpkgs=nixpkgs
+if [[ $(uname -s) == Darwin ]]; then
+  tool_nixpkgs=nixpkgs-2605
+fi
 
 if (( fast )); then
   echo "==> fast: cargo test pkgs/brew-shim"
@@ -106,7 +113,7 @@ if (( fast )); then
     node --test "$repo_root"/tests/opencode/*.test.mjs ||
       fail "OpenCode Rex tests failed"
   else
-    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#nodejs -c \
+    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#nodejs" -c \
       bash -c 'node --test "$1"/pkgs/opencode-dcp-fix/test/*.test.mjs && node --test "$1"/tests/opencode/*.test.mjs' _ "$repo_root" ||
       fail "node tests failed"
   fi
@@ -114,6 +121,18 @@ if (( fast )); then
   echo "check: fast ok"
   exit 0
 fi
+
+# nix-darwin runs the activation script under `stdenv.shell` (nixpkgs bash),
+# not macOS `/bin/bash` 3.2, so parse with the same modern bash the script is
+# actually executed with. The macOS runner's host bash cannot parse `[[ -v ]]`.
+modern_bash=
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 2) )); then
+  modern_bash=$(nix "${nix_flags[@]}" build --no-link --print-out-paths \
+    --inputs-from "$repo_root" "${tool_nixpkgs}#bash.out")/bin/bash
+fi
+bash_syntax_check() {
+  "${modern_bash:-bash}" -n "$1"
+}
 
 # Every evaluation below runs against a tiny git-backed copy of the tree.
 # The git flake cannot see local/, and `path:` re-hashes the whole repository
@@ -239,7 +258,7 @@ if command -v jq >/dev/null 2>&1; then
   jq_cli() { jq "$@"; }
 else
   jq_cli() {
-    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#jq -c jq "$@"
+    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#jq" -c jq "$@"
   }
 fi
 
@@ -353,7 +372,7 @@ for i in "${!mac_configs[@]}"; do
   grep -Eq '^[[:space:]]*"/Users/.*anix-rex-float-omo\.plist"' \
     "$tmp_dir/post-off-$config.sh" ||
     fail "$config flags-off does not remove the float-omo plist"
-  bash -n "$tmp_dir/post-off-$config.sh" ||
+  bash_syntax_check "$tmp_dir/post-off-$config.sh" ||
     fail "$config flags-off postActivation has a syntax error"
   jq_cli -er --arg k "$key" '.[$k].power' "$values_off" \
     >"$tmp_dir/power-off-$config.sh" ||
@@ -520,12 +539,6 @@ rex_build=$(sed -n 's/.*version = ".*-\([0-9][0-9]*\)";/\1/p' "$repo_root/pkgs/r
 grep -Eq "const MIN_VERSION: u(32|64) = $rex_build;" "$repo_root/pkgs/anix-cli/src/rex_mac.rs" ||
   fail "pkgs/rex-app is build $rex_build but MIN_VERSION does not match"
 
-# nix-darwin runs the activation script under `stdenv.shell` (nixpkgs bash),
-# not macOS `/bin/bash` 3.2, so parse with the same modern bash the script is
-# actually executed with.
-bash_syntax_check() {
-  bash -n "$1"
-}
 check_fragment() {
   local name=$1 values=$2 key=$3 field=$4 file=$5
   printf '#!/usr/bin/env bash\n' >"$file"
@@ -535,7 +548,7 @@ check_fragment() {
   if command -v shellcheck >/dev/null 2>&1; then
     shellcheck -s bash "$file" || fail "shellcheck failed for the $name activation fragment"
   else
-    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#shellcheck -c \
+    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#shellcheck" -c \
       shellcheck -s bash "$file" || fail "shellcheck failed for the $name activation fragment"
   fi
 }
@@ -686,7 +699,7 @@ if command -v bats >/dev/null 2>&1; then
     bats --count "$file" >/dev/null || fail "bats parse error in ${file#"$repo_root"/}"
   done
 else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#bats -c \
+  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#bats" -c \
     bash -c 'for file in "$@"; do bats --count "$file" >/dev/null || exit 1; done' _ \
     "${bats_files[@]}" ||
     fail "bats parse error in tests/e2e"
@@ -696,7 +709,7 @@ echo "==> shellcheck home/default/rootshell/xdg-open"
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck "$repo_root/home/default/rootshell/xdg-open" || fail "shellcheck failed for home/default/rootshell/xdg-open"
 else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#shellcheck -c \
+  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#shellcheck" -c \
     shellcheck "$repo_root/home/default/rootshell/xdg-open" ||
     fail "shellcheck failed for home/default/rootshell/xdg-open"
 fi
@@ -706,7 +719,7 @@ while IFS= read -r -d '' file; do
   if command -v shellcheck >/dev/null 2>&1; then
     shellcheck "$file" || fail "shellcheck failed for ${file#"$repo_root"/}"
   else
-    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#shellcheck -c shellcheck "$file" ||
+    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#shellcheck" -c shellcheck "$file" ||
       fail "shellcheck failed for ${file#"$repo_root"/}"
   fi
 done < <(find "$repo_root/scripts" -maxdepth 2 -type f ! -name '*.ps1' ! -name '*.nix' -print0)
@@ -718,7 +731,7 @@ echo "==> shellcheck install.sh"
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck "$repo_root/install.sh" || fail "shellcheck failed for install.sh"
 else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#shellcheck -c \
+  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#shellcheck" -c \
     shellcheck "$repo_root/install.sh" || fail "shellcheck failed for install.sh"
 fi
 
@@ -735,7 +748,7 @@ if [[ -n $pwsh_bin ]]; then
   "$pwsh_bin" -NoProfile -Command "$ps_parse" ||
     fail "PowerShell parse failed for install.ps1"
 else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#powershell -c \
+  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#powershell" -c \
     pwsh -NoProfile -Command "$ps_parse" ||
     fail "PowerShell parse failed for install.ps1"
 fi
@@ -780,7 +793,7 @@ if command -v cargo >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
   cargo test --quiet --manifest-path "$repo_root/pkgs/brew-shim/Cargo.toml" ||
     fail "brew-shim tests failed"
 else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc -c \
+  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#cargo" "${tool_nixpkgs}#rustc" "${tool_nixpkgs}#gcc" -c \
     cargo test --quiet --manifest-path "$repo_root/pkgs/brew-shim/Cargo.toml" ||
     fail "brew-shim tests failed"
 fi
@@ -820,7 +833,7 @@ echo "==> docs voice"
 if command -v vale >/dev/null 2>&1; then
   vale_cmd=(vale)
 else
-  vale_cmd=(nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#vale -c vale)
+  vale_cmd=(nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#vale" -c vale)
 fi
 if [[ ! -d "$repo_root/styles/Google" ]]; then
   "${vale_cmd[@]}" sync >/dev/null || fail "vale sync failed"
@@ -847,7 +860,7 @@ echo "==> node --test pkgs/opencode-dcp-fix"
 if command -v node >/dev/null 2>&1; then
   node --test "$repo_root"/pkgs/opencode-dcp-fix/test/*.test.mjs || fail "opencode-dcp-fix tests failed"
 else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#nodejs -c \
+  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#nodejs" -c \
     node --test "$repo_root"/pkgs/opencode-dcp-fix/test/*.test.mjs || fail "opencode-dcp-fix tests failed"
 fi
 
@@ -855,7 +868,7 @@ echo "==> node --test tests/opencode"
 if command -v node >/dev/null 2>&1; then
   node --test "$repo_root"/tests/opencode/*.test.mjs || fail "OpenCode Rex tests failed"
 else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#nodejs -c \
+  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#nodejs" -c \
     node --test "$repo_root"/tests/opencode/*.test.mjs || fail "OpenCode Rex tests failed"
 fi
 
@@ -867,7 +880,7 @@ echo "==> typos"
 if command -v typos >/dev/null 2>&1; then
   typos --force-exclude --exclude 'pkgs/*/target' || fail "typos found spelling errors"
 else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#typos -c typos --force-exclude --exclude 'pkgs/*/target' ||
+  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#typos" -c typos --force-exclude --exclude 'pkgs/*/target' ||
     fail "typos found spelling errors"
 fi
 

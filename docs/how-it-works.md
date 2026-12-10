@@ -164,9 +164,9 @@ exists, and runs a tunnel named `anix`. On the Mac a launchd agent starts at
 login and runs `amac`. Install asks for the GitHub login; `--yes` prints the
 command.
 
-`apw` is Linux only, and install fails elsewhere. `anix apw install` builds a
-pinned commit with cargo and zig and installs `~/.local/bin/apw`. `anix apw
-login` and `anix apw sync` proxy to apw, and neither pushes the age key.
+`apw` is Linux-only; macOS returns a stub. `anix apw install` builds a pinned
+commit with cargo and zig and installs `~/.local/bin/apw`. `anix apw login` and
+`anix apw sync` proxy to apw, and neither pushes the age key.
 
 `anix apw backup` compares the stored `anix-sops-age-key` secret with the local
 key. `anix doctor` checks platform, interop, host, checkout, config, secrets,

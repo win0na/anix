@@ -126,7 +126,6 @@ let
 in
 {
   imports = [
-    ../../modules/common
     ../../modules/darwin
     ../../modules/darwin/macports.nix
     inputs.home-manager-2605.darwinModules.home-manager

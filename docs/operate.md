@@ -63,7 +63,7 @@ must sit under the anix home or `/mnt/<drive>/<path>`.
 
 ## apw
 
-apw runs on Linux only.
+apw is Linux-only; macOS returns a stub.
 
 - `anix apw install` builds the pinned binary at `~/.local/bin/apw`.
 - `anix apw login` signs in to Apple Passwords.

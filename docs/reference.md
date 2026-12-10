@@ -36,8 +36,8 @@ Every subcommand accepts these options.
 | --- | --- |
 | `anix version` | Print the version |
 | `anix install` | Install or update this host |
-| `anix mac` | Prepare the Mac over SSH and start its first switch |
-| `anix apw` | Read and write Apple Passwords through apw |
+| `anix mac` | Prepare the Mac over SSH and start its first switch (run on anix) |
+| `anix apw` | Read and write Apple Passwords through apw (Linux; macOS stub) |
 | `anix herdr` | Herdr shortcuts, IDE layout, and plugins |
 | `anix ttt` | Open files in ttt, forwarding inside a Linux Rex pane |
 | `anix doctor` | Check this machine and report what is missing |
@@ -70,7 +70,7 @@ Install or update this host
 
 ### `anix mac`
 
-Prepare the Mac over SSH and start its first switch
+Prepare the Mac over SSH and start its first switch (run on anix)
 
 | Argument | Default | What it does |
 | --- | --- | --- |
@@ -80,11 +80,11 @@ Prepare the Mac over SSH and start its first switch
 
 | Command | What it does |
 | --- | --- |
-| `anix mac screen-sharing` | Inspect or toggle Screen Sharing on the Mac |
+| `anix mac screen-sharing` | Inspect or toggle Screen Sharing on the Mac (run on anix) |
 
 ### `anix mac screen-sharing`
 
-Inspect or toggle Screen Sharing on the Mac
+Inspect or toggle Screen Sharing on the Mac (run on anix)
 
 | Argument | Default | What it does |
 | --- | --- | --- |
@@ -93,7 +93,7 @@ Inspect or toggle Screen Sharing on the Mac
 
 ### `anix apw`
 
-Read and write Apple Passwords through apw
+Read and write Apple Passwords through apw (Linux; macOS stub)
 
 | Command | What it does |
 | --- | --- |
@@ -488,6 +488,7 @@ A fresh install writes both as `true`. An existing checkout with no `host.toml` 
 | 1 | The command failed |
 | 2 | Bad usage or an invalid value |
 | 3 | A human has to act first: a password, Tailscale login or key, Rex enrollment, WSL networking, App Management, FileVault, Remote Login |
+| 5 | apw is unavailable or not supported on this host |
 
 ## Paths
 

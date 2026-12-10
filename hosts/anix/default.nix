@@ -54,7 +54,6 @@ let
 in
 {
   imports = [
-    ../../modules/common
     ../../modules/nixos
     inputs.nixos-wsl.nixosModules.default
     inputs.home-manager.nixosModules.home-manager

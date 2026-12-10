@@ -66,9 +66,9 @@ pub enum Command {
     Help(HelpArgs),
     /// Install or update this host.
     Install(InstallArgs),
-    /// Prepare the Mac over SSH and start its first switch.
+    /// Prepare the Mac over SSH and start its first switch (run on anix).
     Mac(MacArgs),
-    /// Read and write Apple Passwords through apw.
+    /// Read and write Apple Passwords through apw (Linux; macOS stub).
     Apw(crate::apw::Args),
     /// Herdr shortcuts, IDE layout, and plugins.
     Herdr(crate::editor::HerdrArgs),
@@ -165,7 +165,7 @@ pub struct MacArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum MacCommand {
-    /// Inspect or toggle Screen Sharing on the Mac.
+    /// Inspect or toggle Screen Sharing on the Mac (run on anix).
     ScreenSharing(ScreenSharingArgs),
 }
 

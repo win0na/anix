@@ -439,6 +439,16 @@ SH
   [[ ! -e "$ANIX_MOUNT_POINT" ]] || { echo "dry run created the mount point"; return 1; }
 }
 
+@test "mount-src without --dry-run refuses off macOS" {
+  if [[ $(uname -s) == Darwin ]]; then
+    skip "mount-src is allowed on macOS"
+  fi
+  e2e_run_split "$ANIX_CLI" mount-src
+  [ "$status" -eq 2 ] || { echo "$stderr"; return 1; }
+  [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
+  assert_contains "$stderr" "anix mount-src runs on the Mac"
+}
+
 @test "a rex dry run leaves stdout empty" {
   printf 'tailscale = true\nrex = true\n' >local/host.toml
   e2e_run_split "$ANIX_CLI" rex repair --dry-run

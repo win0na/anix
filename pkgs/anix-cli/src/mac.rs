@@ -238,7 +238,7 @@ mkdir -p "$dir"
 rm -f "$dir/post.ok" "$dir/post.fail"
 password_file="$dir/.password"
 if [ ! -s "$password_file" ]; then
-  echo "missing first-switch password; rerun anix mac" >&2
+  echo "missing first-switch password; rerun anix mac from anix" >&2
   date > "$dir/post.fail"
   exit 1
 fi

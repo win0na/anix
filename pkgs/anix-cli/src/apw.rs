@@ -80,6 +80,12 @@ pub fn run(ui: &Ui, args: Args) -> Result<u8> {
         ui.fail("apw needs a command; see --help for usage");
         return Ok(USAGE);
     };
+    // The self-test is hermetic and is the only apw path CI runs on macOS.
+    if cfg!(target_os = "macos") && !matches!(&command, Command::SelfTest) {
+        ui.fail("anix apw is not supported on macOS yet");
+        ui.hint("run apw directly for now; macOS support is planned");
+        return Ok(UNAVAILABLE);
+    }
     match command {
         Command::Available => check_available(ui),
         Command::Version => check_version(ui),
@@ -719,6 +725,32 @@ mod tests {
         assert!(!starts(&bad));
         assert!(!starts(&plain));
         assert!(!starts(&dir.path.join("missing")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_macos_stub_leaves_self_test_working() {
+        let ui = Ui::new(true, false);
+        assert_eq!(
+            run(
+                &ui,
+                Args {
+                    command: Some(Command::Version)
+                }
+            )
+            .unwrap(),
+            UNAVAILABLE
+        );
+        assert_eq!(
+            run(
+                &ui,
+                Args {
+                    command: Some(Command::SelfTest)
+                }
+            )
+            .unwrap(),
+            OK
+        );
     }
 
     #[test]

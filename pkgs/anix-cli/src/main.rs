@@ -140,25 +140,32 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Rex(args) => rex::run(&ui, &args),
         Command::Interop(args) => interop::run(&ui, &args),
         Command::Install(args) => install::run(&ui, &args),
-        Command::Mac(args) => match args.command {
-            Some(cli::MacCommand::ScreenSharing(options)) => {
-                mac::screen_sharing(
-                    &ui,
-                    &mac::ScreenSharingOptions {
-                        enable: options.enable,
-                        disable: options.disable,
-                    },
-                )
+        Command::Mac(args) => {
+            if cfg!(target_os = "macos") {
+                ui.fail("anix mac prepares the Mac from anix");
+                ui.hint("run this on anix, or run anix install on the Mac itself");
+                return Ok(2);
             }
-            None => mac::run(
-                &ui,
-                &mac::Options {
-                    no_first_switch: args.no_first_switch,
-                    disable_filevault: !args.keep_filevault,
-                    minimal: args.minimal,
-                },
-            ),
-        },
+            match args.command {
+                Some(cli::MacCommand::ScreenSharing(options)) => {
+                    mac::screen_sharing(
+                        &ui,
+                        &mac::ScreenSharingOptions {
+                            enable: options.enable,
+                            disable: options.disable,
+                        },
+                    )
+                }
+                None => mac::run(
+                    &ui,
+                    &mac::Options {
+                        no_first_switch: args.no_first_switch,
+                        disable_filevault: !args.keep_filevault,
+                        minimal: args.minimal,
+                    },
+                ),
+            }
+        }
         Command::Apw(args) => apw::run(&ui, args),
         Command::Herdr(args) => editor::run_herdr(&ui, args),
         Command::Ttt(args) => editor::run_ttt(&ui, args),
