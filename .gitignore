@@ -20,3 +20,6 @@ node_modules/
 
 # Rust build output for flake-packaged crates.
 pkgs/*/target/
+
+# Vale packages fetched by `vale sync`; `scripts/check.sh` refetches them.
+styles/Google/

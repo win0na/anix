@@ -18,6 +18,8 @@ Validate the repository without installing anything:
   - run the brew-shim Rust tests
   - run the anix-cli Rust tests
   - compare docs/reference.md with `anix help --markdown`
+  - check README.md and docs/*.md against the budgets in docs/writing.md
+  - check README.md and docs/*.md with Vale at error level
   - run the opencode-dcp-fix Node tests
   - run the OpenCode Rex plugin tests in tests/opencode
   - syntax-check and shellcheck the Darwin activation fragments
@@ -31,9 +33,9 @@ Validate the repository without installing anything:
 
 Options:
   --fast       Run only the brew-shim and anix-cli cargo tests and both Node
-               suites. Skips the system evaluations, the docs drift and budget
-               checks, shell and PowerShell lint, typos, the apw self-test, and
-               all e2e tests.
+               suites. Skips the system evaluations, the docs drift, budget and
+               voice checks, shell and PowerShell lint, typos, the apw self-test,
+               and all e2e tests.
   -h, --help   Show this help and exit.
 EOF
 }
@@ -794,14 +796,27 @@ while read -r doc max_lines max_words; do
   (( actual_words <= max_words )) || fail "$doc is $actual_words words (limit $max_words)"
 done <<'EOF'
 README.md 65 330
-docs/install.md 65 630
-docs/migration.md 60 500
+docs/install.md 85 560
+docs/migration.md 80 500
 docs/operate.md 95 550
 docs/herdr.md 75 450
-docs/troubleshooting.md 110 660
+docs/troubleshooting.md 115 660
 docs/how-it-works.md 200 1400
-docs/rex.md 182 1400
+docs/rex.md 200 1400
 EOF
+
+echo "==> docs voice"
+if command -v vale >/dev/null 2>&1; then
+  vale_cmd=(vale)
+else
+  vale_cmd=(nix "${nix_flags[@]}" shell --inputs-from "$repo_root" nixpkgs#vale -c vale)
+fi
+if [[ ! -d "$repo_root/styles/Google" ]]; then
+  "${vale_cmd[@]}" sync >/dev/null || fail "vale sync failed"
+fi
+"${vale_cmd[@]}" --minAlertLevel=error "$repo_root/README.md" "$repo_root"/docs/*.md ||
+  fail "docs failed the voice check; run: vale --minAlertLevel=error README.md docs/*.md"
+
 
 echo "==> OpenCode plugin layout"
 opencode_nix="$repo_root/home/default/opencode/default.nix"

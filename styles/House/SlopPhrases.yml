@@ -1,0 +1,19 @@
+extends: existence
+message: "Cut '%s'. Name the thing or drop the sentence."
+level: error
+ignorecase: true
+tokens:
+  - at its core
+  - a testament to
+  - in today'?s
+  - in the (rapidly )?(evolving|changing) (world|landscape)
+  - let'?s dive
+  - it'?s worth noting
+  - it is worth noting
+  - plays a (key|crucial|vital) role
+  - marks? a pivotal
+  - underscores? (its|the) importance
+  - reflects? a broader
+  - sets? the stage for
+  - part of a wider
+  - in conclusion

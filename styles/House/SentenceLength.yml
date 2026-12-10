@@ -1,0 +1,5 @@
+extends: metric
+message: "Average sentence length is %s words. Split the long ones."
+level: error
+formula: words / sentences
+condition: "> 28.0"

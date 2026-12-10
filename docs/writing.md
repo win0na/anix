@@ -2,7 +2,7 @@
 
 These rules cover every page in `docs/` and `README.md`. The measurements come
 from uv, deno, ruff, bun, ghostty, starship, zoxide, atuin, and apw, checked on
-2026-11-29.
+2026-11-29, and from this repo on 2026-12-10.
 
 Ghostwriter is installed by anix from pinned inputs in `home/default/skills.nix`
 and reads the profile in `home/default/ghostwriter/`: `soul.md` for the voice,
@@ -26,17 +26,43 @@ behavior belongs. A how-to links to it instead of explaining it.
 | Page | Lines | Words |
 | --- | --- | --- |
 | `README.md` | 65 | 330 |
-| a how-to: `install` | 65 | 630 |
-| a how-to: `migration` | 60 | 500 |
+| a how-to: `install` | 85 | 560 |
+| a how-to: `migration` | 80 | 500 |
 | a runbook: `operate` | 95 | 550 |
 | a how-to: `herdr` | 75 | 450 |
 | an explanation: `how-it-works` | 200 | 1400 |
-| `troubleshooting.md` | 110 | 660 |
-| `rex.md` | 182 | 1400 |
+| `troubleshooting.md` | 115 | 660 |
+| `rex.md` | 200 | 1400 |
 | `reference.md` | generated | - |
 
 `./scripts/check.sh` fails a page over its ceiling. `reference.md` and this page
-are exempt.
+are exempt. A line ceiling tracks structure and a word ceiling tracks content,
+so a page with more headings and lists can grow in lines without growing in
+words.
+
+## Enforcement
+
+`./scripts/check.sh` runs two doc gates: the budget table above, and Vale at
+error level over `README.md` and `docs/*.md`.
+
+Vale reads `.vale.ini`. Its house rules are in `styles/House/`:
+
+- `SentenceLength` fails a page whose average sentence runs over 28 words.
+- `EmDash` fails any em dash, because the voice bans them.
+- `Antithesis` fails "not just X, but Y", including the split form.
+- `SlopPhrases` fails the phrases listed in that file.
+
+The word list is `styles/config/vocabularies/House/reject.txt`, and every entry
+fails. `accept.txt` fixes the spelling of project names, so `Anix` fails and
+`anix` passes. Add a term to one file or the other, then rerun.
+
+Run the gate alone:
+
+```sh
+vale --minAlertLevel=error README.md docs/*.md
+```
+
+`vale sync` fetches the Google package on first use.
 
 ## Shape
 
@@ -95,7 +121,7 @@ are exempt.
 | ruff | 454 | 1921 | 133 |
 | zoxide | 554 | 1897 | 98 |
 | apw | 89 | 346 | 12 |
-| anix | 60 | 272 | 11 |
+| anix | 62 | 294 | 11 |
 
 Our pages are shorter than these because `docs/` carries the detail. ripgrep,
 fd, and bat run 541 to 949 lines because the README is also the manual. Their

@@ -8,13 +8,13 @@ use it. This file covers changing the repository. Docs follow
 
 `./scripts/check.sh` is the full gate. It evaluates `anix`, `amac`, and
 `amac-intel`, checks the shell and PowerShell scripts, diffs the generated
-command block in `docs/reference.md`, enforces the docs budgets, and runs the
-Rust, node, typo, and `apw` self-test checks. It parses every
-`tests/e2e/*.bats` file with `bats --count`, but does not run them.
+command block in `docs/reference.md`, enforces the docs budgets and the Vale
+voice gate, and runs the Rust, node, typo, and `apw` self-test checks. It parses
+every `tests/e2e/*.bats` file with `bats --count`, but does not run them.
 
 `./scripts/check.sh --fast` is the iteration gate: only the brew-shim and
 anix-cli Rust tests and both Node suites. It skips the system evaluations, the
-docs drift and budget checks, shell and PowerShell lint, typos, the `apw`
+docs drift, budget and voice checks, shell and PowerShell lint, typos, the `apw`
 self-test, and all e2e tests. Use it while editing; run the full gate before
 the final commit.
 
@@ -24,6 +24,27 @@ the final commit.
   suite with `./tests/e2e/run.sh tests/e2e/*.bats`
 - Enable the hook once: `git config core.hooksPath .githooks` (it runs the
   full script before a push)
+
+## Docs
+
+[docs/writing.md](docs/writing.md) is the style guide. Read it before editing
+prose, and change it and the rule it describes in the same commit.
+
+- Second person, imperative for steps, present tense, active voice.
+- One idea per sentence. Split anything over 25 words with two "and"s.
+- Match `docs/install.md` for how-tos and `docs/how-it-works.md` for explanation.
+- `README.md` is a signpost: positioning, one runnable command, links.
+- `docs/reference.md` is generated in part. Never hand-edit the `cli:start`
+  block.
+- Edit the section. Never regenerate a whole page, and do not add sections the
+  request did not ask for.
+- Run a command before you claim it works. If you did not, say so.
+- The gate is `./scripts/check.sh`, which checks budgets and runs Vale at error
+  level over `README.md` and `docs/*.md`.
+
+The banned words live in `styles/config/vocabularies/House/reject.txt`, and the
+house rules live in `styles/House/`. Add a term there instead of writing a new
+rule.
 
 ## Nix traps
 

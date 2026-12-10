@@ -1,0 +1,9 @@
+amac
+anix
+apw
+nix-darwin
+nixpkgs
+NixOS
+sops
+ttt
+WSL

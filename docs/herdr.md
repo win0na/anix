@@ -12,20 +12,19 @@ iPadOS client. Rex serves the same layout and keys. See [Rex](rex.md#editor).
 | `ctrl+shift+s` | sidebar docked on a wide tab, overlay on a narrow one |
 | `ctrl+shift+e` | ttt below the focused pane |
 
-`anix herdr ide` builds the layout. `anix herdr ttt` opens or focuses ttt.
+`anix herdr ide` builds the layout and `anix herdr ttt` opens or focuses ttt.
 Run `herdr plugin link` if a key fails.
 
 ## OpenCode
 
 Herdr shows OpenCode's state in its pane. OMO Slim opens a viewer per subagent
-in Herdr or Rex (minimized in Rex), except explorer and librarian.
+in Herdr or Rex, minimized in Rex. Explorer and librarian get no viewer.
 
 ## Rootshell control mode
 
-Create these Rootshell profiles manually:
+Create these Rootshell profiles by hand:
 
 - `anix`: `<ANIX_USER>@anix`, port 4597
-- `apc`: `winni@apc`, port 3695
 - `amac`: `<MAC_USER>@amac`, port 22
 
 In control mode, Herdr keys do not fire. Set the profile command to
@@ -38,7 +37,8 @@ In control mode, Herdr keys do not fire. Set the profile command to
 | `sidebar` | show or focus the Explorer |
 | `ttt` | open or focus ttt below the focused pane |
 
-If `anix herdr action` reports `herdr is not on PATH`, set `HERDR_BIN_PATH` to the herdr binary.
+If `anix herdr action` reports `herdr is not on PATH`, set `HERDR_BIN_PATH` to
+the herdr binary.
 
 ## tssh
 
@@ -50,12 +50,13 @@ If `anix herdr action` reports `herdr is not on PATH`, set `HERDR_BIN_PATH` to t
 
 ## ttt
 
-- `anix ttt open PATH[:LINE[:COL]]` forwards to this window's ttt on Linux,
-  refusing without one (`--new-window` starts one). Elsewhere it starts ttt.
-- `Enter` and double-click in frex open ttt too. `d` opens ttt's diff
-  through the Rex plugin, or the viewer below when ttt cannot.
+- `anix ttt open PATH[:LINE[:COL]]` forwards to ttt in this window on Linux and
+  refuses without one. `--new-window` starts a window; elsewhere the command
+  starts ttt.
+- `Enter` and double-click in frex open ttt. `d` opens ttt's diff through the
+  Rex plugin, or the viewer below when ttt cannot.
 - `anix ttt handoff vscode <PATH> [LINE] [COL]` opens a file in VS Code on the
-  Mac, exiting 2 outside the root, 1 when either is missing.
+  Mac. It exits 2 outside the root and 1 when either side is missing.
 
 ## VS Code handoff
 

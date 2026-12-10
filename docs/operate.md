@@ -1,20 +1,18 @@
 # Operate
 
-Run these from the checkout at `~/.config/anix`. Flags and exit codes are in
-[Reference](reference.md). The behavior behind each command is in
-[How it works](how-it-works.md). Rex endpoints and host Tailscale are in
-[Rex](rex.md).
+Run these from the checkout at `~/.config/anix`. [Reference](reference.md) has
+flags and exit codes, [How it works](how-it-works.md) has the behavior behind
+each command, and [Rex](rex.md) has Rex endpoints and host Tailscale.
 
 ## Rebuild
 
 - `anix rebuild` switches the current host.
 - `anix rebuild amac` switches the Mac over SSH from anix.
-- On the Mac, `anix rebuild anix` syncs this checkout to anix over SSH,
-  excluding `local/`, `.git`, `result*`, `target`, and `node_modules`. It then
-  runs `nixos-rebuild switch` on anix. The anix checkout's `local/` is not
-  overwritten.
-- `anix rebuild --update` updates every flake input to its latest revision,
-  nixpkgs included, then rebuilds.
+- On the Mac, `anix rebuild anix` copies this checkout to anix without
+  `local/`, `.git`, `result*`, `target`, or `node_modules`, then runs
+  `nixos-rebuild switch` there. The anix checkout's `local/` is not overwritten.
+- `anix rebuild --update` updates every flake input, nixpkgs included, then
+  rebuilds.
 - `--update` leaves `flake.lock` modified. Commit it with the change that needs
   the new input.
 - `--dry-run` prints each step and changes nothing.
@@ -38,8 +36,8 @@ must sit under the anix home or `/mnt/<drive>/<path>`.
 ## Builds
 
 - Builds for the Mac run on the Mac over `ssh-ng` with `/etc/nix/mac-builder`.
-- The build directory is `/var/lib/anix-build` and `TMPDIR` is
-  `/var/lib/anix-tmp`. `anix rebuild` creates both when they are missing.
+- `anix rebuild` creates `/var/lib/anix-build` for the build directory and
+  `/var/lib/anix-tmp` for `TMPDIR` when they are missing.
 - An Intel Mac cannot build `aarch64-darwin`. Apple silicon builds
   `x86_64-darwin` only under Rosetta.
 
@@ -50,15 +48,15 @@ must sit under the anix home or `/mnt/<drive>/<path>`.
 - `--build-only` stops after the build and needs no UDID.
 - `--configuration NAME` picks the Xcode configuration. The default is
   `Release`.
-- From anix, `<PROJECT>` names a directory under the shared root. The build
+- From anix, `<PROJECT>` names a directory under the shared root, and the build
   runs on the Mac over SSH.
 
 ## Services
 
 - Log in once with
-  `VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github`. On
-  Linux the `code-tunnel` service starts when `~/.vscode/cli/token.json`
-  exists; on the Mac the launchd agent starts at login.
+  `VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github`.
+  The `code-tunnel` service starts when `~/.vscode/cli/token.json` exists on
+  Linux, and the launchd agent starts it at login on the Mac.
 - `systemctl status code-tunnel` shows the state on Linux.
 - `anix mac screen-sharing` reports Screen Sharing on port 5900. `--enable`
   turns it on and `--disable` turns it off.
@@ -77,7 +75,8 @@ apw runs on Linux only.
 
 ## Secrets
 
-- Add the value to `local/secrets/secrets.yaml` with `sops --config local/.sops.yaml local/secrets/secrets.yaml`.
+- Add the value to `local/secrets/secrets.yaml` with
+  `sops --config local/.sops.yaml local/secrets/secrets.yaml`.
 - Declare it under `sops.secrets` in the host's `sops.nix`, then rebuild.
 
 ## Doctor
@@ -86,7 +85,7 @@ apw runs on Linux only.
 - `anix doctor amac` names the host you expect. A machine that looks like
   another host is a warning.
 - `--json` prints the report as JSON.
-- Exit 0 means every check passed. Exit 1 means a check failed. Exit 3 means you
-  have to act first.
+- Exit 0 means every check passed, 1 means one failed, and 3 means you have to
+  act first.
 
 Next, use [Troubleshooting](troubleshooting.md) when a command stops.

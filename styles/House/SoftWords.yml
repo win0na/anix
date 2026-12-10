@@ -1,0 +1,11 @@
+extends: existence
+message: "'%s' adds nothing. Delete it or say what you mean."
+level: warning
+ignorecase: true
+tokens:
+  - simply
+  - just
+  - obviously
+  - of course
+  - easy
+  - easily
