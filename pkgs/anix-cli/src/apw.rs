@@ -12,7 +12,6 @@ use crate::ui::Ui;
 
 const NOT_INSTALLED: &str = "apw not installed or cannot start; run `anix apw install`";
 const DEFAULT_BACKUP_NAME: &str = "anix-sops-age-key";
-const BOOTSTRAP_NAME: &str = "anix-sops-bootstrap";
 const DEFAULT_LOGIN_HOST: &str = "https://anix.invalid";
 const USERNAME: &str = "anix";
 
@@ -41,7 +40,12 @@ pub enum Command {
     /// Check the local backup state.
     Backup,
     /// Back up the age key and secrets bundle for a Mac install.
-    Bootstrap,
+    Bootstrap {
+        /// Print the payload instead of storing it. Set ANIX_SOPS_BOOTSTRAP
+        /// on the Mac when the keychain read is unavailable.
+        #[arg(long)]
+        print: bool,
+    },
     /// Inspect or change one secret.
     Secret(SecretArgs),
     /// Build and install the pinned apw binary (Linux only).
@@ -95,7 +99,7 @@ pub fn run(ui: &Ui, args: Args) -> Result<u8> {
         Command::Login => check_login(ui),
         Command::Sync => check_sync(ui),
         Command::Backup => check_backup(ui),
-        Command::Bootstrap => bootstrap(ui),
+        Command::Bootstrap { print } => bootstrap(ui, print),
         Command::Secret(args) => run_secret(ui, args),
         Command::Install(args) => crate::apw_install::run(ui, args),
         Command::SelfTest => self_test(ui),
@@ -261,10 +265,11 @@ fn check_backup(ui: &Ui) -> Result<u8> {
         return Ok(UNAVAILABLE);
     };
     let stored = lookup(ui, &program, &name)?;
-    let bootstrap = lookup(ui, &program, BOOTSTRAP_NAME)?;
+    let bootstrap = lookup(ui, &program, crate::keychain::BOOTSTRAP_ACCOUNT)?;
     if matches!(bootstrap, Lookup::Absent) {
         ui.warn(&format!(
-            "{BOOTSTRAP_NAME} missing; run `anix apw bootstrap` so a Mac can install without copied files"
+            "{} missing; run `anix apw bootstrap` so a Mac can install without copied files",
+            crate::keychain::BOOTSTRAP_ACCOUNT
         ));
     }
     if matches!(stored, Lookup::Unavailable) {
@@ -305,7 +310,7 @@ fn check_backup(ui: &Ui) -> Result<u8> {
 
 /// Store one item that carries both the age key and the encrypted bundle.
 /// A fresh Mac reads it from the native keychain, so it needs no copied files.
-fn bootstrap(ui: &Ui) -> Result<u8> {
+fn bootstrap(ui: &Ui, print: bool) -> Result<u8> {
     if env::consts::OS != "linux" {
         ui.fail("apw runs on Linux only");
         return Ok(UNAVAILABLE);
@@ -323,11 +328,15 @@ fn bootstrap(ui: &Ui) -> Result<u8> {
         ui.fail(&format!("{} is empty", path.display()));
         return Ok(ABSENT);
     }
-    let payload = serde_json::to_string(&serde_json::json!({
-        "version": 1,
-        "age_key": age_key,
-        "bundle": bundle,
-    }))?;
+    let payload = serde_json::to_string(&crate::keychain::Payload {
+        version: 1,
+        age_key,
+        bundle,
+    })?;
+    if print {
+        println!("{payload}");
+        return Ok(OK);
+    }
     if ui.dry_run {
         ui.would("store anix-sops-bootstrap in Apple Passwords");
         return Ok(OK);
@@ -336,7 +345,14 @@ fn bootstrap(ui: &Ui) -> Result<u8> {
         ui.hint("run `anix apw install` and `anix apw login` first");
         return Ok(UNAVAILABLE);
     };
-    store_secret(ui, &program, BOOTSTRAP_NAME, &payload, None)
+    store_secret(
+        ui,
+        &program,
+        crate::keychain::BOOTSTRAP_ACCOUNT,
+        &payload,
+        None,
+        crate::keychain::BOOTSTRAP_ACCOUNT,
+    )
 }
 
 fn local_age_key() -> Option<String> {
@@ -419,7 +435,7 @@ fn secret_set(ui: &Ui, name: &str, value_stdin: bool, url: Option<&str>) -> Resu
     let Some(program) = require(ui) else {
         return Ok(UNAVAILABLE);
     };
-    store_secret(ui, &program, name, &value, url)
+    store_secret(ui, &program, name, &value, url, USERNAME)
 }
 
 fn store_secret(
@@ -428,6 +444,7 @@ fn store_secret(
     name: &str,
     value: &str,
     url: Option<&str>,
+    username: &str,
 ) -> Result<u8> {
     let login = login_url(name, url);
     let (arguments, action) = match lookup(ui, program, name)? {
@@ -438,7 +455,7 @@ fn store_secret(
                 "login",
                 login.as_str(),
                 "--username",
-                USERNAME,
+                username,
                 "--title",
                 name,
                 "--password-stdin",

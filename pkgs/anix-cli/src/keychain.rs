@@ -3,33 +3,31 @@ use std::env;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-#[allow(dead_code)] // read only on macOS; the writer lives in `apw`
-pub const BOOTSTRAP_ITEM: &str = "anix-sops-bootstrap";
-#[allow(dead_code)]
-pub const AGE_ITEM: &str = "anix-sops-age-key";
-#[allow(dead_code)]
-pub const BUNDLE_ITEM: &str = "anix-sops-bundle";
+/// The account `apw` writes for the combined bootstrap item. A unique account
+/// is the only attribute `apw` lets us choose; the label is always
+/// `"<site> (anix)"` and the path is empty, so name-based `security` queries
+/// cannot select it.
+pub const BOOTSTRAP_ACCOUNT: &str = "anix-sops-bootstrap";
 
 /// The age key and encrypted secrets file a Mac needs before its first switch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bootstrap {
     pub age_key: String,
-    /// `None` when only the legacy age-key item exists.
     pub bundle: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-struct Payload {
-    version: u8,
-    age_key: String,
-    bundle: String,
+pub(crate) struct Payload {
+    pub(crate) version: u8,
+    pub(crate) age_key: String,
+    pub(crate) bundle: String,
 }
 
-/// Read the bootstrap item from the macOS login/iCloud keychain.
+/// Read the bootstrap item from the macOS iCloud Keychain.
 ///
-/// `ANIX_SOPS_BOOTSTRAP` carries the same JSON for tests and unattended runs.
-/// On other platforms the function is a no-op: the item is written on Linux
-/// through `apw` and read on the Mac through the native keychain.
+/// `ANIX_SOPS_BOOTSTRAP` carries the same JSON for tests and as an explicit
+/// unattended fallback. On other platforms the function is a no-op: the item
+/// is written on Linux through `apw` and read on the Mac.
 pub fn bootstrap() -> Result<Option<Bootstrap>> {
     if let Some(text) = env::var_os("ANIX_SOPS_BOOTSTRAP") {
         return parse_payload(&text.to_string_lossy()).map(Some);
@@ -37,20 +35,10 @@ pub fn bootstrap() -> Result<Option<Bootstrap>> {
 
     #[cfg(target_os = "macos")]
     {
-        if let Some(text) = read_item(BOOTSTRAP_ITEM)? {
-            return parse_payload(&text).map(Some);
-        }
-        // Older installs only stored the age key. Let the caller restore that
-        // much and ask for the bundle separately.
-        let Some(age_key) = read_item(AGE_ITEM)? else {
+        let Some(text) = read_item()? else {
             return Ok(None);
         };
-        let bundle = read_item(BUNDLE_ITEM)?
-            .filter(|value| !value.trim().is_empty());
-        return Ok(Some(Bootstrap {
-            age_key: age_key.trim().to_string(),
-            bundle,
-        }));
+        return parse_payload(&text).map(Some);
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -78,74 +66,38 @@ fn parse_payload(text: &str) -> Result<Bootstrap> {
     })
 }
 
-/// `security` searches the login keychain, which is where iCloud Keychain
-/// items also live. The label is the item title `apw` writes; the path and
-/// generic-service attempts cover older items.
+/// `apw` writes an internet-password item. `cloud_sync(MatchSyncAny)` is what
+/// makes `SecItemCopyMatching` see the iCloud-keychain copy; the legacy
+/// `security` CLI only searches the login keychain and cannot select it.
 #[cfg(target_os = "macos")]
-fn read_item(name: &str) -> Result<Option<String>> {
-    use std::path::PathBuf;
-    use std::process::Command;
+fn read_item() -> Result<Option<String>> {
+    use security_framework::item::{CloudSync, ItemClass, ItemSearchOptions, SearchResult};
 
-    let program = env::var_os("ANIX_SECURITY_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/usr/bin/security"));
-    let attempts: [Vec<String>; 3] = [
-        vec![
-            "find-internet-password".into(),
-            "-s".into(),
-            "anix.invalid".into(),
-            "-a".into(),
-            "anix".into(),
-            "-l".into(),
-            name.into(),
-            "-w".into(),
-        ],
-        vec![
-            "find-internet-password".into(),
-            "-s".into(),
-            "anix.invalid".into(),
-            "-a".into(),
-            "anix".into(),
-            "-p".into(),
-            format!("/{name}"),
-            "-w".into(),
-        ],
-        vec![
-            "find-generic-password".into(),
-            "-s".into(),
-            name.into(),
-            "-w".into(),
-        ],
-    ];
+    let results = ItemSearchOptions::new()
+        .class(ItemClass::internet_password())
+        .account(BOOTSTRAP_ACCOUNT)
+        .cloud_sync(CloudSync::MatchSyncAny)
+        .load_data(true)
+        .search();
+    let results = match results {
+        Ok(results) => results,
+        // errSecItemNotFound is the normal "not stored yet" state.
+        Err(error) if error.code() == -25300 => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .context("could not read anix-sops-bootstrap from the keychain")
+        }
+    };
 
-    let mut last_error = None;
-    for args in attempts {
-        let output = Command::new(&program)
-            .args(&args)
-            .output()
-            .with_context(|| format!("could not run {}", program.display()))?;
-        if output.status.success() {
-            let text = String::from_utf8(output.stdout)
-                .context("the keychain item is not valid UTF-8")?;
+    for result in results {
+        if let SearchResult::Data(bytes) = result {
+            let text = String::from_utf8(bytes)
+                .context("the keychain bootstrap item is not valid UTF-8")?;
             let text = text.trim_end_matches(&['\n', '\r'][..]).to_string();
             if !text.is_empty() {
                 return Ok(Some(text));
             }
         }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if output.status.code() == Some(44) || stderr.contains("could not be found") {
-            continue;
-        }
-        last_error = Some(if stderr.is_empty() {
-            format!("security exited {}", output.status)
-        } else {
-            stderr
-        });
-        break;
-    }
-
-    if let Some(error) = last_error {
-        bail!("could not read {name} from the keychain: {error}");
     }
     Ok(None)
 }

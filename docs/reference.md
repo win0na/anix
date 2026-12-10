@@ -130,6 +130,10 @@ Check the local backup state
 
 Back up the age key and secrets bundle for a Mac install
 
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--print` |  | Print the payload instead of storing it. Set ANIX_SOPS_BOOTSTRAP on the Mac when the keychain read is unavailable |
+
 ### `anix apw secret`
 
 Inspect or change one secret

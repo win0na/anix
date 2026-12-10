@@ -27,8 +27,9 @@ With Tailscale on, the installer also installs it and names the Windows node
 
 ## macOS
 
-Nothing needs copying. Run `anix apw bootstrap` on anix once to store the sops
-age key and bundle in Apple Passwords; the installer reads both.
+Nothing needs copying. Sign in to iCloud with Keychain sync, then run
+`anix apw install` and `anix apw bootstrap` on anix once. The installer reads
+both from Apple Passwords.
 
 1. Run `bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")`.
 2. Answer the prompts, then wait for the switch.
