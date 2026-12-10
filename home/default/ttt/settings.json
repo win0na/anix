@@ -46,7 +46,7 @@
     "borderStyle": "default",
     "bracketPairColorization": false,
     "showTrailingNewline": true,
-    "menuBar": true,
+    "menuBar": false,
     "transparentBackground": false,
     "saveAllOnQuit": false,
     "saveAllOnQuitExceptUnnamed": false

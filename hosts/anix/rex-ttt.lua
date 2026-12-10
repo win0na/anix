@@ -27,6 +27,8 @@ local CHMOD = "@chmod@"
 
 local INTERVAL = 3
 local VIEWER = "Viewer"
+local TTT_SHARE = 0.65 -- the pane above ttt keeps it; ttt takes the lower 35%
+local EVEN_SPLIT = 0.5 -- what the Rex app draws for a split it did not make
 local RETRY_SECONDS = 30
 local client_id -- this connection's id; a new one means the server restarted
 local trees = {} -- session_id/window_id -> the block that tree lives in
@@ -34,6 +36,7 @@ local retry_at = {} -- session_id/window_id -> os.time() deadline after a failed
 local retrying = {} -- session_id/window_id -> true while that deadline waits
 local closing = {} -- block_id -> true while a close this daemon asked for is pending
 local reported = {} -- error text -> true, so one line per distinct failure
+local announced = {} -- ttt share message -> true, so one line per ttt pane
 
 local function log(message)
   rex.log("rex-ttt: " .. message)
@@ -179,6 +182,88 @@ local function close_stale_viewer(session_id, window)
     end
   end
   return closed_any
+end
+
+-- The Rex app draws a split it did not make itself at 50/50 the first time a
+-- client shows it, whatever ratio the server was given; frex's viewer works
+-- around the same behaviour. The action's own resize runs before that draw, so
+-- watch the ttt pane under its agent and put the 35% back when the app has
+-- replaced it. Only the app's even split is corrected: any other ratio is the
+-- person's own resize and stays.
+local function fix_ttt_share(session_id, view, window)
+  local ttt = lib.find(window.tiled, function(block)
+    return lib.live_ttt(session_id, block)
+  end)
+  if not ttt then
+    return
+  end
+  local split, above_id = lib.split_above(view, window.id, ttt.block_id)
+  if not split or not above_id then
+    return
+  end
+  local ratio = split.ratio or EVEN_SPLIT
+  if math.abs(ratio - TTT_SHARE) < 0.02 then
+    return
+  end
+  if math.abs(ratio - EVEN_SPLIT) >= 0.03 then
+    return
+  end
+  local resized, err = rex.call("session.resize_pane", {
+    session_id = session_id,
+    direction = "vertical",
+    before_block_id = above_id,
+    after_block_id = ttt.block_id,
+    ratio = TTT_SHARE,
+  })
+  if not resized then
+    report_error("could not set the ttt pane to 35% in " .. key_of(session_id, window.id) .. ": " .. tostring(err))
+    return
+  end
+  local key = "ttt-share:" .. ttt.block_id
+  if not announced[key] then
+    announced[key] = true
+    log("set the ttt pane to 35% in " .. key_of(session_id, window.id))
+  end
+end
+
+-- A system rebuild installs a new frex, but a tree already running keeps the
+-- one it started with, so its viewer and editor stay on the old code. The
+-- process names the tree it runs, so a tree.py that is not the installed one
+-- is from an older build: close it and let the rebuild below start the current
+-- one. A tree whose process cannot be read, or whose program is not a tree.py,
+-- is left alone.
+local function replace_stale_tree(session_id, window)
+  local key = key_of(session_id, window.id)
+  local remaining = #lib.visible(window)
+  for _, block in ipairs(lib.visible(window)) do
+    if lib.is_files(block) then
+      local process = lib.process(session_id, block.block_id)
+      local script = process and process.foreground and process.foreground.script
+      if type(script) == "string" and script:match("tree%.py$") and script ~= FREX_TREE then
+        if remaining <= 1 then
+          report_error("would not close the last visible block in " .. key .. ": " .. block.block_id)
+          return false
+        end
+        closing[block.block_id] = true
+        local closed, err = rex.call("block.close", {
+          session_id = session_id,
+          block_id = block.block_id,
+          undoable = false,
+          keep_last = true,
+        })
+        if not closed then
+          closing[block.block_id] = nil
+          report_error("could not close the old Files tree " .. block.block_id .. ": " .. tostring(err))
+          return false
+        end
+        trees[key] = nil
+        clear_retry(key)
+        log("closed the old Files tree " .. block.block_id)
+        return true
+      end
+    end
+  end
+  return false
 end
 
 -- A Files block that is provably dead is the pane Rex restored after the
@@ -508,6 +593,10 @@ local function scan_session(session_id)
   for _, win in ipairs(view.windows or {}) do
     local window = lib.window(view, win.window_id)
     if window then
+      -- The action resizes the ttt pane before this tick, but the app can draw
+      -- the split it was handed at 50/50 the first time a client shows it.
+      -- Put the 35% back; any other ratio is the person's own resize.
+      fix_ttt_share(session_id, view, window)
       -- A ttt_ide split can race this tick, so converge duplicates before
       -- deciding whether the window already has its tree.
       if dedupe_files(session_id, window) > 0 then
@@ -521,6 +610,16 @@ local function scan_session(session_id)
       -- Closing the viewer can collapse its split, so the rebuild gets the
       -- window as it stands after that close, not before it.
       if close_stale_viewer(session_id, window) then
+        local fresh, view_err = rex.session.view{ session_id = session_id }
+        if fresh then
+          window = lib.window(fresh, win.window_id) or window
+        else
+          report_error("session.view " .. session_id .. ": " .. tostring(view_err))
+        end
+      end
+      -- A tree from an older frex build launches the old viewer, so replace it
+      -- before rebuilding; the close collapses its split, as above.
+      if replace_stale_tree(session_id, window) then
         local fresh, view_err = rex.session.view{ session_id = session_id }
         if fresh then
           window = lib.window(fresh, win.window_id) or window

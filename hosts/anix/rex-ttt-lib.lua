@@ -227,6 +227,47 @@ function M.rect(view, block_id)
   return nil
 end
 
+-- The vertical split that has `block_id` below it, and the first block above
+-- it. This is the split the 35% rule names: ttt takes the after side and the
+-- pane above it keeps the rest. Nil when the block is not below another one.
+function M.split_above(view, window_id, block_id)
+  local function first(node)
+    if not node then
+      return nil
+    end
+    if node.block_id then
+      return node.block_id
+    end
+    return first(node.split and node.split.before)
+  end
+  local function walk(node)
+    if not node or not node.split then
+      return nil
+    end
+    local split = node.split
+    if split.direction == "vertical" and split.after and split.after.block_id == block_id then
+      return split, first(split.before)
+    end
+    -- Both results matter, so `or` must not collapse the recursion.
+    local found, above = walk(split.before)
+    if found then
+      return found, above
+    end
+    return walk(split.after)
+  end
+  for _, win in ipairs(view and view.windows or {}) do
+    if not window_id or win.window_id == window_id then
+      for _, layer in ipairs(win.layers or {}) do
+        local split, above = walk(layer.layout)
+        if split then
+          return split, above
+        end
+      end
+    end
+  end
+  return nil
+end
+
 -- Tiled blocks first, then floating ones, in the order a close should see
 -- them. Callers that only reason about the layout use `window.tiled`.
 function M.visible(window)
