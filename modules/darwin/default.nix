@@ -1,7 +1,9 @@
 { ... }:
 
 {
-  imports = [ ];
-
-  # TODO: nix-darwin settings, nix-homebrew, power/auto-login, NFS client mount.
+  imports = [
+    ./code-tunnel.nix
+    ./headroom.nix
+    ./power.nix
+  ];
 }

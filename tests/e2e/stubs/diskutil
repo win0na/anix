@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Minimal diskutil for the FileVault path. The real command takes the
+# passphrase on stdin after sudo consumes its own line.
+set -u
+state=${ANIX_E2E_MAC_SYSTEM:?}/anix-e2e
+mkdir -p "$state"
+case "${1:-}" in
+  info)
+    printf '   Device Identifier:                disk9s1\n'
+    exit 0
+    ;;
+  apfs)
+    if [[ ${2:-} == decryptVolume ]]; then
+      cat >/dev/null || true
+      printf '%s\n' "$*" >>"$state/diskutil.log"
+      if [[ ${ANIX_E2E_DISKUTIL_LEAVE_ON:-0} == 1 ]]; then
+        exit 0
+      fi
+      printf 'decrypting\n' >"$state/filevault"
+      exit 0
+    fi
+    ;;
+esac
+exit 0

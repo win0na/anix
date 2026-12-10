@@ -254,8 +254,10 @@
         system = hostSystem;
         modules = [ ./hosts/amac ];
         specialArgs = {
-          inherit inputs hostSystem projectsDir builderKey;
+          inherit inputs hostSystem projectsDir builderKey timeZone;
           macHost = users.macHost or "amac";
+          anixHost = users.anixHost or "anix";
+          anixUser = users.anix;
           userName = users.amac;
           rexEnabled = hostFlags.rex;
           tailscaleEnabled = hostFlags.tailscale;
@@ -267,7 +269,7 @@
         system = "x86_64-linux";
         modules = [ ./hosts/anix ];
         specialArgs = {
-          inherit inputs projectsDir builderHostKey timeZone;
+          inherit inputs projectsDir builderKey builderHostKey timeZone;
           macHost = users.macHost or "amac";
           userName = users.anix;
           macUserName = users.amac;

@@ -28,7 +28,7 @@ pub struct Cli {
         long,
         global = true,
         action = clap::ArgAction::Count,
-        long_help = "Add detail.\n\nThe flag is still a count for compatibility, but levels above one currently add nothing. ANIX_VERBOSE sets the count when the flag is absent. Quiet wins when both quiet and verbose are set."
+        long_help = "Add detail.\n\nThe flag is still a count for compatibility, but levels above one add no detail. ANIX_VERBOSE sets the count when the flag is absent. Quiet wins when both quiet and verbose are set."
     )]
     pub verbose: u8,
 
@@ -112,6 +112,14 @@ pub struct InstallArgs {
     #[arg(long)]
     pub no_mac: bool,
 
+    /// Keep FileVault on. The default disables it so auto-login can work.
+    #[arg(long)]
+    pub keep_filevault: bool,
+
+    /// First switch with Tailscale and Rex off; enable them after the host boots.
+    #[arg(long)]
+    pub minimal: bool,
+
     /// Enable host Tailscale. A fresh install also enables Rex.
     #[arg(long, conflicts_with = "no_tailscale")]
     pub tailscale: bool,
@@ -146,9 +154,13 @@ pub struct MacArgs {
     #[arg(long)]
     pub no_first_switch: bool,
 
-    /// Disable FileVault without prompting.
+    /// Keep FileVault on. The default disables it so auto-login can work.
     #[arg(long)]
-    pub disable_filevault: bool,
+    pub keep_filevault: bool,
+
+    /// First switch with Tailscale and Rex off; enable them after the host boots.
+    #[arg(long)]
+    pub minimal: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -180,7 +192,7 @@ pub struct RebuildArgs {
     /// Host to rebuild: anix or amac. Defaults to this machine.
     pub host: Option<String>,
 
-    /// Update every flake input to its latest revision before rebuilding.
+    /// Update every flake input, then rebuild the host.
     #[arg(long)]
     pub update: bool,
 }

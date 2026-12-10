@@ -1,4 +1,4 @@
-{ inputs, lib, ... }:
+{ inputs, lib, tailscaleEnabled, userName, ... }:
 
 let
   sopsFile = ../../local/secrets/secrets.yaml;
@@ -10,8 +10,26 @@ in
 // lib.optionalAttrs enabled {
   sops = {
     defaultSopsFile = sopsFile;
-    age.sshKeyPaths = [ "/etc/ssh/ssh_host_ed25519_key" ];
+    # The host key is the durable recipient. The personal key is copied to the
+    # Mac by `anix mac` as a fallback for a host key that changed after the
+    # secrets file was encrypted.
+    age = {
+      sshKeyPaths = [ "/etc/ssh/ssh_host_ed25519_key" ];
+      keyFile = "/Users/${userName}/.config/sops/age/keys.txt";
+    };
 
     secrets."mac-login-password" = { };
+
+    # The private half of local/mac-builder.pub. postActivation installs it
+    # into the user's ~/.ssh so this Mac can drive `anix rebuild anix`.
+    secrets."mac-builder-key" = {
+      mode = "0400";
+    };
+
+    # Reusable key for the host tailscaled node. The enrollment agent reads it
+    # from /run/secrets after sops-nix writes it.
+    secrets."tailscale-authkey" = lib.mkIf tailscaleEnabled {
+      mode = "0400";
+    };
   };
 }

@@ -29,21 +29,22 @@ mac() {
   assert_file "$state/launchctl.log"
 }
 
-@test "--yes alone does not disable filevault" {
+@test "--yes disables FileVault by default" {
   export ANIX_E2E_FILEVAULT=on
   run mac --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  assert_contains "$output" "FileVault stays on"
-  [[ ! -e $state/fdesetup.log ]]
-}
-
-@test "--disable-filevault decrypts and waits for Off" {
-  export ANIX_E2E_FILEVAULT=on
-  run mac --yes --disable-filevault
-  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  assert_file "$state/fdesetup.log"
+  assert_file "$state/diskutil.log"
+  grep -q -- '-user 00000000-0000-0000-0000-000000000000' "$state/diskutil.log"
   assert_contains "$output" "FileVault decryption finished"
   [ "$(cat "$state/filevault")" = off ]
+}
+
+@test "--keep-filevault leaves FileVault on" {
+  export ANIX_E2E_FILEVAULT=on
+  run mac --yes --keep-filevault
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "FileVault stays on"
+  [[ ! -e $state/diskutil.log ]]
 }
 
 @test "a rerun while decrypting skips consent" {
@@ -52,22 +53,6 @@ mac() {
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "decryption is already running"
   [[ ! -e $state/fdesetup.log ]]
-  [ "$(cat "$state/filevault")" = off ]
-}
-
-@test "fdesetup exit 1 is already off, not a failure" {
-  export ANIX_E2E_FILEVAULT=on ANIX_E2E_FDESETUP_EXIT=1
-  run mac --yes --disable-filevault
-  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  assert_contains "$output" "already off or busy"
-  [ "$(cat "$state/filevault")" = off ]
-}
-
-@test "fdesetup exit 2 is busy, not a failure" {
-  export ANIX_E2E_FILEVAULT=on ANIX_E2E_FDESETUP_EXIT=2
-  run mac --yes --disable-filevault
-  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  assert_contains "$output" "already off or busy"
   [ "$(cat "$state/filevault")" = off ]
 }
 
@@ -122,6 +107,8 @@ mac() {
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "pmset rejected disablesleep"
   grep -q 'sleep 0' "$state/pmset.log"
+  grep -q 'womp 0 autorestart 0' "$state/pmset.log"
+  ! grep -Eq 'womp 1|autorestart 1' "$state/pmset.log"
 }
 
 @test "a refused SSH password points at the sops secret" {
@@ -135,7 +122,7 @@ mac() {
 }
 
 @test "screen sharing is on before the Command Line Tools check" {
-  export ANIX_E2E_NO_CLT=1
+  export ANIX_E2E_NO_CLT=1 ANIX_E2E_SOFTWAREUPDATE_FAIL=1
   run mac --yes
   [ "$status" -ne 0 ]
   assert_contains "$output" "Command Line Tools are missing"
@@ -143,6 +130,14 @@ mac() {
   assert_file "$state/launchctl.log"
   assert_file "$state/pmset.log"
   [[ ${output%%Command Line Tools are missing*} == *"Screen Sharing is reachable"* ]]
+}
+
+@test "--yes installs missing Command Line Tools headlessly" {
+  export ANIX_E2E_NO_CLT=1
+  run mac --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "the Command Line Tools are installed"
+  assert_file "$state/clt-installed"
 }
 
 @test "a re-run preserves the Mac host flags and enrolment state" {
@@ -362,6 +357,32 @@ EOF
   grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
 }
 
+@test "--minimal seeds both host flags off and skips the service bring-up" {
+  rm -rf "$ANIX_E2E_MAC_HOME/.config/anix"
+  rm -f "$ANIX_E2E_MAC_HOME/anix-calls.log"
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix"
+  run mac --yes --minimal
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "minimal first switch"
+  [ -f "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
+  grep -q '^tailscale = false$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  grep -q '^rex = false$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  if [ -f "$ANIX_E2E_MAC_HOME/anix-calls.log" ]; then
+    ! grep -q 'tailscale enable' "$ANIX_E2E_MAC_HOME/anix-calls.log"
+    ! grep -q 'rex repair' "$ANIX_E2E_MAC_HOME/anix-calls.log"
+  fi
+}
+
+@test "--minimal overrides an existing host.toml" {
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
+  printf 'tailscale = true\nrex = true\n' \
+    >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  run mac --yes --minimal
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  grep -q '^tailscale = false$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  grep -q '^rex = false$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+}
+
 @test "a fresh Mac brings up host Tailscale and Rex after the first switch" {
   rm -rf "$ANIX_E2E_MAC_HOME/.config/anix"
   mkdir -p "$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin"
@@ -420,14 +441,13 @@ EOF
   grep 'bootstrap gui/' "$log" | grep -q 'anix-rex-retry'
 }
 
-@test "fdesetup leaving FileVault on stops before the long wait" {
-  export ANIX_E2E_FILEVAULT=on ANIX_E2E_FDESETUP_LEAVE_ON=1
-  run mac --yes --disable-filevault
+@test "diskutil leaving FileVault on stops before the long wait" {
+  export ANIX_E2E_FILEVAULT=on ANIX_E2E_DISKUTIL_LEAVE_ON=1
+  run mac --yes
   [ "$status" -ne 0 ]
-  assert_contains "$output" "could not start FileVault decryption"
-  assert_contains "$output" "sudo fdesetup disable"
+  assert_contains "$output" "diskutil could not start FileVault decryption"
   assert_contains "$output" "Screen Sharing"
-  assert_file "$state/fdesetup.log"
+  assert_file "$state/diskutil.log"
   [[ $output != *"Waiting for FileVault decryption"* ]]
   [[ $output != *"decryption still running"* ]]
 }

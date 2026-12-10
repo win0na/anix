@@ -60,8 +60,89 @@ pub fn rebuild(
 
     match host {
         "anix" => {
+            // A Mac can drive the Linux host remotely. The Mac checkout is
+            // synced first (minus host-local state), then the switch runs on
+            // anix itself; no Linux builder is needed.
+            if env::consts::OS == "macos" {
+                if update {
+                    update_lock(ui, root)?;
+                }
+                if ui.dry_run {
+                    ui.would(&format!("sync the checkout to {}", ANIX_HOST));
+                    ui.would("run sudo nixos-rebuild switch on anix");
+                    rebuild_json(ui, "anix", true, true, "would rebuild anix");
+                    ui.summary("would rebuild anix");
+                    return Ok(0);
+                }
+                if !std::io::stdin().is_terminal() {
+                    ui.hint(
+                        "stdin is not a terminal: remote sudo needs cached credentials or NOPASSWD; run the switch once interactively",
+                    );
+                }
+                let target = format!("{}@{}", cfg.anix, ANIX_HOST);
+                ui.step(&format!("syncing the checkout to {}", ANIX_HOST));
+                let tar = format!(
+                    "tar -C {} --exclude=.git --exclude=node_modules --exclude=target --exclude='result*' --exclude=local -cf - .",
+                    quote(&root.display().to_string())
+                );
+                let ssh = ui.command(
+                    "ssh",
+                    &[
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        "StrictHostKeyChecking=accept-new",
+                        "-o",
+                        "ConnectTimeout=5",
+                        "-p",
+                        "4597",
+                        target.as_str(),
+                        "set -e; mkdir -p \"$HOME/.config/anix\"; tar -xf - -C \"$HOME/.config/anix\"",
+                    ],
+                );
+                let ran = ui.run(
+                    "bash",
+                    &["-c", &format!("set -o pipefail; {tar} | {ssh}")],
+                )?;
+                if !ran.ok() {
+                    bail!("could not sync the checkout to anix");
+                }
+                let script = remote_linux_rebuild_script(ui.json);
+                ui.step(&format!("switching {}", ANIX_HOST));
+                let ran = ui.run_narration(
+                    "ssh",
+                    &[
+                        "-t",
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        "StrictHostKeyChecking=accept-new",
+                        "-o",
+                        "ConnectTimeout=5",
+                        "-p",
+                        "4597",
+                        target.as_str(),
+                        script.as_str(),
+                    ],
+                    &[],
+                )?;
+                if !ran.ok() {
+                    ui.fail("rebuild of anix failed");
+                    if ui.json {
+                        ui.hint(&format!(
+                            "full log on {}: {}",
+                            ANIX_HOST, REMOTE_REBUILD_LOG_HINT
+                        ));
+                    }
+                    rebuild_json(ui, "anix", false, false, "rebuild of anix failed");
+                    return Ok(1);
+                }
+                rebuild_json(ui, "anix", true, false, "rebuilt anix");
+                ui.summary("rebuilt anix");
+                return Ok(0);
+            }
             if env::consts::OS != "linux" {
-                bail!("anix is the NixOS-WSL host; rebuild it on Linux");
+                bail!("anix is the NixOS-WSL host; rebuild it on Linux or from a Mac");
             }
             if !nix::on_path("nixos-rebuild") {
                 bail!("nixos-rebuild is not on PATH (is this NixOS?)");
@@ -291,6 +372,37 @@ pub fn rebuild(
 const REMOTE_REBUILD_LOG_HINT: &str =
     "$HOME/.local/state/anix/rebuild.log (or $XDG_STATE_HOME/anix/rebuild.log)";
 
+/// The Linux host a Mac drives for `anix rebuild anix`. MagicDNS gives this
+/// name a tailnet address; the builder key and SSH alias come from the host
+/// configuration.
+const ANIX_HOST: &str = "anix";
+
+/// The script `ssh -t` runs on anix when a Mac drives the rebuild. The Mac's
+/// checkout has just been unpacked, minus `local/`, so the remote host keeps
+/// its own config, secrets, and host flags.
+fn remote_linux_rebuild_script(json: bool) -> String {
+    let failure_tail = if json {
+        ""
+    } else {
+        "if [ $rc -ne 0 ]; then tail -n 30 \"$log\" >&2; echo \"full log: $log\" >&2; fi\n"
+    };
+    format!(
+        "set -o pipefail\n\
+         state=\"$(printenv XDG_STATE_HOME || true)\"\n\
+         [ -n \"$state\" ] || state=\"$HOME/.local/state\"\n\
+         log=\"$state/anix/rebuild.log\"\n\
+         mkdir -p \"$(dirname \"$log\")\"\n\
+         sudo -v || exit 1\n\
+         sudo install -d -m 700 /var/lib/anix-tmp\n\
+         sudo install -d -m 755 /var/lib/anix-build\n\
+         sudo env TMPDIR=/var/lib/anix-tmp PATH=/run/current-system/sw/bin:/usr/bin:/bin \\\n\
+           nixos-rebuild switch --flake \"path:$HOME/.config/anix#anix\" \\\n\
+           --option build-dir /var/lib/anix-build 2>&1 | tee \"$log\"\n\
+         rc=$?\n\
+         {failure_tail}exit $rc"
+    )
+}
+
 /// The script `ssh -t` runs on the Mac. `--json` suppresses its failure tail
 /// so no second document can reach the caller; the local caller names the log
 /// on stderr instead. Every other output of this script is narration and
@@ -304,7 +416,7 @@ fn remote_rebuild_script(attr: &str, use_rom: bool, json: bool) -> String {
     let failure_tail = if json {
         ""
     } else {
-        "if [ $status -ne 0 ]; then tail -n 30 \"$log\" >&2; echo \"full log: $log\" >&2; fi\n"
+        "if [ $rc -ne 0 ]; then tail -n 30 \"$log\" >&2; echo \"full log: $log\" >&2; fi\n"
     };
     format!(
         "set -o pipefail\n\
@@ -323,12 +435,12 @@ fn remote_rebuild_script(attr: &str, use_rom: bool, json: bool) -> String {
          fi\n\
          if [ \"$rom_ok\" -eq 1 ]; then\n\
            sudo darwin-rebuild switch --flake \"$flake\" --log-format internal-json -v 2>&1 | tee \"$log.raw\" | rom | tee \"$log\"\n\
-           status=$?\n\
+           rc=$?\n\
          else\n\
            sudo darwin-rebuild switch --flake \"$flake\" 2>&1 | tee \"$log\"\n\
-           status=$?\n\
+           rc=$?\n\
          fi\n\
-         {failure_tail}exit $status",
+         {failure_tail}exit $rc",
         attr = attr,
         use_rom = if use_rom { "true" } else { "false" },
     )
@@ -905,12 +1017,94 @@ mod tests {
         let script = remote_rebuild_script("amac", false, true);
         assert!(!script.contains("tail -n 30"), "{script}");
         assert!(!script.contains("full log:"), "{script}");
-        assert!(script.contains("exit $status"), "{script}");
+        assert!(script.contains("exit $rc"), "{script}");
 
         // The human run still tails its rom-rendered log.
         let script = remote_rebuild_script("amac", false, false);
         assert!(script.contains("tail -n 30 \"$log\""), "{script}");
         assert!(script.contains("echo \"full log: $log\""), "{script}");
+    }
+
+    #[test]
+    fn the_generated_rebuild_scripts_do_not_assign_read_only_status() {
+        for script in [
+            remote_linux_rebuild_script(false),
+            remote_linux_rebuild_script(true),
+            remote_rebuild_script("amac", false, false),
+            remote_rebuild_script("amac", true, true),
+        ] {
+            assert!(
+                !script.contains("status="),
+                "status is read-only in zsh: {script}"
+            );
+            assert!(
+                !script.contains("$status"),
+                "the rc rename left $status behind: {script}"
+            );
+            assert!(script.contains("rc=$?"), "{script}");
+            assert!(script.contains("exit $rc"), "{script}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_remote_rebuild_script_runs_under_zsh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let zsh = match std::process::Command::new("zsh")
+            .arg("-f")
+            .arg("-c")
+            .arg("exit 0")
+            .status()
+        {
+            Ok(status) => status,
+            Err(_) => return,
+        };
+        assert!(zsh.success());
+
+        let dir = std::env::temp_dir().join(format!("anix-cli-zsh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        for (name, body) in [
+            ("sudo", "#!/bin/sh\nexit 0\n"),
+            ("tee", "#!/bin/sh\ncat >/dev/null\n"),
+            ("rom", "#!/bin/sh\ncat >/dev/null\n"),
+            ("darwin-rebuild", "#!/bin/sh\nexit 0\n"),
+            ("nixos-rebuild", "#!/bin/sh\ncat >/dev/null\n"),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        for script in [
+            remote_linux_rebuild_script(false),
+            remote_rebuild_script("amac", true, false),
+        ] {
+            let output = std::process::Command::new("zsh")
+                .arg("-f")
+                .arg("-c")
+                .arg(&script)
+                .env("PATH", &path)
+                .env("HOME", &home)
+                .env("XDG_STATE_HOME", dir.join("state"))
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "the remote script failed under zsh: {stderr}\n{script}"
+            );
+            assert!(!stderr.contains("read-only variable"), "{stderr}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -924,7 +1118,7 @@ mod tests {
         assert!(!script.contains(">\"$log\" 2>&1"), "{script}");
         assert!(script.contains("tail -n 30 \"$log\" >&2"), "{script}");
         assert!(script.contains("echo \"full log: $log\" >&2"), "{script}");
-        assert!(script.contains("exit $status"), "{script}");
+        assert!(script.contains("exit $rc"), "{script}");
     }
 
     #[test]

@@ -35,6 +35,10 @@
 '').overrideAttrs (old: {
   meta = (old.meta or { }) // {
     description = "OpenCode launcher preferring the self-updated binary";
-    platforms = [ "x86_64-linux" ];
+    platforms = [
+      "x86_64-linux"
+      "aarch64-darwin"
+      "x86_64-darwin"
+    ];
   };
 })

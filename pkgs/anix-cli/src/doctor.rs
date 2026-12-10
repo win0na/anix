@@ -224,18 +224,26 @@ fn inspect(facts: &Facts, loaded: &Loaded, requested: Option<Host>) -> Vec<Check
         );
     }
 
-    if loaded.config.anix == facts.user {
+    let configured_user = if cfg!(target_os = "macos") {
+        &loaded.config.amac
+    } else {
+        &loaded.config.anix
+    };
+    if configured_user == &facts.user {
         checks.push(Check::ok("user", facts.user.clone()));
     } else {
+        let key = if cfg!(target_os = "macos") { "amac" } else { "anix" };
         checks.push(
             Check::warn(
                 "user",
                 format!(
-                    "configured anix user is {}, but the current user is {}",
-                    loaded.config.anix, facts.user
+                    "configured {key} user is {configured_user}, but the current user is {}",
+                    facts.user
                 ),
             )
-            .fix("edit anix in local/anix.toml, or run as the configured user"),
+            .fix(format!(
+                "edit {key} in local/anix.toml, or run as the configured user"
+            )),
         );
     }
 
@@ -318,6 +326,42 @@ fn mac_feature_checks(checks: &mut Vec<Check>, loaded: &Loaded) {
             return;
         }
     };
+    // MacPorts is the Intel long-term fallback. Its absence is normal before
+    // the first switch and on Apple silicon, where nixpkgs still updates.
+    if cfg!(target_arch = "x86_64") {
+        let port = std::path::Path::new("/opt/local/bin/port");
+        if port.is_file() {
+            checks.push(Check::ok("macports", "MacPorts is installed at /opt/local"));
+        } else {
+            checks.push(
+                Check::action("macports", "MacPorts is not installed")
+                    .fix("run a host switch; the Intel module installs MacPorts 2.12.7"),
+            );
+        }
+    }
+
+    // The host firewall is intentionally left at the macOS default; report the
+    // state so a remote-only machine does not hide a surprising change.
+    let firewall = std::process::Command::new(
+        "/usr/libexec/ApplicationFirewall/socketfilterfw",
+    )
+    .arg("--getglobalstate")
+    .output();
+    match firewall {
+        Ok(output) if String::from_utf8_lossy(&output.stdout).contains("enabled.") => {
+            checks.push(Check::ok("firewall", "Application Firewall is enabled"))
+        }
+        Ok(_) => checks.push(
+            Check::warn("firewall", "Application Firewall is off")
+                .detail("macOS default; SSH is key-only and the tailnet is the remote path")
+                .fix("enable it in System Settings > Network > Firewall if this host needs one"),
+        ),
+        Err(error) => checks.push(
+            Check::warn("firewall", "cannot read the Application Firewall state")
+                .detail(format!("{error}")),
+        ),
+    }
+
     let ui = Ui::new(false, true);
     if flags.tailscale {
         match tailscale::status_json(&ui) {

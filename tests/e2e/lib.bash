@@ -3,6 +3,7 @@
 ANIX_E2E_TESTS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export ANIX_E2E_TESTS
 export ANIX_E2E_STUBS=$ANIX_E2E_TESTS/stubs
+export ANIX_E2E_CLT_POLLS=0
 export PATH="$ANIX_E2E_STUBS:${ANIX_E2E_BIN:-}:$PATH"
 
 e2e_setup() {
@@ -99,6 +100,11 @@ TOML
   export ANIX_E2E_WIN_TEMP='C:\Users\e2e\AppData\Local\Temp'
   export ANIX_E2E_MAC_HOME=$fx/mac
   export ANIX_E2E_MAC_SYSTEM=$fx/mac-system
+  export ANIX_E2E_SECRETS_DIR=$ANIX_E2E_MAC_SYSTEM/run/secrets
+  mkdir -p "$ANIX_E2E_SECRETS_DIR"
+  for secret in mac-login-password mac-builder-key tailscale-authkey; do
+    printf "x\n" >"$ANIX_E2E_SECRETS_DIR/$secret"
+  done
   export WSL_DISTRO_NAME=Ubuntu
   # The migrate stub run copies the exported tar to /tmp/anix before it
   # switches. Point it at the fixture so a test run never deletes the

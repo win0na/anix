@@ -18,6 +18,7 @@ use crate::ui::Ui;
 pub struct Options {
     pub no_first_switch: bool,
     pub disable_filevault: bool,
+    pub minimal: bool,
 }
 
 /// Re-load the old Rex agents if `anix mac` stops after booting them out but
@@ -44,10 +45,13 @@ const NIX_MAC: &str = "/nix/var/nix/profiles/default/bin/nix";
 const AUTHORIZE_KEY: &str = r#"set -e; mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; chmod 600 "$HOME/.ssh/authorized_keys"; key=$(cat); if ! grep -qxF "$key" "$HOME/.ssh/authorized_keys"; then [ -z "$(tail -c 1 "$HOME/.ssh/authorized_keys")" ] || printf "\n" >> "$HOME/.ssh/authorized_keys"; printf "%s\n" "$key" >> "$HOME/.ssh/authorized_keys"; fi"#;
 
 const PMSET: &str = r#"set -eu
-if ! sudo pmset -a disablesleep 1 sleep 0 hibernatemode 0 standby 0 autopoweroff 0 womp 1 autorestart 1; then
+if ! sudo pmset -a disablesleep 1 sleep 0 hibernatemode 0 standby 0 autopoweroff 0; then
   echo "warning: pmset rejected disablesleep (common on Intel Macs); applying the rest" >&2
-  sudo pmset -a sleep 0 hibernatemode 0 standby 0 autopoweroff 0 womp 1 autorestart 1 || true
+  sudo pmset -a sleep 0 hibernatemode 0 standby 0 autopoweroff 0 || true
 fi
+# A previous install may have armed wake-on-LAN or restart-after-power-failure.
+# Clear both so a thermal shutdown cannot become a reboot loop.
+sudo pmset -a womp 0 autorestart 0 2>/dev/null || true
 "#;
 
 const SCREEN_SHARING: &str = r#"set -eu
@@ -57,22 +61,154 @@ sudo launchctl kickstart -k system/com.apple.screensharing 2>/dev/null || true
 "#;
 
 const INSTALL_NIX: &str = r#"set +e
-sh "$HOME/anix-nix-install.sh" --daemon
-status=$?
+arch=$(uname -m)
+if [ "$arch" = x86_64 ]; then
+  # Nix 2.36 dropped x86_64-darwin. Pin the last Intel build instead of the
+  # rolling installer, which now has no binary for this platform.
+  version=2.35.0
+  tarball="$HOME/anix-nix-$version.tar.xz"
+  dir="$HOME/anix-nix-$version"
+  url="https://releases.nixos.org/nix/nix-$version/nix-$version-x86_64-darwin.tar.xz"
+  curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$tarball"
+  if [ $? -ne 0 ]; then
+    echo "could not download Nix $version for x86_64-darwin" >&2
+    exit 1
+  fi
+  actual=$(shasum -a 256 "$tarball" | awk '{print $1}')
+  if [ "$actual" != "26b3056254c95fc818c55a9d1c998048ae8f98968eda4ded7d91bba8392e1fe5" ]; then
+    echo "Nix $version checksum mismatch" >&2
+    rm -rf "$tarball" "$dir"
+    exit 1
+  fi
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  tar -xf "$tarball" -C "$dir"
+  if [ $? -ne 0 ]; then
+    echo "could not extract Nix $version" >&2
+    rm -rf "$tarball" "$dir"
+    exit 1
+  fi
+  sudo "$dir/nix-$version-x86_64-darwin/install" --daemon
+  status=$?
+  rm -rf "$dir" "$tarball"
+else
+  sh "$HOME/anix-nix-install.sh" --daemon
+  status=$?
+  rm -f "$HOME/anix-nix-install.sh"
+fi
 set -e
-rm -f "$HOME/anix-nix-install.sh"
 exit "$status"
 "#;
 
-const DISABLE_FILEVAULT: &str = r#"set +e
-sudo fdesetup disable -verbose
-status=$?
-case $status in
-  0) ;;
-  1|2) echo "fdesetup reported already off or busy (status $status)" >&2 ;;
-  *) echo "fdesetup disable failed (status $status)" >&2; exit "$status" ;;
-esac
+const DISABLE_FILEVAULT: &str = r#"set -eu
+user="@MAC_USER@"
+if fdesetup status 2>/dev/null | grep -qi "filevault is off"; then
+  echo "FileVault is already off"
+  exit 0
+fi
+uuid=$(printf '%s\n' "$ANIX_MAC_SUDO_PASSWORD" \
+  | command sudo -S -p '' fdesetup list 2>/dev/null \
+  | awk -F'[, ]+' -v user="$user" '$1 == user {print $2; exit}')
+if [ -z "$uuid" ]; then
+  echo "no FileVault user named $user" >&2
+  exit 1
+fi
+device=$(diskutil info /System/Volumes/Data 2>/dev/null | awk -F': *' '/Device Identifier/ {print $2; exit}')
+if [ -z "$device" ]; then
+  echo "cannot find the Data volume" >&2
+  exit 1
+fi
+# fdesetup has no non-interactive disable flag. diskutil takes the passphrase
+# on stdin; sudo reads the first line and diskutil reads the second.
+printf '%s\n%s\n' "$ANIX_MAC_SUDO_PASSWORD" "$ANIX_MAC_SUDO_PASSWORD" \
+  | command sudo -S -p '' diskutil apfs decryptVolume "/dev/$device" -user "$uuid" -stdinpassphrase
 "#;
+
+const INSTALL_CLT: &str = r#"set -eu
+marker=/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+sudo() { printf '%s\n' "$ANIX_MAC_SUDO_PASSWORD" | command sudo -S -p '' "$@"; }
+cleanup() { sudo rm -f "$marker"; }
+trap cleanup EXIT
+sudo touch "$marker"
+label=$(sudo softwareupdate -l 2>&1 \
+  | awk -F'Label: ' '/^\* Label: .*Command Line Tools/ {print $2; exit}' \
+  | sed 's/[[:space:]]*$//')
+if [ -z "$label" ]; then
+  echo "no Command Line Tools update found" >&2
+  exit 1
+fi
+sudo softwareupdate -i "$label" --verbose --agree-to-license
+"#;
+
+/// Install the Command Line Tools without the GUI installer. `softwareupdate`
+/// blocks until the tools are installed, so a `--yes` run has no dialog to
+/// click.
+pub fn install_clt_local(ui: &Ui, password: &str) -> Result<()> {
+    let status = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(INSTALL_CLT)
+        .env("ANIX_MAC_SUDO_PASSWORD", password)
+        .status()
+        .context("could not start softwareupdate")?;
+    if !status.success() {
+        let installed = std::process::Command::new("xcode-select")
+            .arg("-p")
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !installed {
+            bail!("softwareupdate could not install the Command Line Tools");
+        }
+    }
+    ui.ok("the Command Line Tools are installed");
+    Ok(())
+}
+
+/// Disable FileVault on the machine this process runs on. The remote path uses
+/// the same script over SSH; this keeps a local `anix install` from leaving
+/// auto-login broken.
+pub fn disable_filevault_local(ui: &Ui, password: &str, user: &str) -> Result<()> {
+    let script = DISABLE_FILEVAULT.replace("@MAC_USER@", user);
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .env("ANIX_MAC_SUDO_PASSWORD", password)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("could not start FileVault decryption")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(format!("{password}\n{password}\n").as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!(
+            "FileVault disable failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    ui.ok("FileVault decryption started");
+    wait_filevault_off(ui)
+}
+
+/// Wait for FileVault to finish decrypting, whether this run started it or
+/// found it already in progress.
+pub fn wait_filevault_off(ui: &Ui) -> Result<()> {
+    for _ in 0..2160 {
+        let status = std::process::Command::new("fdesetup")
+            .arg("status")
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).to_lowercase())
+            .unwrap_or_default();
+        if status.contains("filevault is off.") {
+            ui.ok("FileVault is off");
+            return Ok(());
+        }
+        sleep(Duration::from_secs(5));
+    }
+    bail!("FileVault decryption is still running")
+}
 
 const VERIFY_AUTOLOGIN: &str = r#"set -eu
 fail=0
@@ -100,6 +236,18 @@ export PATH=/nix/var/nix/profiles/default/bin:$PATH
 dir="$HOME/anix-first-switch"
 mkdir -p "$dir"
 rm -f "$dir/post.ok" "$dir/post.fail"
+password_file="$dir/.password"
+if [ ! -s "$password_file" ]; then
+  echo "missing first-switch password; rerun anix mac" >&2
+  date > "$dir/post.fail"
+  exit 1
+fi
+cleanup() { rm -f "$password_file"; }
+trap cleanup EXIT
+# Terminal opens a new tty, so the install's sudo timestamp is gone. Feed the
+# password on stdin once; sudo caches it for this tty and darwin-rebuild's own
+# sudo calls then run without a prompt.
+sudo() { printf '%s\n' "$(cat "$password_file")" | command sudo -S "$@"; }
 exec > >(tee -a "$dir/first-switch.log") 2>&1
 if command -v caffeinate >/dev/null 2>&1; then
   caffeinate -dimsu -w $$ &
@@ -152,7 +300,10 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         if options.disable_filevault {
             ui.hint("disable FileVault and wait for decryption");
         } else {
-            ui.hint("leave FileVault alone unless the run prompts and you accept");
+            ui.hint("keep FileVault on (--keep-filevault); auto-login will not work");
+        }
+        if options.minimal {
+            ui.hint("seed Tailscale and Rex off for the first switch");
         }
         ui.hint("set auto-login from mac-login-password, verify it, then open the first switch");
         return Ok(0);
@@ -188,20 +339,6 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     ui.step(&format!("Connecting to {}", remote.target()));
     connect(ui, &remote, &password)?;
 
-    let arch = remote
-        .key_capture(&["uname", "-m"])
-        .ok()
-        .map(|output| output.stdout.trim().to_string())
-        .unwrap_or_default();
-    match arch.as_str() {
-        "arm64" => ui.detail("Mac architecture: arm64"),
-        "x86_64" => {
-            ui.warn("this Mac is Intel (x86_64). nixpkgs 26.05 is the last release that");
-            ui.warn("supports x86_64-darwin, so Nix security updates stop after 2026.");
-        }
-        _ => bail!("unsupported Mac architecture: {arch}"),
-    }
-
     ui.step(&format!("Authorizing the builder key for {}", config.amac));
     let pubkey = fs::read_to_string(&builder_pub)
         .with_context(|| format!("cannot read {}", builder_pub.display()))?;
@@ -221,6 +358,30 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         );
     }
     ui.ok("key-only SSH works");
+
+    if remote
+        .key_capture(&["test", "-d", "/Applications/Tailscale.app"])
+        .map(|output| output.success())
+        .unwrap_or(false)
+    {
+        ui.fail("Tailscale.app is installed on the Mac");
+        ui.hint("remove it with its uninstaller, reboot, delete the old amac/amac-1 nodes, then rerun");
+        return Ok(3);
+    }
+
+    let arch = remote
+        .key_capture(&["uname", "-m"])
+        .ok()
+        .map(|output| output.stdout.trim().to_string())
+        .unwrap_or_default();
+    match arch.as_str() {
+        "arm64" => ui.detail("Mac architecture: arm64"),
+        "x86_64" => {
+            ui.warn("this Mac is Intel (x86_64). nixpkgs 26.05 is the last release that");
+            ui.warn("supports x86_64-darwin, so Nix security updates stop after 2026.");
+        }
+        _ => bail!("unsupported Mac architecture: {arch}"),
+    }
 
     if !ui.assume_yes
         && !ui.ask(
@@ -254,15 +415,42 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     ui.step("Checking the Command Line Tools on the Mac");
     if !has_clt(&remote) {
         ui.detail("The Command Line Tools are missing on the Mac");
-        ui.detail("Connect through Screen Sharing, then run on the Mac: xcode-select --install");
         if ui.assume_yes {
-            return Ok(3);
-        }
-        if !ui.ask("Continue once the installer is finished?", true)? {
-            return Ok(3);
-        }
-        if !has_clt(&remote) {
-            bail!("the Command Line Tools are still missing on the Mac");
+            ui.step("Installing the Command Line Tools on the Mac");
+            let ran = remote.sudo(&password, INSTALL_CLT)?;
+            if !ran.ok() && !has_clt(&remote) {
+                ui.fail("softwareupdate could not install the Command Line Tools");
+                ui.hint("Connect through Screen Sharing and install them manually");
+                return Ok(3);
+            }
+            ui.detail("softwareupdate finished; waiting for xcode-select");
+            let polls = std::env::var("ANIX_E2E_CLT_POLLS")
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(180);
+            let mut installed = has_clt(&remote);
+            if !installed {
+                for _ in 0..polls {
+                    if has_clt(&remote) {
+                        installed = true;
+                        break;
+                    }
+                    sleep(Duration::from_secs(5));
+                }
+            }
+            if !installed {
+                bail!(
+                    "the Command Line Tools are still missing; Connect through Screen Sharing and finish the installer"
+                );
+            }
+            ui.ok("the Command Line Tools are installed");
+        } else {
+            if !ui.ask("Continue once the installer is finished?", true)? {
+                return Ok(3);
+            }
+            if !has_clt(&remote) {
+                bail!("the Command Line Tools are still missing on the Mac");
+            }
         }
     }
 
@@ -352,19 +540,26 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
             "the Mac's local/host.toml is invalid; fix it before replacing the checkout"
         })?;
     }
-    let mac_flags = old_host
-        .as_deref()
-        .and_then(|text| crate::host::HostFlags::parse(text).ok())
-        .or_else(|| {
-            (!checkout_existed).then_some(crate::host::HostFlags {
-                tailscale: true,
-                rex: true,
+    let mac_flags = if options.minimal {
+        crate::host::HostFlags {
+            tailscale: false,
+            rex: false,
+        }
+    } else {
+        old_host
+            .as_deref()
+            .and_then(|text| crate::host::HostFlags::parse(text).ok())
+            .or_else(|| {
+                (!checkout_existed).then_some(crate::host::HostFlags {
+                    tailscale: true,
+                    rex: true,
+                })
             })
-        })
-        .unwrap_or_default();
+            .unwrap_or_default()
+    };
     if (mac_flags.tailscale || mac_flags.rex) && secrets.tailscale_key().is_err() {
-        ui.warn("tailscale-authkey is missing on anix; the Mac will fall back to GUI login");
-        ui.hint("run `anix tailscale key` on anix to enable headless enrolment");
+        ui.warn("tailscale-authkey is missing on anix; the Mac switch will fail");
+        ui.hint("run `anix tailscale key` on anix, then rerun");
     }
 
     ui.step("Copying the repository to ~/.config/anix");
@@ -372,14 +567,21 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         &root,
         &["."],
         &[
+            "./.git",
             "./local/host.toml",
             "./local/rex-enrol.json",
             "./local/rex-enrol.lock",
+            "./node_modules",
+            "./pkgs/*/target",
+            "./result*",
         ],
         "set -euo pipefail; rm -rf \"$HOME/.config/anix.new\"; mkdir -p \"$HOME/.config/anix.new\"; tar -xf - -C \"$HOME/.config/anix.new\"",
     )?;
 
-    let seeded_host = if !checkout_existed {
+    let seeded_host = if options.minimal {
+        ui.warn("minimal first switch: Tailscale and Rex stay off; overriding the Mac's host flags");
+        Some("tailscale = false\nrex = false\n".to_string())
+    } else if !checkout_existed {
         Some("tailscale = true\nrex = true\n".to_string())
     } else {
         None
@@ -388,8 +590,12 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     // copy or the swap fails, the old checkout still has its flags and
     // enrolment record; a successful swap must never depend on a second SSH
     // transfer.
-    let host_seeded = old_host.is_none() && seeded_host.is_some();
-    let host_text = old_host.or(seeded_host);
+    let host_seeded = options.minimal || (old_host.is_none() && seeded_host.is_some());
+    let host_text = if options.minimal {
+        seeded_host.clone()
+    } else {
+        old_host.or(seeded_host)
+    };
     restore_mac_local(
         ui,
         &remote,
@@ -434,6 +640,26 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         ],
         "tar -xf - -C \"$HOME/.config/anix\"",
     )?;
+    // sops-nix on Darwin runs as root and reads the key file. Keep the host
+    // key as the normal recipient; the personal key is the fallback for a Mac
+    // whose host key changed after the secrets file was encrypted.
+    let personal_key = secrets::personal_key()?;
+    if is_nonempty(&personal_key) {
+        let key = fs::read(&personal_key)?;
+        let made_dir =
+            remote.key_run(&["install -d -m 700 \"$HOME/.config/sops/age\""])?;
+        if !made_dir.ok() {
+            bail!("could not create ~/.config/sops/age on the Mac");
+        }
+        let copied = remote.key_run_stdin(
+            "umask 077; cat > \"$HOME/.config/sops/age/keys.txt\"",
+            &key,
+        )?;
+        if !copied.ok() {
+            bail!("could not copy the personal age key to ~/.config/sops/age/keys.txt");
+        }
+        ui.ok("copied the personal age key");
+    }
     ui.ok("amac recipient added");
 
     let mut filevault_off = false;
@@ -448,48 +674,34 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     } else if status.contains("decryption in progress") {
         ui.detail("FileVault decryption is already running; waiting for it to finish");
         decrypting = true;
-    } else {
-        let consent = if options.disable_filevault {
-            true
-        } else if ui.assume_yes {
-            false
-        } else {
-            ui.ask(
-                &format!(
-                    "Disable FileVault on {}? It removes at-rest encryption so auto-login can work.",
-                    config.mac_host
-                ),
-                false,
-            )?
-        };
-        if consent {
-            ui.step("Disabling FileVault");
-            let _ = remote.sudo(&password, DISABLE_FILEVAULT)?;
-            let mut started = false;
-            for _ in 0..12 {
-                let text = remote
-                    .key_capture(&["fdesetup", "status"])
-                    .map(|output| output.stdout.to_lowercase())
-                    .unwrap_or_default();
-                if text.contains("filevault is off.") || text.contains("decryption in progress") {
-                    started = true;
-                    break;
-                }
-                sleep(Duration::from_secs(5));
+    } else if options.disable_filevault {
+        ui.step("Disabling FileVault");
+        let script = DISABLE_FILEVAULT.replace("@MAC_USER@", &config.amac);
+        let _ = remote.sudo(&password, &script)?;
+        let mut started = false;
+        for _ in 0..12 {
+            let text = remote
+                .key_capture(&["fdesetup", "status"])
+                .map(|output| output.stdout.to_lowercase())
+                .unwrap_or_default();
+            if text.contains("filevault is off.") || text.contains("decryption in progress") {
+                started = true;
+                break;
             }
-            if !started {
-                ui.fail(&format!(
-                    "fdesetup could not start FileVault decryption on {}",
-                    config.mac_host
-                ));
-                ui.warn("connect through Screen Sharing and run `sudo fdesetup disable`, entering the FileVault password");
-                ui.hint("then rerun this script; it resumes and skips the consent prompt");
-                return Ok(3);
-            }
-            decrypting = true;
-        } else {
-            ui.warn("FileVault stays on; auto-login will not start a session after a reboot");
+            sleep(Duration::from_secs(5));
         }
+        if !started {
+            ui.fail(&format!(
+                "diskutil could not start FileVault decryption on {}",
+                config.mac_host
+            ));
+            ui.warn("connect through Screen Sharing and run `sudo diskutil apfs decryptVolume /System/Volumes/Data -user <uuid> -stdinpassphrase`");
+            ui.hint("then rerun this script; it resumes and skips the disabled-by-default step");
+            return Ok(3);
+        }
+        decrypting = true;
+    } else {
+        ui.warn("FileVault stays on (--keep-filevault); auto-login will not start a session after a reboot");
     }
 
     if decrypting {
@@ -636,6 +848,7 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     remote.key_run(&["chmod +x \"$HOME/anix-first-switch/first-switch.command\""])?;
 
     ui.step("Waiting for the Mac first switch");
+    write_first_switch_password(&remote, &password)?;
     launch_first_switch(ui, &remote, &config.amac);
     let mut wait = wait_first_switch(ui, &remote);
     if wait == 1 {
@@ -658,12 +871,46 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
             ));
             return Ok(1);
         }
+        write_first_switch_password(&remote, &password)?;
         launch_first_switch(ui, &remote, &config.amac);
         wait = wait_first_switch(ui, &remote);
     }
 
     if wait == 0 {
         ui.ok("Mac first switch finished");
+        // A switch can finish while sops-install-secrets is still starting or
+        // has failed silently. Do not call the install complete without the
+        // secrets every later step reads.
+        let secrets_dir = std::env::var("ANIX_E2E_SECRETS_DIR")
+            .unwrap_or_else(|_| "/run/secrets".to_string());
+        let secrets_check = |remote: &Remote| {
+            let mut names = vec!["mac-login-password", "mac-builder-key"];
+            if mac_flags.tailscale {
+                names.push("tailscale-authkey");
+            }
+            names.iter().all(|name| {
+                remote
+                    .key_capture(&["test", "-s", &format!("{secrets_dir}/{name}")])
+                    .map(|output| output.success())
+                    .unwrap_or(false)
+            })
+        };
+        let mut secrets_ok = secrets_check(&remote);
+        if !secrets_ok {
+            ui.warn("sops secrets are not installed yet; restarting sops-install-secrets");
+            let _ = remote.sudo(
+                &password,
+                "set -eu\nlaunchctl kickstart -k system/org.nixos.sops-install-secrets\n",
+            )?;
+            sleep(Duration::from_secs(10));
+            secrets_ok = secrets_check(&remote);
+        }
+        if !secrets_ok {
+            ui.fail(&format!("sops did not install {secrets_dir} on the Mac"));
+            ui.hint("read /var/log/sops-install-secrets.log and the first-switch log");
+            ui.hint("check that the Mac host key is an age recipient in local/secrets/secrets.yaml");
+            return Ok(1);
+        }
         // The switch has loaded the new agents; a later failure must not
         // re-bootstrap stale plists behind its back.
         rex_agents.armed = false;
@@ -892,6 +1139,18 @@ fn port_open(host: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn write_first_switch_password(remote: &Remote, password: &str) -> Result<()> {
+    remote.key_run(&["mkdir -p \"$HOME/anix-first-switch\""])?;
+    let ran = remote.key_run_stdin(
+        "umask 077; cat > \"$HOME/anix-first-switch/.password\"",
+        password.as_bytes(),
+    )?;
+    if !ran.ok() {
+        bail!("could not write the first-switch password file");
+    }
+    Ok(())
+}
+
 fn launch_first_switch(ui: &Ui, remote: &Remote, user: &str) {
     let _ = remote.key_run(&[
         "rm -f \"$HOME/anix-first-switch/post.ok\" \"$HOME/anix-first-switch/post.fail\"",
@@ -907,8 +1166,11 @@ fn launch_first_switch(ui: &Ui, remote: &Remote, user: &str) {
         }
         sleep(Duration::from_secs(2));
     }
-    ui.warn("could not open Terminal over SSH; run on the Mac:");
-    ui.hint(&command);
+    let _ = remote.key_run(&["rm -f \"$HOME/anix-first-switch/.password\""]);
+    ui.warn("could not open Terminal over SSH");
+    ui.hint(&format!(
+        "rerun `anix mac`; it recreates /Users/{user}/anix-first-switch/.password and opens Terminal"
+    ));
 }
 
 /// 0 finished, 1 the command wrote post.fail, 3 timed out.

@@ -8,13 +8,30 @@
   fetchurl,
 }:
 
+let
+  # npm publishes one tarball per platform. Keep the version in step so the
+  # pinned seed and the self-updated copy speak the same protocol.
+  package =
+    if stdenv.hostPlatform.isDarwin && stdenv.hostPlatform.isAarch64 then {
+      name = "cli-darwin-arm64";
+      hash = "sha256-FzWGSQlcqnQnEkSXlE6rzT4Ugl9/U0KkVa9aziVHsKg=";
+    }
+    else if stdenv.hostPlatform.isDarwin then {
+      name = "cli-darwin-x64";
+      hash = "sha256-q5iY/g9n9YWFrvrNXGTL+/gAy6hbaowzQfaQ65Q1zmc=";
+    }
+    else {
+      name = "cli-linux-x64";
+      hash = "sha256-4fvenAQbq1R4QhSdCSc/OHqkBi/aUfnBavfcM5q7Ab4=";
+    };
+in
 stdenv.mkDerivation (finalAttrs: {
   pname = "opencode-official";
   version = "2.4.3";
 
   src = fetchurl {
-    url = "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-${finalAttrs.version}.tgz";
-    hash = "sha256-4fvenAQbq1R4QhSdCSc/OHqkBi/aUfnBavfcM5q7Ab4=";
+    url = "https://registry.npmjs.org/@opencode/${package.name}/-/${package.name}-${finalAttrs.version}.tgz";
+    inherit (package) hash;
   };
 
   sourceRoot = "package";
@@ -36,7 +53,11 @@ stdenv.mkDerivation (finalAttrs: {
     homepage = "https://opencode.ai";
     license = lib.licenses.mit;
     mainProgram = "opencode";
-    platforms = [ "x86_64-linux" ];
+    platforms = [
+      "x86_64-linux"
+      "aarch64-darwin"
+      "x86_64-darwin"
+    ];
     sourceProvenance = [ lib.sourceTypes.binaryNativeCode ];
   };
 })

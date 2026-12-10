@@ -1,4 +1,4 @@
-{ config, lib, pkgs, inputs, userName, macHost, hostSystem, projectsDir, builderKey, rexEnabled, tailscaleEnabled, ... }:
+{ config, lib, pkgs, inputs, userName, macHost, anixHost, anixUser, hostSystem, projectsDir, builderKey, rexEnabled, tailscaleEnabled, timeZone, ... }:
 
 let
   secretsFile = ../../local/secrets/secrets.yaml;
@@ -121,6 +121,11 @@ in
   ];
 
   networking.hostName = "amac";
+  networking.computerName = "amac";
+  networking.localHostName = "amac";
+  # tailscaled sets DNS per service; nix-darwin needs the service names.
+  networking.knownNetworkServices = [ "Wi-Fi" "Ethernet" ];
+  time.timeZone = timeZone;
   system.stateVersion = 7;
 
   system.primaryUser = userName;
@@ -138,12 +143,16 @@ in
     basedpyright
     curl
     fff-mcp
+    gh
     git
+    gnupg
+    go
     gopls
     herdr
     (hunspell.withDicts (dicts: [ dicts.en_US ]))
     iina
     jq
+    marksman
     nil
     nixfmt
     nuvio
@@ -152,6 +161,7 @@ in
     shellcheck
     sops
     ssh-to-age
+    tmux
     tsshd
     ttt
     typos
@@ -162,6 +172,15 @@ in
     experimental-features = [ "nix-command" "flakes" ];
     trusted-users = [ userName ];
   };
+
+  # nix-darwin rejects auto-optimise-store; the scheduled optimiser is the
+  # supported equivalent. The Mac stays awake, so an hourly calendar job runs.
+  nix.gc = {
+    automatic = true;
+    interval = [ { Minute = 0; } ];
+    options = "--delete-older-than 3d";
+  };
+  nix.optimise.automatic = true;
 
   nix-homebrew = {
     enable = true;
@@ -177,8 +196,6 @@ in
       "macs-fan-control"
       "stats"
       "visual-studio-code"
-    ] ++ lib.optionals tailscaleEnabled [
-      "tailscale-app"
     ];
     vscode = extensionLines;
   };
@@ -244,6 +261,56 @@ in
     '';
   };
 
+  # The host Tailscale node is a daemon, not the GUI app: it must come up
+  # before login and survive an unattended reboot. nix-darwin starts
+  # tailscaled; the agent below supplies the reusable key and login flags.
+  services.tailscale = lib.mkIf tailscaleEnabled {
+    enable = true;
+    overrideLocalDns = true;
+  };
+
+  launchd.daemons.anix-tailscale-up = lib.mkIf tailscaleEnabled {
+    command = "${pkgs.writeShellScript "anix-tailscale-up" ''
+      set -eu
+      key=/run/secrets/tailscale-authkey
+      if [ ! -s "$key" ]; then
+        echo "anix: no tailscale-authkey; leaving the node logged out" >&2
+        exit 0
+      fi
+      tailscale=/run/current-system/sw/bin/tailscale
+      # The old GUI app enrolled this Mac as `amac`. Its node keeps the name
+      # after the daemon takes over, so the daemon can only become `amac-1`
+      # until that node is deleted or renamed in the admin console.
+      if [ -d /Applications/Tailscale.app ]; then
+        echo "anix: Tailscale.app is installed; remove it and reboot before using the daemon" >&2
+        exit 0
+      fi
+      # tailscaled can still be starting after a boot or a switch.
+      for _ in $(seq 1 30); do
+        [ -x "$tailscale" ] && "$tailscale" status >/dev/null 2>&1 && break
+        sleep 2
+      done
+      "$tailscale" up \
+        --auth-key="file:$key" \
+        --hostname=amac \
+        --accept-dns=true \
+        --accept-routes=false \
+        --operator=${lib.escapeShellArg userName} || true
+    ''}";
+    serviceConfig = {
+      RunAtLoad = true;
+      StartInterval = 300;
+      WatchPaths = [ "/run/secrets/tailscale-authkey" ];
+      ProcessType = "Background";
+      StandardOutPath = "/var/log/anix-tailscale.log";
+      StandardErrorPath = "/var/log/anix-tailscale.log";
+      EnvironmentVariables = {
+        HOME = "/var/root";
+        PATH = "/run/current-system/sw/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+      };
+    };
+  };
+
   # The Mac sits away from where it is used, so the desktop has to be reachable
   # without standing in front of it. Rootshell's Screen Sharing client connects
   # to this service over the tailnet. launchd keeps the enable across reboots;
@@ -262,14 +329,18 @@ in
   '';
 
   # nix-darwin's power check rejects "restart after power failure" on Macs that
-  # do not support it, which fails the whole first switch. The activation script
-  # below sets autorestart with pmset instead.
-
-  # The lid stays closed. A macOS update can reset this; activation restores it.
-  # power is one of the activation script names nix-darwin actually runs.
+  # do not support it, which fails the whole first switch. Keep autorestart and
+  # wake-on-LAN out: a panic or thermal shutdown must not become a reboot loop.
   system.activationScripts.power.text = lib.mkAfter ''
-    /usr/bin/pmset -a disablesleep 1 sleep 0 hibernatemode 0 standby 0 autopoweroff 0 womp 1 autorestart 1 ||
+    /usr/bin/pmset -a sleep 0 hibernatemode 0 standby 0 autopoweroff 0 ||
       echo "warning: pmset rejected one or more settings on this Mac" >&2
+    ${if config.mac.power.disableSleep then ''
+      /usr/bin/pmset -a disablesleep 1 ||
+        echo "warning: pmset rejected disablesleep on this Mac" >&2
+    '' else ''
+      /usr/bin/pmset -a disablesleep 0 2>/dev/null || true
+    ''}
+    /usr/bin/pmset -a womp 0 autorestart 0 2>/dev/null || true
   '';
 
   # nix-darwin runs userLaunchd before postActivation. Install the app in the
@@ -280,6 +351,13 @@ in
   # FileVault must be off for this to work. sops-nix writes the secret in
   # postActivation at priority 1500; 1600 runs after it.
   system.activationScripts.postActivation.text = lib.mkOrder 1600 ''
+    # The Mac needs the builder private key to drive `anix rebuild anix` over
+    # SSH. sops writes it root-only; install a user-readable copy.
+    if [ -s /run/secrets/mac-builder-key ]; then
+      /usr/bin/install -d -m 700 -o ${lib.escapeShellArg userName} -g staff "/Users/${userName}/.ssh"
+      /usr/bin/install -m 400 -o ${lib.escapeShellArg userName} -g staff \
+        /run/secrets/mac-builder-key "/Users/${userName}/.ssh/mac-builder"
+    fi
     if [ -s /run/secrets/mac-login-password ]; then
       console_uid=$(/usr/bin/stat -f%u /dev/console)
       if [ "$console_uid" = "0" ]; then
@@ -372,7 +450,7 @@ in
       inputs.rex.homeManagerModules.default
     ];
     extraSpecialArgs = {
-      inherit inputs userName macHost projectsDir builderKey;
+      inherit inputs userName macHost anixHost anixUser projectsDir builderKey;
       projectsPath = mountPoint;
       macUserName = null;
     };
@@ -380,6 +458,7 @@ in
       imports = [
         ../../home/default
         ../../home/default/amac.nix
+        ../../home/default/opencode/darwin.nix
       ];
       programs.rex = lib.mkIf rexEnabled {
         enable = true;

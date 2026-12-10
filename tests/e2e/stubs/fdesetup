@@ -9,6 +9,11 @@ file=$state/filevault
 [[ -f $file ]] || printf '%s\n' "${ANIX_E2E_FILEVAULT:-off}" >"$file"
 
 case "${1:-status}" in
+  list)
+    # macOS prints `user,UUID`; the CLI accepts either delimiter.
+    echo "$(id -un),00000000-0000-0000-0000-000000000000"
+    exit 0
+    ;;
   status)
     case "$(cat "$file")" in
       off) echo "FileVault is Off." ;;

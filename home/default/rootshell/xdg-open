@@ -67,13 +67,28 @@ pick_transport() {
   fi
 }
 
+# macOS readlink has no portable -f, so try realpath, then readlink -f, then
+# resolve the directory with pwd -P.
+canonical() {
+  local path=$1 dir
+  if command -v realpath >/dev/null 2>&1; then
+    realpath "$path" 2>/dev/null && return 0
+  fi
+  if readlink -f "$path" >/dev/null 2>&1; then
+    readlink -f "$path"
+    return 0
+  fi
+  dir=$(cd "$(dirname "$path")" && pwd -P) || return 1
+  printf '%s/%s\n' "$dir" "$(basename "$path")"
+}
+
 # Never look this up on PATH: our own name is xdg-open.
 fallback() {
   local candidate self
-  self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+  self=$(canonical "$0")
   for candidate in /run/current-system/sw/bin/xdg-open /usr/bin/xdg-open /usr/local/bin/xdg-open; do
     [[ -x $candidate ]] || continue
-    [[ $(readlink -f "$candidate" 2>/dev/null) == "$self" ]] && continue
+    [[ $(canonical "$candidate") == "$self" ]] && continue
     exec "$candidate" "$1"
   done
   if command -v open >/dev/null 2>&1; then
@@ -97,7 +112,7 @@ if ! from_rootshell; then
   fallback "$url"
 fi
 
-helper="$(dirname "$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")")/rootshell-open"
+helper="$(dirname "$(canonical "$0")")/rootshell-open"
 [[ -x $helper ]] || die "rootshell-open is missing next to $0"
 [[ -w /dev/tty ]] || die "no controlling terminal; URL: $url"
 

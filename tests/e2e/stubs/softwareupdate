@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Minimal softwareupdate for the headless Command Line Tools path.
+set -u
+state=${ANIX_E2E_MAC_SYSTEM:?}/anix-e2e
+mkdir -p "$state"
+case "${1:-}" in
+  -l)
+    echo "* Label: Command Line Tools for Xcode 16.2"
+    printf '\tTitle: Command Line Tools, Version: 16.2, Size: 1, Recommended: YES\n'
+    exit 0
+    ;;
+  -i)
+    [[ ${ANIX_E2E_SOFTWAREUPDATE_FAIL:-0} == 1 ]] && exit 1
+    touch "$state/clt-installed"
+    exit 0
+    ;;
+esac
+exit 0

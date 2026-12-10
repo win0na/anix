@@ -23,4 +23,7 @@ esac
 if [[ ${1:-} == -S ]]; then
   shift
 fi
+if [[ ${1:-} == -p ]]; then
+  shift 2
+fi
 exec "$@"

@@ -15,16 +15,28 @@ EOF
 }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 say() { printf '\n==> %s\n' "$*"; }
+install_clt() {
+  local marker=/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+  local label
+  sudo touch "$marker"
+  trap 'sudo rm -f "$marker"' EXIT
+  label=$(sudo softwareupdate -l 2>&1 |
+    awk -F'Label: ' '/^\* Label: .*Command Line Tools/ {print $2; exit}' |
+    sed 's/[[:space:]]*$//')
+  [[ -n $label ]] || die "no Command Line Tools update found"
+  sudo softwareupdate -i "$label" --verbose --agree-to-license
+  sudo rm -f "$marker"
+  trap - EXIT
+}
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
 esac
 os=$(uname -s)
 dry_run=0
-yes=0
 for arg in "$@"; do
   case $arg in
     --dry-run) dry_run=1 ;;
-    --yes) yes=1 ;;
+    --yes) ;;
   esac
 done
 is_wsl() {
@@ -86,23 +98,10 @@ if [[ $os == Darwin ]] && ! xcode-select -p >/dev/null 2>&1; then
     say "would install the Xcode command line tools"
   else
     say "installing the Xcode command line tools"
-    xcode-select --install || true
-    if [[ $yes -eq 1 ]]; then
-      tries=0
-      while ((tries < 180)) && ! xcode-select -p >/dev/null 2>&1; do
-        sleep 5
-        tries=$((tries + 1))
-      done
-      if xcode-select -p >/dev/null 2>&1; then
-        say "the Xcode command line tools are installed"
-      else
-        say "timed out waiting for the Xcode command line tools"
-        exit 1
-      fi
-    else
-      printf 'finish the installer, then rerun\n'
-      exit 1
-    fi
+    install_clt
+    xcode-select -p >/dev/null 2>&1 ||
+      die "the Xcode command line tools are still missing"
+    say "the Xcode command line tools are installed"
   fi
 fi
 find_nix() {

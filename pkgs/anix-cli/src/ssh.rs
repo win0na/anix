@@ -348,7 +348,7 @@ impl<'a> Remote<'a> {
              stty echo 2>/dev/null || true; printf \"\\n\"; \
              printf \"%s\\n\" \"$anix_mac_password\" | sudo -S -v >/dev/null || {{ printf \"error: sudo rejected mac-login-password\\n\" >&2; exit 1; }}; \
              printf \"%s\\n\" \"$anix_mac_password\" | sudo sysadminctl -autologin set -userName {} -password -; \
-             status=$?; unset anix_mac_ignored anix_mac_password; exit $status",
+             rc=$?; unset anix_mac_ignored anix_mac_password; exit $rc",
             shell_word(&self.user)
         );
         self.tty_phase(password, &command, None)
@@ -455,7 +455,7 @@ fn sudo_phase_command() -> &'static str {
      IFS= read -r anix_mac_ignored || true; \
      IFS= read -r anix_mac_password || { printf \"error: could not read mac-login-password\\n\" >&2; exit 1; }; \
      stty echo 2>/dev/null || true; printf \"\\n\"; \
-     printf \"%s\\n\" \"$anix_mac_password\" | sudo -S -v >/dev/null || { printf \"error: sudo rejected mac-login-password; update it in sops\\n\" >&2; exit 1; }; \
+     export ANIX_MAC_SUDO_PASSWORD=\"$anix_mac_password\"; \
      unset anix_mac_ignored anix_mac_password; exec bash -s"
 }
 
@@ -466,19 +466,33 @@ fn write_phase_input(
     password: &str,
     script: Option<&str>,
 ) -> Result<()> {
-    let stdin = child.stdin.as_mut().context("ssh has no stdin")?;
+    // `sudo_phase_command` ends in `exec bash -s`, so bash reads the script
+    // from stdin and then waits for EOF. Keep the handle until the script is
+    // written, then close it; otherwise the SSH phase hangs at a bash prompt
+    // after the script has already run.
+    let mut stdin = child.stdin.take().context("ssh has no stdin")?;
     stdin.write_all(b"\n")?;
     stdin.flush()?;
     sleep(Duration::from_secs(1));
     stdin.write_all(password.as_bytes())?;
     stdin.write_all(b"\n")?;
     if let Some(script) = script {
+        // macOS sudo timestamps are per-tty, and `sudo -S -v` here runs on a
+        // pipe, so a later `sudo` on the tty still prompts. Make every sudo
+        // in the script read the password from the environment instead.
+        stdin.write_all(
+            b"sudo() { printf '%s\\n' \"$ANIX_MAC_SUDO_PASSWORD\" | command sudo -S \"$@\"; }\n",
+        )?;
         stdin.write_all(script.as_bytes())?;
         if !script.ends_with('\n') {
             stdin.write_all(b"\n")?;
         }
+        // `ssh -tt` keeps a pty on stdin, so `bash -s` stays interactive after
+        // the script instead of seeing EOF. Make it leave.
+        stdin.write_all(b"unset ANIX_MAC_SUDO_PASSWORD\nexit\n")?;
     }
     stdin.flush()?;
+    drop(stdin);
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-{ config, lib, pkgs, inputs, userName, macUserName ? null, macHost ? "amac", projectsDir ? "src", projectsPath ? null, ... }:
+{ config, lib, pkgs, inputs, userName, macUserName ? null, macHost ? "amac", anixHost ? "anix", anixUser ? null, projectsDir ? "src", projectsPath ? null, ... }:
 
 let
   # rom has no x86_64-darwin package, so amac-intel falls back to the plain
@@ -11,6 +11,7 @@ in
     ./ghostwriter
     ./herdr
     ./opencode
+    ./rootshell
     ./skills.nix
     ./ttt
   ];
@@ -47,13 +48,22 @@ in
   programs.ssh = {
     enable = true;
     enableDefaultConfig = false;
-    settings = lib.optionalAttrs (macUserName != null) {
-      "${macHost}" = {
-        hostname = macHost;
-        user = macUserName;
-        identityFile = "~/.ssh/mac-builder";
+    settings =
+      lib.optionalAttrs (macUserName != null) {
+        "${macHost}" = {
+          hostname = macHost;
+          user = macUserName;
+          identityFile = "~/.ssh/mac-builder";
+        };
+      }
+      // lib.optionalAttrs (macUserName == null && anixUser != null) {
+        "${anixHost}" = {
+          hostname = anixHost;
+          user = anixUser;
+          port = 4597;
+          identityFile = "~/.ssh/mac-builder";
+        };
       };
-    };
   };
 
   # tssh reads this extended config; OpenSSH never parses it. UdpMode makes

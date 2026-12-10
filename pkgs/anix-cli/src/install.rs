@@ -184,9 +184,17 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     }
 
     if os == "macos" {
-        mac(ui, &nix, &secrets, &cfg)
+        mac(ui, &nix, &secrets, &cfg, args.keep_filevault, args.minimal)
     } else if is_nixos() {
-        anix(ui, &nix, &secrets, &cfg, no_mac)
+        anix(
+            ui,
+            &nix,
+            &secrets,
+            &cfg,
+            no_mac,
+            args.keep_filevault,
+            args.minimal,
+        )
     } else {
         wsl(ui, &nix, &secrets, &cfg, &root, migration, no_mac)
     }
@@ -480,7 +488,15 @@ pub(crate) fn write_config(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config, no_mac: bool) -> Result<u8> {
+fn anix(
+    ui: &Ui,
+    nix: &Nix,
+    secrets: &Secrets,
+    cfg: &Config,
+    no_mac: bool,
+    keep_filevault: bool,
+    minimal: bool,
+) -> Result<u8> {
     ui.step("installing anix");
     ui.detail(&format!("checkout: {}", nix.root.display()));
     ui.detail(&format!(
@@ -526,19 +542,27 @@ fn anix(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config, no_mac: bool) -> Re
     } else if ui.dry_run {
         ui.hint("would offer to prepare the Mac; run anix mac");
     } else if ui.assume_yes && !has_mac_password(ui, secrets) {
-        ui.hint("Mac phase skipped: mac-login-password is empty.");
-        ui.hint("run `anix install` without --yes to store it and prepare the Mac.");
+        ui.fail("mac-login-password is empty in local/secrets/secrets.yaml");
+        ui.hint("set it in sops, or pass --no-mac to install anix alone");
+        return Ok(1);
     } else if ui.ask("Prepare the Mac now?", true)? {
         let options = crate::mac::Options {
             no_first_switch: false,
-            disable_filevault: false,
+            disable_filevault: !keep_filevault,
+            minimal,
         };
         match crate::mac::run(ui, &options) {
             Ok(0) => {}
-            Ok(code) => ui.warn(&format!(
-                "anix mac stopped with status {code}; rerun it when the Mac is reachable"
-            )),
-            Err(error) => ui.warn(&format!("anix mac did not finish: {error:#}")),
+            Ok(code) => {
+                ui.warn(&format!(
+                    "anix mac stopped with status {code}; rerun it when the Mac is reachable"
+                ));
+                return Ok(code);
+            }
+            Err(error) => {
+                ui.warn(&format!("anix mac did not finish: {error:#}"));
+                return Ok(1);
+            }
         }
     } else {
         ui.hint("next: run `anix mac` from here to prepare the Mac (or `anix apw login`).");
@@ -628,7 +652,14 @@ fn wsl(
     crate::migrate::run_with(ui, mode, no_mac, root)
 }
 
-fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
+fn mac(
+    ui: &Ui,
+    nix: &Nix,
+    secrets: &Secrets,
+    cfg: &Config,
+    keep_filevault: bool,
+    minimal: bool,
+) -> Result<u8> {
     ui.step("installing amac");
     ui.detail(&format!("checkout: {}", nix.root.display()));
     ui.detail(&format!(
@@ -644,7 +675,21 @@ fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
         return Ok(0);
     }
 
-    ensure_clt(ui)?;
+    if std::path::Path::new("/Applications/Tailscale.app").is_dir() {
+        ui.fail("Tailscale.app is installed on the Mac");
+        ui.hint("remove it with its uninstaller, reboot, delete the old amac/amac-1 nodes, then rerun");
+        return Ok(3);
+    }
+
+    let clt_password = if ui.assume_yes {
+        secrets
+            .get("mac-login-password")
+            .map(|value| value.trim_end_matches('\n').to_string())
+            .filter(|value| !value.is_empty())
+    } else {
+        None
+    };
+    ensure_clt(ui, clt_password.as_deref())?;
 
     if gitops::is_checkout(nix.root) {
         if gitops::dirty(nix.root) {
@@ -672,6 +717,49 @@ fn mac(ui: &Ui, nix: &Nix, secrets: &Secrets, cfg: &Config) -> Result<u8> {
     }
     secrets.ensure_secrets(true)?;
     secrets.ensure_sops_personal(&public)?;
+
+    if minimal {
+        let path = nix.root.join("local/host.toml");
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, "tailscale = false\nrex = false\n")?;
+        ui.warn("minimal first switch: Tailscale and Rex stay off; enable them after boot");
+    }
+
+    if !keep_filevault {
+        let mut password = secrets
+            .get("mac-login-password")
+            .unwrap_or_default()
+            .trim_end_matches('\n')
+            .to_string();
+        if password.is_empty() {
+            if ui.assume_yes {
+                bail!(
+                    "mac-login-password is empty; set it in sops or pass --keep-filevault"
+                );
+            }
+            let entered = ui.ask_secret("Mac login password:")?;
+            if entered.is_empty() {
+                bail!("a Mac login password is required for auto-login");
+            }
+            secrets.set_value("mac-login-password", &entered)?;
+            password = entered;
+        }
+        let filevault = std::process::Command::new("fdesetup")
+            .arg("status")
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).to_lowercase())
+            .unwrap_or_default();
+        if filevault.contains("decryption in progress") {
+            ui.detail("FileVault decryption is already running; waiting");
+            crate::mac::wait_filevault_off(ui)?;
+        } else if !filevault.contains("filevault is off.") {
+            crate::mac::disable_filevault_local(ui, &password, &cfg.amac)?;
+        }
+    } else {
+        ui.warn("FileVault stays on (--keep-filevault); auto-login will not work");
+    }
 
     switch_mac(ui, nix)?;
 
@@ -1366,7 +1454,7 @@ fn wait_for_clt() -> bool {
     }
 }
 
-fn ensure_clt(ui: &Ui) -> Result<()> {
+fn ensure_clt(ui: &Ui, password: Option<&str>) -> Result<()> {
     if clt_installed() {
         return Ok(());
     }
@@ -1374,17 +1462,24 @@ fn ensure_clt(ui: &Ui) -> Result<()> {
         ui.would("install the Xcode command line tools");
         return Ok(());
     }
-    if !ui.ask("Install the Xcode command line tools now?", true)? {
-        bail!("the command line tools are required");
-    }
-    let _ = ui.run("xcode-select", &["--install"]);
     if ui.assume_yes {
-        ui.detail("the command line tools installer started; waiting up to 15 minutes");
+        let Some(password) = password else {
+            bail!(
+                "the command line tools are missing and mac-login-password is empty; set it in sops"
+            );
+        };
+        ui.detail("installing the command line tools with softwareupdate");
+        crate::mac::install_clt_local(ui, password)?;
+        ui.detail("waiting up to 15 minutes for xcode-select");
         if !wait_for_clt() {
             bail!("{CLT_TIMEOUT}");
         }
         ui.ok("the command line tools are installed");
     } else {
+        if !ui.ask("Install the Xcode command line tools now?", true)? {
+            bail!("the command line tools are required");
+        }
+        let _ = ui.run("xcode-select", &["--install"]);
         ui.hint("finish the installer window, then press Enter");
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);

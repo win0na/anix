@@ -1,4 +1,5 @@
 {
+  config,
   lib,
   pkgs,
   hostSystem,
@@ -21,9 +22,22 @@ let
   };
 in
 {
-  # MacPorts first: its own docs and ports expect /opt/local/bin ahead of the
-  # system prefix, and the Intel host installs there.
-  environment.systemPath = lib.mkIf isIntel (lib.mkBefore [
+  options.macports.ports = lib.mkOption {
+    type = lib.types.listOf (lib.types.strMatching "[A-Za-z0-9._+-]+");
+    default = [ ];
+    example = [ "git" "tmux" ];
+    description = ''
+      MacPorts ports to keep installed on the Intel Mac. This is the
+      declarative escape hatch for tools that nixpkgs 26.05 no longer updates
+      after its x86_64-darwin support ends. The brew shim still serves ad-hoc
+      `brew install` calls through the same prefix.
+    '';
+  };
+
+  config = {
+    # MacPorts first: its own docs and ports expect /opt/local/bin ahead of the
+    # system prefix, and the Intel host installs there.
+    environment.systemPath = lib.mkIf isIntel (lib.mkBefore [
     "${prefix}/bin"
     "${prefix}/sbin"
   ]);
@@ -70,6 +84,17 @@ in
           echo "macports: port sync failed; run: sudo port sync" >&2
         fi
       fi
+
+      # Install only the declared ports that are missing. A failed port must
+      # not abort the switch: MacPorts is the long-term Intel fallback, not a
+      # prerequisite for the Nix profile.
+      for macports_port in ${lib.escapeShellArgs config.macports.ports}; do
+        if ! "$macports_prefix/bin/port" -q installed "$macports_port" >/dev/null 2>&1; then
+          ${lib.getExe' pkgs.coreutils "timeout"} -k 10 600 \
+            "$macports_prefix/bin/port" -q install "$macports_port" ||
+            echo "macports: could not install $macports_port; rerun: sudo port install $macports_port" >&2
+        fi
+      done
     fi
 
     # The shim serves brew's layout out of the MacPorts prefix. Each installed
@@ -146,4 +171,5 @@ in
       echo "macports: port -q installed failed; leaving the brew layout alone" >&2
     fi
   '');
+  };
 }

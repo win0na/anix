@@ -55,7 +55,7 @@ case "$cmd" in
   true) exit 0 ;;
   "uname -m") echo arm64; exit 0 ;;
   "xcode-select -p"|"xcode-select -p >/dev/null 2>&1")
-    [[ ${ANIX_E2E_NO_CLT:-0} == 1 ]] && exit 1
+    [[ ${ANIX_E2E_NO_CLT:-0} == 1 && ! -e $state/clt-installed ]] && exit 1
     exit 0
     ;;
   "test -x /nix/var/nix/profiles/default/bin/nix") exit 0 ;;

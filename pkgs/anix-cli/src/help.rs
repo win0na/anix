@@ -245,7 +245,7 @@ mod tests {
             "ANIX_VERBOSE note missing:\n{globals}"
         );
         assert!(
-            globals.contains("levels above one currently add nothing"),
+            globals.contains("levels above one add no detail"),
             "the honest -v text is missing:\n{globals}"
         );
 

@@ -37,7 +37,7 @@ pub enum Command {
     Enable,
     /// Disable host Tailscale in local/host.toml only.
     Disable,
-    /// Set or rotate the sops tailscale-authkey (macOS is read-only; WSL may need a restart).
+    /// Set or rotate the sops tailscale-authkey (WSL may need a restart).
     Key,
 }
 
@@ -77,9 +77,13 @@ pub(crate) struct MacBin {
 pub(crate) const MAC_APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 pub(crate) const MAC_HOMEBREW_ARM: &str = "/opt/homebrew/bin/tailscale";
 pub(crate) const MAC_HOMEBREW_INTEL: &str = "/usr/local/bin/tailscale";
+pub(crate) const MAC_SYSTEM: &str = "/run/current-system/sw/bin/tailscale";
 
-fn mac_candidates() -> [(&'static str, bool); 3] {
+fn mac_candidates() -> [(&'static str, bool); 4] {
     [
+        // Prefer the daemon installed by nix-darwin; the GUI app is the old
+        // topology and must not win once both are present.
+        (MAC_SYSTEM, false),
         (MAC_APP, true),
         (MAC_HOMEBREW_ARM, false),
         (MAC_HOMEBREW_INTEL, false),
@@ -528,7 +532,7 @@ fn verify_mac_identity(ui: &Ui) -> Result<u8> {
                 "Tailscale ended on {}, not amac",
                 host_label(&summary)
             ));
-            ui.hint("check the node name in the tailnet admin console, then rerun anix tailscale enable");
+            ui.hint("delete or rename the old amac node left by Tailscale.app in the tailnet admin console, then rerun anix tailscale enable");
         }
         None => {
             ui.fail("Tailscale did not report its node identity after `tailscale up`");
@@ -542,22 +546,22 @@ fn mac_key(ui: &Ui) -> Result<u8> {
     let nix = Nix::new(ui, &root, "amac");
     let secrets = Secrets::new(&nix);
     if ui.dry_run {
-        ui.would("read tailscale-authkey; macOS sops is read-only");
+        ui.would("prompt for a Tailscale auth key, store it, and apply the host switch");
         return Ok(0);
     }
-    match secrets.tailscale_key() {
-        Ok(_) => {
-            ui.ok("tailscale-authkey: present");
-            ui.hint("macOS sops is read-only; rotate the key on anix with `anix tailscale key`");
-            Ok(0)
-        }
-        Err(_) => {
-            ui.fail("tailscale-authkey is not readable on this Mac");
-            ui.hint("restore the age key from Apple Passwords, then rerun");
-            ui.hint("or log in through the Tailscale app; the host node is named amac");
-            Ok(3)
-        }
+    let flags = HostFlags::load(&root)?;
+    // The Mac may hold the same sops bundle and age key as anix, so it can
+    // rotate the reusable key too. The switch rewrites /run/secrets and the
+    // tailscale-up daemon watches that file.
+    secrets.set_tailscale_key()?;
+    if flags.tailscale || flags.rex {
+        ui.info("applying tailscale-authkey with a host switch");
+        crate::install::switch_mac(ui, &nix)?;
+        ui.ok("stored tailscale-authkey and applied the switch");
+    } else {
+        ui.ok("stored tailscale-authkey; host Tailscale and Rex are off");
     }
+    Ok(0)
 }
 
 fn checkout() -> Option<PathBuf> {
@@ -1120,7 +1124,7 @@ fn verify_host_identity(ui: &Ui) -> Result<u8> {
                 "Tailscale ended on {}, not anix",
                 host_label(&summary)
             ));
-            ui.hint("check the node name in the tailnet admin console, then rerun anix tailscale enable");
+            ui.hint("delete or rename the old anix node in the tailnet admin console, then rerun anix tailscale enable");
         }
         None => {
             ui.fail("Tailscale did not report its node identity after `tailscale up`");
@@ -2257,15 +2261,16 @@ mod tests {
     }
 
     #[test]
-    fn mac_binary_precedence_is_app_then_homebrew_then_intel() {
+    fn mac_binary_precedence_is_system_then_app_then_homebrew() {
         assert_eq!(
             select_mac_candidate(&[true, true, true]),
             Some(0),
-            "the app CLI wins"
+            "the daemon CLI wins"
         );
         assert_eq!(select_mac_candidate(&[false, true, true]), Some(1));
         assert_eq!(select_mac_candidate(&[false, false, true]), Some(2));
         assert_eq!(select_mac_candidate(&[false, false, false]), None);
+        assert!(MAC_SYSTEM.ends_with("/run/current-system/sw/bin/tailscale"));
         assert!(MAC_APP.ends_with("/Tailscale.app/Contents/MacOS/Tailscale"));
         assert!(MAC_HOMEBREW_ARM.starts_with("/opt/homebrew/"));
         assert!(MAC_HOMEBREW_INTEL.starts_with("/usr/local/"));

@@ -154,7 +154,8 @@ fn run(cli: Cli) -> Result<u8> {
                 &ui,
                 &mac::Options {
                     no_first_switch: args.no_first_switch,
-                    disable_filevault: args.disable_filevault,
+                    disable_filevault: !args.keep_filevault,
+                    minimal: args.minimal,
                 },
             ),
         },

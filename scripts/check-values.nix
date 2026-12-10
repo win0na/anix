@@ -45,7 +45,12 @@ let
     hm = homeManager config;
     launchd = config.system.activationScripts.launchd.text;
     postActivation = config.system.activationScripts.postActivation.text;
+    power = config.system.activationScripts.power.text;
     sopsNames = sopsNames config;
+    tailscale = {
+      enable = config.services.tailscale.enable;
+      daemon = builtins.hasAttr "anix-tailscale-up" config.launchd.daemons;
+    };
   };
 
   anix = flake.nixosConfigurations.anix.config;

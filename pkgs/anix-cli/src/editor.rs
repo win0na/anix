@@ -1294,6 +1294,7 @@ mod tests {
 
     #[test]
     fn a_stale_ttt_socket_file_is_not_live() {
+        let _lock = env_lock();
         let dir = env::temp_dir().join(format!(
             "anix-ttt-{}-{}",
             std::process::id(),
@@ -1307,8 +1308,16 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         assert!(live_ttt_socket(&dir));
         drop(listener);
-        // The socket file remains, but nothing accepts a connection.
+        // The socket file remains, but nothing accepts a connection. The
+        // kernel can take a moment to reject a connect after the close, so
+        // retry briefly instead of racing it.
         assert!(path.exists());
+        for _ in 0..20 {
+            if !live_ttt_socket(&dir) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(!live_ttt_socket(&dir));
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,4 +1,4 @@
-{ config, lib, pkgs, inputs, userName, macUserName, macHost, builderHostKey, projectsDir, timeZone, rexEnabled, tailscaleEnabled, ... }:
+{ config, lib, pkgs, inputs, userName, macUserName, macHost, builderKey, builderHostKey, projectsDir, timeZone, rexEnabled, tailscaleEnabled, ... }:
 
 let
   secretsFile = ../../local/secrets/secrets.yaml;
@@ -24,14 +24,17 @@ let
   # changes this script restarts the listener instead of leaving the old
   # Lua running against the new config.
   rexFloatOmo = pkgs.replaceVars ./rex-float-omo.lua {
-    opencode = "${pkgs.opencode-official}/bin/opencode";
+    # The launcher prefers the user-updated ~/.opencode/bin/opencode and only
+    # falls back to the pinned store seed, so Rex starts the same version as
+    # the shell and the background service.
+    opencode = "${pkgs.opencode-launcher}/bin/opencode";
     timeout = "${pkgs.coreutils}/bin/timeout";
   };
   # The ttt actions and the daemon share /etc/rex/rex-ttt-lib.lua. The two
   # entry files get absolute paths substituted; the library is plain Lua.
   rexInit = pkgs.replaceVars ./rex-init.lua {
     tttBin = "${pkgs.ttt}/bin";
-    opencode = "${pkgs.opencode-official}/bin/opencode";
+    opencode = "${pkgs.opencode-launcher}/bin/opencode";
     frexPython = "${pkgs.frex}/bin/frex-python";
     frexTree = "${pkgs.frex}/share/frex/frex/tree.py";
     mkdir = "${pkgs.coreutils}/bin/mkdir";
@@ -83,6 +86,9 @@ in
   users.users.${userName} = {
     shell = pkgs.zsh;
     linger = true;
+    # The reverse direction of the builder key: the Mac holds the private half
+    # and uses this entry to drive `anix rebuild anix` over SSH.
+    openssh.authorizedKeys.keys = lib.optionals (builderKey != "") [ builderKey ];
     # The journal group applies at the next login. Rex sessions and the
     # operator commands use the shared socket through the rex group.
     extraGroups = lib.mkIf rexEnabled [

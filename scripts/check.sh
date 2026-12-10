@@ -331,6 +331,10 @@ for i in "${!mac_configs[@]}"; do
   jq_cli -e --arg k "$key" \
     '.[$k].launchd | contains("Applications/Rex.app") | not' "$values_off" >/dev/null ||
     fail "$config flags-off activates the Rex app"
+  [[ $(jq_cli -r --arg k "$key" '.[$k].tailscale.enable' "$values_off") == false ]] ||
+    fail "$config flags-off enables services.tailscale"
+  [[ $(jq_cli -r --arg k "$key" '.[$k].tailscale.daemon' "$values_off") == false ]] ||
+    fail "$config flags-off installs the Tailscale launchd daemon"
   {
     printf '#!/usr/bin/env bash\n'
     jq_cli -er --arg k "$key" '.[$k].postActivation' "$values_off"
@@ -343,6 +347,14 @@ for i in "${!mac_configs[@]}"; do
     fail "$config flags-off does not remove the retry plist"
   bash -n "$tmp_dir/post-off-$config.sh" ||
     fail "$config flags-off postActivation has a syntax error"
+  jq_cli -er --arg k "$key" '.[$k].power' "$values_off" \
+    >"$tmp_dir/power-off-$config.sh" ||
+    fail "could not evaluate the $config flags-off power activation"
+  grep -q 'disablesleep 0' "$tmp_dir/power-off-$config.sh" ||
+    fail "$config flags-off does not clear disablesleep"
+  if grep -Eq 'womp 1|autorestart 1' "$tmp_dir/power-off-$config.sh"; then
+    fail "$config flags-off re-arms womp or autorestart"
+  fi
 done
 
 # The git flake cannot see local/, so the checks above never parse the sops
@@ -420,9 +432,13 @@ for i in "${!mac_configs[@]}"; do
       '.[$k].agents | index($label) != null' "$values_on" >/dev/null ||
       fail "$config flags-on does not install the Rex $label agent"
   done
-  jq_cli -e --arg k "$key" '.[$k].casks | index("tailscale-app") != null' \
+  [[ $(jq_cli -r --arg k "$key" '.[$k].tailscale.enable' "$values_on") == true ]] ||
+    fail "$config flags-on does not enable services.tailscale"
+  [[ $(jq_cli -r --arg k "$key" '.[$k].tailscale.daemon' "$values_on") == true ]] ||
+    fail "$config flags-on does not install the Tailscale launchd daemon"
+  jq_cli -e --arg k "$key" '.[$k].casks | index("tailscale-app") == null' \
     "$values_on" >/dev/null ||
-    fail "$config flags-on does not install the tailscale-app cask"
+    fail "$config flags-on still installs the tailscale-app cask"
 done
 
 # Each feature must follow its own flag, not just the both-on/both-off pair.
@@ -439,9 +455,13 @@ for i in "${!mac_configs[@]}"; do
     '.[$k].agents | index("anix-rex-login") == null and index("anix-rex-retry") == null' \
     "$values_ts" >/dev/null ||
     fail "$config tailscale=true, rex=false installs a Rex LaunchAgent"
-  jq_cli -e --arg k "$key" '.[$k].casks | index("tailscale-app") != null' \
+  [[ $(jq_cli -r --arg k "$key" '.[$k].tailscale.enable' "$values_ts") == true ]] ||
+    fail "$config tailscale=true, rex=false does not enable services.tailscale"
+  [[ $(jq_cli -r --arg k "$key" '.[$k].tailscale.daemon' "$values_ts") == true ]] ||
+    fail "$config tailscale=true, rex=false omits the Tailscale launchd daemon"
+  jq_cli -e --arg k "$key" '.[$k].casks | index("tailscale-app") == null' \
     "$values_ts" >/dev/null ||
-    fail "$config tailscale=true, rex=false omits the Tailscale cask"
+    fail "$config tailscale=true, rex=false installs the Tailscale cask"
   jq_cli -e --arg k "$key" \
     '.[$k].hm.count > 0 and (.[$k].hm.anyRex | not)' "$values_ts" >/dev/null ||
     fail "$config tailscale=true, rex=false enables programs.rex"
@@ -459,6 +479,10 @@ for i in "${!mac_configs[@]}"; do
     '.[$k].agents | index("anix-rex-login") != null and index("anix-rex-retry") != null' \
     "$values_rex" >/dev/null ||
     fail "$config tailscale=false, rex=true omits a Rex LaunchAgent"
+  [[ $(jq_cli -r --arg k "$key" '.[$k].tailscale.enable' "$values_rex") == false ]] ||
+    fail "$config tailscale=false, rex=true enables services.tailscale"
+  [[ $(jq_cli -r --arg k "$key" '.[$k].tailscale.daemon' "$values_rex") == false ]] ||
+    fail "$config tailscale=false, rex=true installs the Tailscale launchd daemon"
   jq_cli -e --arg k "$key" '.[$k].casks | index("tailscale-app") == null' \
     "$values_rex" >/dev/null ||
     fail "$config tailscale=false, rex=true installs the Tailscale cask"
@@ -778,7 +802,6 @@ docs/troubleshooting.md 110 660
 docs/how-it-works.md 200 1400
 docs/rex.md 182 1400
 EOF
-
 
 echo "==> OpenCode plugin layout"
 opencode_nix="$repo_root/home/default/opencode/default.nix"
