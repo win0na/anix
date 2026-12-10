@@ -261,6 +261,7 @@ in
     basedpyright
     curl
     fff-mcp
+    gcc
     git
     gh
     gnupg

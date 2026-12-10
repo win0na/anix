@@ -70,9 +70,12 @@ fail() {
   exit 1
 }
 
-# A host cargo without cc (the NixOS profile, CI) cannot link; use nixpkgs then.
+# A rustup shim with no default toolchain, or a host cargo without cc (a fresh
+# NixOS profile, CI), cannot link; use nixpkgs then.
 cargo_cli() {
-  if command -v cargo >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
+  if command -v cargo >/dev/null 2>&1 &&
+    command -v cc >/dev/null 2>&1 &&
+    cargo --version >/dev/null 2>&1; then
     cargo "$@"
   else
     nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#cargo" "${tool_nixpkgs}#rustc" "${tool_nixpkgs}#gcc" -c \
@@ -794,16 +797,8 @@ grep -Fq '[Text.Encoding]::BigEndianUnicode.GetString($bytes)' "$repo_root/insta
   fail "install.ps1 does not decode a BOM-less big-endian UTF-16 key"
 
 echo "==> cargo test pkgs/brew-shim"
-# A host cargo without a C compiler (a NixOS profile install, for example)
-# cannot link the test binary; use the nixpkgs toolchain in that case.
-if command -v cargo >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
-  cargo test --quiet --manifest-path "$repo_root/pkgs/brew-shim/Cargo.toml" ||
-    fail "brew-shim tests failed"
-else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#cargo" "${tool_nixpkgs}#rustc" "${tool_nixpkgs}#gcc" -c \
-    cargo test --quiet --manifest-path "$repo_root/pkgs/brew-shim/Cargo.toml" ||
-    fail "brew-shim tests failed"
-fi
+cargo_cli test --quiet --manifest-path "$repo_root/pkgs/brew-shim/Cargo.toml" ||
+  fail "brew-shim tests failed"
 
 echo "==> cargo test pkgs/anix-cli"
 cargo_cli test --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" ||

@@ -19,6 +19,12 @@ in
   home.username = userName;
   home.packages = [
     pkgs.anix-cli
+    # The toolchain is cached by the flake pin and works offline. `rustup` is
+    # the manager only; its cargo/rustc/rust-analyzer shims lose to the real
+    # toolchain and the nixpkgs language server in this profile.
+    (lib.hiPrio pkgs.rust-bin.stable.latest.default)
+    (lib.hiPrio pkgs.rust-analyzer)
+    pkgs.rustup
     pkgs.trzsz-ssh
   ] ++ lib.optional (rom != null) rom;
 
