@@ -72,7 +72,7 @@ pub enum Command {
     Hosts(HostsArgs),
     /// Check or reload the Rex server config.
     Config(ConfigArgs),
-    /// Build the ttt IDE layout in a Rex session (Linux only).
+    /// Build the ttt IDE layout in a Rex session.
     Ide(IdeArgs),
     /// Check Rex, tsnet, groups, and host Tailscale.
     Doctor,
@@ -127,7 +127,7 @@ pub struct ConfigCheckArgs {
 pub struct IdeArgs {
     /// Rex session to build the layout in. Inside a Rex pane the layout is
     /// built in that pane's window; otherwise defaults to $REX_SESSION, then
-    /// the session `rex whoami` reports. Linux only.
+    /// the session `rex whoami` reports.
     #[arg(
         long,
         value_name = "ID",
@@ -315,13 +315,18 @@ fn whoami_result() -> Result<Whoami> {
 fn whoami_document() -> Result<Whoami> {
     let rex = bin()?;
     let target = server_target();
-    let args = [
-        "-S",
-        target.as_str(),
-        "--autostart=false",
-        "whoami",
-        "--json",
-    ];
+    let configured = env::var("REX_SERVER").ok().filter(|value| !value.is_empty());
+    // On macOS the app's local listener is the default; naming the Linux
+    // service socket would send `whoami` to a server that does not exist.
+    let target = configured
+        .as_deref()
+        .or_else(|| (env::consts::OS != "macos").then_some(target.as_str()));
+    let mut args = Vec::new();
+    if let Some(target) = target {
+        args.push("-S");
+        args.push(target);
+    }
+    args.extend(["--autostart=false", "whoami", "--json"]);
     let output = proc::run_with(&rex, &args, proc::Mode::Capture, &REX_ENV)?;
     if !output.status.success() {
         let stderr = output.stderr.trim();

@@ -1,4 +1,5 @@
--- Rex reads this path because the service sets REX_CONFIG.
+-- Rex reads this file from REX_CONFIG on the Linux service and from
+-- ~/.config/rex/init.lua on the Mac.
 --
 -- The ttt rules come first. ttt reports no session of its own, so a detect rule
 -- trusts the process Rex finds. `env.TMPDIR = "keep"` carries the per-window
@@ -8,23 +9,14 @@
 --
 -- Keep host endpoints out: the built-in tsnet name and the two-Mac case make
 -- static addresses wrong.
-
--- ttt reports no session of its own, so a detect rule trusts the process Rex
--- finds. `env.TMPDIR = "keep"` carries the per-window runtime directory over a
--- server restart. `ttt_dir` is the same rule for `ttt <absolute dir>`, which is
--- how the editor opens a project; a rule name cannot contain a dot.
 rex.set("resume.trust.ttt", { command = { "ttt" }, detect = true })
 rex.set("resume.trust.ttt.env.TMPDIR", "keep")
 rex.set("resume.trust.ttt_dir", { command = { "ttt", rex.match.under("/") }, detect = true })
 rex.set("resume.trust.ttt_dir.env.TMPDIR", "keep")
 
--- Loaded by path: require only resolves next to the script, and this file is
--- /etc/rex/init.lua beside /etc/rex/rex-ttt-lib.lua.
-local lib = (function()
-  local source = debug.getinfo(1, "S").source:gsub("^@", "")
-  local dir = source:match("^(.*)/") or "."
-  return dofile(dir .. "/rex-ttt-lib.lua")
-end)()
+-- Loaded by an absolute path substituted at build time: require only resolves
+-- next to the script.
+local lib = dofile("@rexTttLib@")
 
 local TTT = "ttt" -- by name, so the detect rule sees the command it trusts
 local TTT_BIN = "@tttBin@"
@@ -808,8 +800,8 @@ rex.action{
 -- server runs. Invoking the named action from here keeps it in the palette
 -- while making the key work everywhere. Every host and remote client uses the
 -- Ctrl+Shift single chords: clients cannot rely on multi-key sequences, the
--- iOS app takes `cmd+e` for Find and `cmd+shift+i` for its composer, and the
--- Mac host config is built separately.
+-- iOS app takes `cmd+e` for Find and `cmd+shift+i` for its composer, and both
+-- hosts use the same config.
 local function bind_action(key, name)
   rex.bind(key, function(ctx, ev)
     local _, err = rex.invoke(name)

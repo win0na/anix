@@ -307,7 +307,7 @@ Operate the Rex server
 | `anix rex logs` | Read the Rex server log |
 | `anix rex hosts` | Print the Rex CLI host list, or check it |
 | `anix rex config` | Check or reload the Rex server config |
-| `anix rex ide` | Build the ttt IDE layout in a Rex session (Linux only) |
+| `anix rex ide` | Build the ttt IDE layout in a Rex session |
 | `anix rex doctor` | Check Rex, tsnet, groups, and host Tailscale |
 | `anix rex repair` | Verify builtin tsnet and report the next step |
 | `anix rex enable` | Enable Rex in local/host.toml and switch |
@@ -376,11 +376,11 @@ Reload the running server's config over the local socket
 
 ### `anix rex ide`
 
-Build the ttt IDE layout in a Rex session (Linux only)
+Build the ttt IDE layout in a Rex session
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `--session <ID>` |  | Rex session to build the layout in. Inside a Rex pane the layout is built in that pane's window; otherwise defaults to $REX_SESSION, then the session `rex whoami` reports. Linux only |
+| `--session <ID>` |  | Rex session to build the layout in. Inside a Rex pane the layout is built in that pane's window; otherwise defaults to $REX_SESSION, then the session `rex whoami` reports |
 | `--cwd <DIR>` |  | Working directory for the layout. Defaults to the current directory |
 
 ### `anix rex doctor`
@@ -457,8 +457,6 @@ Build and install an iOS app on the Mac
 | `[device]` |  | Device UDID; required unless --build-only |
 | `--build-only` |  |  |
 | `--configuration <CONFIGURATION>` | `Release` |  |
-
-
 <!-- cli:end -->
 
 ## Configuration

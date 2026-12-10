@@ -13,6 +13,31 @@ let
   rexBuild = let
     matched = builtins.match ".*-([0-9]+)$" rexVersion;
   in if matched == null then rexVersion else builtins.head matched;
+  # One shared Lua source for both hosts, with absolute store paths substituted
+  # so the Mac app and its Aqua listeners load the same ttt library.
+  rexTttLib = ../../modules/rex/ttt-lib.lua;
+  rexInit = pkgs.replaceVars ../../modules/rex/init.lua {
+    rexTttLib = "${rexTttLib}";
+    tttBin = "${pkgs.ttt}/bin";
+    opencode = "${pkgs.opencode-launcher}/bin/opencode";
+    frexPython = "${pkgs.frex}/bin/frex-python";
+    frexTree = "${pkgs.frex}/share/frex/frex/tree.py";
+    mkdir = "${pkgs.coreutils}/bin/mkdir";
+    chmod = "${pkgs.coreutils}/bin/chmod";
+    test = "${pkgs.coreutils}/bin/test";
+  };
+  rexTtt = pkgs.replaceVars ../../modules/rex/ttt.lua {
+    rexTttLib = "${rexTttLib}";
+    frexPython = "${pkgs.frex}/bin/frex-python";
+    frexTree = "${pkgs.frex}/share/frex/frex/tree.py";
+    tttBin = "${pkgs.ttt}/bin";
+    mkdir = "${pkgs.coreutils}/bin/mkdir";
+    chmod = "${pkgs.coreutils}/bin/chmod";
+  };
+  rexFloatOmo = pkgs.replaceVars ../../modules/rex/float-omo.lua {
+    opencode = "${pkgs.opencode-launcher}/bin/opencode";
+    timeout = "${pkgs.coreutils}/bin/timeout";
+  };
   agentPath = lib.concatStringsSep ":" (
     [
       "/run/current-system/sw/bin"
@@ -331,6 +356,10 @@ in
   # nix-darwin's power check rejects "restart after power failure" on Macs that
   # do not support it, which fails the whole first switch. Keep autorestart and
   # wake-on-LAN out: a panic or thermal shutdown must not become a reboot loop.
+  # The Mac is a closed MacBook with power and ventilation. Keep it awake only
+  # while a remote service is configured; a flags-off host lets the lid sleep.
+  mac.power.disableSleep = tailscaleEnabled || rexEnabled;
+
   system.activationScripts.power.text = lib.mkAfter ''
     /usr/bin/pmset -a sleep 0 hibernatemode 0 standby 0 autopoweroff 0 ||
       echo "warning: pmset rejected one or more settings on this Mac" >&2
@@ -373,7 +402,9 @@ in
     # are no longer declared. Remove stale plists on a Rex-off switch too.
     ${lib.optionalString (!rexEnabled) ''
       /bin/rm -f "/Users/${userName}/Library/LaunchAgents/anix-rex-login.plist" \
-        "/Users/${userName}/Library/LaunchAgents/anix-rex-retry.plist"
+        "/Users/${userName}/Library/LaunchAgents/anix-rex-retry.plist" \
+        "/Users/${userName}/Library/LaunchAgents/anix-rex-ttt.plist" \
+        "/Users/${userName}/Library/LaunchAgents/anix-rex-float-omo.plist"
     ''}
   '';
 
@@ -439,6 +470,50 @@ in
         };
       };
     };
+
+    anix-rex-ttt = {
+      command = "${pkgs.writeShellScript "anix-rex-ttt" ''
+        exec "${rexBin}" do --all --autostart=false "${rexTtt}"
+      ''}";
+      serviceConfig = {
+        Label = "anix-rex-ttt";
+        RunAtLoad = true;
+        KeepAlive = true;
+        ThrottleInterval = 10;
+        ProcessType = "Background";
+        LimitLoadToSessionType = "Aqua";
+        WorkingDirectory = "/Users/${userName}";
+        StandardOutPath = "/Users/${userName}/Library/Logs/anix-rex-ttt.log";
+        StandardErrorPath = "/Users/${userName}/Library/Logs/anix-rex-ttt.log";
+        EnvironmentVariables = {
+          PATH = agentPath;
+          HOME = "/Users/${userName}";
+          REX_AUTOSTART = "0";
+        };
+      };
+    };
+
+    anix-rex-float-omo = {
+      command = "${pkgs.writeShellScript "anix-rex-float-omo" ''
+        exec "${rexBin}" do --all --autostart=false "${rexFloatOmo}"
+      ''}";
+      serviceConfig = {
+        Label = "anix-rex-float-omo";
+        RunAtLoad = true;
+        KeepAlive = true;
+        ThrottleInterval = 10;
+        ProcessType = "Background";
+        LimitLoadToSessionType = "Aqua";
+        WorkingDirectory = "/Users/${userName}";
+        StandardOutPath = "/Users/${userName}/Library/Logs/anix-rex-float-omo.log";
+        StandardErrorPath = "/Users/${userName}/Library/Logs/anix-rex-float-omo.log";
+        EnvironmentVariables = {
+          PATH = agentPath;
+          HOME = "/Users/${userName}";
+          REX_AUTOSTART = "0";
+        };
+      };
+    };
   };
 
   home-manager = {
@@ -463,7 +538,7 @@ in
       programs.rex = lib.mkIf rexEnabled {
         enable = true;
         package = rexPkg;
-        config = ./rex-init.lua;
+        config = rexInit;
       };
     };
   };

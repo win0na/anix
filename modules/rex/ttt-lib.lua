@@ -1,7 +1,7 @@
--- Helpers shared by the ttt actions in rex-init.lua and the rex-ttt daemon.
+-- Helpers shared by the ttt actions in init.lua and the ttt daemon.
 --
--- The file sits next to both scripts in /etc/rex and is loaded with dofile,
--- because Lua's require only resolves next to the script that calls it.
+-- The build substitutes an absolute path and both scripts load the file with
+-- dofile, because Lua's require only resolves next to the script that calls it.
 -- Nothing here runs at load time; every function uses the rex API when called.
 
 local M = {}

@@ -23,7 +23,7 @@ pub struct Options {
 
 /// Re-load the old Rex agents if `anix mac` stops after booting them out but
 /// before the first switch finishes. Without this, a copy/SSH/swap failure
-/// leaves both LaunchAgents unloaded until someone notices.
+/// leaves the Rex LaunchAgents unloaded until someone notices.
 struct RexAgentsGuard<'a, 'b> {
     remote: &'a Remote<'b>,
     armed: bool,

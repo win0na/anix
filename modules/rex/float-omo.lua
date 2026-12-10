@@ -12,7 +12,7 @@
 -- per pane per scan interval, and a scan resolves at most one pane per tick so
 -- an OpenCode outage cannot stall the event loop.
 --
--- Run with: rex do --all /etc/rex/float-omo.lua
+-- Run with: rex do --all --autostart=false /etc/rex/float-omo.lua
 
 local BOUNDS = { 0.6801245027141826, 0.051070549481129324, 0.30796722082409145, 0.9489294505188707 }
 local LABEL_LIMIT = 120 -- bytes; Rex rejects labels over 128 characters

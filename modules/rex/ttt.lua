@@ -11,13 +11,10 @@
 -- `no-tree` marker in its runtime directory; the daemon leaves that tree
 -- alone.
 --
--- Run with: rex do --all --autostart=false /etc/rex/ttt.lua
+-- Run with: rex do --all --autostart=false /etc/rex/ttt.lua on Linux, or the
+-- generated store path on the Mac.
 
-local lib = (function()
-  local source = debug.getinfo(1, "S").source:gsub("^@", "")
-  local dir = source:match("^(.*)/") or "."
-  return dofile(dir .. "/rex-ttt-lib.lua")
-end)()
+local lib = dofile("@rexTttLib@")
 
 local FREX_PYTHON = "@frexPython@"
 local FREX_TREE = "@frexTree@"

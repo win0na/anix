@@ -324,7 +324,7 @@ for i in "${!mac_configs[@]}"; do
   config=${mac_configs[$i]}
   key=${mac_keys[$i]}
   jq_cli -e --arg k "$key" \
-    '.[$k].agents | index("anix-rex-login") == null and index("anix-rex-retry") == null' \
+    '.[$k].agents | index("anix-rex-login") == null and index("anix-rex-retry") == null and index("anix-rex-ttt") == null and index("anix-rex-float-omo") == null' \
     "$values_off" >/dev/null ||
     fail "$config flags-off installs a Rex LaunchAgent"
   jq_cli -e --arg k "$key" \
@@ -347,6 +347,12 @@ for i in "${!mac_configs[@]}"; do
   grep -Eq '^[[:space:]]*"/Users/.*anix-rex-retry\.plist"' \
     "$tmp_dir/post-off-$config.sh" ||
     fail "$config flags-off does not remove the retry plist"
+  grep -Eq '^[[:space:]]*"/Users/.*anix-rex-ttt\.plist"' \
+    "$tmp_dir/post-off-$config.sh" ||
+    fail "$config flags-off does not remove the ttt plist"
+  grep -Eq '^[[:space:]]*"/Users/.*anix-rex-float-omo\.plist"' \
+    "$tmp_dir/post-off-$config.sh" ||
+    fail "$config flags-off does not remove the float-omo plist"
   bash -n "$tmp_dir/post-off-$config.sh" ||
     fail "$config flags-off postActivation has a syntax error"
   jq_cli -er --arg k "$key" '.[$k].power' "$values_off" \
@@ -429,7 +435,7 @@ for i in "${!mac_configs[@]}"; do
   key=${mac_keys[$i]}
   [[ $(jq_cli -r --arg k "$key" '.[$k].hm.allRex' "$values_on") == true ]] ||
     fail "$config flags-on does not enable programs.rex"
-  for label in anix-rex-login anix-rex-retry; do
+  for label in anix-rex-login anix-rex-retry anix-rex-ttt anix-rex-float-omo; do
     jq_cli -e --arg k "$key" --arg label "$label" \
       '.[$k].agents | index($label) != null' "$values_on" >/dev/null ||
       fail "$config flags-on does not install the Rex $label agent"
@@ -438,6 +444,11 @@ for i in "${!mac_configs[@]}"; do
     fail "$config flags-on does not enable services.tailscale"
   [[ $(jq_cli -r --arg k "$key" '.[$k].tailscale.daemon' "$values_on") == true ]] ||
     fail "$config flags-on does not install the Tailscale launchd daemon"
+  jq_cli -er --arg k "$key" '.[$k].power' "$values_on" \
+    >"$tmp_dir/power-on-$config.sh" ||
+    fail "could not evaluate the $config flags-on power activation"
+  grep -q 'disablesleep 1' "$tmp_dir/power-on-$config.sh" ||
+    fail "$config flags-on does not keep the lid awake"
   jq_cli -e --arg k "$key" '.[$k].casks | index("tailscale-app") == null' \
     "$values_on" >/dev/null ||
     fail "$config flags-on still installs the tailscale-app cask"
@@ -454,7 +465,7 @@ for i in "${!mac_configs[@]}"; do
   config=${mac_configs[$i]}
   key=${mac_keys[$i]}
   jq_cli -e --arg k "$key" \
-    '.[$k].agents | index("anix-rex-login") == null and index("anix-rex-retry") == null' \
+    '.[$k].agents | index("anix-rex-login") == null and index("anix-rex-retry") == null and index("anix-rex-ttt") == null and index("anix-rex-float-omo") == null' \
     "$values_ts" >/dev/null ||
     fail "$config tailscale=true, rex=false installs a Rex LaunchAgent"
   [[ $(jq_cli -r --arg k "$key" '.[$k].tailscale.enable' "$values_ts") == true ]] ||
@@ -478,7 +489,7 @@ for i in "${!mac_configs[@]}"; do
   config=${mac_configs[$i]}
   key=${mac_keys[$i]}
   jq_cli -e --arg k "$key" \
-    '.[$k].agents | index("anix-rex-login") != null and index("anix-rex-retry") != null' \
+    '.[$k].agents | index("anix-rex-login") != null and index("anix-rex-retry") != null and index("anix-rex-ttt") != null and index("anix-rex-float-omo") != null' \
     "$values_rex" >/dev/null ||
     fail "$config tailscale=false, rex=true omits a Rex LaunchAgent"
   [[ $(jq_cli -r --arg k "$key" '.[$k].tailscale.enable' "$values_rex") == false ]] ||

@@ -68,9 +68,10 @@ anix rex config reload
 
 ## macOS
 
-The Mac app is the server. `programs.rex` writes `~/.config/rex/init.lua`. Two
-user LaunchAgents open it at login and retry a failed enrollment every five
-minutes. The app uses its built-in Tailscale node.
+The app is the server. `programs.rex` writes `~/.config/rex/init.lua`.
+Four LaunchAgents keep it up: login and retry open the app and resume
+enrollment; ttt and float-omo run `rex do` layouts. It uses its Tailscale
+node.
 
 Apple silicon uses the pinned package. Intel uses the universal helper
 in the app bundle. Activation installs the pinned app when it is missing or
@@ -96,8 +97,8 @@ reports `needs_login`.
   status.
 - `anix rex endpoint` prints the verified HTTPS URL, or a Rex-node fallback and
   exit 3 when the server is down.
-- `anix rex doctor` checks app, tsnet, and host node. On Linux it checks groups;
-  on the Mac it checks both LaunchAgents.
+- `anix rex doctor` checks app, tsnet, and host node. Linux checks groups; the
+  Mac checks all four LaunchAgents.
 - `anix rex repair` makes one attempt. On Linux it also runs OpenCode skill
   setup; on the Mac it repairs app and tsnet. `--login` and `--retry` are
   Mac-only.
@@ -107,7 +108,7 @@ reports `needs_login`.
   the `systemd-journal` group, so log out and back in.
 - `anix rex hosts` prints the host list, and `anix rex hosts check` tests it.
 - `anix rex disable` writes `rex = false` and removes enrollment. On macOS it
-  also unloads both LaunchAgents. The app and listener stay until you quit Rex.
+  also unloads all four LaunchAgents. The app and listener stay until you quit Rex.
 - `anix tailscale status` reports the host node, MagicDNS, the Rex URL, and the
   Windows node `apc`. `--json` prints the same.
 - `anix tailscale key` sets or rotates the sops `tailscale-authkey` and switches
@@ -132,8 +133,8 @@ the label `ttt · <repo>`. `ctrl+shift+i` runs `ttt_ide`, which puts `Files` at
 window root. Herdr uses the same `ctrl+shift` chords.
 
 `anix rex ide [--session ID] [--cwd DIR]` builds the layout. The session comes
-from `--session`, the pane (`rex whoami`), or `REX_SESSION`, and `--cwd`
-defaults to `.`. It reuses an agent or ttt, or replaces a focused shell at its
+from `--session`, the pane (`REX_BLOCK`), `REX_SESSION`, or `rex whoami`, and
+`--cwd` defaults to `.`. It reuses an agent or ttt, or replaces a focused shell at its
 prompt with `exec opencode` in the same pane and PID. `--dry-run` prints the
 command.
 

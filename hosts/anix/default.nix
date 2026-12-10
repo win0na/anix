@@ -23,7 +23,7 @@ let
   # One store path feeds /etc and restartTriggers, so a switch that only
   # changes this script restarts the listener instead of leaving the old
   # Lua running against the new config.
-  rexFloatOmo = pkgs.replaceVars ./rex-float-omo.lua {
+  rexFloatOmo = pkgs.replaceVars ../../modules/rex/float-omo.lua {
     # The launcher prefers the user-updated ~/.opencode/bin/opencode and only
     # falls back to the pinned store seed, so Rex starts the same version as
     # the shell and the background service.
@@ -32,7 +32,8 @@ let
   };
   # The ttt actions and the daemon share /etc/rex/rex-ttt-lib.lua. The two
   # entry files get absolute paths substituted; the library is plain Lua.
-  rexInit = pkgs.replaceVars ./rex-init.lua {
+  rexInit = pkgs.replaceVars ../../modules/rex/init.lua {
+    rexTttLib = "/etc/rex/rex-ttt-lib.lua";
     tttBin = "${pkgs.ttt}/bin";
     opencode = "${pkgs.opencode-launcher}/bin/opencode";
     frexPython = "${pkgs.frex}/bin/frex-python";
@@ -41,14 +42,15 @@ let
     chmod = "${pkgs.coreutils}/bin/chmod";
     test = "${pkgs.coreutils}/bin/test";
   };
-  rexTtt = pkgs.replaceVars ./rex-ttt.lua {
+  rexTtt = pkgs.replaceVars ../../modules/rex/ttt.lua {
+    rexTttLib = "/etc/rex/rex-ttt-lib.lua";
     frexPython = "${pkgs.frex}/bin/frex-python";
     frexTree = "${pkgs.frex}/share/frex/frex/tree.py";
     tttBin = "${pkgs.ttt}/bin";
     mkdir = "${pkgs.coreutils}/bin/mkdir";
     chmod = "${pkgs.coreutils}/bin/chmod";
   };
-  rexTttLib = ./rex-ttt-lib.lua;
+  rexTttLib = ../../modules/rex/ttt-lib.lua;
 in
 {
   imports = [
@@ -129,7 +131,10 @@ in
   # keymap until someone runs `rex config reload` by hand.
   systemd.services = lib.mkIf rexEnabled {
     rex = {
-      reloadTriggers = [ config.environment.etc."rex/init.lua".source ];
+      reloadTriggers = [
+        config.environment.etc."rex/init.lua".source
+        rexTttLib
+      ];
       serviceConfig = {
         Restart = lib.mkForce "always";
         RestartSteps = 5;

@@ -41,9 +41,10 @@ const LOCK_REL: &str = "local/rex-enrol.lock";
 const ENROL_VERSION: u32 = 1;
 const LOGIN_LABEL: &str = "anix-rex-login";
 const RETRY_LABEL: &str = "anix-rex-retry";
+const TTT_LABEL: &str = "anix-rex-ttt";
+const FLOAT_OMO_LABEL: &str = "anix-rex-float-omo";
+const AGENTS: [&str; 4] = [LOGIN_LABEL, RETRY_LABEL, TTT_LABEL, FLOAT_OMO_LABEL];
 const REX_ENV: [(&str, &str); 1] = [("REX_AUTOSTART", "0")];
-const IDE_UNSUPPORTED: &str =
-    "anix rex ide needs the Linux Rex host; the Mac Rex config has no ttt actions";
 const PREDICATE: &str = "process == \"Rex\" OR process == \"Rex Server\"";
 // The enrolment child has a 90 s timeout and status polling can add 40 s.
 // A record older than this cannot be a live attempt.
@@ -73,14 +74,34 @@ pub(crate) fn run(ui: &Ui, args: &crate::rex::Args) -> Result<u8> {
     }
 }
 
-fn ide(ui: &Ui, _options: &crate::rex::IdeArgs) -> Result<u8> {
-    // The Mac config has no ttt actions, so there is nothing for Rex to run.
-    if ui.json {
-        crate::print_json_error(IDE_UNSUPPORTED);
-    } else {
-        ui.fail(IDE_UNSUPPORTED);
+fn ide(ui: &Ui, options: &crate::rex::IdeArgs) -> Result<u8> {
+    let tail = match rex::ide_tail(options, ui.json) {
+        Ok(tail) => tail,
+        Err(error) => {
+            if ui.json {
+                crate::print_json_error(&format!("{error:#}"));
+            } else {
+                ui.fail(&format!("{error:#}"));
+            }
+            return Ok(2);
+        }
+    };
+    let rex = MacRex::new(ui)?;
+    let refs: Vec<&str> = tail.iter().map(String::as_str).collect();
+    if ui.dry_run {
+        let args = rex.args(&refs);
+        if ui.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rex::ide_dry_run_document(&rex.program, &args))?
+            );
+        } else {
+            ui.would(&format!("run {}", ui.command(&rex.program, &args)));
+        }
+        return Ok(0);
     }
-    Ok(2)
+    let output = rex.capture(&refs)?;
+    Ok(rex::ide_finish(&output, ui.json))
 }
 
 // ---------------------------------------------------------------------------
@@ -100,10 +121,14 @@ impl<'a> MacRex<'a> {
         })
     }
 
-    fn capture(&self, tail: &[&str]) -> Result<Output> {
+    fn args(&self, tail: &[&str]) -> Vec<String> {
         let mut args = vec!["--autostart=false".to_string()];
         args.extend(tail.iter().map(|arg| arg.to_string()));
-        capture_cleared(&self.program, &args)
+        args
+    }
+
+    fn capture(&self, tail: &[&str]) -> Result<Output> {
+        capture_cleared(&self.program, &self.args(tail))
     }
 
     fn capture_target(&self, target: &str, tail: &[&str]) -> Result<Output> {
@@ -1212,7 +1237,7 @@ fn doctor(ui: &Ui) -> Result<u8> {
         }
     }
 
-    for label in [LOGIN_LABEL, RETRY_LABEL] {
+    for label in AGENTS {
         let (loaded, installed) = launchagent_status(label);
         if loaded {
             ui.result(&format!("LaunchAgent: {label}"));
@@ -1222,7 +1247,7 @@ fn doctor(ui: &Ui) -> Result<u8> {
             actions = true;
         } else {
             ui.result(&format!("LaunchAgent: {label} is not installed"));
-            ui.hint("run `anix rex enable` or the host switch to install both agents");
+            ui.hint("run `anix rex enable` or the host switch to install all four agents");
             actions = true;
         }
     }
@@ -2623,7 +2648,7 @@ fn disable(ui: &Ui) -> Result<u8> {
             host::path(&root).display(),
             flags.tailscale
         ));
-        ui.would("delete local/rex-enrol.json and unload both LaunchAgents");
+        ui.would("delete local/rex-enrol.json and unload all four LaunchAgents");
         return Ok(0);
     }
     {
@@ -2639,7 +2664,7 @@ fn disable(ui: &Ui) -> Result<u8> {
     let mut unloaded = true;
     match gui_session() {
         Some(uid) => {
-            for label in [LOGIN_LABEL, RETRY_LABEL] {
+            for label in AGENTS {
                 let loaded = run_ok("launchctl", &["print", &format!("gui/{uid}/{label}")]);
                 if loaded {
                     unloaded &= bootout(&uid, label);
@@ -2654,8 +2679,8 @@ fn disable(ui: &Ui) -> Result<u8> {
         }
     }
     // launchd reads ~/Library/LaunchAgents again at the next GUI login. A
-    // bootout alone would let both agents come back and run on every login.
-    for label in [LOGIN_LABEL, RETRY_LABEL] {
+    // bootout alone would let the agents come back and run on every login.
+    for label in AGENTS {
         let Some(path) = agent_plist(label) else {
             continue;
         };
@@ -2675,7 +2700,7 @@ fn disable(ui: &Ui) -> Result<u8> {
     }
     ui.info(&format!("wrote {}", host::path(&root).display()));
     if unloaded {
-        ui.ok("Rex is disabled; both LaunchAgents are unloaded and removed, and the enrolment record is gone");
+        ui.ok("Rex is disabled; all four LaunchAgents are unloaded and removed, and the enrolment record is gone");
     } else {
         ui.warn("Rex is disabled, but a LaunchAgent did not unload or could not be removed");
         ui.hint("log out and back in, then delete the plist by hand if it returns");
@@ -2704,25 +2729,20 @@ mod tests {
     }
 
     #[test]
-    fn ide_fails_before_it_can_touch_rex_or_a_ttt_action() {
-        let options = crate::rex::IdeArgs {
-            session: None,
-            cwd: None,
+    fn mac_rex_args_disable_autostart_and_keep_the_tail() {
+        let ui = Ui::new(false, true);
+        let rex = MacRex {
+            ui: &ui,
+            program: "rex".to_string(),
         };
-        for json in [false, true] {
-            let ui = Ui::with_settings(
-                false,
-                true,
-                crate::ui::Settings {
-                    json,
-                    ..Default::default()
-                },
-            );
-            assert_eq!(ide(&ui, &options).unwrap(), 2);
-        }
         assert_eq!(
-            IDE_UNSUPPORTED,
-            "anix rex ide needs the Linux Rex host; the Mac Rex config has no ttt actions"
+            rex.args(&["do", "ttt_ide", "cwd=/tmp/proj"]),
+            vec![
+                "--autostart=false",
+                "do",
+                "ttt_ide",
+                "cwd=/tmp/proj"
+            ]
         );
     }
 
@@ -3115,9 +3135,16 @@ mod tests {
     }
 
     #[test]
-    fn the_launchagent_labels_are_the_two_agents() {
-        assert_eq!(LOGIN_LABEL, "anix-rex-login");
-        assert_eq!(RETRY_LABEL, "anix-rex-retry");
+    fn the_launchagent_labels_are_all_four_agents() {
+        assert_eq!(
+            AGENTS,
+            [
+                "anix-rex-login",
+                "anix-rex-retry",
+                "anix-rex-ttt",
+                "anix-rex-float-omo"
+            ]
+        );
     }
 
     #[test]
