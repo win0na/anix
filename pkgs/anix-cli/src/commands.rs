@@ -537,7 +537,9 @@ fn rom_pipeline(ui: &Ui, program: &str, args: &[String], log: &Path) -> String {
     );
     pipeline.push_str(" | awk ");
     pipeline.push_str(&quote(&filter));
-    pipeline.push_str(" | rom");
+    // The raw stream is kept for `tail_failed`, so keep the live view quiet:
+    // a successful switch needs the graph, not every builder log line.
+    pipeline.push_str(" | rom --log-lines=0");
     pipeline
 }
 
@@ -1005,8 +1007,8 @@ mod tests {
             pipeline.contains("tee /tmp/anix-state/anix/rebuild.log.raw | awk "),
             "{pipeline}"
         );
-        assert!(pipeline.ends_with("| rom"), "{pipeline}");
-        assert!(!pipeline.contains("| rom | tee"), "{pipeline}");
+        assert!(pipeline.ends_with("| rom --log-lines=0"), "{pipeline}");
+        assert!(!pipeline.contains("| rom --log-lines=0 | tee"), "{pipeline}");
         assert!(pipeline.contains("fflush()"), "{pipeline}");
     }
 }
