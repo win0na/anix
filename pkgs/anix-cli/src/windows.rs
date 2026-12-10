@@ -48,6 +48,27 @@ pub fn action(ui: &Ui, root: &Path, action: &str, args: &[(&str, &str)]) -> Resu
     run_action(ui, root, action, args, &[])
 }
 
+/// Start the Tailscale tray app when it is not running. The Windows service
+/// alone does not keep the node up: the app holds the local client session,
+/// and the backend drops to `NoState` as soon as the last client disconnects,
+/// so a CLI-only `tailscale up` cannot hold a node up. Run as the current user
+/// before the elevated action, so the app lands in the interactive session.
+pub fn start_tailscale_gui(ui: &Ui) -> Result<()> {
+    let program = crate::interop::powershell().unwrap_or_else(|| "powershell.exe".to_string());
+    let script = r#"$gui = Join-Path $env:ProgramFiles 'Tailscale\tailscale-ipn.exe'
+if ((Test-Path -LiteralPath $gui -PathType Leaf) -and -not (Get-Process -Name 'tailscale-ipn' -ErrorAction SilentlyContinue)) {
+  Start-Process -FilePath $gui | Out-Null
+}"#;
+    let output = proc::run(&program, &["-NoProfile", "-Command", script], Mode::Capture)?;
+    if !output.success() {
+        ui.note(&format!(
+            "could not start the Tailscale app on apc: {}",
+            output.stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
 /// Run one action and report its exit code; `None` means the process was
 /// killed. Interop distinguishes 0 (changed) from 3 (unchanged), so its caller
 /// cannot reduce the status to a bool.

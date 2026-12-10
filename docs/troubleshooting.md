@@ -22,9 +22,15 @@ appendWindowsPath=false
 
 Run `wsl --shutdown`, then start the distro again. `appendWindowsPath=false` is deliberate. `anix interop --fix` prints this block and exits 1. The error `off; powershell.exe did not run` takes the same fix.
 
-## `Tailscale did not report the node name apc`
+## `Tailscale did not start`
 
-The Windows node is not signed in, or the admin console has a pinned machine name. Sign in on `apc`, or in **Machines** choose **Edit machine name** and set `apc`. Then rerun `anix tailscale enable`.
+The Windows node is not running. Open the Tailscale app on `apc` and sign in,
+then rerun `anix tailscale enable`. The service alone is not enough: the tray
+app holds the local client session, and the node drops back to `NoState` when
+the app is not running.
+
+When the warning says `Tailscale is running as <name>`, open **Machines** in
+the admin console, choose **Edit machine name**, and set `apc`.
 
 ## Install is still running
 

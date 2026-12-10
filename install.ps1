@@ -90,7 +90,12 @@ function Get-CurrentUserSid {
 }
 function Remove-KeyFile([string]$Path) {
   if (-not $Path) { return }
-  Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  # The restricted DACL grants Delete and Read but not WriteAttributes, which
+  # Remove-Item -Force needs, so delete through the API first.
+  try { [IO.File]::Delete($Path) } catch { }
+  if (Test-Path -LiteralPath $Path) {
+    Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  }
   if (Test-Path -LiteralPath $Path) {
     Write-Warning "could not remove the temporary Tailscale key file $Path; delete it by hand"
   }
@@ -631,6 +636,16 @@ function Install-TailscaleExe {
   }
   $null
 }
+# The service alone does not keep the node connected: the tray app owns the
+# local client session, and the backend drops to NoState when the last client
+# disconnects. A CLI `tailscale up` therefore cannot hold the node up by
+# itself. Start the app when it is missing, before the status check.
+function Start-TailscaleGui {
+  $gui = Join-Path $env:ProgramFiles 'Tailscale\tailscale-ipn.exe'
+  if (-not (Test-Path -LiteralPath $gui -PathType Leaf)) { return }
+  if (Get-Process -Name 'tailscale-ipn' -ErrorAction SilentlyContinue) { return }
+  try { Start-Process -FilePath $gui | Out-Null } catch { }
+}
 function Get-TailscaleStatus([string]$Exe) {
   $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   try {
@@ -665,11 +680,21 @@ function Set-Tailscale {
   if ($service -and $service.Status -ne 'Running') {
     try { Start-Service -Name Tailscale } catch { }
   }
+  Start-TailscaleGui
   $status = $null
   for ($i = 0; $i -lt 10; $i++) {
     $status = Get-TailscaleStatus $exe
     if ($status) { break }
     Start-Sleep -Seconds 2
+  }
+  # A logged-in node comes back as soon as the app attaches. Wait briefly for
+  # Running before deciding to spend the auth key on a second login.
+  if ($status -and $status.BackendState -ne 'Running') {
+    for ($i = 0; $i -lt 6; $i++) {
+      Start-Sleep -Milliseconds 500
+      $status = Get-TailscaleStatus $exe
+      if ($status -and $status.BackendState -eq 'Running') { break }
+    }
   }
   # A node named apc that is stopped or waiting for login is not up. Only a
   # running node skips the enrollment/rename branch.
@@ -706,7 +731,14 @@ function Set-Tailscale {
         Say 'Tailscale is up as apc'; return $true
       }
     }
-    Write-Warning 'Tailscale did not report the node name apc; rename the machine in the Tailscale admin console (Machines, Edit machine name), then rerun anix tailscale enable'
+    if ($status -and $status.BackendState -eq 'Running') {
+      $name = [string]$status.Self.DNSName
+      if ([string]::IsNullOrWhiteSpace($name)) { $name = [string]$status.Self.HostName }
+      if ([string]::IsNullOrWhiteSpace($name)) { $name = 'another name' }
+      Write-Warning "Tailscale is running as $name, not apc; rename the machine in the admin console (Machines, Edit machine name), then rerun anix tailscale enable"
+    } else {
+      Write-Warning 'Tailscale did not start; open the Tailscale app on apc, sign in, then rerun anix tailscale enable'
+    }
     return $false
   } catch {
     Write-Warning "Tailscale setup failed: $($_.Exception.Message)"

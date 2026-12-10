@@ -913,6 +913,12 @@ pub(crate) fn ensure_windows_node(ui: &Ui, root: &Path) -> Result<bool> {
     if ui.dry_run || !probe::is_wsl() {
         return Ok(false);
     }
+    // The Windows backend needs the tray app to stay connected; the service
+    // alone drops to NoState when the local client exits. Start it as the
+    // user before the elevated action.
+    if let Err(error) = crate::windows::start_tailscale_gui(ui) {
+        ui.note(&format!("could not start the Tailscale app on apc: {error:#}"));
+    }
     let nix = Nix::new(ui, root, "anix");
     let secrets = Secrets::new(&nix);
     let keyfile = match secrets.tailscale_key() {
