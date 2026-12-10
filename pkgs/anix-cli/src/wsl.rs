@@ -616,6 +616,17 @@ fn key_members(
     members
 }
 
+/// A relative project root lives under each host's own `$HOME`, so the remote
+/// extraction must resolve `$HOME` instead of reusing this host's absolute
+/// path. An absolute root names the same path on both sides.
+fn remote_projects_parent(projects_dir: &str, parent: &str) -> String {
+    if projects_dir.starts_with('/') {
+        quote(parent)
+    } else {
+        "\"$HOME\"".to_string()
+    }
+}
+
 fn transfer_projects(ui: &Ui, cfg: &Config) -> Result<()> {
     // A project root on `/mnt/<drive>` is already the Windows share both
     // distros see; extracting onto it would copy the tree onto itself.
@@ -665,10 +676,9 @@ fn transfer_projects(ui: &Ui, cfg: &Config) -> Result<()> {
         quote(&parent),
         quote(name.as_ref())
     );
+    let remote_parent = remote_projects_parent(&cfg.projects_dir, &parent);
     let script = format!(
-        "set -euo pipefail\nmkdir -p {} && tar -xf - --keep-newer-files -C {}",
-        quote(&parent),
-        quote(&parent)
+        "set -euo pipefail\nmkdir -p {remote_parent} && tar -xf - --keep-newer-files -C {remote_parent}"
     );
     let remote = ui.command(
         "wsl.exe",
@@ -812,6 +822,22 @@ mod tests {
     fn the_image_is_pinned() {
         assert!(IMAGE_URL.ends_with("2605.7.2/nixos.wsl"));
         assert_eq!(IMAGE_SHA.len(), 64);
+    }
+
+    #[test]
+    fn a_relative_project_root_extracts_into_the_remote_home() {
+        assert_eq!(
+            remote_projects_parent("src", "/home/runner"),
+            "\"$HOME\""
+        );
+    }
+
+    #[test]
+    fn an_absolute_project_root_keeps_the_same_path() {
+        assert_eq!(
+            remote_projects_parent("/home/runner/src", "/home/runner"),
+            "/home/runner"
+        );
     }
 
     #[test]
