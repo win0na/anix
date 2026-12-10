@@ -145,7 +145,7 @@ fn inspect(facts: &Facts, loaded: &Loaded, requested: Option<Host>) -> Vec<Check
             Some(windows) if windows.elevated => {
                 checks.push(Check::ok("interop", crate::interop::summary(&windows)))
             }
-            // NixOS needs no Windows elevation: nothing after the migration
+            // NixOS needs no Windows elevation: nothing after the import
             // asks for it, so a token that is not elevated is expected.
             Some(windows) if nixos() => checks.push(
                 Check::ok("interop", crate::interop::summary(&windows))

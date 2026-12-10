@@ -7,7 +7,7 @@ plan. Not a sample of the author's personal writing.
 
 Models:
 - README: what it is, install, first run, command line, requirements, docs.
-- How-to: `install`, `migration`, `operate`, `herdr`. Action, result, stop.
+- How-to: `install`, `operate`, `herdr`. Action, result, stop.
 - Explanation: `how-it-works`. About the mechanism, no procedure.
 - Reference: `reference.md`. Neutral, generated, no instructions.
 
@@ -53,12 +53,12 @@ No "simply", "just", or "easy".
 | Page | Lines | Words |
 | --- | --- | --- |
 | `README.md` | 60 | 300 |
-| `install.md` | 60 | 490 |
-| `migration.md` | 60 | 500 |
-| `operate.md` | 90 | 500 |
+| `install.md` | 70 | 450 |
+| `operate.md` | 85 | 500 |
 | `herdr.md` | 75 | 450 |
-| `troubleshooting.md` | 100 | 600 |
-| `how-it-works.md` | 200 | 1200 |
+| `troubleshooting.md` | 115 | 660 |
+| `how-it-works.md` | 190 | 1350 |
+| `rex.md` | 140 | 950 |
 | `reference.md` | generated | - |
 
 `scripts/check.sh` enforces the ceilings. Change the numbers in

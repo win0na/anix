@@ -6,26 +6,32 @@ them. [Reference](reference.md) has flags, paths, and exit codes, and
 
 ## Install and first switch
 
-### The shell installer
+### Shell installer
 
 `install.sh` runs on Linux, WSL, and macOS. It refuses root, because sudo would
-put the checkout, keys, and secrets under `/root`. It refuses plain Linux
-without `/etc/NIXOS`, and it stops a WSL1 distro before Nix runs. WSL2 needs
-systemd, and macOS needs the Command Line Tools. It finds Nix on `PATH` or in the three profile locations, and installs it with
+put the checkout, keys, and secrets under `/root`. It stops on plain Linux
+without `/etc/NIXOS` and on WSL1 before Nix runs, and on WSL2 without systemd.
+On macOS it installs the Command Line Tools when they are missing.
+
+It finds Nix on `PATH` or in the three profile locations, and installs it with
 the anix cachix substituter when missing. It strips any `#...` from `ANIX_FLAKE`
 and runs `nix run "$flake#anix" -- install`.
 
-### The CLI install
+### CLI install
 
 `anix install` repeats the root and platform checks. On Ubuntu WSL it checks
 interop before Nix and exits 3 when interop is not elevated. A bare NixOS
 refuses, because only NixOS-WSL is supported.
 
 The checkout is `~/.config/anix`. `ANIX_ROOT` wins when it looks like a
-checkout. The command writes `local/anix.toml` atomically with mode 0600, where
-Linux reads `cfg.anix` and macOS reads `cfg.amac`, then writes `local/host.toml`
-with the host flags. On WSL it checks `.wslconfig` before the switch and stops
-at exit 3 when `wsl --shutdown` is needed.
+checkout. The command writes `local/host.toml` with the host flags, then
+`local/anix.toml` atomically with mode 0600, where Linux reads `cfg.anix` and
+macOS reads `cfg.amac`. On WSL it checks `.wslconfig` before the switch and
+stops at exit 3 when `wsl --shutdown` is needed.
+
+The guided path detects the user and time zone, defaults the project root and
+Mac identity, asks for confirmation, and shows one plan. `--yes` accepts the
+plan.
 
 The switch runs `nixos-rebuild switch` with temp and build directories on the
 Linux filesystem. A switch that exits 4 is accepted when every failed unit is
@@ -33,10 +39,10 @@ one WSL tolerates, such as `getty@tty1` or `nfs-server`. On a Mac the switch
 uses `amac` or `amac-intel`. The first Mac switch moves six `/etc` files aside
 as `.before-nix-darwin`, then runs nix-darwin 26.05's `darwin-rebuild switch`.
 
-Install offers `anix mac` unless `--no-mac`, a dry run, or no stored Mac
-password. With `--yes` and no password it prints why and skips.
+Install offers `anix mac` unless `--no-mac` or a dry run. With `--yes` and no
+stored password it warns and skips the Mac.
 
-### The Windows installer
+### Windows installer
 
 `install.ps1` runs one action: `Install`, `Import`, `Firewall`, `KeepAlive`,
 `Tssh`, `Interop`, or `Tailscale`. It elevates through gsudo and refuses a UAC
@@ -52,26 +58,6 @@ node `apc`.
 
 An existing distro is reused only at the anix destination. The install ends by
 running `anix install` as the distro user.
-
-### Migration
-
-`-Migrate` runs these steps:
-
-1. Stop Ubuntu, export it to `%TEMP%\anix-ubuntu-backup.tar`, and pass that path
-   to the inner install.
-2. Encrypt the tar with age to the personal recipient.
-3. Import NixOS and copy the checkout, keys, and project directories.
-4. Run a first switch when the login is missing.
-5. Start `anix install --yes` under tmux.
-
-Migration copies projects; a fresh import does not. The import branches on the
-distro: `Absent` imports, `Owned` keeps state, and `Foreign` or `Unknown`
-refuses.
-
-The script keeps the tar on a non-zero launcher exit and deletes it on 0, which
-only starts the tmux switch. The CLI never deletes a supplied tar. The Windows
-script reuses a `.age` only when it is newer than the Ubuntu disk, and the CLI
-reuses one after a decrypt test.
 
 ### Mac preparation
 
@@ -138,7 +124,7 @@ open panes, and `sidebar` shows the Explorer.
 Activation links four plugins. A failed link prints `herdr plugin link` but does
 not fail the switch.
 
-sshd listens on 4597 and accepts keys only.
+anix's sshd listens on 4597 and accepts keys only; the Mac uses port 22.
 
 OpenCode reads writable copies installed by activation. Headroom is a user
 service on `127.0.0.1:8787` for OpenCode's MCP server, provider, and plugin.
@@ -190,4 +176,4 @@ The OpenCode plugin list is in `home/default/opencode/opencode.json`.
 
 ## See also
 
-[Install](install.md) · [Migration](migration.md) · [Operate](operate.md) · [Herdr](herdr.md) · [Troubleshooting](troubleshooting.md) · [Reference](reference.md)
+[Install](install.md) · [Operate](operate.md) · [Herdr](herdr.md) · [Troubleshooting](troubleshooting.md) · [Reference](reference.md)

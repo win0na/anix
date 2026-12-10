@@ -20,7 +20,6 @@ mod host;
 mod install;
 mod interop;
 mod mac;
-mod migrate;
 mod nix;
 mod probe;
 mod proc;
@@ -32,6 +31,7 @@ mod ssh;
 mod tailscale;
 mod ui;
 mod windows;
+mod wsl;
 
 use cli::{Cli, Command};
 use config::Config;

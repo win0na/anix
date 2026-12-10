@@ -85,6 +85,29 @@ fn validate_user(key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// The Linux login `provision::sanitize_user` produces and the first switch can
+/// use: `[a-z_][a-z0-9_-]*`, never `root` and never empty. `validate` is looser
+/// (it also allows dots and other names macOS accepts), so a value it takes
+/// would otherwise reach an import or a prompt as `root`.
+pub(crate) fn validate_login(name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("the Linux user must not be empty");
+    }
+    if name == "root" {
+        bail!("the Linux user must not be root; use your own login");
+    }
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() || first == '_' => {}
+        _ => bail!("the Linux user must start with a lowercase letter or underscore: {name:?}"),
+    }
+    if !chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-') {
+        bail!("the Linux user must use only letters, digits, underscore and dash: {name:?}");
+    }
+    Ok(())
+}
+
+
 /// Mirror the checks `flake.nix` applies to `projectsDir`.
 pub fn validate_projects_dir(config: &Config) -> Result<()> {
     let value = config.projects_dir.as_str();
@@ -594,6 +617,18 @@ mod tests {
         let reread: Config = toml::from_str(&written).unwrap();
         assert_eq!(reread, parsed);
         reread.validate().unwrap();
+    }
+
+    #[test]
+    fn a_login_matches_the_provision_sanitizer() {
+        for name in ["winona", "_svc", "jane-doe", "u123"] {
+            assert!(validate_login(name).is_ok(), "{name}");
+        }
+        for name in ["", "root", "Winona", "jane.doe", "1winona", "-x", "a b"] {
+            assert!(validate_login(name).is_err(), "{name}");
+        }
+        assert!(validate_login("root").unwrap_err().to_string().contains("root"));
+        assert!(validate_login("").unwrap_err().to_string().contains("empty"));
     }
 
     #[test]

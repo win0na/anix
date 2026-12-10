@@ -55,7 +55,6 @@ user=""
 image_url=""
 image_sha256=""
 yes=0
-migrate=0
 no_mac=0
 auth_key_file=""
 while (($#)); do
@@ -68,7 +67,6 @@ while (($#)); do
     -ImageSha256) image_sha256=$2; shift 2 ;;
     -AuthKeyFile) auth_key_file=$2; shift 2 ;;
     -Yes) yes=1; shift ;;
-    -Migrate) migrate=1; shift ;;
     -NoMac) no_mac=1; shift ;;
     *) shift ;;
   esac
@@ -94,7 +92,7 @@ case "$action" in
     user=${ANIX_E2E_USER:-${E2E_USER:-winona}}
     dir=$ANIX_E2E_WSL_ROOT/distros/$distro
     mkdir -p "$dir/home/$user" "$dir/users" "$dir/root"
-    log "imported $distro for $user destination=$destination image=$image_url sha=$image_sha256 yes=$yes migrate=$migrate no_mac=$no_mac"
+    log "imported $distro for $user destination=$destination image=$image_url sha=$image_sha256 yes=$yes no_mac=$no_mac"
     ;;
   Firewall|KeepAlive|Tssh|Interop) log "$action $distro $user" ;;
   Tailscale)

@@ -148,32 +148,6 @@ impl<'a> Nix<'a> {
             .capture_env("nix", &self.tool_bin_args(package, bin, args), env)
     }
 
-    /// Resolve a tool to an executable path, building it when absent.
-    pub fn tool_path(&self, package: &str, bin: &str) -> Result<String> {
-        if on_path(bin) {
-            return Ok(bin.to_string());
-        }
-        let flake = self.flake();
-        let input = format!("{}#{package}", self.input());
-        let output = self.capture(&[
-            "build",
-            "--no-link",
-            "--print-out-paths",
-            "--inputs-from",
-            &flake,
-            &input,
-        ])?;
-        if !output.success() {
-            bail!(
-                "could not build {} from {}: {}",
-                input,
-                flake,
-                output.stderr.trim()
-            );
-        }
-        Ok(format!("{}/bin/{bin}", output.stdout.trim()))
-    }
-
     /// Run a nixpkgs tool that reads its input on stdin.
     pub fn tool_bin_capture_stdin(
         &self,

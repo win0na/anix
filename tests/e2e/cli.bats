@@ -77,6 +77,12 @@ SH
   [[ ! -e "$XDG_STATE_HOME/anix" ]] || { echo "dry run created a state directory"; return 1; }
 }
 
+@test "install rejects the removed --migrate flag as a usage error" {
+  e2e_run_split "$ANIX_CLI" install --migrate --dry-run
+  [ "$status" -eq 2 ] || { echo "$output"; echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "--migrate"
+}
+
 @test "an existing checkout without host.toml stays off" {
   run "$ANIX_CLI" install --dry-run --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }

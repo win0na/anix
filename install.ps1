@@ -4,7 +4,6 @@ param(
   [ValidateSet('Install', 'Import', 'Firewall', 'KeepAlive', 'Tssh', 'Interop', 'Tailscale')]
   [string]$Action = 'Install',
   [switch]$Yes,
-  [switch]$Migrate,
   [switch]$NoMac,
   [switch]$NoTailscale,
   # Key path for the Tailscale action or the WSL install. The action reads it
@@ -234,33 +233,6 @@ function ConvertTo-AnixName([string]$Name) {
   if ($n.Length -gt 32) { $n = $n.Substring(0, 32).TrimEnd('-') }
   $n
 }
-# Single-quote a value for bash. A Windows name such as O'Brien, or a path with
-# a quote, must reach the inner command unchanged.
-function BashQuote([string]$Value) { "'" + ($Value -replace "'", "'\''") + "'" }
-# root's `wsl --exec` PATH has no id; probe the absolute paths each platform uses.
-# A login that resolves to uid 0 is never usable: the inner install refuses root.
-function Test-LinuxLogin([string]$Distro, [string]$Name) {
-  if (-not $Name) { return $false }
-  foreach ($id in @('/run/current-system/sw/bin/id', '/usr/bin/id')) {
-    $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    $uid = (& wsl.exe -d $Distro -u $Name -- $id -u $Name 2>$null | Out-String).Trim()
-    $ok = ($LASTEXITCODE -eq 0)
-    $ErrorActionPreference = $saved
-    if ($ok) { return (($uid -match '^\d+$') -and ([int64]$uid -ne 0)) }
-  }
-  $false
-}
-# The login a bare `wsl -d <distro>` starts, which is what `--exec` uses.
-function Get-DefaultLogin([string]$Distro) {
-  $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-  $name = (& wsl.exe -d $Distro -- /usr/bin/whoami 2>$null | Out-String).Trim()
-  if ($LASTEXITCODE -ne 0 -or -not $name) {
-    $name = (& wsl.exe -d $Distro -- whoami 2>$null | Out-String).Trim()
-  }
-  $ok = ($LASTEXITCODE -eq 0)
-  $ErrorActionPreference = $saved
-  if ($ok) { $name } else { '' }
-}
 # The registered distro's BasePath; HKCU Lxss is where WSL records it.
 function Get-DistroPath([string]$Name) {
   $root = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
@@ -287,54 +259,6 @@ function Test-AnixDistro([string]$Name, [string]$Destination) {
   $wanted = Normalize-AnixPath $Destination
   if (-not $actual -or -not $wanted) { return $false }
   $actual -eq $wanted
-}
-# The registered distro's disk; reuse Get-DistroPath so both checks agree.
-function Get-DistroDisk([string]$Name) {
-  $base = Get-DistroPath $Name
-  if (-not $base) { return $null }
-  foreach ($file in @('ext4.vhdx', 'disk', 'rootfs')) {
-    $path = Join-Path $base $file
-    if (Test-Path -LiteralPath $path -PathType Leaf) { return (Get-Item -LiteralPath $path) }
-  }
-  $null
-}
-# A dynamic VHDX grows with its data; a sparse one reports its virtual size.
-# fsutil's valid-data length is the written portion; return null when its output
-# is localized or refused so the caller can fall back to the file length.
-function Get-AllocatedBytes([IO.FileInfo]$File) {
-  $length = $File.Length
-  $text = ''
-  $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-  try {
-    $text = (& fsutil.exe file queryvaliddata $File.FullName 2>$null | Out-String)
-  } catch {
-    $text = ''
-  }
-  $ErrorActionPreference = $saved
-  # English fsutil prints "0x... (13,107,200 bytes)": the hex value needs no
-  # locale, and the parenthesized decimal can carry thousands separators.
-  $valid = $null
-  $hex = [regex]::Match($text, '0x([0-9A-Fa-f]+)')
-  if ($hex.Success) {
-    try { $valid = [Convert]::ToInt64($hex.Groups[1].Value, 16) } catch { $valid = $null }
-  }
-  if (-not $valid) {
-    $match = [regex]::Match($text, '\(([0-9][0-9,.\s]*)(?: bytes)?\)')
-    if ($match.Success) {
-      $digits = $match.Groups[1].Value -replace '[,.\s]', ''
-      try { $valid = [int64]$digits } catch { $valid = $null }
-    }
-  }
-  if ($valid -gt 0 -and $valid -le $length) { return $valid }
-  $null
-}
-function Get-FreeBytes([string]$Path) {
-  $root = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Path))
-  try { return (New-Object IO.DriveInfo($root)).AvailableFreeSpace }
-  catch {
-    try { return ((Get-PSDrive -Name $root.Substring(0, 1)).Free) }
-    catch { return 0 }
-  }
 }
 function Get-Gsudo {
   $cmd = Get-Command gsudo -ErrorAction SilentlyContinue
@@ -418,7 +342,6 @@ or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH.
   if ($AuthKeyFile -and -not $NoTailscale) { $forward += @('-AuthKeyFile', $AuthKeyFile) }
   if ($scriptSha) { $forward += @('-StagedSha256', $scriptSha) }
   if ($Yes) { $forward += '-Yes' }
-  if ($Migrate) { $forward += '-Migrate' }
   if ($NoMac) { $forward += '-NoMac' }
   if ($NoTailscale) { $forward += '-NoTailscale' }
   Say 'restarting elevated with gsudo'
@@ -807,18 +730,6 @@ function Test-Wsl {
   & wsl.exe --status *> $null
   $ready = ($LASTEXITCODE -eq 0); $ErrorActionPreference = $saved; $ready
 }
-# Every distro whose /etc/os-release says Ubuntu, in wsl -l order. A stale
-# Ubuntu registered before the real Ubuntu-24.04 must not win just by order;
-# the caller picks the first one that also has a usable login.
-function Find-Ubuntu {
-  $found = New-Object System.Collections.Generic.List[string]
-  foreach ($candidate in Get-Distros) {
-    $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    $release = & wsl.exe -d $candidate -u root -- cat /etc/os-release 2>$null; $ErrorActionPreference = $saved
-    if ($LASTEXITCODE -eq 0 -and ($release -join "`n") -match 'ID=ubuntu') { $found.Add($candidate) }
-  }
-  $found
-}
 # Whether a distro's login exists: Present, Absent, or Unknown. root's PATH from
 # wsl --exec has no id, hence the absolute path. Only id's own "no such user"
 # means the login is absent; a distro that cannot start is unknown, never absent.
@@ -832,15 +743,6 @@ function Get-AnixLoginState([string]$Name, [string]$Login) {
   'Unknown'
 }
 function Invoke-Install {
-  # The migration always imports NixOS at %LOCALAPPDATA%\anix\NixOS; a custom
-  # -Distro or -Destination would silently install somewhere else. Refuse it
-  # before WSL is touched.
-  if ($Migrate) {
-    $migrateDest = Join-Path $env:LOCALAPPDATA 'anix\NixOS'
-    if ($Distro -ne 'NixOS' -or $Destination -ne $migrateDest) {
-      Fail "-Migrate always installs NixOS at $migrateDest; drop -Distro and -Destination"
-    }
-  }
   $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'; & wsl.exe --update | Out-Host
   if ($LASTEXITCODE -ne 0) { Write-Warning 'wsl --update failed; continuing with the installed WSL' }
   $ErrorActionPreference = $saved
@@ -880,232 +782,6 @@ function Invoke-Install {
     $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     & wsl.exe --shutdown | Out-Null
     $ErrorActionPreference = $saved
-  }
-  if ($Migrate) {
-    # Snapshot each distro's disk before Find-Ubuntu starts one, so a backup is
-    # judged against the disk as it was, not after the probe wrote to it.
-    $diskByDistro = @{}
-    foreach ($d in @(Get-Distros)) {
-      $info = Get-DistroDisk $d
-      if ($info) { $diskByDistro[$d] = $info }
-    }
-    $ubuntus = @(Find-Ubuntu)
-    if ($ubuntus.Count -gt 0) {
-      # --exec without -u runs the distro default, which is root on a fresh
-      # Ubuntu; the inner install refuses root. The Windows account name
-      # (Winona) and the Ubuntu login (winona) differ, so try -User, its
-      # sanitized form, then the distro's default login, and use the first
-      # existing non-root uid. root is never a candidate. Every Ubuntu is
-      # tried, so a stale distro registered first cannot decide the export.
-      $ubuntu = $null
-      $runAs = $null
-      $triedBy = New-Object System.Collections.Generic.List[string]
-      foreach ($candidate in $ubuntus) {
-        $candidates = New-Object System.Collections.Generic.List[string]
-        foreach ($name in @($User, (ConvertTo-AnixName $User), (Get-DefaultLogin $candidate))) {
-          if (-not $name) { continue }
-          if ($name -ceq 'root') { continue }
-          if (-not $candidates.Contains($name)) { $candidates.Add($name) }
-        }
-        $tried = if ($candidates.Count) { $candidates -join ', ' } else { 'none' }
-        $triedBy.Add("${candidate}: $tried")
-        foreach ($name in $candidates) {
-          if (Test-LinuxLogin $candidate $name) { $ubuntu = $candidate; $runAs = $name; break }
-        }
-        if ($ubuntu) { break }
-      }
-      if (-not $ubuntu) {
-        Fail "no Ubuntu distro has a usable login; tried $($triedBy -join '; '). Start one as your user or pass -User <login>"
-      }
-      $ubuntuDisk = $diskByDistro[$ubuntu]
-      $flags = '--migrate'
-      if ($Yes) { $flags += ' --yes' }
-      if ($NoMac) { $flags += ' --no-mac' }
-      if ($NoTailscale) { $flags += ' --no-tailscale' }
-      Say "migrating from $ubuntu as $runAs"
-
-      # The inner install.sh must import the same image as this script. Every
-      # interpolated value is bash-quoted so an apostrophe (O'Brien, a path)
-      # cannot break the command line.
-      $imageEnv = "ANIX_IMAGE_URL=$(BashQuote $ImageUrl) ANIX_IMAGE_SHA=$(BashQuote $ImageSha256)"
-      $backupEnv = ''
-      $tar = $null
-      # Set once the distro is stopped for the export; the reuse and supplied-tar
-      # paths still need a terminate before the inner install.
-      $stopped = $false
-      $envTar = if ($env:ANIX_BACKUP_TAR) { $env:ANIX_BACKUP_TAR } else { '' }
-      if ($envTar -and (Test-Path -LiteralPath $envTar -PathType Leaf) -and
-        ((Get-Item -LiteralPath $envTar).Length -gt 0)) {
-        # wslpath cannot convert a relative Windows path, so forward an absolute
-        # one. Test-Path resolves against the PowerShell location while
-        # [IO.Path]::GetFullPath uses the process cwd, which a caller may have
-        # changed; resolve through PowerShell and forward exactly what was
-        # re-checked.
-        $resolved = $null
-        try { $resolved = (Resolve-Path -LiteralPath $envTar).ProviderPath } catch { $resolved = $null }
-        if (-not $resolved -or -not (Test-Path -LiteralPath $resolved -PathType Leaf) -or
-          ((Get-Item -LiteralPath $resolved).Length -le 0)) {
-          Fail "ANIX_BACKUP_TAR=$envTar could not be resolved to a non-empty file; set it to an absolute path or clear it"
-        }
-        $envTar = $resolved
-        # A tar exported by hand already holds the distro; do not export again
-        # and never delete a tar this script did not create. The one exception
-        # is this script's own kept export (the path the failure message
-        # prints): adopt it so a successful rerun removes it.
-        $keptTar = Join-Path $env:TEMP 'anix-ubuntu-backup.tar'
-        if ((Normalize-AnixPath $envTar) -eq (Normalize-AnixPath $keptTar)) { $tar = $envTar }
-        Say "using the supplied backup tar $envTar"
-        $backupEnv = " ANIX_BACKUP_TAR=$(BashQuote $envTar)"
-      } else {
-        if ($envTar) { Write-Warning "ANIX_BACKUP_TAR=$envTar is missing or empty; exporting instead" }
-        $agePath = Join-Path $env:USERPROFILE 'anix-ubuntu-backup.tar.age'
-        $reuseBackup = $false
-        if ($ubuntuDisk -and (Test-Path -LiteralPath $agePath -PathType Leaf) -and
-          ((Get-Item -LiteralPath $agePath).Length -gt 0)) {
-          # A .age older than the disk no longer describes the distro; when the
-          # disk time is unknown, export rather than trust the backup.
-          $reuseBackup = ((Get-Item -LiteralPath $agePath).LastWriteTimeUtc -gt $ubuntuDisk.LastWriteTimeUtc)
-        }
-        if ($reuseBackup) {
-          # The CLI reuses a non-empty .age and never exports again; a fresh
-          # export would silently overwrite a good backup.
-          Say "reusing backup $agePath"
-        } else {
-          # A running distro cannot export itself through wsl.exe, so stop it and
-          # export from Windows here; the inner CLI only encrypts the tar. The
-          # tar and the encrypted copy exist together, so require room for both
-          # and fail before terminating the distro.
-          $tar = Join-Path $env:TEMP 'anix-ubuntu-backup.tar'
-          $manual = Join-Path $env:USERPROFILE 'anix-ubuntu-backup.tar'
-          # fsutil's allocated size is the only trustworthy measure; the file
-          # length is only the allocated size for a dynamic VHDX and the virtual
-          # size (~1 TB) for a sparse one, so never fail the export on it.
-          $sizeKnown = $false
-          if ($ubuntuDisk) {
-            $size = Get-AllocatedBytes $ubuntuDisk
-            if ($size) {
-              $sizeKnown = $true
-            } else {
-              # fsutil output can be localized or refused by policy; a dynamic
-              # VHDX's file length is its allocated size, so fall back to it
-              # instead of failing a valid export.
-              try { $size = (Get-Item -LiteralPath $ubuntuDisk.FullName).Length } catch { $size = 0 }
-            }
-          } else {
-            # No disk file to measure: 4 GB is a deliberate conservative
-            # estimate, not a sparse virtual length, so keep the real Fail.
-            $size = [int64]4GB
-            $sizeKnown = $true
-          }
-          if (-not $size) {
-            # The disk file vanished or cannot be read. Warn and export without
-            # the free-space check rather than fail; an export that really runs
-            # out of space still fails at wsl --export.
-            Write-Warning "could not read the allocated size of $($ubuntuDisk.FullName); exporting without the free-space check. If it fails, export manually from Windows: wsl --terminate $ubuntu; wsl --export $ubuntu `"$manual`"; then set ANIX_BACKUP_TAR=`"$manual`" and rerun."
-          } else {
-            $tarRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($tar))
-            $ageRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($env:USERPROFILE))
-            $sameDrive = ($tarRoot -ieq $ageRoot)
-            $needTar = if ($sameDrive) { $size * 2 + 1GB } else { $size + 1GB }
-            $needAge = if ($sameDrive) { 0 } else { $size + 1GB }
-            $freeTar = Get-FreeBytes $tar
-            $freeAge = Get-FreeBytes $env:USERPROFILE
-            if ($freeTar -lt $needTar -or $freeAge -lt $needAge) {
-              $needText = if ($sameDrive) {
-                "need about $([Math]::Ceiling($needTar / 1GB)) GB free on $tarRoot"
-              } else {
-                "need about $([Math]::Ceiling($needTar / 1GB)) GB on $tarRoot and $([Math]::Ceiling($needAge / 1GB)) GB on $ageRoot"
-              }
-              $haveText = if ($sameDrive) {
-                "have $([Math]::Floor($freeTar / 1GB)) GB"
-              } else {
-                "have $([Math]::Floor($freeTar / 1GB)) GB and $([Math]::Floor($freeAge / 1GB)) GB"
-              }
-              if (-not $sizeKnown) {
-                # $size came from the file length, not fsutil. A sparse VHDX's
-                # length is its virtual size, which would abort an export that
-                # fits, so skip the check and let wsl --export decide.
-                Write-Warning "not enough free space for an export of about $([Math]::Floor($size / 1GB)) GB ($needText, $haveText). A sparse VHDX reports its virtual size rather than its allocated data, so the check is skipped; the export may still fail. If it does, export manually from Windows:`n  wsl --terminate $ubuntu`n  wsl --export $ubuntu `"$manual`"`nthen set ANIX_BACKUP_TAR=`"$manual`" and rerun."
-              } else {
-                Fail "not enough free space to export ${ubuntu}: $needText, $haveText. Free space, or export manually from Windows:`n  wsl --terminate $ubuntu`n  wsl --export $ubuntu `"$manual`"`nthen set ANIX_BACKUP_TAR=`"$manual`" and rerun; the anix CLI encrypts it."
-              }
-            }
-          }
-          Remove-Item -LiteralPath $tar -Force -ErrorAction SilentlyContinue
-          Say "exporting $ubuntu to $tar"
-          & wsl.exe --terminate $ubuntu | Out-Null
-          $stopped = $true
-          & wsl.exe --export $ubuntu $tar | Out-Host
-          if ($LASTEXITCODE -ne 0) {
-            Remove-Item -LiteralPath $tar -Force -ErrorAction SilentlyContinue
-            Fail "wsl --export $ubuntu failed with $LASTEXITCODE"
-          }
-          $backupEnv = " ANIX_BACKUP_TAR=$(BashQuote $tar)"
-        }
-      }
-      # The inner CLI checks Windows interop at startup; a distro left running by
-      # Find-Ubuntu or the login probe would hand it the old console state and
-      # exit 3. Stop it after the backup decision, before the inner install.sh,
-      # on every path; the export branch already stopped it to export.
-      if (-not $stopped) { & wsl.exe --terminate $ubuntu | Out-Null }
-      # The migration runs install.sh inside Ubuntu, so the key path must be a
-      # path that distro can read. The outer elevation already staged a
-      # restricted Windows copy; convert that copy, never the original.
-      $keyEnv = ''
-      if ($AuthKeyFile -and -not $NoTailscale) {
-        if (-not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
-          Fail "-AuthKeyFile $AuthKeyFile does not exist or is not a file"
-        }
-        $resolvedKey = (Resolve-Path -LiteralPath $AuthKeyFile).ProviderPath
-        $wslKey = (& wsl.exe -d $ubuntu -- wslpath -u $resolvedKey 2>$null | Select-Object -First 1)
-        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslKey)) {
-          Fail "could not convert -AuthKeyFile $AuthKeyFile to the $ubuntu WSL path"
-        }
-        $keyEnv = " ANIX_TAILSCALE_KEY_FILE=$(BashQuote ([string]$wslKey).Trim())"
-      }
-      # Prefer the install.sh staged next to this script (or the repo root), so
-      # the inner run uses the same revision as the CLI. base64 keeps the shell
-      # bytes intact; the argument must avoid double quotes because PowerShell
-      # 5.1 splits them before wsl.exe sees them.
-      $staged = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'install.sh' } else { '' }
-      $b64 = ''
-      if ($staged -and (Test-Path -LiteralPath $staged)) {
-        $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($staged))
-      }
-      if ($b64) {
-        # A fixed /tmp path clobbers a concurrent run's file and is left behind
-        # on failure; use the sibling mktemp + trap pattern.
-        $inner = "f=`$(mktemp); trap 'rm -f `$f' EXIT; printf %s $(BashQuote $b64) | base64 -d > `$f && " +
-          "$imageEnv$backupEnv$keyEnv ANIX_FLAKE=$(BashQuote $Flake) bash `$f $flags"
-      } else {
-        # `irm | iex` has no script path; fetch the same revision as this
-        # script instead of hard-coding main. For a path:, https:, or pull
-        # request flake that revision is still main, so there is no install.sh
-        # matching the flake; ask for the file instead of running main's.
-        if (-not $selfGiven -and -not $pinnedOk) {
-          Fail "cannot fetch install.sh for $Flake; the migration must run the same revision as install.ps1. Save install.sh beside install.ps1 and rerun:
-  iwr $($defaultSelf -replace 'install\.ps1$', 'install.sh') -OutFile install.sh"
-        }
-        $url = $SelfUrl -replace 'install\.ps1$', 'install.sh'
-        $inner = "f=`$(mktemp); trap 'rm -f `$f' EXIT; curl -fsSL $(BashQuote $url) -o `$f && " +
-          "$imageEnv$backupEnv$keyEnv ANIX_FLAKE=$(BashQuote $Flake) bash `$f $flags"
-      }
-      # --exec keeps stdin on the console, so an interactive inner install can
-      # still prompt.
-      & wsl.exe -d $ubuntu -u $runAs --exec bash -lc $inner
-      $code = $LASTEXITCODE
-      # The tar is a local copy made here; keep it after a failure so a retry
-      # does not have to export again, and remove it once the inner install is
-      # done with it. Only $tar is ever touched: a supplied tar other than this
-      # script's own kept export is never assigned to it.
-      if ($tar -and $code -eq 0) {
-        Remove-Item -LiteralPath $tar -Force -ErrorAction SilentlyContinue
-      } elseif ($tar) {
-        Write-Host "kept the $ubuntu export; rerun with ANIX_BACKUP_TAR=`"$tar`" to reuse it"
-      }
-      exit $code
-    }
-    Write-Warning 'no Ubuntu WSL distro to migrate; installing fresh'
   }
   $anixUser = ConvertTo-AnixName $User
   $needsProvision = $true

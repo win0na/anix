@@ -4,7 +4,6 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::{self, Config};
 use crate::install;
-use crate::migrate;
 use crate::nix;
 use crate::proc::{self, Mode};
 use crate::ui::{quote, Ui};
@@ -150,12 +149,26 @@ fn user_exists(name: &str) -> Result<bool> {
                 continue;
             }
         };
-        return migrate::user_probe_result(output.success(), &output.stderr)
+        return user_probe_result(output.success(), &output.stderr)
             .with_context(|| format!("probing {name}"));
     }
     Err(last_error
         .expect("at least one id probe was attempted")
         .context(format!("probing {name}")))
+}
+
+/// Whether an `id -u` probe failure means the account is absent. Anything else
+/// (a missing distro, a missing binary, a killed process) is a probe failure,
+/// not an answer. Pure, for tests.
+fn user_probe_result(success: bool, stderr: &str) -> Result<bool> {
+    if success {
+        return Ok(true);
+    }
+    let text = stderr.to_ascii_lowercase();
+    if text.contains("no such user") || text.contains("unknown user") {
+        return Ok(false);
+    }
+    bail!("could not tell whether the user exists: {stderr}")
 }
 
 /// Where the config being provisioned came from.
@@ -377,5 +390,24 @@ mod tests {
         // Only "no such user" reads as absent; a probe failure is an error,
         // never an absent login that would be provisioned over.
         assert!(!user_exists("anix-no-such-user-7f3a").unwrap());
+    }
+
+    #[test]
+    fn a_user_probe_failure_is_not_an_absent_user() {
+        assert_eq!(user_probe_result(true, "").unwrap(), true);
+        assert_eq!(
+            user_probe_result(false, "id: 'winona': no such user").unwrap(),
+            false
+        );
+        // A missing distro or an unusable binary must stop the run with the
+        // output, not look like the image's userless state.
+        let error = user_probe_result(
+            false,
+            "There is no distribution with the supplied name.",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no distribution"), "{error}");
+        assert!(user_probe_result(false, "id: unknown user").is_ok());
     }
 }

@@ -219,7 +219,7 @@ mod tests {
             .nth(1)
             .and_then(|rest| rest.split("\n### ").next())
             .expect("no anix install section");
-        assert!(install.contains("`--migrate`"), "{install}");
+        assert!(install.contains("`--minimal`"), "{install}");
         assert!(
             !install.contains("`--yes`") && !install.contains("`--dry-run`"),
             "anix install repeats the global flags:\n{install}"

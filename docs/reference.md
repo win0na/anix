@@ -60,10 +60,9 @@ Install or update this host
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `--migrate` |  | Export Ubuntu before importing NixOS (Ubuntu WSL only) |
 | `--no-mac` |  | Skip preparing the Mac after the switch |
 | `--keep-filevault` |  | Keep FileVault on. The default disables it so auto-login can work |
-| `--minimal` |  | First switch with Tailscale and Rex off; enable them after the host boots |
+| `--minimal` |  | Set Tailscale and Rex off; enable them after the host boots |
 | `--tailscale` |  | Enable host Tailscale. A fresh install also enables Rex |
 | `--no-tailscale` |  | Leave host Tailscale and Rex off (CI/scratch only; implies --no-mac) |
 | `--provision-user <NAME>` |  | Provision the first non-root user in a fresh NixOS-WSL image (root only) |
@@ -76,7 +75,7 @@ Prepare the Mac over SSH and start its first switch (run on anix)
 | --- | --- | --- |
 | `--no-first-switch` |  | Prepare the Mac and add its host key, then stop before the first switch |
 | `--keep-filevault` |  | Keep FileVault on. The default disables it so auto-login can work |
-| `--minimal` |  | First switch with Tailscale and Rex off; enable them after the host boots |
+| `--minimal` |  | Set Tailscale and Rex off; enable them after the host boots |
 
 | Command | What it does |
 | --- | --- |
@@ -471,7 +470,7 @@ Build and install an iOS app on the Mac
 | `projectsDir` | `src` | Shared project root, relative to the home directory or absolute under it or `/mnt/<letter>/<path>` |
 | `timeZone` | `UTC` | IANA zone written to `time.timeZone`; `UTC` or `Area/City` |
 
-Logins accept letters, digits, dot, underscore, and dash. `projectsDir` rejects `/`, empty segments, hidden segments, a bare `/mnt/<letter>` or `/mnt/<letter>/`, `/mnt/wsl*`, and protected names such as `Documents` or `Library`.
+The `anix` login is `[a-z_][a-z0-9_-]*`. `amac` accepts letters, digits, dot, underscore, and dash. `projectsDir` rejects `/`, empty segments, hidden segments, a bare `/mnt/<letter>` or `/mnt/<letter>/`, `/mnt/wsl*`, and protected names such as `Documents` or `Library`.
 
 | `local/host.toml` key | Absent | Meaning |
 | --- | --- | --- |

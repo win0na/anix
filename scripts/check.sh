@@ -766,8 +766,6 @@ grep -Fq "if (\$AuthKeyFile -and -not \$NoTailscale) { \$forward += @('-AuthKeyF
   fail "install.ps1 drops or forwards -AuthKeyFile under -NoTailscale when it elevates"
 grep -Fq "if (\$Yes) { \$forward += '-Yes' }" "$repo_root/install.ps1" ||
   fail "install.ps1 drops -Yes when it elevates"
-grep -Fq "if (\$Migrate) { \$forward += '-Migrate' }" "$repo_root/install.ps1" ||
-  fail "install.ps1 drops -Migrate when it elevates"
 grep -Fq "if (\$NoMac) { \$forward += '-NoMac' }" "$repo_root/install.ps1" ||
   fail "install.ps1 drops -NoMac when it elevates"
 grep -Fq 'ANIX_TAILSCALE_KEY_FILE=' "$repo_root/install.ps1" ||
@@ -777,10 +775,19 @@ grep -Fq "$staging" "$repo_root/install.ps1" ||
   fail "install.ps1 does not stage the key inside the elevation guard"
 grep -Fq 'if ($stagedKey) { Remove-KeyFile $stagedKey }' "$repo_root/install.ps1" ||
   fail "install.ps1 does not remove the staged key after elevation"
-grep -Fq "if (\$NoTailscale) { \$flags += ' --no-tailscale' }" "$repo_root/install.ps1" ||
-  fail "install.ps1 drops -NoTailscale from the migrate command"
-grep -Fq '$keyEnv = " ANIX_TAILSCALE_KEY_FILE=' "$repo_root/install.ps1" ||
-  fail "install.ps1 drops -AuthKeyFile from the migrate command"
+grep -Fq "if (\$NoTailscale) { \$install += '--no-tailscale' }" "$repo_root/install.ps1" ||
+  fail "install.ps1 drops -NoTailscale from the install command"
+grep -Fq '$installEnv += "ANIX_TAILSCALE_KEY_FILE=' "$repo_root/install.ps1" ||
+  fail "install.ps1 drops -AuthKeyFile from the install command"
+image_url=$(grep -o 'https://github.com/nix-community/NixOS-WSL/releases/download/[^"]*' \
+  "$repo_root/pkgs/anix-cli/src/wsl.rs" | head -1 || true)
+image_sha=$(sed -n 's/.*const IMAGE_SHA: &str = "\([0-9a-f]*\)".*/\1/p' \
+  "$repo_root/pkgs/anix-cli/src/wsl.rs" || true)
+[[ -n $image_url && -n $image_sha ]] || fail "wsl.rs image pin is missing"
+grep -Fq "$image_url" "$repo_root/install.ps1" ||
+  fail "install.ps1 image URL drifts from wsl.rs"
+grep -Fq "$image_sha" "$repo_root/install.ps1" ||
+  fail "install.ps1 image SHA drifts from wsl.rs"
 grep -Fq '$text = if ($bytes.Length -ge 2 -and $bytes[0] -eq 0) {' "$repo_root/install.ps1" ||
   fail "install.ps1 does not detect a BOM-less big-endian UTF-16 key"
 grep -Fq '[Text.Encoding]::BigEndianUnicode.GetString($bytes)' "$repo_root/install.ps1" ||
@@ -819,14 +826,13 @@ while read -r doc max_lines max_words; do
   (( actual_lines <= max_lines )) || fail "$doc is $actual_lines lines (limit $max_lines)"
   (( actual_words <= max_words )) || fail "$doc is $actual_words words (limit $max_words)"
 done <<'EOF'
-README.md 65 330
-docs/install.md 85 560
-docs/migration.md 80 500
-docs/operate.md 95 550
+README.md 60 300
+docs/install.md 70 450
+docs/operate.md 85 500
 docs/herdr.md 75 450
 docs/troubleshooting.md 115 660
-docs/how-it-works.md 200 1400
-docs/rex.md 200 1400
+docs/how-it-works.md 190 1350
+docs/rex.md 140 950
 EOF
 
 echo "==> docs voice"

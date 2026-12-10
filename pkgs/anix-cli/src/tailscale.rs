@@ -17,11 +17,11 @@ use serde_json::{json, Value};
 use crate::config;
 use crate::host::{self, HostFlags};
 use crate::install;
-use crate::migrate;
 use crate::nix::Nix;
 use crate::probe;
 use crate::secrets::Secrets;
 use crate::ui::Ui;
+use crate::windows;
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -940,7 +940,7 @@ pub(crate) fn ensure_windows_node(ui: &Ui, root: &Path) -> Result<bool> {
     };
     let windows_key = keyfile
         .as_ref()
-        .and_then(|keyfile| crate::migrate::to_windows_path(keyfile.path()).ok());
+        .and_then(|keyfile| windows::to_windows_path(keyfile.path()).ok());
     let pairs: Vec<(&str, &str)> = windows_key
         .as_deref()
         .map(|path| vec![("AuthKeyFile", path)])
@@ -1524,7 +1524,7 @@ impl Drop for KeyFile {
 /// caller must stop: the file needs a change and the user has to run
 /// `wsl --shutdown`, or a dry run only reported it.
 pub(crate) fn wsl_gate(ui: &Ui, rerun: &str) -> Result<Option<u8>> {
-    if let Err(error) = migrate::ensure_windows_tools(ui) {
+    if let Err(error) = windows::ensure_windows_tools(ui) {
         if ui.dry_run {
             ui.would("check Windows tools and %USERPROFILE%\\.wslconfig");
             return Ok(Some(0));
@@ -1533,8 +1533,8 @@ pub(crate) fn wsl_gate(ui: &Ui, rerun: &str) -> Result<Option<u8>> {
         ui.hint("set [wsl2] networkingMode=nat and dnsTunneling=true manually, then run wsl --shutdown");
         return Ok(Some(3));
     }
-    let profile = migrate::powershell(ui, "$env:USERPROFILE")?;
-    let unix = migrate::to_unix_path(&profile)?;
+    let profile = windows::powershell(ui, "$env:USERPROFILE")?;
+    let unix = windows::to_unix_path(&profile)?;
     let path = resolve_config_link(&PathBuf::from(unix).join(".wslconfig"));
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,

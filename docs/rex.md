@@ -6,46 +6,34 @@ OpenCode hooks.
 
 Rex has its own node: `rex-anix` on Linux and `rex-amac` on macOS. The host
 nodes `anix` and `amac` stay separate and carry SSH, NFS, and Screen Sharing. A
-second Mac Rex claims `rex-amac-1`. No host runs Tailscale Serve for Rex.
+second Mac Rex claims `rex-amac-1`.
 
-## Enable Rex
+## Enable
 
-Both features are off in an existing checkout until you enable them. A fresh
-install turns both on, and `anix mac` seeds both on. A bare `anix install` keeps
-the flags in a copied `local/`, so a copy without `host.toml` leaves them off.
-The flags live in `local/host.toml`:
-
-```toml
-tailscale = true
-rex = true
-```
-
-Run this on the Rex host:
+A fresh install turns both features on; a bare `anix install` keeps the flags in
+a copied `local/`. The flags live in `local/host.toml`. On the Rex host:
 
 ```sh
 anix rex enable
 ```
 
-The command writes `rex = true` and switches the host. On Linux it starts the
-shared `rex.service` as your user. On the Mac it installs, opens, and repairs
-the app's tsnet. On WSL it may exit 3 for the same `.wslconfig` shutdown
-checkpoint as `anix tailscale enable`.
+It writes `rex = true` and switches. On Linux it starts `rex.service` as your
+user. On the Mac it installs, opens, and repairs the app's tsnet.
 
 When the host node is off, run `anix tailscale enable`. It writes
-`tailscale = true`, switches, and enrolls. On WSL it also installs Tailscale
-when missing, signs in, and renames the Windows node `apc`. Otherwise it prints
-how to do both.
+`tailscale = true`, switches, and enrolls. `anix install --no-tailscale` leaves
+both features off and skips Mac preparation; use it only for CI or a scratch
+machine.
 
-`anix install --no-tailscale` leaves both features off and skips Mac
-preparation, because a Mac without the host node cannot mount the NFS share.
-Use it only for CI or a scratch machine.
+`anix rex disable` writes `rex = false` and removes enrollment. On macOS it
+also unloads all four LaunchAgents; the app stays open until you quit it.
 
 ## Linux
 
-The Linux server runs as your user in the `rex` group. Its socket is
+The server runs as your user in the `rex` group. Its socket is
 `/run/rex/server.sock`, state is in `/var/lib/rex`, and config is
-`/etc/rex/init.lua`. Add any other CLI account to `rex` and `systemd-journal`,
-then log out and back in.
+`/etc/rex/init.lua`. Add other CLI accounts to `rex` and `systemd-journal`, then
+log out and back in.
 
 ```sh
 anix rex status
@@ -53,13 +41,10 @@ anix rex endpoint
 anix rex hosts check
 ```
 
-`anix rex hosts check` asks the Rex server to test the listed hosts. It needs
-the host Tailscale node for the MagicDNS suffix, but the probe goes through Rex.
-The built-in endpoint is `https://rex-anix.<tailnet>.ts.net`.
-
-A host switch that changes the Rex unit restarts `rex.service`. Trusted resume
-records, such as OpenCode, reopen in their block. Other sessions end. Change
-config without a restart while the server runs:
+`anix rex hosts check` tests the listed hosts through Rex; it needs the host
+Tailscale node for the MagicDNS suffix. A switch that changes the Rex unit
+restarts the service. Trusted resume records reopen; other sessions end. Change
+config without a restart:
 
 ```sh
 anix rex config check
@@ -68,107 +53,53 @@ anix rex config reload
 
 ## macOS
 
-The app is the server. `programs.rex` writes `~/.config/rex/init.lua`.
-Four LaunchAgents keep it up: login and retry open the app and resume
-enrollment; ttt and float-omo run `rex do` layouts. It uses its Tailscale
-node.
+The app is the server. `programs.rex` writes `~/.config/rex/init.lua`. Four
+LaunchAgents keep it up: login and retry open the app and resume enrollment; ttt
+and float-omo run `rex do` layouts.
 
-Apple silicon uses the pinned package. Intel uses the universal helper
-in the app bundle. Activation installs the pinned app when it is missing or
-older than the build in `pkgs`, and never replaces a newer one. A switch defers the update
-while Rex runs.
-
-`anix mac` preserves `local/host.toml` and `local/rex-enrol.json` across the
-checkout swap. The enrolment lock is recreated on demand. After the first
-switch it brings up the host node, then runs the Rex login repair when
-`local/host.toml` enables both. Each swap leaves a full backup at
-`~/.config/anix.bak.<timestamp>.<pid>`; remove old ones yourself. If the personal
-age key is missing, the Mac falls back to GUI login and the CLI reports an
-action.
+Apple silicon uses the pinned package. Intel uses the universal helper in the
+app bundle. Activation installs the pinned app when it is missing or older, and
+never replaces a newer one. A switch defers the update while Rex runs.
 
 The first enrollment reads `tailscale-authkey` from
 `local/secrets/secrets.yaml`. If Rex cannot read it, sign in through
-**Rex → Settings → Server → Tailscale** or Tailscale in the menu bar. The CLI
-reports `needs_login`.
-
-## Commands
-
-- `anix rex status` reports server and tsnet state. `--json` prints parsed
-  status.
-- `anix rex endpoint` prints the verified HTTPS URL, or a Rex-node fallback and
-  exit 3 when the server is down.
-- `anix rex doctor` checks app, tsnet, and host node. Linux checks groups; the
-  Mac checks all four LaunchAgents.
-- `anix rex repair` makes one attempt. On Linux it also runs OpenCode skill
-  setup; on the Mac it repairs app and tsnet. `--login` and `--retry` are
-  Mac-only.
-- `anix rex start`, `stop`, and `restart` control the server and open or quit
-  the app on the Mac.
-- `anix rex logs` reads the log, and `--follow` keeps it open. On Linux it needs
-  the `systemd-journal` group, so log out and back in.
-- `anix rex hosts` prints the host list, and `anix rex hosts check` tests it.
-- `anix rex disable` writes `rex = false` and removes enrollment. On macOS it
-  also unloads all four LaunchAgents. The app and listener stay until you quit Rex.
-- `anix tailscale status` reports the host node, MagicDNS, the Rex URL, and the
-  Windows node `apc`. `--json` prints the same.
-- `anix tailscale key` sets or rotates the sops `tailscale-authkey` and switches
-  the host when either feature is on. On WSL it may exit 3 for the `.wslconfig`
-  checkpoint. Run it on Linux, not a Mac.
-- `anix tailscale disable` writes `tailscale = false` only. It does not
-  uninstall Tailscale or stop Rex.
-
-## OpenCode
-
-`rex-resume` brings an OpenCode session back after a Rex restart, and
-`rex-status` reports done and error. OpenCode's native working and blocked
-states remain the source of truth. `opencode.json` and `cli.json` register
-both, so no setup is needed.
+**Rex → Settings → Server → Tailscale**. The CLI reports `needs_login`.
+`anix mac` keeps `local/` and `local/rex-enrol.json` across the checkout swap.
 
 ## Editor
 
-On Linux and macOS hosts, and on remote clients such as Rex on iPad,
-`ctrl+shift+e` runs `ttt_open`: focus an existing ttt, or split one below, with
-the label `ttt · <repo>`. `ctrl+shift+i` runs `ttt_ide`, which puts `Files` at
-20% beside an agent over ttt. `ctrl+shift+s` runs `ttt_sidebar`, a tree at the
-window root. Herdr uses the same `ctrl+shift` chords.
+On Linux and macOS, and on remote clients such as Rex on iPad, `ctrl+shift+e`
+runs `ttt_open`: focus an existing ttt, or split one below, with the label
+`ttt · <repo>`. `ctrl+shift+i` runs `ttt_ide`, which puts `Files` at 20% beside
+an agent over ttt. `ctrl+shift+s` runs `ttt_sidebar`, a tree at the window root.
+Herdr uses the same chords.
 
 `anix rex ide [--session ID] [--cwd DIR]` builds the layout. The session comes
 from `--session`, the pane (`REX_BLOCK`), `REX_SESSION`, or `rex whoami`, and
-`--cwd` defaults to `.`. It reuses an agent or ttt, or replaces a focused shell at its
-prompt with `exec opencode` in the same pane and PID. `--dry-run` prints the
-command.
+`--cwd` defaults to `.`. It reuses an agent or ttt, or replaces a focused shell
+at its prompt with `exec opencode`. `--dry-run` prints the command.
 
-Rex trusts `ttt` and `ttt <absolute dir>`, and keeps `TMPDIR`. ttt
-works unchanged. ttt 1.14 `editor.restoreTabs` restores tabs when started
-without file arguments, and OpenCode restores its pane. The user service
-`rex-ttt` runs `/etc/rex/ttt.lua`, which ticks every 3 seconds to label ttt
-blocks, rebuild a missing tree, and close a tree restored as a shell. The
-`rex-diff` ttt plugin polls `<window>/ttt-diff-request.json`, granted
-`~/.cache/anix/ttt`, and opens frex diffs in ttt's native diff tab. frex
-(`pkgs/frex`) is pinned in `flake.nix` and patched for `path:line`. The tree
-runs with `FREX_EDITOR=ttt` and `FREX_EXTERNAL_EDITOR=1`.
+Rex trusts `ttt` and `ttt <absolute dir>`, and keeps `TMPDIR`. The `rex-ttt`
+service labels ttt blocks, rebuilds a missing tree, and closes a tree restored
+as a shell. The `rex-diff` plugin opens frex diffs in ttt's native diff tab.
 
 ## Limits
 
-Host Tailscale is how the Mac reaches the NFS share and SSH. Disabling it during
-a tailnet SSH session can lock you out, so disconnect first or keep a local
-session. On WSL, `anix tailscale enable` may update `.wslconfig` for NAT
-networking and DNS tunneling, then exit 3 so you can run `wsl --shutdown`. Rerun
-it after the shutdown.
+Host Tailscale is how the Mac reaches NFS and SSH. Disabling it during a tailnet
+SSH session can lock you out, so disconnect first or keep a local session. On
+WSL, `anix tailscale enable` may update `.wslconfig` for NAT and DNS tunneling,
+then exit 3; run `wsl --shutdown` and rerun.
 
-On Linux the host node's first `tailscale up` briefly exposes the auth key in
-the process's argv. The 0400 sops file keeps it off disk for other users, and
-Rex uses a systemd credential instead. Run `anix tailscale enable` from a normal
-shell; it elevates the Windows action itself.
+On Linux the first `tailscale up` briefly exposes the auth key in argv. The 0400
+sops file keeps it off disk, and Rex uses a systemd credential instead.
 
 Rex and host Tailscale are independent. `anix rex disable` leaves the host node,
-and `anix tailscale disable` leaves the Rex tsnet node. Rex works with host
-Tailscale off, but `anix rex doctor` warns because SSH, NFS, and the host
-fallback need it.
+and `anix tailscale disable` leaves the Rex node. Rex works with host Tailscale
+off, but `anix rex doctor` warns because SSH, NFS, and the fallback need it.
 
-The Mac retry agent checks every five minutes. After the third failure it waits
-24 hours. `anix rex enable` starts a fresh budget, and a successful login resets
-it. If Rex runs when a newer build is pinned, quit Rex and run `anix rebuild`.
+The Mac retry agent checks every five minutes, then waits 24 hours after the
+third failure. `anix rex enable` resets the budget. If Rex runs when a newer
+build is pinned, quit Rex and run `anix rebuild`.
 
 ## Troubleshoot
 
@@ -177,8 +108,7 @@ it. If Rex runs when a newer build is pinned, quit Rex and run `anix rebuild`.
 enrolment, disabled tsnet, or no checkout. Host Tailscale off warns but does
 not fail. `needs_login` and `needs_machine_approval` are actions.
 
-If `anix rex doctor` reports the socket missing on Linux, check the service and
-your groups:
+If the Linux socket is missing, check the service and your groups:
 
 ```sh
 systemctl status rex.service
@@ -187,8 +117,8 @@ journalctl -u rex.service
 
 If the Mac app runs but tsnet is disabled, open Rex → Settings → Server →
 Tailscale and turn on **Serve over Tailscale**. Keep **Allow tailnet members**
-off. If the app is older than the pinned build, quit it and run `anix rebuild`,
-which installs it. `anix rex repair` cannot replace the bundle.
+off. If the app is older than the pinned build, quit it and run `anix rebuild`;
+`anix rex repair` cannot replace the bundle.
 
 [Reference](reference.md) lists every flag and exit code, and
 [How it works](how-it-works.md) explains the service, tsnet, and editor wiring.

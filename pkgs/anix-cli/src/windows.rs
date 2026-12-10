@@ -1,10 +1,15 @@
-use std::path::Path;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
-use crate::migrate;
+use crate::nix;
 use crate::proc::{self, Mode};
 use crate::ui::Ui;
+
+/// Fixed target; the image and distro are constants, not flags.
+pub const DISTRO: &str = "NixOS";
 
 /// A single-quoted PowerShell literal. An apostrophe ends the literal unless
 /// it is doubled, so a checkout such as `/tmp/o'brien` stays one argument.
@@ -12,33 +17,26 @@ fn ps_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-/// Copy the checkout's `install.ps1` and `install.sh` to `%LOCALAPPDATA%\anix`
-/// and return the Windows path of the script. The script handles its own
-/// UAC/gsudo elevation, and its `-Migrate` action reads the staged `install.sh`.
+/// Copy the checkout's `install.ps1` to `%LOCALAPPDATA%\anix` and return the
+/// Windows path of the script. The script handles its own UAC/gsudo elevation.
 ///
 /// The WSL user cannot write the Windows profile over 9p, so the copy must run
 /// on the Windows side rather than through `std::fs`.
 pub fn stage(ui: &Ui, root: &Path) -> Result<String> {
     let source = root.join("install.ps1");
-    let shell_source = root.join("install.sh");
     if !source.is_file() {
         bail!("install.ps1 is missing from the checkout");
     }
-    if !shell_source.is_file() {
-        bail!("install.sh is missing from the checkout");
-    }
-    migrate::ensure_windows_tools(ui)?;
-    let windows_source = migrate::to_windows_path(&source)?;
-    let windows_shell = migrate::to_windows_path(&shell_source)?;
-    let local = migrate::powershell(ui, "$env:LOCALAPPDATA")?;
+    ensure_windows_tools(ui)?;
+    let windows_source = to_windows_path(&source)?;
+    let local = powershell(ui, "$env:LOCALAPPDATA")?;
     let script = format!(
-        "$d = Join-Path $env:LOCALAPPDATA 'anix'; New-Item -ItemType Directory -Force -Path $d | Out-Null; Copy-Item -LiteralPath {} -Destination (Join-Path $d 'install.ps1') -Force; Copy-Item -LiteralPath {} -Destination (Join-Path $d 'install.sh') -Force",
+        "$d = Join-Path $env:LOCALAPPDATA 'anix'; New-Item -ItemType Directory -Force -Path $d | Out-Null; Copy-Item -LiteralPath {} -Destination (Join-Path $d 'install.ps1') -Force",
         ps_single_quote(&windows_source),
-        ps_single_quote(&windows_shell),
     );
     let ran = ui.run("powershell.exe", &["-NoProfile", "-Command", &script])?;
     if !ran.ok() {
-        bail!("could not stage install.ps1 and install.sh into %LOCALAPPDATA%");
+        bail!("could not stage install.ps1 into %LOCALAPPDATA%");
     }
     Ok(format!("{local}\\anix\\install.ps1"))
 }
@@ -203,6 +201,156 @@ pub(crate) fn normalize_windows_path(value: &str) -> String {
         }
     }
     path.to_ascii_lowercase()
+}
+
+pub(crate) fn ensure_windows_tools(ui: &Ui) -> Result<()> {
+    if nix::on_path("wsl.exe") && nix::on_path("powershell.exe") {
+        return Ok(());
+    }
+    // `interop::powershell` already searches every mounted drive, so reuse its
+    // result instead of hard-coding `/mnt/c`: a Windows install on another
+    // drive (D:) is just as valid. Its `System32` sibling also holds
+    // `wsl.exe` and `cmd.exe` (for winget).
+    let mut extra: Vec<PathBuf> = Vec::new();
+    if let Some(found) = crate::interop::powershell() {
+        let powershell = PathBuf::from(found);
+        if let Some(dir) = powershell.parent() {
+            extra.push(dir.to_path_buf());
+        }
+        if let Some(system32) = system32_dir(&powershell) {
+            extra.push(system32);
+        }
+    }
+    if !extra.is_empty() {
+        let path = env::var_os("PATH").unwrap_or_default();
+        let mut paths = env::split_paths(&path).collect::<Vec<_>>();
+        paths.extend(extra);
+        env::set_var("PATH", env::join_paths(paths)?);
+    }
+    if !nix::on_path("wsl.exe") || !nix::on_path("powershell.exe") {
+        ui.fail("wsl.exe and powershell.exe are not reachable from WSL");
+        bail!("windows tools missing")
+    }
+    Ok(())
+}
+
+/// `.../Windows/System32/WindowsPowerShell/v1.0/powershell.exe` -> the
+/// `System32` that also holds `wsl.exe` and `cmd.exe`.
+pub(crate) fn system32_dir(powershell: &Path) -> Option<PathBuf> {
+    powershell
+        .ancestors()
+        .find(|dir| {
+            dir.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("System32"))
+        })
+        .map(Path::to_path_buf)
+}
+
+pub(crate) fn powershell(ui: &Ui, script: &str) -> Result<String> {
+    let output = ui.capture("powershell.exe", &["-NoProfile", "-Command", script])?;
+    if !output.success() {
+        bail!("powershell failed: {}", output.stderr.trim());
+    }
+    Ok(output.stdout.replace("\r", "").trim().to_string())
+}
+
+/// The Windows path for a Linux path, for a Windows process to open.
+///
+/// `wslpath` ships with Ubuntu's WSL image but not NixOS-WSL. Fall back to the
+/// Plan 9 share Windows exposes for a running distro, which preserves file
+/// bytes and permissions.
+pub(crate) fn to_windows_path(path: &Path) -> Result<String> {
+    let unix = path.display().to_string();
+    if let Some(converted) = proc::probe("wslpath", &["-w", &unix]) {
+        return Ok(converted);
+    }
+    unix_to_windows(&unix, &distro_name())
+        .with_context(|| format!("could not convert {unix} to a Windows path"))
+}
+
+/// The Linux path for a Windows path. `wslpath` is preferred when present; the
+/// fallback covers NixOS-WSL, which carries no WSL utilities.
+pub(crate) fn to_unix_path(windows: &str) -> Result<String> {
+    if let Some(converted) = proc::probe("wslpath", &["-u", windows]) {
+        return Ok(converted);
+    }
+    windows_to_unix(windows, &distro_name())
+        .with_context(|| format!("could not convert {windows} to a Linux path"))
+}
+
+/// The name WSL registered for this distro. A systemd service may start
+/// without `WSL_DISTRO_NAME`; the imported image uses [`DISTRO`].
+pub(crate) fn distro_name() -> String {
+    env::var("WSL_DISTRO_NAME")
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| DISTRO.to_string())
+}
+
+pub(crate) fn unix_to_windows(unix: &str, distro: &str) -> Option<String> {
+    unix.starts_with('/')
+        .then(|| format!("\\\\wsl.localhost\\{distro}{}", unix.replace('/', "\\")))
+}
+
+pub(crate) fn windows_to_unix(windows: &str, distro: &str) -> Option<String> {
+    windows_to_unix_with(windows, distro, drive_mount)
+}
+
+/// `mount` maps a drive letter to this distro's automount point; it is injected
+/// so the parser is testable without a Windows host.
+pub(crate) fn windows_to_unix_with(
+    windows: &str,
+    distro: &str,
+    mount: impl Fn(char) -> Option<PathBuf>,
+) -> Option<String> {
+    let mut path = windows.trim().replace('/', "\\");
+    if let Some(rest) = path.strip_prefix("\\\\?\\") {
+        path = rest.to_string();
+    }
+    if let Some(rest) = path
+        .strip_prefix("\\\\wsl.localhost\\")
+        .or_else(|| path.strip_prefix("\\\\wsl$\\"))
+    {
+        let (name, rest) = rest.split_once('\\').unwrap_or((rest, ""));
+        if !name.eq_ignore_ascii_case(distro) {
+            return None;
+        }
+        return Some(format!("/{}", rest.replace('\\', "/")));
+    }
+    let drive = path.chars().next()?;
+    if !drive.is_ascii_alphabetic() || path.as_bytes().get(1) != Some(&b':') {
+        return None;
+    }
+    let root = mount(drive)?;
+    let rest = path[2..].trim_start_matches('\\');
+    Some(if rest.is_empty() {
+        root.display().to_string()
+    } else {
+        root.join(rest.replace('\\', "/")).display().to_string()
+    })
+}
+
+/// The mount point WSL uses for a Windows drive: `/proc/mounts` carries a
+/// custom `[automount] root`, and `/mnt/<letter>` is the default.
+pub(crate) fn drive_mount(letter: char) -> Option<PathBuf> {
+    let prefix = format!("{}:", letter.to_ascii_uppercase());
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+        for line in mounts.lines() {
+            let mut fields = line.split_whitespace();
+            let (Some(source), Some(target)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            if source
+                .get(..2)
+                .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+            {
+                return Some(PathBuf::from(target));
+            }
+        }
+    }
+    let fallback = PathBuf::from("/mnt").join(letter.to_ascii_lowercase().to_string());
+    fallback.is_dir().then_some(fallback)
 }
 
 /// Windows-side extras the NixOS host wants: interop, firewall, keepalive, and
@@ -539,5 +687,73 @@ mod tests {
         }
         assert_eq!(staged_sha256(&dir.join("missing")), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_target_is_fixed() {
+        assert_eq!(DISTRO, "NixOS");
+    }
+
+    #[test]
+    fn system32_is_derived_from_a_powershell_path() {
+        let ps = Path::new("/mnt/d/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
+        assert_eq!(
+            system32_dir(ps).as_deref(),
+            Some(Path::new("/mnt/d/Windows/System32"))
+        );
+        assert_eq!(system32_dir(Path::new("/usr/bin/pwsh")), None);
+    }
+
+    #[test]
+    fn a_linux_path_becomes_a_distro_unc_path() {
+        assert_eq!(
+            unix_to_windows("/home/winona/.config/anix/install.ps1", "NixOS").as_deref(),
+            Some(r"\\wsl.localhost\NixOS\home\winona\.config\anix\install.ps1")
+        );
+        assert_eq!(
+            unix_to_windows("/", "NixOS").as_deref(),
+            Some(r"\\wsl.localhost\NixOS\")
+        );
+        assert_eq!(unix_to_windows("relative/install.ps1", "NixOS"), None);
+    }
+
+    #[test]
+    fn a_windows_drive_becomes_its_automount_path() {
+        let mount = |drive: char| (drive == 'C').then(|| PathBuf::from("/mnt/c"));
+        for windows in [
+            r"C:\Users\Winona\.wslconfig",
+            r"C:/Users/Winona/.wslconfig",
+            r"\\?\C:\Users\Winona\.wslconfig",
+        ] {
+            assert_eq!(
+                windows_to_unix_with(windows, "NixOS", mount).as_deref(),
+                Some("/mnt/c/Users/Winona/.wslconfig"),
+                "{windows}"
+            );
+        }
+        // A drive this distro does not mount is not a path it can read.
+        assert_eq!(
+            windows_to_unix_with(r"Z:\Users\Winona", "NixOS", mount),
+            None
+        );
+    }
+
+    #[test]
+    fn a_distro_unc_path_comes_back_to_its_linux_path() {
+        let mount = |_drive: char| None;
+        for windows in [
+            r"\\wsl.localhost\NixOS\home\winona",
+            r"\\wsl$\NixOS\home\winona",
+        ] {
+            assert_eq!(
+                windows_to_unix_with(windows, "NixOS", mount).as_deref(),
+                Some("/home/winona"),
+                "{windows}"
+            );
+        }
+        assert_eq!(
+            windows_to_unix_with(r"\\wsl.localhost\Ubuntu\home\winona", "NixOS", mount),
+            None
+        );
     }
 }

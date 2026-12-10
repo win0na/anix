@@ -1,18 +1,17 @@
 # Operate
 
 Run these from the checkout at `~/.config/anix`. [Reference](reference.md) has
-flags and exit codes, [How it works](how-it-works.md) has the behavior behind
-each command, and [Rex](rex.md) has Rex endpoints and host Tailscale.
+flags and exit codes, and [How it works](how-it-works.md) has the behavior
+behind each command.
 
 ## Rebuild
 
 - `anix rebuild` switches the current host.
 - `anix rebuild amac` switches the Mac over SSH from anix.
-- On the Mac, `anix rebuild anix` copies this checkout to anix without
-  `local/`, `.git`, `result*`, `target`, or `node_modules`, then runs
-  `nixos-rebuild switch` there. The anix checkout's `local/` is not overwritten.
-- `anix rebuild --update` updates every flake input, nixpkgs included, then
-  rebuilds.
+- On the Mac, `anix rebuild anix` copies the checkout to anix without `local/`,
+  `.git`, `result*`, `target`, or `node_modules`, then runs
+  `nixos-rebuild switch`. The anix `local/` is not overwritten.
+- `--update` updates every flake input, nixpkgs included, then rebuilds.
 - `--update` leaves `flake.lock` modified. Commit it with the change that needs
   the new input.
 - `--dry-run` prints each step and changes nothing.
@@ -29,17 +28,6 @@ Rebuild both hosts after you change `local/anix.toml` or a shared module.
   root mounts at `/Users/<MAC_USER>/<basename>`.
 - The launchd daemon remounts it and logs to `/var/log/anix-nfs.log`.
 - `ANIX_NFS_HOST` and `ANIX_MOUNT_POINT` override the host and mount point.
-
-A relative `projectsDir` lives at `/home/<ANIX_USER>/<name>`. An absolute one
-must sit under the anix home or `/mnt/<drive>/<path>`.
-
-## Builds
-
-- Builds for the Mac run on the Mac over `ssh-ng` with `/etc/nix/mac-builder`.
-- `anix rebuild` creates `/var/lib/anix-build` for the build directory and
-  `/var/lib/anix-tmp` for `TMPDIR` when they are missing.
-- An Intel Mac cannot build `aarch64-darwin`. Apple silicon builds
-  `x86_64-darwin` only under Rosetta.
 
 ## iOS
 
@@ -63,7 +51,7 @@ must sit under the anix home or `/mnt/<drive>/<path>`.
 
 ## apw
 
-apw is Linux-only; macOS returns a stub.
+apw is Linux-only. On macOS every subcommand except `self-test` exits 5.
 
 - `anix apw install` builds the pinned binary at `~/.local/bin/apw`.
 - `anix apw login` signs in to Apple Passwords.

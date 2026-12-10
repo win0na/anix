@@ -28,12 +28,11 @@ jobs:
         run: ./tests/e2e/run.sh tests/e2e/*.bats --print-output-on-failure
 
   ubuntu:
-    # Every pull request runs a fresh Ubuntu-WSL import: install.sh is started
-    # from the Ubuntu console without --migrate or ANIX_BACKUP_TAR, so there is
-    # no export to migrate. What the stubs only approximate is covered here: the
-    # real Ubuntu distro, the inner NixOS-WSL import, and the install's interop
-    # extra. The real `install.ps1 -Migrate` export stays on windows-migrate, and
-    # the SSH lanes stay schedule-only.
+    # Every pull request runs a fresh Ubuntu-WSL import: install.sh starts in
+    # the Ubuntu console, imports NixOS, and copies the projects across. What
+    # the stubs only approximate is covered here: the real Ubuntu distro, the
+    # inner NixOS-WSL import, and the install's interop extra. The SSH lanes
+    # stay schedule-only.
     if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
     # The post-install wait can add 60 minutes to the inner NixOS build.
@@ -62,6 +61,12 @@ jobs:
           "TMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Get-PSDrive -Name C,D | Format-Table Name,Used,Free
       - uses: ./.github/actions/ubuntu-wsl
+      - name: Seed a project for the copy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          wsl -d Ubuntu -u winona --exec bash -lc 'mkdir -p ~/src/ci-proj && echo ok > ~/src/ci-proj/marker'
+          if ($LASTEXITCODE -ne 0) { throw "could not seed the Ubuntu project" }
       - name: Install from the Ubuntu console
         shell: pwsh
         run: |
@@ -106,11 +111,11 @@ jobs:
             throw "the install inside NixOS failed with status $code"
           }
           Write-Host "the install inside NixOS finished with status $code"
-      - name: Check the migrated distro
+      - name: Check the imported distro
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && test "$(cat ~/.config/anix/install.status)" = 0'
+          wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && test -f ~/src/ci-proj/marker && test "$(cat ~/.config/anix/install.status)" = 0'
           if ($LASTEXITCODE -ne 0) { throw "the fresh install did not reach the NixOS distro" }
       - name: Assert the interop settings
         shell: pwsh
@@ -214,7 +219,7 @@ jobs:
             throw "the install inside NixOS failed with status $code"
           }
           Write-Host "the install inside NixOS finished with status $code"
-      - name: Check the migrated distro
+      - name: Check the imported distro
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -283,9 +288,8 @@ jobs:
 
   windows:
     # The only job that runs install.ps1's fresh import on every pull request.
-    # The `ubuntu` job also runs on PRs (the Ubuntu migration); the SSH lanes
-    # and the PS1 -Migrate lane stay on schedule/dispatch to keep the cost
-    # bounded.
+    # The `ubuntu` job also runs on PRs (the fresh Ubuntu-WSL import); the SSH
+    # lanes stay on schedule/dispatch to keep the cost bounded.
     if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
     timeout-minutes: 240
@@ -519,146 +523,5 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: |
-          Get-PSDrive -Name C,D -ErrorAction SilentlyContinue | Format-Table Name,Used,Free
-          wsl -d NixOS -u root --exec bash -lc 'df -h / /nix/store /tmp; free -h; dmesg | tail -60; du -sh /nix/store 2>/dev/null'
-
-  windows-migrate:
-    # The real `install.ps1 -Migrate` path: Ubuntu imported first, then the PS1
-    # finds it and runs `install.sh --migrate` inside it. Schedule/dispatch only
-    # because the export is multi-GB; the PR `windows` job covers the fresh
-    # import path. The `asks_export` table
-    # (migration_defaults_to_fresh_except_an_explicit_flag) is platform-free and
-    # runs with the rest of the Rust suite in `check`, not on this runner.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: windows-2025
-    # The post-install wait can add 60 minutes to the inner NixOS build.
-    timeout-minutes: 300
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.sha }}
-      - name: Raise the WSL2 build limits
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $path = Join-Path $env:USERPROFILE '.wslconfig'
-          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB', 'networkingMode=nat', 'dnsTunneling=true') | Set-Content -LiteralPath $path -Encoding ascii
-          wsl --shutdown
-          if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
-      - name: Put WSL data on the large drive
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path 'D:\anix' | Out-Null
-          New-Item -ItemType Directory -Force -Path 'D:\anix-temp' | Out-Null
-          $local = Join-Path $env:LOCALAPPDATA 'anix'
-          if (-not (Test-Path -LiteralPath $local)) {
-            New-Item -ItemType Junction -Path $local -Target 'D:\anix' | Out-Null
-          }
-          "TEMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "TMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Get-PSDrive -Name C,D | Format-Table Name,Used,Free
-      - name: Import the Ubuntu distribution
-        uses: ./.github/actions/ubuntu-wsl
-        with:
-          user: winona
-      - name: Migrate Ubuntu from the Windows console
-        shell: pwsh
-        env:
-          ANIX_FLAKE: "github:win0na/anix/${{ github.sha }}#anix"
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $flake = "github:win0na/anix/$env:GITHUB_SHA#anix"
-          # -Migrate finds the Ubuntu distro and runs install.sh --migrate inside
-          # it, forwarding the image pin the inner command needs. `Winona` is
-          # deliberately not the Ubuntu login `winona`, so the PS1's
-          # $User -> ConvertTo-AnixName probe has to find the real account.
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Install -Migrate -User Winona -Yes -NoMac -NoTailscale -Flake $flake
-          if ($LASTEXITCODE -ne 0) { throw "the migrate install failed with $LASTEXITCODE" }
-      - name: Wait for the install inside NixOS
-        shell: pwsh
-        timeout-minutes: 65
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $status = '/home/winona/.config/anix/install.status'
-          $deadline = (Get-Date).AddMinutes(60)
-          # The tmux session starts the install detached and returns at once;
-          # only a numeric install.status proves the inner run finished, so the
-          # pre-tmux `started` marker must not end the wait.
-          $code = $null
-          while ((Get-Date) -lt $deadline) {
-            $text = (wsl -d NixOS -u winona -- cat $status 2>$null | Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $text -match '^\d+$') { $code = $text; break }
-            Start-Sleep -Seconds 30
-          }
-          if ($null -eq $code) {
-            wsl -d NixOS -u winona --exec bash -lc 'tmux capture-pane -p -t anix-install 2>/dev/null || echo "no anix-install pane left to capture"'
-            throw "the install inside NixOS wrote no finished install.status within 60 minutes"
-          }
-          if ($code -ne '0') {
-            wsl -d NixOS -u winona --exec bash -lc 'tmux capture-pane -p -t anix-install 2>/dev/null || echo "no anix-install pane left to capture"'
-            throw "the install inside NixOS failed with status $code"
-          }
-          Write-Host "the install inside NixOS finished with status $code"
-      - name: Check the migrated distro
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && test "$(cat ~/.config/anix/install.status)" = 0'
-          if ($LASTEXITCODE -ne 0) { throw "the migration did not reach the NixOS distro" }
-      - name: Assert the Ubuntu backup decrypts
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # The migration deletes the tar it exported to $env:TEMP once the inner
-          # install succeeds; only the encrypted copy should survive.
-          $tar = Join-Path $env:TEMP 'anix-ubuntu-backup.tar'
-          if (Test-Path -LiteralPath $tar) { throw "the migration left its temporary export $tar behind" }
-          $age = Join-Path $env:USERPROFILE 'anix-ubuntu-backup.tar.age'
-          if (-not (Test-Path -LiteralPath $age -PathType Leaf)) { throw "the Ubuntu backup $age is missing" }
-          $size = (Get-Item -LiteralPath $age).Length
-          if ($size -le 0) { throw "the Ubuntu backup $age is empty" }
-          Write-Host "the Ubuntu backup is $size bytes"
-          $inner = @'
-          set -euo pipefail
-          key="$HOME/.config/sops/age/keys.txt"
-          test -s "$key" || { echo "the install left no personal age key at $key" >&2; exit 1; }
-          backup="$(wslpath -u '__AGE__')"
-          test -s "$backup" || { echo "the Ubuntu backup $backup is missing or empty" >&2; exit 1; }
-          # Decrypt in the Ubuntu login that owns the key and list the whole tar;
-          # head reads the list file, so a short preview cannot SIGPIPE tar.
-          nix --extra-experimental-features 'nix-command flakes' \
-            shell nixpkgs#age -c age -d -i "$key" "$backup" | tar -tf - > /tmp/anix-backup.list
-          head -n 5 /tmp/anix-backup.list
-          echo "the Ubuntu backup decrypts: $(wc -l < /tmp/anix-backup.list) entries"
-          '@
-          $inner = $inner.Replace('__AGE__', $age)
-          # A Windows here-string keeps CRLF; bash rejects the CR before set -e.
-          $inner = $inner -replace "`r`n", "`n" -replace "`r", "`n"
-          $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($inner))
-          wsl -d Ubuntu -u winona --exec bash -lc "echo $encoded | base64 -d > /tmp/anix-backup.sh && exec bash /tmp/anix-backup.sh"
-          if ($LASTEXITCODE -ne 0) { throw "the Ubuntu backup did not decrypt with $LASTEXITCODE" }
-      - name: Assert the Windows extras
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if (-not (Get-ScheduledTask -TaskName 'anix-wsl' -ErrorAction SilentlyContinue)) {
-            throw "the anix-wsl logon task is missing"
-          }
-          if (-not (Get-NetFirewallHyperVRule -Name 'WSL-nfsd-2049' -ErrorAction SilentlyContinue)) {
-            throw "the WSL-nfsd-2049 firewall rule is missing"
-          }
-          wsl -d NixOS -u winona -- test -s /home/winona/.ssh/authorized_keys
-          if ($LASTEXITCODE -ne 0) { throw "winona's authorized_keys is missing" }
-          $wslconfig = Get-Content (Join-Path $env:USERPROFILE '.wslconfig') -Raw
-          if ($wslconfig -notmatch 'appendWindowsPath=false') {
-            throw ".wslconfig does not set appendWindowsPath=false"
-          }
-      - name: Show the WSL state on failure
-        if: failure()
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          wsl -l -v
           Get-PSDrive -Name C,D -ErrorAction SilentlyContinue | Format-Table Name,Used,Free
           wsl -d NixOS -u root --exec bash -lc 'df -h / /nix/store /tmp; free -h; dmesg | tail -60; du -sh /nix/store 2>/dev/null'

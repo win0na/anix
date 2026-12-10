@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
@@ -11,17 +11,26 @@ use crate::nix::{self, Nix};
 use crate::proc::{self, Mode};
 use crate::secrets::{self, Secrets};
 use crate::ui::{quote, Ran, Ui};
+use crate::windows::{ensure_windows_tools, powershell, DISTRO};
 
-/// Fixed target; the image and distro are constants, not flags.
-pub const DISTRO: &str = "NixOS";
+/// The install flags that must survive the Ubuntu-WSL bridge into the inner
+/// `install.sh` on NixOS.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    pub no_mac: bool,
+    pub keep_filevault: bool,
+    pub minimal: bool,
+    pub tailscale: bool,
+    pub no_tailscale: bool,
+}
+
 const IMAGE_URL: &str =
     "https://github.com/nix-community/NixOS-WSL/releases/download/2605.7.2/nixos.wsl";
 const IMAGE_SHA: &str = "e7180ad555fdcb8e1e057e2ef056de467603a5e502ff8531053738371be3f6b9";
 
-/// The image to import. `install.ps1` defaults to the same pin; the PS1 lane
-/// exports `ANIX_IMAGE_URL`/`ANIX_IMAGE_SHA` for the inner `-Migrate` command
-/// so the script and this crate cannot drift apart. A blank value falls back
-/// to the constant.
+/// The image to import. `install.ps1` defaults to the same pin, and the import
+/// below passes the resolved URL and digest explicitly, so the script and this
+/// crate cannot drift apart. A blank value falls back to the constant.
 fn resolve_image(env_url: Option<&str>, env_sha: Option<&str>) -> (String, String) {
     let url = env_url
         .map(str::trim)
@@ -40,22 +49,17 @@ fn resolved_image() -> (String, String) {
     resolve_image(url.as_deref(), sha.as_deref())
 }
 
-pub fn image_url() -> String {
+fn image_url() -> String {
     resolved_image().0
 }
 
-pub fn image_sha() -> String {
+fn image_sha() -> String {
     resolved_image().1
 }
 
-/// Which path this run takes: keep a copy of Ubuntu, or import beside it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Flow {
-    Migrate,
-    Fresh,
-}
-
-pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
+/// Import the pinned NixOS-WSL image beside the Ubuntu distro, then install
+/// into it. The Ubuntu distro is left untouched.
+pub fn run(ui: &Ui, options: Options, root: &Path) -> Result<u8> {
     if uid() == 0 {
         ui.fail("run as your user, not root");
         return Ok(1);
@@ -68,22 +72,6 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
         ui.fail("run anix install inside Ubuntu WSL2");
         return Ok(1);
     }
-    let source = match source_distro() {
-        Ok(name) => name,
-        Err(error) => {
-            if env::var("WSL_DISTRO_NAME")
-                .map(|name| name.trim().is_empty())
-                .unwrap_or(true)
-            {
-                ui.fail(
-                    "WSL_DISTRO_NAME is not set; run this inside the source distro, for example: WSL_DISTRO_NAME=Ubuntu anix install",
-                );
-            } else {
-                ui.fail(&error.to_string());
-            }
-            return Ok(1);
-        }
-    };
     if !ui.dry_run {
         let code = interop::check(ui)?;
         if code != 0 {
@@ -102,7 +90,7 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
     let loaded = config::load_from(root);
     if requires_config(ui.dry_run, loaded.path.is_some()) {
         bail!(
-            "{} is missing; create it with anix and amac before migrating",
+            "{} is missing; create it with anix and amac before installing",
             root.join(config::CONFIG_RELATIVE).display()
         );
     }
@@ -111,7 +99,7 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
     }
     let cfg = loaded.config.clone();
     cfg.validate()?;
-    validate_login(&cfg.anix)?;
+    config::validate_login(&cfg.anix)?;
     if cfg.anix != config::current_user() {
         bail!(
             "run as {}, not {}; keys and secrets belong to that account",
@@ -137,11 +125,11 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
                         .unwrap_or(false),
                 ) {
                     // The unattended fresh path has no key to enter. The
-                    // NixOS install continues in needs_login, so the migration
+                    // NixOS install continues in needs_login, so the import
                     // must not stop here either.
                     without_secrets = true;
                     ui.warn(
-                        "secrets are missing; the migrated host starts both nodes in needs_login",
+                        "secrets are missing; the new host starts both nodes in needs_login",
                     );
                     ui.hint("run `anix tailscale key` after the first switch to store the key");
                 } else {
@@ -162,30 +150,14 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
         }
     }
 
-    ui.step("plan");
-    ui.detail(&format!("distro: {DISTRO}"));
-    ui.detail(&format!("anix user: {}", cfg.anix));
-    ui.detail(&format!("mac host: {}", cfg.mac_host));
-    ui.detail(&format!("project root: {}", cfg.projects_dir));
     if ui.dry_run {
         ui.note(
             "keys and secrets are not checked in a dry run; run without --dry-run to prepare them",
         );
-        if mode == Flow::Migrate {
-            ui.would(
-                "export Ubuntu, import the image, transfer the checkout, and run anix install",
-            );
-        } else {
-            ui.would("import the image, transfer the checkout and keys, and run anix install");
-        }
+        ui.would(
+            "import the image, transfer the checkout, keys, and projects, and run anix install",
+        );
         return Ok(0);
-    }
-
-    if mode == Flow::Migrate {
-        let backup = export_ubuntu(ui, &nix, &secrets)?;
-        ui.info(&format!("backup: {}", backup.display()));
-    } else {
-        ui.hint("no Ubuntu export; rerun anix install --migrate if you need a backup first");
     }
 
     ui.step("preparing Windows");
@@ -238,12 +210,8 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
 
     transfer_checkout(ui, root, &cfg.anix)?;
     transfer_keys(ui, &cfg.anix)?;
-    if mode == Flow::Migrate {
-        transfer_projects(ui, &cfg)?;
-    } else {
-        ui.hint("projects were not copied; add them to the new distro yourself");
-    }
-    start_install(ui, &cfg, no_mac)?;
+    transfer_projects(ui, &cfg)?;
+    start_install(ui, &cfg, options)?;
 
     ui.step("done");
     ui.summary("installed NixOS");
@@ -255,11 +223,16 @@ pub fn run_with(ui: &Ui, mode: Flow, no_mac: bool, root: &Path) -> Result<u8> {
         "attach with: wsl -d {DISTRO} -u {} --exec /run/current-system/sw/bin/tmux attach -t anix-install",
         cfg.anix
     ));
-    ui.hint(&format!(
-        "{source} is kept. Unregistering it deletes everything inside it, including"
-    ));
-    ui.hint("the projects above; copy them into NixOS before you run:");
-    ui.hint(&format!("  wsl.exe --unregister {source}"));
+    let source = env::var("WSL_DISTRO_NAME")
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty() && name != DISTRO);
+    if let Some(source) = source {
+        ui.hint(&format!(
+            "{source} is kept; unregistering it deletes everything inside it, including the projects copied above:"
+        ));
+        ui.hint(&format!("  wsl.exe --unregister {source}"));
+    }
     Ok(0)
 }
 
@@ -309,169 +282,6 @@ fn decryption_message(error: &anyhow::Error, file: &Path) -> Option<String> {
     ))
 }
 
-pub(crate) fn ensure_windows_tools(ui: &Ui) -> Result<()> {
-    if nix::on_path("wsl.exe") && nix::on_path("powershell.exe") {
-        return Ok(());
-    }
-    // `interop::powershell` already searches every mounted drive, so reuse its
-    // result instead of hard-coding `/mnt/c`: a Windows install on another
-    // drive (D:) is just as valid. Its `System32` sibling also holds
-    // `wsl.exe` and `cmd.exe` (for winget).
-    let mut extra: Vec<PathBuf> = Vec::new();
-    if let Some(found) = interop::powershell() {
-        let powershell = PathBuf::from(found);
-        if let Some(dir) = powershell.parent() {
-            extra.push(dir.to_path_buf());
-        }
-        if let Some(system32) = system32_dir(&powershell) {
-            extra.push(system32);
-        }
-    }
-    if !extra.is_empty() {
-        let path = env::var_os("PATH").unwrap_or_default();
-        let mut paths = env::split_paths(&path).collect::<Vec<_>>();
-        paths.extend(extra);
-        env::set_var("PATH", env::join_paths(paths)?);
-    }
-    if !nix::on_path("wsl.exe") || !nix::on_path("powershell.exe") {
-        ui.fail("wsl.exe and powershell.exe are not reachable from WSL");
-        bail!("windows tools missing")
-    }
-    Ok(())
-}
-
-/// `.../Windows/System32/WindowsPowerShell/v1.0/powershell.exe` -> the
-/// `System32` that also holds `wsl.exe` and `cmd.exe`.
-fn system32_dir(powershell: &Path) -> Option<PathBuf> {
-    powershell
-        .ancestors()
-        .find(|dir| {
-            dir.file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case("System32"))
-        })
-        .map(Path::to_path_buf)
-}
-
-pub(crate) fn powershell(ui: &Ui, script: &str) -> Result<String> {
-    let output = ui.capture("powershell.exe", &["-NoProfile", "-Command", script])?;
-    if !output.success() {
-        bail!("powershell failed: {}", output.stderr.trim());
-    }
-    Ok(output.stdout.replace("\r", "").trim().to_string())
-}
-
-/// The Windows path for a Linux path, for a Windows process to open.
-///
-/// `wslpath` ships with Ubuntu's WSL image but not NixOS-WSL. Fall back to the
-/// Plan 9 share Windows exposes for a running distro, which preserves file
-/// bytes and permissions.
-pub(crate) fn to_windows_path(path: &Path) -> Result<String> {
-    let unix = path.display().to_string();
-    if let Some(converted) = proc::probe("wslpath", &["-w", &unix]) {
-        return Ok(converted);
-    }
-    unix_to_windows(&unix, &distro_name())
-        .with_context(|| format!("could not convert {unix} to a Windows path"))
-}
-
-/// The Linux path for a Windows path. `wslpath` is preferred when present; the
-/// fallback covers NixOS-WSL, which carries no WSL utilities.
-pub(crate) fn to_unix_path(windows: &str) -> Result<String> {
-    if let Some(converted) = proc::probe("wslpath", &["-u", windows]) {
-        return Ok(converted);
-    }
-    windows_to_unix(windows, &distro_name())
-        .with_context(|| format!("could not convert {windows} to a Linux path"))
-}
-
-/// The name WSL registered for this distro. A systemd service may start
-/// without `WSL_DISTRO_NAME`; the imported image uses [`DISTRO`].
-fn distro_name() -> String {
-    env::var("WSL_DISTRO_NAME")
-        .ok()
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| DISTRO.to_string())
-}
-
-fn unix_to_windows(unix: &str, distro: &str) -> Option<String> {
-    unix.starts_with('/')
-        .then(|| format!("\\\\wsl.localhost\\{distro}{}", unix.replace('/', "\\")))
-}
-
-fn windows_to_unix(windows: &str, distro: &str) -> Option<String> {
-    windows_to_unix_with(windows, distro, drive_mount)
-}
-
-/// `mount` maps a drive letter to this distro's automount point; it is injected
-/// so the parser is testable without a Windows host.
-fn windows_to_unix_with(
-    windows: &str,
-    distro: &str,
-    mount: impl Fn(char) -> Option<PathBuf>,
-) -> Option<String> {
-    let mut path = windows.trim().replace('/', "\\");
-    if let Some(rest) = path.strip_prefix("\\\\?\\") {
-        path = rest.to_string();
-    }
-    if let Some(rest) = path
-        .strip_prefix("\\\\wsl.localhost\\")
-        .or_else(|| path.strip_prefix("\\\\wsl$\\"))
-    {
-        let (name, rest) = rest.split_once('\\').unwrap_or((rest, ""));
-        if !name.eq_ignore_ascii_case(distro) {
-            return None;
-        }
-        return Some(format!("/{}", rest.replace('\\', "/")));
-    }
-    let drive = path.chars().next()?;
-    if !drive.is_ascii_alphabetic() || path.as_bytes().get(1) != Some(&b':') {
-        return None;
-    }
-    let root = mount(drive)?;
-    let rest = path[2..].trim_start_matches('\\');
-    Some(if rest.is_empty() {
-        root.display().to_string()
-    } else {
-        root.join(rest.replace('\\', "/")).display().to_string()
-    })
-}
-
-/// The mount point WSL uses for a Windows drive: `/proc/mounts` carries a
-/// custom `[automount] root`, and `/mnt/<letter>` is the default.
-fn drive_mount(letter: char) -> Option<PathBuf> {
-    let prefix = format!("{}:", letter.to_ascii_uppercase());
-    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
-        for line in mounts.lines() {
-            let mut fields = line.split_whitespace();
-            let (Some(source), Some(target)) = (fields.next(), fields.next()) else {
-                continue;
-            };
-            if source
-                .get(..2)
-                .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
-            {
-                return Some(PathBuf::from(target));
-            }
-        }
-    }
-    let fallback = PathBuf::from("/mnt").join(letter.to_ascii_lowercase().to_string());
-    fallback.is_dir().then_some(fallback)
-}
-
-/// A path is already usable when it starts at the root; only a Windows path
-/// needs conversion, which turns `/mnt/c/...` into a drive path and back.
-fn is_posix_path(path: &str) -> bool {
-    path.starts_with('/')
-}
-
-fn unix_path(path: &str) -> Result<PathBuf> {
-    if is_posix_path(path) {
-        return Ok(PathBuf::from(path));
-    }
-    Ok(PathBuf::from(to_unix_path(path)?))
-}
-
 fn wsl(ui: &Ui, args: &[&str]) -> Result<Ran> {
     let mut all = vec!["-d".to_string(), DISTRO.to_string()];
     all.extend(args.iter().map(|arg| arg.to_string()));
@@ -516,59 +326,6 @@ fn same_destination(base: &str, destination: &str) -> bool {
     base == crate::windows::normalize_windows_path(destination)
 }
 
-fn source_distro() -> Result<String> {
-    let name = env::var("WSL_DISTRO_NAME")
-        .context("WSL_DISTRO_NAME is not set; for example: WSL_DISTRO_NAME=Ubuntu anix install")?;
-    source_distro_from(&name)
-}
-
-fn source_distro_from(name: &str) -> Result<String> {
-    let name = name.trim();
-    if name.is_empty() {
-        bail!("WSL_DISTRO_NAME is empty; for example: WSL_DISTRO_NAME=Ubuntu anix install");
-    }
-    if name == DISTRO {
-        bail!("already inside {DISTRO}; run anix install instead");
-    }
-    Ok(name.to_string())
-}
-
-/// The Linux login `provision::sanitize_user` produces and the first switch can
-/// use: `[a-z_][a-z0-9_-]*`, never `root` and never empty. `config::validate`
-/// is looser (it also allows dots and other names macOS accepts), so a value it
-/// takes would otherwise reach an import or a prompt as `root`.
-pub(crate) fn validate_login(name: &str) -> Result<()> {
-    if name.is_empty() {
-        bail!("the Linux user must not be empty");
-    }
-    if name == "root" {
-        bail!("the Linux user must not be root; use your own login");
-    }
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(first) if first.is_ascii_lowercase() || first == '_' => {}
-        _ => bail!("the Linux user must start with a lowercase letter or underscore: {name:?}"),
-    }
-    if !chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-') {
-        bail!("the Linux user must use only letters, digits, underscore and dash: {name:?}");
-    }
-    Ok(())
-}
-
-/// Whether an `id -u` probe failure means the account is absent. Anything else
-/// (a missing distro, a missing binary, a killed process) is a probe failure,
-/// not an answer. Pure, for tests.
-pub(crate) fn user_probe_result(success: bool, stderr: &str) -> Result<bool> {
-    if success {
-        return Ok(true);
-    }
-    let text = stderr.to_ascii_lowercase();
-    if text.contains("no such user") || text.contains("unknown user") {
-        return Ok(false);
-    }
-    bail!("could not tell whether the user exists: {stderr}")
-}
-
 fn user_exists(_ui: &Ui, user: &str) -> Result<bool> {
     // `wsl --exec id` searches a PATH without /run/current-system/sw/bin, so a
     // configured host would look userless and the first switch would rerun as
@@ -587,127 +344,19 @@ fn user_exists(_ui: &Ui, user: &str) -> Result<bool> {
         Mode::Capture,
     )
     .context("could not run wsl.exe to probe the anix user")?;
-    user_probe_result(output.success(), &output.stderr)
-        .with_context(|| format!("probing {user} in {DISTRO}"))
-}
-
-/// Where the Ubuntu backup comes from. A tar the caller exported is always
-/// encrypted again, so a stale `.age` cannot pass for this run's backup; only
-/// a run with no tar reuses the `.age` an earlier run wrote.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Backup {
-    Tar(String),
-    Existing,
-}
-
-fn backup_source(tar: Option<String>, age_present: bool) -> Option<Backup> {
-    match tar {
-        Some(tar) if !tar.trim().is_empty() => Some(Backup::Tar(tar)),
-        _ if age_present => Some(Backup::Existing),
-        _ => None,
+    if output.success() {
+        return Ok(true);
     }
-}
-
-/// The refusal for an `.age` that does not open with the personal key. It names
-/// the ways forward, or a rerun would reuse the same stale file. Pure, for
-/// tests.
-fn stale_backup_error(path: &Path) -> String {
-    format!(
-        "{} cannot be decrypted with this machine's personal age key; set \
-         ANIX_BACKUP_TAR to a fresh export or remove it, then rerun. A backup \
-         is required before the first switch",
-        path.display()
+    // A missing distro or an unusable binary must stop the run with the
+    // output, not look like the image's userless state.
+    let text = output.stderr.to_ascii_lowercase();
+    if text.contains("no such user") || text.contains("unknown user") {
+        return Ok(false);
+    }
+    bail!(
+        "could not tell whether {user} exists in {DISTRO}: {}",
+        output.stderr
     )
-}
-
-/// Whether `age -d` opens the backup with this machine's personal key. The key
-/// file and the archive are quoted arguments, never shell text; stdin is
-/// `/dev/null` so a passphrase-encrypted file fails instead of prompting in an
-/// unattended run.
-fn backup_decrypts(ui: &Ui, nix: &Nix, key: &Path, age_file: &Path) -> Result<()> {
-    let age = nix.tool_path("age", "age")?;
-    let script = format!(
-        "{} -d -i {} {} >/dev/null < /dev/null",
-        quote(&age),
-        quote(&key.display().to_string()),
-        quote(&age_file.display().to_string())
-    );
-    let ran = ui.run("bash", &["-c", &script])?;
-    if !ran.ok() {
-        bail!("age could not decrypt {}", age_file.display());
-    }
-    Ok(())
-}
-
-fn export_ubuntu(ui: &Ui, nix: &Nix, secrets: &Secrets) -> Result<PathBuf> {
-    let profile = powershell(ui, "$env:USERPROFILE")?;
-    let default = format!("{profile}\\anix-ubuntu-backup.tar.age");
-    let windows = ui.ask_text("Ubuntu backup path", &default)?;
-    let unix = unix_path(&windows)?;
-    let age_present = unix.metadata().map(|m| m.len() > 0).unwrap_or(false);
-    // A running distro cannot export itself, and every WSL build refuses that
-    // from inside; install.ps1 -Migrate terminates the distro and exports it
-    // from Windows, then points ANIX_BACKUP_TAR at the tar. Here we only
-    // encrypt it, so `anix install --migrate` inside Ubuntu fails with the
-    // manual export steps instead of a bare `wsl --export` refusal.
-    let tar = env::var_os("ANIX_BACKUP_TAR").map(|value| value.to_string_lossy().into_owned());
-    let tar_win = match backup_source(tar, age_present) {
-        Some(Backup::Tar(tar_win)) => tar_win,
-        Some(Backup::Existing) => {
-            // An `.age` from an earlier run may belong to another key or a
-            // passphrase; migrating it unopened would silently keep a backup
-            // that cannot restore this distro.
-            let key = secrets::personal_key()?;
-            if let Err(error) = backup_decrypts(ui, nix, &key, &unix) {
-                ui.warn(&format!(
-                    "the existing backup {} cannot be decrypted: {error:#}",
-                    unix.display()
-                ));
-                bail!("{}", stale_backup_error(&unix));
-            }
-            ui.info(&format!("reusing the existing backup: {}", unix.display()));
-            return Ok(unix);
-        }
-        None => bail!(
-            "ANIX_BACKUP_TAR is not set; a running distro cannot export itself. Run \
-             install.ps1 -Migrate from Windows, or run `wsl --terminate <distro> && \
-             wsl --export <distro> <tar>` and set ANIX_BACKUP_TAR to that tar"
-        ),
-    };
-    let tar_unix = unix_path(&tar_win)?;
-    if !tar_unix.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-        bail!("ANIX_BACKUP_TAR {tar_win} is missing or empty; export Ubuntu from Windows first");
-    }
-    if !ui.ask(
-        &format!("Encrypt the Ubuntu backup to {} before migrating?", unix.display()),
-        true,
-    )? {
-        bail!("a backup is required before the first switch");
-    }
-
-    let recipient = secrets.age_pub(&secrets::personal_key()?)?;
-    let age = nix.tool_path("age", "age")?;
-    if let Some(parent) = unix.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let partial = format!("{}.partial", unix.display());
-    let tar = tar_unix.display().to_string();
-    let script = format!(
-        "set -euo pipefail\n{} -r {} -o {} < {}",
-        quote(&age),
-        quote(&recipient),
-        quote(&partial),
-        quote(&tar)
-    );
-    let ran = ui.run("bash", &["-c", &script]);
-    // ANIX_BACKUP_TAR belongs to the caller: install.ps1 removes its own temp
-    // after a successful export, and a manual export is theirs to keep.
-    if !ran?.ok() {
-        let _ = fs::remove_file(&partial);
-        bail!("age failed; no backup was written");
-    }
-    fs::rename(&partial, &unix)?;
-    Ok(unix)
 }
 
 /// Where the PS1 puts the new distro: `%LOCALAPPDATA%\anix\<DISTRO>`, resolved
@@ -778,7 +427,7 @@ fn first_switch_tar(root: &Path) -> String {
     )
 }
 
-/// The migration tarball. Unlike the first-switch tree, `.git` travels with
+/// The checkout tarball. Unlike the first-switch tree, `.git` travels with
 /// the checkout so the copy in NixOS can fast-forward on the next run.
 fn checkout_tar(root: &Path) -> String {
     format!(
@@ -968,6 +617,12 @@ fn key_members(
 }
 
 fn transfer_projects(ui: &Ui, cfg: &Config) -> Result<()> {
+    // A project root on `/mnt/<drive>` is already the Windows share both
+    // distros see; extracting onto it would copy the tree onto itself.
+    if cfg.projects_dir.starts_with("/mnt/") {
+        ui.detail("project root is on the Windows share; no copy needed");
+        return Ok(());
+    }
     let home = env::var("HOME")?;
     let projects = if cfg.projects_dir.starts_with('/') {
         cfg.projects_dir.clone()
@@ -1042,7 +697,7 @@ fn requires_config(dry_run: bool, has_config: bool) -> bool {
 /// (or accepted the values), and the tmux pane gives the inner script a pty,
 /// so without it `configure` and `confirm_time_zone` would block on a prompt
 /// in a session nobody is watching.
-fn install_command(no_mac: bool, flake: Option<&str>) -> String {
+fn install_command(options: Options, flake: Option<&str>) -> String {
     let mut command = String::from(
         "cd \"$HOME/.config/anix\" && if [ ! -f install.sh ]; then echo 'install.sh is missing from the transferred checkout; rerun anix install' >&2; exit 1; fi && ",
     );
@@ -1050,8 +705,20 @@ fn install_command(no_mac: bool, flake: Option<&str>) -> String {
         command.push_str(&format!("ANIX_FLAKE={} ", quote(flake)));
     }
     command.push_str("bash install.sh --yes");
-    if no_mac {
+    if options.no_mac {
         command.push_str(" --no-mac");
+    }
+    if options.keep_filevault {
+        command.push_str(" --keep-filevault");
+    }
+    if options.minimal {
+        command.push_str(" --minimal");
+    }
+    if options.tailscale {
+        command.push_str(" --tailscale");
+    }
+    if options.no_tailscale {
+        command.push_str(" --no-tailscale");
     }
     command
 }
@@ -1076,12 +743,12 @@ fn install_session_script(command: &str) -> String {
     )
 }
 
-fn start_install(ui: &Ui, cfg: &Config, no_mac: bool) -> Result<()> {
+fn start_install(ui: &Ui, cfg: &Config, options: Options) -> Result<()> {
     ui.step("starting anix install inside NixOS");
     let flake = env::var("ANIX_FLAKE")
         .ok()
         .filter(|value| !value.trim().is_empty());
-    let command = status_script(&install_command(no_mac, flake.as_deref()));
+    let command = status_script(&install_command(options, flake.as_deref()));
     let script = install_session_script(&command);
     let ran = run_in(ui, &cfg.anix, &script)?;
     if !ran.ok() {
@@ -1092,6 +759,8 @@ fn start_install(ui: &Ui, cfg: &Config, no_mac: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -1133,7 +802,7 @@ mod tests {
         use std::sync::atomic::{AtomicU32, Ordering};
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("anix-cli-migrate-{}-{}", std::process::id(), n));
+        let dir = env::temp_dir().join(format!("anix-cli-wsl-{}-{}", std::process::id(), n));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -1156,27 +825,6 @@ mod tests {
         assert_eq!(sha, IMAGE_SHA);
         let (url, sha) = resolve_image(None, None);
         assert_eq!((url.as_str(), sha.as_str()), (IMAGE_URL, IMAGE_SHA));
-    }
-
-    #[test]
-    fn the_target_is_fixed() {
-        assert_eq!(DISTRO, "NixOS");
-    }
-
-    #[test]
-    fn the_backup_exports_the_current_distro() {
-        assert_eq!(source_distro_from(" Ubuntu ").unwrap(), "Ubuntu");
-        assert!(source_distro_from("NixOS").is_err());
-        assert!(source_distro_from("").is_err());
-    }
-
-    #[test]
-    fn a_stale_backup_is_named_with_its_ways_forward() {
-        let error = stale_backup_error(Path::new("/mnt/c/backup.tar.age"));
-        assert!(error.contains("/mnt/c/backup.tar.age"), "{error}");
-        assert!(error.contains("personal age key"), "{error}");
-        assert!(error.contains("ANIX_BACKUP_TAR"), "{error}");
-        assert!(error.contains("required before the first switch"), "{error}");
     }
 
     #[test]
@@ -1222,120 +870,8 @@ mod tests {
     }
 
     #[test]
-    fn a_login_matches_the_provision_sanitizer() {
-        for name in ["winona", "_svc", "jane-doe", "u123"] {
-            assert!(validate_login(name).is_ok(), "{name}");
-        }
-        for name in ["", "root", "Winona", "jane.doe", "1winona", "-x", "a b"] {
-            assert!(validate_login(name).is_err(), "{name}");
-        }
-        assert!(validate_login("root").unwrap_err().to_string().contains("root"));
-        assert!(validate_login("").unwrap_err().to_string().contains("empty"));
-    }
-
-    #[test]
-    fn a_user_probe_failure_is_not_an_absent_user() {
-        assert_eq!(user_probe_result(true, "").unwrap(), true);
-        assert_eq!(
-            user_probe_result(false, "id: 'winona': no such user").unwrap(),
-            false
-        );
-        // A missing distro or an unusable binary must stop the run with the
-        // output, not look like the image's userless state.
-        let error = user_probe_result(
-            false,
-            "There is no distribution with the supplied name.",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("no distribution"), "{error}");
-        assert!(user_probe_result(false, "id: unknown user").is_ok());
-    }
-
-    #[test]
-    fn a_supplied_tar_replaces_a_stale_age() {
-        // The caller exported this run's tar: encrypt it, even when an `.age`
-        // from an earlier run is already there.
-        assert_eq!(
-            backup_source(Some("/mnt/c/backup.tar".into()), true),
-            Some(Backup::Tar("/mnt/c/backup.tar".into()))
-        );
-        assert_eq!(
-            backup_source(Some("/mnt/c/backup.tar".into()), false),
-            Some(Backup::Tar("/mnt/c/backup.tar".into()))
-        );
-        // No tar: reuse a non-empty `.age`, or stop with the manual steps.
-        assert_eq!(backup_source(None, true), Some(Backup::Existing));
-        assert_eq!(backup_source(None, false), None);
-        // A blank variable is no tar at all, so it cannot mask a dead end.
-        assert_eq!(backup_source(Some("  ".into()), true), Some(Backup::Existing));
-        assert_eq!(backup_source(Some(String::new()), false), None);
-    }
-
-    #[test]
-    fn a_posix_backup_path_skips_wslpath() {
-        assert!(is_posix_path("/mnt/c/backup.tar.age"));
-        assert!(is_posix_path("/tmp/backup.tar"));
-        assert!(!is_posix_path("C:\\Users\\winona\\backup.tar.age"));
-        assert!(!is_posix_path("\\\\wsl$\\Ubuntu\\home"));
-    }
-
-    #[test]
-    fn a_linux_path_becomes_a_distro_unc_path() {
-        assert_eq!(
-            unix_to_windows("/home/winona/.config/anix/install.ps1", "NixOS").as_deref(),
-            Some(r"\\wsl.localhost\NixOS\home\winona\.config\anix\install.ps1")
-        );
-        assert_eq!(
-            unix_to_windows("/", "NixOS").as_deref(),
-            Some(r"\\wsl.localhost\NixOS\")
-        );
-        assert_eq!(unix_to_windows("relative/install.ps1", "NixOS"), None);
-    }
-
-    #[test]
-    fn a_windows_drive_becomes_its_automount_path() {
-        let mount = |drive: char| (drive == 'C').then(|| PathBuf::from("/mnt/c"));
-        for windows in [
-            r"C:\Users\Winona\.wslconfig",
-            r"C:/Users/Winona/.wslconfig",
-            r"\\?\C:\Users\Winona\.wslconfig",
-        ] {
-            assert_eq!(
-                windows_to_unix_with(windows, "NixOS", mount).as_deref(),
-                Some("/mnt/c/Users/Winona/.wslconfig"),
-                "{windows}"
-            );
-        }
-        // A drive this distro does not mount is not a path it can read.
-        assert_eq!(
-            windows_to_unix_with(r"Z:\Users\Winona", "NixOS", mount),
-            None
-        );
-    }
-
-    #[test]
-    fn a_distro_unc_path_comes_back_to_its_linux_path() {
-        let mount = |_drive: char| None;
-        for windows in [
-            r"\\wsl.localhost\NixOS\home\winona",
-            r"\\wsl$\NixOS\home\winona",
-        ] {
-            assert_eq!(
-                windows_to_unix_with(windows, "NixOS", mount).as_deref(),
-                Some("/home/winona"),
-                "{windows}"
-            );
-        }
-        assert_eq!(
-            windows_to_unix_with(r"\\wsl.localhost\Ubuntu\home\winona", "NixOS", mount),
-            None
-        );
-    }
-
-    #[test]
     fn the_inner_install_gets_the_flags() {
-        let plain = install_command(false, None);
+        let plain = install_command(Options::default(), None);
         assert!(plain.starts_with("cd \"$HOME/.config/anix\""), "{plain}");
         assert!(plain.contains("install.sh"), "{plain}");
         assert!(plain.contains("[ ! -f install.sh ]"), "{plain}");
@@ -1347,29 +883,50 @@ mod tests {
         assert!(plain.contains("bash install.sh --yes"), "{plain}");
         assert!(!plain.contains("--no-mac"), "{plain}");
 
-        let no_mac = install_command(true, None);
+        let no_mac = install_command(Options { no_mac: true, ..Default::default() }, None);
         assert!(
             no_mac.contains("bash install.sh --yes --no-mac"),
             "{no_mac}"
         );
+
+        let flags = install_command(
+            Options {
+                keep_filevault: true,
+                minimal: true,
+                no_tailscale: true,
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(flags.contains("--keep-filevault"), "{flags}");
+        assert!(flags.contains("--minimal"), "{flags}");
+        assert!(flags.contains("--no-tailscale"), "{flags}");
+        let tailscale = install_command(
+            Options {
+                tailscale: true,
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(tailscale.contains("--tailscale"), "{tailscale}");
     }
 
     #[test]
     fn the_inner_install_forwards_the_outer_flake() {
         let flake = "github:win0na/anix?rev=abc123#anix";
-        let command = install_command(false, Some(flake));
+        let command = install_command(Options::default(), Some(flake));
         assert!(
             command.contains(&format!("ANIX_FLAKE={} bash install.sh", quote(flake))),
             "{command}"
         );
         assert!(command.contains("ANIX_FLAKE='github:win0na/anix?rev=abc123#anix'"));
         // No flake in the outer process, no variable in the inner one.
-        assert!(!install_command(false, None).contains("ANIX_FLAKE"));
+        assert!(!install_command(Options::default(), None).contains("ANIX_FLAKE"));
     }
 
     #[test]
     fn the_status_file_is_written_even_when_the_install_fails() {
-        let command = install_command(false, None);
+        let command = install_command(Options::default(), None);
         let wrapped = status_script(&command);
         assert!(wrapped.contains("[ ! -f install.sh ]"), "{wrapped}");
         assert!(wrapped.contains("if ( cd "), "{wrapped}");
@@ -1489,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn the_migration_tar_keeps_git_but_the_first_switch_does_not() {
+    fn the_checkout_tar_keeps_git_but_the_first_switch_does_not() {
         let root = Path::new("/home/winona/.config/anix");
         let transfer = checkout_tar(root);
         assert!(!transfer.contains("--exclude=./.git"), "{transfer}");
@@ -1511,16 +1068,6 @@ mod tests {
         assert!(!keep.contains("rm -rf \"$HOME/.config/anix\""), "{keep}");
         assert!(keep.contains("keeping the existing checkout"), "{keep}");
         assert!(keep.contains("secrets are preserved"), "{keep}");
-    }
-
-    #[test]
-    fn system32_is_derived_from_a_powershell_path() {
-        let ps = Path::new("/mnt/d/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
-        assert_eq!(
-            system32_dir(ps).as_deref(),
-            Some(Path::new("/mnt/d/Windows/System32"))
-        );
-        assert_eq!(system32_dir(Path::new("/usr/bin/pwsh")), None);
     }
 
     #[test]

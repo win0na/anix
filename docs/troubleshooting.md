@@ -12,7 +12,7 @@ Nix is missing from this shell. Run `install.sh`, or add `~/.nix-profile/bin` to
 
 `anix interop` exits 3 when interop is on but this Windows session is not
 elevated. Run `anix interop --fix`. Locally it asks before it restarts the
-distro. Over SSH, run `gsudo cache on` on the Windows machine and rerun, or run
+distro. Over SSH, run `gsudo cache on` on Windows and rerun, or run
 `gsudo wsl -d <DISTRO>`.
 
 ## `error: interop is enabled, but powershell.exe is not reachable`
@@ -26,24 +26,24 @@ enabled=true
 appendWindowsPath=false
 ```
 
-Run `wsl --shutdown`, then start the distro again. `appendWindowsPath=false` is
+Run `wsl --shutdown`, then start the distro. `appendWindowsPath=false` is
 deliberate. `anix interop --fix` prints this block and exits 1. The error
 `off; powershell.exe did not run` takes the same fix.
 
 ## `Tailscale did not start`
 
-The Windows Tailscale node is down. Open the Tailscale app on `apc` and
-sign in, then rerun `anix tailscale enable`. The service alone is not enough:
-the tray app holds the local client session, and the node drops back to
-`NoState` when the app is not running.
+The Windows Tailscale node is down. Open the Tailscale app on `apc` and sign in,
+then rerun `anix tailscale enable`. The service alone is not enough: the tray
+app holds the local client session, and the node returns to `NoState` when the
+app stops.
 
 When the warning says `Tailscale is running as <name>`, open **Machines** in the
 admin console, choose **Edit machine name**, and set `apc`.
 
 ## Install is still running
 
-`anix install` runs its first switch in the tmux session `anix-install` and
-writes `~/.config/anix/install.status`. The file holds `0` on success, another
+The Ubuntu-WSL install runs its first switch in the tmux session `anix-install`
+and writes `~/.config/anix/install.status`. The file holds `0` on success, another
 number on failure, and `started` while the switch runs. Attach with
 `tmux attach -t anix-install`, or from Windows with
 `wsl -d NixOS -u USER --exec /run/current-system/sw/bin/tmux attach -t anix-install`.
@@ -56,8 +56,8 @@ Provisioning found a login it cannot replace. Log in as that user and run
 ## `anix: a NixOS distro exists but is not the anix disk`
 
 The existing `NixOS` distro sits outside the anix destination. Run
-`wsl --unregister NixOS`, then rerun. `-Distro` names another distro only on the
-Windows fresh install, and `-Migrate` refuses any distro but `NixOS`.
+`wsl --unregister NixOS`, then rerun. `-Distro` names another distro only on a
+fresh Windows install.
 
 ## C: is too small for the distro
 
@@ -73,7 +73,7 @@ The personal age key does not match the recipients in `local/.sops.yaml`. Run
 ## `secrets exist but ~/.config/sops/age/keys.txt is missing`
 
 The personal age key is gone. Restore it from your password manager, or run
-`anix install`. That run offers to create a missing builder key, and the error
+`anix install`. That run offers to create a missing builder key, and
 `No Mac builder key at ~/.ssh/mac-builder` takes the same fix. Back up the age
 key, `~/.ssh/mac-builder` with its `.pub`, and `local/`.
 

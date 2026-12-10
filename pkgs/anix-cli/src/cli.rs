@@ -104,10 +104,6 @@ pub struct InteropArgs {
 
 #[derive(Debug, Args)]
 pub struct InstallArgs {
-    /// Export Ubuntu before importing NixOS (Ubuntu WSL only).
-    #[arg(long)]
-    pub migrate: bool,
-
     /// Skip preparing the Mac after the switch.
     #[arg(long)]
     pub no_mac: bool,
@@ -116,8 +112,8 @@ pub struct InstallArgs {
     #[arg(long)]
     pub keep_filevault: bool,
 
-    /// First switch with Tailscale and Rex off; enable them after the host boots.
-    #[arg(long)]
+    /// Set Tailscale and Rex off; enable them after the host boots.
+    #[arg(long, conflicts_with = "tailscale")]
     pub minimal: bool,
 
     /// Enable host Tailscale. A fresh install also enables Rex.
@@ -129,7 +125,7 @@ pub struct InstallArgs {
     pub no_tailscale: bool,
 
     /// Provision the first non-root user in a fresh NixOS-WSL image (root only).
-    #[arg(long, value_name = "NAME", conflicts_with = "migrate")]
+    #[arg(long, value_name = "NAME")]
     pub provision_user: Option<String>,
 }
 
@@ -158,7 +154,7 @@ pub struct MacArgs {
     #[arg(long)]
     pub keep_filevault: bool,
 
-    /// First switch with Tailscale and Rex off; enable them after the host boots.
+    /// Set Tailscale and Rex off; enable them after the host boots.
     #[arg(long)]
     pub minimal: bool,
 }

@@ -125,23 +125,43 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
         }
     }
 
-    let flags = host_flags(fresh, existing_flags, args.tailscale, args.no_tailscale);
+    let flags = host_flags(
+        fresh,
+        existing_flags,
+        args.tailscale,
+        args.no_tailscale,
+        args.minimal,
+    );
     if args.no_tailscale && existing_flags.is_some_and(|existing| existing.rex) {
         ui.warn("--no-tailscale also disables Rex; the next switch ends its sessions");
         ui.hint("use `anix rex disable` explicitly if that is what you want");
     }
-    // This runs on every WSL install path, not only the Ubuntu migration:
-    // NixOS-WSL reaches `anix()` below, and still needs NAT + DNS tunneling
-    // before the switch starts tailscaled. A real `.wslconfig` change returns
-    // action 3 so the user can run `wsl --shutdown` and rerun. The gate runs
-    // before `write_config`, so a stopped first run stays fresh and does not
-    // leave a checkout that claims both features are on.
+    if args.minimal && existing_flags.is_some_and(|existing| existing.rex) {
+        ui.warn("--minimal also disables Rex; the next switch ends its sessions");
+        ui.hint("use `anix rex disable` explicitly if that is what you want");
+    }
+    // This runs on every WSL install path: NixOS-WSL still needs NAT + DNS
+    // tunneling before the switch starts tailscaled. A real `.wslconfig` change
+    // returns action 3 so the user can run `wsl --shutdown` and rerun. The gate
+    // runs before `write_config`, so a stopped first run stays fresh and does
+    // not leave a checkout that claims both features are on.
     if probe::is_wsl() && flags.tailscale {
         if let Some(code) = crate::tailscale::wsl_gate(ui, "`anix install`")? {
             if !(ui.dry_run && code == 0) {
                 return Ok(code);
             }
         }
+    }
+    let platform = if os == "macos" {
+        "switch amac"
+    } else if is_nixos() {
+        "switch anix"
+    } else {
+        "import NixOS-WSL and switch anix"
+    };
+    if !review(ui, &cfg, flags, platform)? {
+        ui.summary("install cancelled");
+        return Ok(1);
     }
     // Write the flags first. If the process dies before the config lands, the
     // retry sees host.toml and keeps the flags instead of deciding the machine
@@ -156,32 +176,7 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
     let nix = Nix::new(ui, &root, host);
     let secrets = Secrets::new(&nix);
 
-    let ubuntu_wsl = os == "linux" && !is_nixos();
-    if !ubuntu_wsl && args.migrate {
-        ui.warn("--migrate only applies to Ubuntu WSL; continuing with a normal install");
-    }
     let no_mac = args.no_mac || args.no_tailscale;
-    let tty = std::io::stdin().is_terminal();
-    let backup_tar = env::var_os("ANIX_BACKUP_TAR").is_some_and(|value| !value.is_empty());
-    let export = asks_export(
-        ubuntu_wsl,
-        args.migrate,
-        ui.assume_yes,
-        tty,
-        ui.dry_run,
-        backup_tar,
-    ) && ui.ask(
-        "Export Ubuntu to an encrypted backup before importing NixOS?",
-        true,
-    )?;
-    let migration = if export {
-        Migration::Export
-    } else {
-        migration_choice(ubuntu_wsl, args.migrate)
-    };
-    if let Some(error) = fresh_tar_error(ubuntu_wsl, migration, backup_tar) {
-        bail!("{error}");
-    }
 
     if os == "macos" {
         mac(ui, &nix, &secrets, &cfg, args.keep_filevault, args.minimal)
@@ -196,7 +191,24 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
             args.minimal,
         )
     } else {
-        wsl(ui, &nix, &secrets, &cfg, &root, migration, no_mac)
+        if cfg.anix != config::current_user() {
+            bail!(
+                "run as {}, not {}; keys and secrets belong to that account",
+                cfg.anix,
+                config::current_user()
+            );
+        }
+        crate::wsl::run(
+            ui,
+            crate::wsl::Options {
+                no_mac,
+                keep_filevault: args.keep_filevault,
+                minimal: args.minimal,
+                tailscale: args.tailscale,
+                no_tailscale: args.no_tailscale,
+            },
+            &root,
+        )
     }
 }
 
@@ -223,8 +235,9 @@ fn host_flags(
     existing: Option<HostFlags>,
     tailscale: bool,
     no_tailscale: bool,
+    minimal: bool,
 ) -> HostFlags {
-    if no_tailscale {
+    if no_tailscale || minimal {
         return HostFlags {
             tailscale: false,
             rex: false,
@@ -321,9 +334,9 @@ fn configure(ui: &Ui, root: &Path, cfg: &mut Config) -> Result<()> {
     }
 
     if ui.assume_yes {
-        // `--yes` writes without a prompt, so the login migrate/provision
-        // accept is checked here rather than after the import.
-        crate::migrate::validate_login(&cfg.anix)?;
+        // `--yes` writes without a prompt, so the login the import and the
+        // provision step accept is checked here.
+        config::validate_login(&cfg.anix)?;
         cfg.validate()?;
         ui.detail(&describe(cfg));
         return Ok(());
@@ -335,26 +348,53 @@ fn configure(ui: &Ui, root: &Path, cfg: &mut Config) -> Result<()> {
         );
     }
 
-    for attempt in 0..3 {
-        let anix = ui.ask_text("Linux user", &cfg.anix)?;
-        let amac = ui.ask_text("macOS short name", &cfg.amac)?;
-        let mac_host = ui.ask_text("Mac SSH host", &cfg.mac_host)?;
-        let projects = ui.ask_text("Project root", &cfg.projects_dir)?;
-        cfg.anix = anix;
-        cfg.amac = amac;
-        cfg.mac_host = mac_host;
-        cfg.projects_dir = projects;
+    // Every value is detected (Windows account, macOS login, project root), so
+    // the first question offers the whole set and only a refusal opens the
+    // individual prompts.
+    ui.detail(&format!("Linux user: {}", cfg.anix));
+    ui.detail(&format!("macOS account: {}", cfg.amac));
+    ui.detail(&format!("Mac SSH host: {}", cfg.mac_host));
+    ui.detail(&format!("project root: {}", cfg.projects_dir));
+    let mut edited = false;
+    if !ui.ask("Use these values?", true)? {
+        edited = true;
+        for attempt in 0..3 {
+            let anix = ui.ask_text("Linux user", &cfg.anix)?;
+            let amac = ui.ask_text("macOS short name", &cfg.amac)?;
+            let mac_host = ui.ask_text("Mac SSH host", &cfg.mac_host)?;
+            let projects = ui.ask_text("Project root", &cfg.projects_dir)?;
+            cfg.anix = anix;
+            cfg.amac = amac;
+            cfg.mac_host = mac_host;
+            cfg.projects_dir = projects;
 
-        if let Err(error) = crate::migrate::validate_login(&cfg.anix).and_then(|()| cfg.validate()) {
-            ui.fail(&format!("{error:#}"));
-            if attempt == 2 {
-                return Err(error);
+            if let Err(error) = config::validate_login(&cfg.anix).and_then(|()| cfg.validate()) {
+                ui.fail(&format!("{error:#}"));
+                if attempt == 2 {
+                    return Err(error);
+                }
+                ui.detail("try again");
+                continue;
             }
-            ui.detail("try again");
-            continue;
+            break;
         }
-        break;
     }
+
+    // The Mac identity is the one value the detection cannot prove: amac is
+    // configured on the Mac itself, so confirm it even when the rest stands.
+    // A run that just typed the values has confirmed it already.
+    if !edited
+        && !ui.ask(
+            &format!("Mac: {} with SSH host {}?", cfg.amac, cfg.mac_host),
+            true,
+        )?
+    {
+        cfg.amac = ui.ask_text("macOS short name", &cfg.amac)?;
+        cfg.mac_host = ui.ask_text("Mac SSH host", &cfg.mac_host)?;
+    }
+    config::validate_login(&cfg.anix)?;
+    cfg.validate()?;
+    ui.detail(&describe(cfg));
     Ok(())
 }
 
@@ -399,6 +439,16 @@ fn unattended_time_zone(detected: &str, current: &str, time_zone_set: bool) -> S
     }
 }
 
+/// The zone an interactive run proposes: a configured zone wins on a rerun,
+/// otherwise the detected one. Pure, for tests.
+fn proposed_time_zone(detected: &str, configured: &str, configured_set: bool) -> String {
+    if configured_set && !configured.is_empty() {
+        configured.to_string()
+    } else {
+        detected.to_string()
+    }
+}
+
 /// Confirm the zone detection guessed, or pick another. `--yes` and a run
 /// without a terminal keep a configured zone and otherwise take the detected
 /// one; `--dry-run` prints only.
@@ -426,13 +476,20 @@ fn confirm_time_zone(ui: &Ui, cfg: &mut Config, time_zone_set: bool) -> Result<(
         return Ok(());
     }
 
-    let choices = time_zone_choices(&detected, &cfg.time_zone);
-    let default = default_time_zone_choice(&choices, &cfg.time_zone);
-    let labels: Vec<&str> = choices.iter().map(String::as_str).collect();
-    let pick = ui.ask_choice("Choose a time zone:", &labels, default)?;
-    let mut zone = choices[pick].clone();
-    if zone == OTHER_TIME_ZONE {
-        zone = ui.ask_text("Time zone", &detected)?;
+    // The configured zone wins on a rerun. Otherwise the detected zone fits
+    // almost every first run, so it is the question; only a refusal opens the
+    // numbered list, whose cursor still starts at the configured zone.
+    let proposed = proposed_time_zone(&detected, &cfg.time_zone, time_zone_set);
+    let mut zone = proposed.clone();
+    if !ui.ask(&format!("Use {proposed}?"), true)? {
+        let choices = time_zone_choices(&detected, &cfg.time_zone);
+        let default = default_time_zone_choice(&choices, &cfg.time_zone);
+        let labels: Vec<&str> = choices.iter().map(String::as_str).collect();
+        let pick = ui.ask_choice("Choose a time zone:", &labels, default)?;
+        zone = choices[pick].clone();
+        if zone == OTHER_TIME_ZONE {
+            zone = ui.ask_text("Time zone", &detected)?;
+        }
     }
     if let Err(error) = config::validate_time_zone(&zone) {
         ui.warn(&format!("{error:#}"));
@@ -542,9 +599,9 @@ fn anix(
     } else if ui.dry_run {
         ui.hint("would offer to prepare the Mac; run anix mac");
     } else if ui.assume_yes && !has_mac_password(ui, secrets) {
-        ui.fail("mac-login-password is empty in local/secrets/secrets.yaml");
+        ui.warn("mac-login-password is empty in local/secrets/secrets.yaml");
         ui.hint("set it in sops, or pass --no-mac to install anix alone");
-        return Ok(1);
+        ui.hint("skipping the Mac phase; run `anix mac` when the password is stored");
     } else if ui.ask("Prepare the Mac now?", true)? {
         let options = crate::mac::Options {
             no_first_switch: false,
@@ -585,71 +642,28 @@ pub fn prepare(ui: &Ui, secrets: &Secrets) -> Result<()> {
     Ok(())
 }
 
-/// Whether the WSL path keeps Ubuntu (`Export`) or imports beside it (`Fresh`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Migration {
-    Fresh,
-    Export,
-}
-
-/// The migration decision for a run. Pure; the interactive prompt that can
-/// upgrade `Fresh` to `Export` is handled by `asks_export` in the caller.
-fn migration_choice(ubuntu_wsl: bool, migrate_flag: bool) -> Migration {
-    if ubuntu_wsl && migrate_flag {
-        Migration::Export
-    } else {
-        Migration::Fresh
+/// The last gate before anything is written: the values, the host flags, and
+/// the action this host will take, then one confirmation. `--yes`, `--json`,
+/// a dry run, and a run without a terminal never prompt.
+fn review(ui: &Ui, cfg: &Config, flags: HostFlags, platform: &str) -> Result<bool> {
+    ui.step("plan");
+    ui.detail(&format!("host: {}", crate::probe::host(env::consts::OS)));
+    ui.detail(&format!("Linux user: {}", cfg.anix));
+    ui.detail(&format!(
+        "macOS: {} with SSH host {}",
+        cfg.amac, cfg.mac_host
+    ));
+    ui.detail(&format!("project root: {}", cfg.projects_dir));
+    ui.detail(&format!("time zone: {}", cfg.time_zone));
+    ui.detail(&format!(
+        "tailscale = {}, rex = {}",
+        flags.tailscale, flags.rex
+    ));
+    ui.detail(&format!("action: {platform}"));
+    if ui.json || ui.assume_yes || ui.dry_run || !std::io::stdin().is_terminal() {
+        return Ok(true);
     }
-}
-
-/// Whether the export prompt should run. A dry run never asks; `--migrate`,
-/// `--yes`, and a missing tty are decided without a prompt. Neither is a
-/// missing `ANIX_BACKUP_TAR`: a distro cannot export itself, so the answer
-/// could only lead to the manual export steps.
-fn asks_export(
-    ubuntu_wsl: bool,
-    migrate_flag: bool,
-    assume_yes: bool,
-    tty: bool,
-    dry_run: bool,
-    backup_tar: bool,
-) -> bool {
-    ubuntu_wsl && !migrate_flag && !assume_yes && tty && !dry_run && backup_tar
-}
-
-/// A supplied tar on the fresh branch would be ignored: the fresh flow never
-/// exports, so it must be refused rather than silently dropped. Pure, for
-/// tests.
-fn fresh_tar_error(
-    ubuntu_wsl: bool,
-    migration: Migration,
-    backup_tar: bool,
-) -> Option<&'static str> {
-    (ubuntu_wsl && migration == Migration::Fresh && backup_tar)
-        .then_some("ANIX_BACKUP_TAR is set; rerun with --migrate or unset it")
-}
-
-fn wsl(
-    ui: &Ui,
-    _nix: &Nix,
-    _secrets: &Secrets,
-    cfg: &Config,
-    root: &Path,
-    migration: Migration,
-    no_mac: bool,
-) -> Result<u8> {
-    if cfg.anix != config::current_user() {
-        bail!(
-            "run as {}, not {}; keys and secrets belong to that account",
-            cfg.anix,
-            config::current_user()
-        );
-    }
-    let mode = match migration {
-        Migration::Export => crate::migrate::Flow::Migrate,
-        Migration::Fresh => crate::migrate::Flow::Fresh,
-    };
-    crate::migrate::run_with(ui, mode, no_mac, root)
+    ui.ask("Proceed with install?", true)
 }
 
 fn mac(
@@ -694,10 +708,7 @@ fn mac(
     if gitops::is_checkout(nix.root) {
         if gitops::dirty(nix.root) {
             ui.warn("checkout has local changes; not pulling");
-        } else if ui.ask("Pull the latest main before the switch?", true)?
-            && !ui.dry_run
-            && !gitops::pull_ff(nix.root)?
-        {
+        } else if !ui.dry_run && !gitops::pull_ff(nix.root)? {
             ui.warn("pull failed; using the current checkout");
         }
     }
@@ -1209,12 +1220,12 @@ fn ensure_windows_authorized_keys(ui: &Ui) -> Result<()> {
 
     // powershell lives in a Windows directory, which the NixOS PATH may not
     // carry; extending it is what makes the profile resolvable.
-    if crate::migrate::ensure_windows_tools(ui).is_err() {
+    if crate::windows::ensure_windows_tools(ui).is_err() {
         ui.detail("could not resolve the Windows profile; skipping SSH key merge");
         return Ok(());
     }
-    let profile = crate::migrate::powershell(ui, "$env:USERPROFILE")
-        .and_then(|windows| crate::migrate::to_unix_path(&windows))
+    let profile = crate::windows::powershell(ui, "$env:USERPROFILE")
+        .and_then(|windows| crate::windows::to_unix_path(&windows))
         .map(PathBuf::from);
     let profile = match profile {
         Ok(profile) => profile,
@@ -1818,6 +1829,19 @@ mod tests {
     }
 
     #[test]
+    fn an_interactive_rerun_proposes_the_configured_time_zone() {
+        assert_eq!(
+            proposed_time_zone("America/Chicago", "Europe/Paris", true),
+            "Europe/Paris"
+        );
+        assert_eq!(
+            proposed_time_zone("America/Chicago", "Europe/Paris", false),
+            "America/Chicago"
+        );
+        assert_eq!(proposed_time_zone("UTC", "", true), "UTC");
+    }
+
+    #[test]
     fn wsl_console_and_nfs_units_are_tolerated() {
         assert!(wsl_tolerated_unit("getty@tty1"));
         assert!(wsl_tolerated_unit("serial-getty@ttyS0"));
@@ -1835,52 +1859,6 @@ mod tests {
         assert_eq!(nixos_host_error("linux", false, true), None);
         assert_eq!(nixos_host_error("linux", false, false), None);
         assert_eq!(nixos_host_error("macos", false, false), None);
-    }
-
-    #[test]
-    fn migration_defaults_to_fresh_except_an_explicit_flag() {
-        // Only Ubuntu WSL migrates; elsewhere the flag is ignored.
-        assert_eq!(migration_choice(false, true), Migration::Fresh);
-        assert_eq!(migration_choice(false, false), Migration::Fresh);
-        // --migrate exports on Ubuntu WSL; otherwise fresh.
-        assert_eq!(migration_choice(true, true), Migration::Export);
-        assert_eq!(migration_choice(true, false), Migration::Fresh);
-        // The prompt settings decide only whether to ask, never the default.
-        // A dry run never asks, even on an interactive Ubuntu WSL host.
-        assert!(!asks_export(true, false, false, true, true, true));
-        assert!(asks_export(true, false, false, true, false, true));
-        assert!(!asks_export(true, true, false, true, false, true));
-        assert!(!asks_export(true, false, true, true, false, true));
-        assert!(!asks_export(true, false, false, false, false, true));
-        assert!(!asks_export(false, false, false, true, false, true));
-    }
-
-    #[test]
-    fn a_supplied_tar_is_refused_on_the_fresh_branch() {
-        // The fresh flow never exports, so a tar the caller supplied would be
-        // dropped: refuse it instead.
-        assert_eq!(
-            fresh_tar_error(true, Migration::Fresh, true),
-            Some("ANIX_BACKUP_TAR is set; rerun with --migrate or unset it")
-        );
-        // Export consumes the tar; no tar is the normal fresh flow.
-        assert_eq!(fresh_tar_error(true, Migration::Export, true), None);
-        assert_eq!(fresh_tar_error(true, Migration::Fresh, false), None);
-        // Only the Ubuntu WSL path migrates; elsewhere the variable is inert.
-        assert_eq!(fresh_tar_error(false, Migration::Fresh, true), None);
-    }
-
-    #[test]
-    fn the_export_prompt_needs_a_tar() {
-        // A distro cannot export itself: with no ANIX_BACKUP_TAR the prompt
-        // would lead only to the manual export steps, so it never asks.
-        assert!(!asks_export(true, false, false, true, false, false));
-        // With a tar to encrypt, an interactive Ubuntu WSL run can ask.
-        assert!(asks_export(true, false, false, true, false, true));
-        // The flag, --yes and the tty rules still win over the tar.
-        assert!(!asks_export(true, true, false, true, false, true));
-        assert!(!asks_export(true, false, true, true, false, true));
-        assert!(!asks_export(true, false, false, false, false, true));
     }
 
     #[test]
@@ -1992,7 +1970,7 @@ mod tests {
     }
 
     #[test]
-    fn configure_refuses_a_login_migrate_would_reject() {
+    fn configure_refuses_a_login_provision_would_reject() {
         let ui = Ui::new(false, true);
         let root = std::env::temp_dir().join(format!("anix-configure-root-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
@@ -2151,7 +2129,7 @@ mod tests {
     #[test]
     fn fresh_install_enables_tailscale_and_rex() {
         assert_eq!(
-            host_flags(true, None, false, false),
+            host_flags(true, None, false, false, false),
             HostFlags {
                 tailscale: true,
                 rex: true
@@ -2159,7 +2137,7 @@ mod tests {
         );
         // --tailscale does not change a fresh install.
         assert_eq!(
-            host_flags(true, None, true, false),
+            host_flags(true, None, true, false, false),
             HostFlags {
                 tailscale: true,
                 rex: true
@@ -2167,7 +2145,18 @@ mod tests {
         );
         // --no-tailscale is the CI/scratch branch.
         assert_eq!(
-            host_flags(true, None, false, true),
+            host_flags(true, None, false, true, false),
+            HostFlags {
+                tailscale: false,
+                rex: false
+            }
+        );
+    }
+
+    #[test]
+    fn minimal_turns_both_features_off() {
+        assert_eq!(
+            host_flags(true, None, false, false, true),
             HostFlags {
                 tailscale: false,
                 rex: false
@@ -2178,14 +2167,14 @@ mod tests {
     #[test]
     fn an_existing_checkout_without_host_flags_stays_off() {
         assert_eq!(
-            host_flags(false, None, false, false),
+            host_flags(false, None, false, false, false),
             HostFlags {
                 tailscale: false,
                 rex: false
             }
         );
         assert_eq!(
-            host_flags(false, None, true, false),
+            host_flags(false, None, true, false, false),
             HostFlags {
                 tailscale: true,
                 rex: false
@@ -2199,9 +2188,9 @@ mod tests {
             tailscale: false,
             rex: false,
         };
-        assert_eq!(host_flags(true, Some(flags), false, false), flags);
+        assert_eq!(host_flags(true, Some(flags), false, false, false), flags);
         assert_eq!(
-            host_flags(true, Some(flags), true, false),
+            host_flags(true, Some(flags), true, false, false),
             HostFlags {
                 tailscale: true,
                 rex: false
@@ -2256,16 +2245,16 @@ mod tests {
             tailscale: false,
             rex: true,
         };
-        assert_eq!(host_flags(false, Some(flags), false, false), flags);
+        assert_eq!(host_flags(false, Some(flags), false, false, false), flags);
         assert_eq!(
-            host_flags(false, Some(flags), true, false),
+            host_flags(false, Some(flags), true, false, false),
             HostFlags {
                 tailscale: true,
                 rex: true
             }
         );
         assert_eq!(
-            host_flags(false, Some(flags), false, true),
+            host_flags(false, Some(flags), false, true, false),
             HostFlags {
                 tailscale: false,
                 rex: false

@@ -855,7 +855,7 @@ pub fn projects(ui: &Ui, cfg: &Config, names: &[String], dry_run: bool) -> Resul
             continue;
         }
         if candidate == "anix" {
-            bail!("refusing to migrate anix; the repo must stay where it is");
+            bail!("refusing to move anix; the repo must stay where it is");
         }
         let old = Path::new(&home).join(candidate);
         let new = root.join(candidate);

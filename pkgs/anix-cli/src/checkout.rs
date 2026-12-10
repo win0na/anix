@@ -202,6 +202,9 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
     let is_checkout = looks_like_checkout(&target);
     let is_git = target.join(".git").exists();
     let partial = exists && !is_checkout && only_git(&target);
+    // A Mac install copies `local/` from anix before the first clone. That
+    // directory is not a foreign checkout, so clone into it and keep the copy.
+    let local_only = exists && !is_checkout && only_local(&target);
     let git_available = nix::on_path("git");
     // Only an interrupted clone with no usable HEAD may be deleted. A valid
     // repo whose worktree was cleaned still holds commits, branches and
@@ -222,7 +225,9 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
         }
     };
 
-    if (exists && !is_checkout && nonempty(&target) && !partial) || (partial && !broken) {
+    if (exists && !is_checkout && nonempty(&target) && !partial && !local_only)
+        || (partial && !broken)
+    {
         bail!(
             "{} exists but not anix checkout; move it aside, then rerun",
             target.display()
@@ -251,11 +256,20 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
             Ok(Some(target))
         }
         Plan::WouldClone => {
-            ui.would(&clone_note(&url, &target, git_ref.as_deref()));
+            let note = clone_note(&url, &target, git_ref.as_deref());
+            if local_only {
+                ui.would(&format!("{note}, keeping local/"));
+            } else {
+                ui.would(&note);
+            }
             Ok(None)
         }
         Plan::Clone => {
-            clone(ui, &url, git_ref.as_deref(), &target)?;
+            if local_only {
+                clone_keeping_local(ui, &url, git_ref.as_deref(), &target)?;
+            } else {
+                clone(ui, &url, git_ref.as_deref(), &target)?;
+            }
             Ok(Some(target))
         }
         Plan::WouldPull => {
@@ -461,6 +475,22 @@ fn only_git(path: &Path) -> bool {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     names.len() == 1 && names[0] == ".git"
+}
+
+/// A Mac install copies `local/` before the first command, so the directory is
+/// non-empty but still a valid clone target. Finder's `.DS_Store` may join it.
+fn only_local(path: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    let names: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    !names.is_empty()
+        && names
+            .iter()
+            .all(|name| name == "local" || name == ".DS_Store")
 }
 
 /// Whether a partial clone (only `.git`) may be removed and cloned again. A
@@ -679,6 +709,41 @@ fn clone(ui: &Ui, url: &str, git_ref: Option<&str>, target: &Path) -> Result<()>
     if let Some(git_ref) = git_ref {
         checkout_at(ui, target, git_ref)?;
     }
+    Ok(())
+}
+
+/// A clone target beside `target`, unique to this process so a previous run
+/// or a user's manual clone is never overwritten.
+fn clone_temp_path(target: &Path) -> PathBuf {
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("anix");
+    target.with_file_name(format!("{name}.clone.{}", std::process::id()))
+}
+
+/// Clone beside a tree that already holds only `local/`, then move the clone
+/// in without replacing that copy. `git clone` refuses a non-empty target.
+fn clone_keeping_local(ui: &Ui, url: &str, git_ref: Option<&str>, target: &Path) -> Result<()> {
+    let temp = clone_temp_path(target);
+    if temp.exists() {
+        bail!("{} already exists; move it aside and rerun", temp.display());
+    }
+    clone(ui, url, git_ref, &temp)?;
+    for entry in fs::read_dir(&temp)? {
+        let entry = entry?;
+        let dest = target.join(entry.file_name());
+        if dest.exists() {
+            let _ = fs::remove_dir_all(&temp);
+            bail!(
+                "{} already exists in {}; move it aside and rerun",
+                entry.file_name().to_string_lossy(),
+                target.display()
+            );
+        }
+        fs::rename(entry.path(), &dest)?;
+    }
+    fs::remove_dir_all(&temp)?;
     Ok(())
 }
 
@@ -1107,6 +1172,28 @@ mod tests {
         fs::write(dir.join("flake.nix"), "").unwrap();
         assert!(!only_git(&dir));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_copied_local_directory_is_a_clone_target() {
+        let dir = std::env::temp_dir().join(format!("anix-local-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("local")).unwrap();
+        assert!(only_local(&dir));
+        fs::write(dir.join(".DS_Store"), "").unwrap();
+        assert!(only_local(&dir));
+        fs::write(dir.join("flake.nix"), "").unwrap();
+        assert!(!only_local(&dir));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_clone_temp_path_is_process_unique() {
+        let target = Path::new("/Users/w/.config/anix");
+        assert_eq!(
+            clone_temp_path(target),
+            PathBuf::from(format!("/Users/w/.config/anix.clone.{}", std::process::id()))
+        );
     }
 
     #[test]

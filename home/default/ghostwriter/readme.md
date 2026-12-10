@@ -13,8 +13,8 @@ contributor. Build, release, and repository layout do not belong here.
 ## Spine
 1. `# anix`, then one or two sentences: one flake for the NixOS-WSL host and the
    nix-darwin Mac, one CLI for keys, secrets, and daily commands.
-2. `## Install`: the two installers, one command each. Linux, WSL, and macOS
-   first. Windows second. Link to `docs/install.md` for every path.
+2. `## Install`: the two installers, one command each. Windows first, macOS and
+   Ubuntu WSL second. Link to `docs/install.md` for every path.
 3. `## First run`: what `anix install` asks for, the files it writes, and the
    one backup the reader must keep.
 4. `## Command line`: five or six commands with a one-line purpose each.

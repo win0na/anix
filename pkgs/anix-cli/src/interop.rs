@@ -163,7 +163,7 @@ pub fn summary(windows: &Windows) -> String {
 }
 
 /// The name `wsl -d` takes. `WSL_DISTRO_NAME` is authoritative; without it the
-/// migration source is `Ubuntu`, and a NixOS-WSL host names its distro `NixOS`.
+/// fresh import starts in `Ubuntu`, and a NixOS-WSL host names its distro `NixOS`.
 fn distro() -> String {
     match env::var("WSL_DISTRO_NAME") {
         Ok(name) if !name.trim().is_empty() => name,

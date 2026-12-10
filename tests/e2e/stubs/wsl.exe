@@ -8,11 +8,9 @@ distros=$root/distros
 name=""
 user=""
 action=""
-dest=""
 while (($#)); do
   case "$1" in
     --list) action=list; shift ;;
-    --export) action="export"; name=$2; shift 2; dest=${1:-}; (($#)) && shift ;;
     --terminate) action=terminate; name=$2; shift 2 ;;
     --unregister) action=unregister; name=$2; shift 2 ;;
     --set-default) shift 2 ;;
@@ -25,15 +23,6 @@ done
 case "$action" in
   list)
     for d in "$distros"/*; do [[ -d $d ]] && basename "$d"; done
-    exit 0
-    ;;
-  export)
-    [[ -d $distros/$name ]] || exit 1
-    if [[ $dest == - || -z $dest ]]; then
-      tar -C "$distros/$name" -cf - .
-    else
-      tar -C "$distros/$name" -cf "$dest" .
-    fi
     exit 0
     ;;
   terminate)

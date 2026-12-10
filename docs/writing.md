@@ -14,7 +14,7 @@ after a draft.
 
 | Page | Carries | Never carries |
 | --- | --- | --- |
-| how-to: `install`, `migration`, `operate`, `herdr` | the action, the result, the stop condition | what a script or command does inside |
+| how-to: `install`, `operate`, `herdr` | the action, the result, the stop condition | what a script or command does inside |
 | explanation: `how-it-works` | why and how it works | a procedure |
 | reference: `reference.md` | flags, defaults, paths, exit codes | instructions |
 
@@ -25,14 +25,13 @@ behavior belongs. A how-to links to it instead of explaining it.
 
 | Page | Lines | Words |
 | --- | --- | --- |
-| `README.md` | 65 | 330 |
-| a how-to: `install` | 85 | 560 |
-| a how-to: `migration` | 80 | 500 |
-| a runbook: `operate` | 95 | 550 |
+| `README.md` | 60 | 300 |
+| a how-to: `install` | 70 | 450 |
+| a runbook: `operate` | 85 | 500 |
 | a how-to: `herdr` | 75 | 450 |
-| an explanation: `how-it-works` | 200 | 1400 |
+| an explanation: `how-it-works` | 190 | 1350 |
 | `troubleshooting.md` | 115 | 660 |
-| `rex.md` | 200 | 1400 |
+| `rex.md` | 140 | 950 |
 | `reference.md` | generated | - |
 
 `./scripts/check.sh` fails a page over its ceiling. `reference.md` and this page
@@ -121,7 +120,7 @@ vale --minAlertLevel=error README.md docs/*.md
 | ruff | 454 | 1921 | 133 |
 | zoxide | 554 | 1897 | 98 |
 | apw | 89 | 346 | 12 |
-| anix | 62 | 294 | 11 |
+| anix | 57 | 245 | 10 |
 
 Our pages are shorter than these because `docs/` carries the detail. ripgrep,
 fd, and bat run 541 to 949 lines because the README is also the manual. Their

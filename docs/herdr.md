@@ -3,13 +3,13 @@
 Herdr runs the terminal workspace, ttt opens files, and Rootshell is the iOS and
 iPadOS client. Rex serves the same layout and keys. See [Rex](rex.md#editor).
 
-## Herdr keys
+## Keys
 
 | Key | Result |
 | --- | --- |
 | `ctrl+shift+i` | IDE layout: sidebar, agent pane, ttt at 35% |
 | `ctrl+shift+k` | command bar as a full-tab overlay |
-| `ctrl+shift+s` | sidebar docked on a wide tab, overlay on a narrow one |
+| `ctrl+shift+s` | sidebar docked, or an overlay on a narrow tab |
 | `ctrl+shift+e` | ttt below the focused pane |
 
 `anix herdr ide` builds the layout and `anix herdr ttt` opens or focuses ttt.
@@ -42,11 +42,11 @@ the herdr binary.
 
 ## tssh
 
-- Add a tssh profile `anix` for `<ANIX_USER>@anix` on port 4597.
-- Run `tssh`, pick `anix`, and land in a shell on the host.
-- Keep tssh-only options in `~/.ssh/password`, not `~/.ssh/config`. OpenSSH
-  ignores `~/.ssh/password`.
-- Use `ssh` for scripts and builds.
+Add a tssh profile `anix` for `<ANIX_USER>@anix` on port 4597. Run `tssh`, pick
+`anix`, and land in a shell.
+
+Keep tssh-only options in `~/.ssh/password`, not `~/.ssh/config`. OpenSSH
+ignores `~/.ssh/password`. Use `ssh` for scripts and builds.
 
 ## ttt
 
