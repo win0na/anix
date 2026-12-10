@@ -41,8 +41,8 @@ pub enum Command {
     Backup,
     /// Back up the age key and secrets bundle for a Mac install.
     Bootstrap {
-        /// Print the payload instead of storing it. Set ANIX_SOPS_BOOTSTRAP
-        /// on the Mac when the keychain read is unavailable.
+        /// Print the payload instead of storing it. On the Mac, read it from a
+        /// 0600 file or set ANIX_SOPS_BOOTSTRAP when the keychain read fails.
         #[arg(long)]
         print: bool,
     },
@@ -345,14 +345,76 @@ fn bootstrap(ui: &Ui, print: bool) -> Result<u8> {
         ui.hint("run `anix apw install` and `anix apw login` first");
         return Ok(UNAVAILABLE);
     };
-    store_secret(
+    let legacy = legacy_item_id(ui, &program)?;
+    let code = store_secret(
         ui,
         &program,
         crate::keychain::BOOTSTRAP_ACCOUNT,
         &payload,
         None,
         crate::keychain::BOOTSTRAP_ACCOUNT,
-    )
+    )?;
+    if code != OK {
+        return Ok(code);
+    }
+    if let Some(id) = legacy {
+        migrate_legacy_item(ui, &program, &id, &payload)?;
+    }
+    Ok(OK)
+}
+
+/// The old bootstrap item used the account `anix`. Find it by that account,
+/// not by name: its title may be the default `anix.invalid (anix)` label.
+fn legacy_item_id(ui: &Ui, program: &str) -> Result<Option<String>> {
+    let output = ui.capture(
+        program,
+        &["get", "anix", "--username", "anix", "--json"],
+    )?;
+    if output.status.code() != Some(0) {
+        return Ok(None);
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&output.stdout) else {
+        return Ok(None);
+    };
+    let data = value
+        .get("data")
+        .and_then(|value| value.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if data.len() != 1 {
+        return Ok(None);
+    }
+    Ok(data[0]
+        .get("id")
+        .and_then(|value| value.as_str())
+        .map(str::to_string))
+}
+
+/// Remove the old-account item only after the new item reads back correctly.
+/// The old item then has 30 days in Recently Deleted, not a second live copy.
+fn migrate_legacy_item(ui: &Ui, program: &str, id: &str, payload: &str) -> Result<()> {
+    match lookup(ui, program, crate::keychain::BOOTSTRAP_ACCOUNT)? {
+        Lookup::Found(value) if value == payload => {}
+        Lookup::Found(_) => {
+            ui.warn("the new bootstrap item does not match; the old item was kept");
+            return Ok(());
+        }
+        _ => {
+            ui.warn("cannot verify the new bootstrap item; the old item was kept");
+            return Ok(());
+        }
+    }
+    let deleted = ui.capture(program, &["rm", "--id", id, "--yes"])?;
+    if deleted.status.code() != Some(0) {
+        ui.warn("stored the new bootstrap item but could not delete the old one");
+        return Ok(());
+    }
+    if !ui.capture(program, &["sync"])?.success() {
+        ui.warn("deleted the old bootstrap item locally; run `apw sync` to push it");
+        return Ok(());
+    }
+    ui.info("removed the old anix bootstrap item");
+    Ok(())
 }
 
 fn local_age_key() -> Option<String> {

@@ -1,4 +1,6 @@
 use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -8,6 +10,16 @@ use serde::{Deserialize, Serialize};
 /// `"<site> (anix)"` and the path is empty, so name-based `security` queries
 /// cannot select it.
 pub const BOOTSTRAP_ACCOUNT: &str = "anix-sops-bootstrap";
+
+/// A 0600 file with the same one-line JSON, for a Mac where the item cannot be
+/// read from Apple Passwords.
+pub const BOOTSTRAP_FILE_ENV: &str = "ANIX_SOPS_BOOTSTRAP_FILE";
+
+/// Where `apw export --out` can put the payload for the default file branch.
+fn default_bootstrap_file() -> Option<PathBuf> {
+    let home = env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".config/anix/sops-bootstrap.json"))
+}
 
 /// The age key and encrypted secrets file a Mac needs before its first switch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,14 +35,26 @@ pub(crate) struct Payload {
     pub(crate) bundle: String,
 }
 
-/// Read the bootstrap item from the macOS iCloud Keychain.
+/// Read the bootstrap item from a 0600 file or the macOS iCloud Keychain.
 ///
 /// `ANIX_SOPS_BOOTSTRAP` carries the same JSON for tests and as an explicit
-/// unattended fallback. On other platforms the function is a no-op: the item
-/// is written on Linux through `apw` and read on the Mac.
+/// unattended fallback. `ANIX_SOPS_BOOTSTRAP_FILE`, or
+/// `~/.config/anix/sops-bootstrap.json`, carries a file produced by
+/// `apw export --out` on a host that can read Apple Passwords. The macOS
+/// keychain is tried last: an unsigned Nix build cannot join the item's
+/// `com.apple.cfnetwork` access group, so that read normally returns nothing.
 pub fn bootstrap() -> Result<Option<Bootstrap>> {
     if let Some(text) = env::var_os("ANIX_SOPS_BOOTSTRAP") {
         return parse_payload(&text.to_string_lossy()).map(Some);
+    }
+
+    if let Some(raw) = env::var_os(BOOTSTRAP_FILE_ENV) {
+        return read_file(Path::new(&raw)).map(Some);
+    }
+    if let Some(path) = default_bootstrap_file() {
+        if path.is_file() {
+            return read_file(&path).map(Some);
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -45,6 +69,24 @@ pub fn bootstrap() -> Result<Option<Bootstrap>> {
     {
         Ok(None)
     }
+}
+
+/// Read a payload file. The mode check rejects a file another local user can
+/// read, because the payload holds the age key and the encrypted bundle.
+fn read_file(path: &Path) -> Result<Bootstrap> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let meta = fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
+    if meta.permissions().mode() & 0o077 != 0 {
+        bail!(
+            "{} is accessible to other users; run chmod 600 {}",
+            path.display(),
+            path.display()
+        );
+    }
+    let text =
+        fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    parse_payload(&text)
 }
 
 fn parse_payload(text: &str) -> Result<Bootstrap> {
@@ -90,13 +132,16 @@ fn read_item() -> Result<Option<String>> {
     };
 
     for result in results {
-        if let SearchResult::Data(bytes) = result {
-            let text = String::from_utf8(bytes)
-                .context("the keychain bootstrap item is not valid UTF-8")?;
-            let text = text.trim_end_matches(&['\n', '\r'][..]).to_string();
-            if !text.is_empty() {
-                return Ok(Some(text));
-            }
+        let SearchResult::Data(bytes) = result else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            // A stray non-UTF-8 record must not hide a later valid one.
+            continue;
+        };
+        let text = text.trim_end_matches(['\n', '\r']);
+        if !text.is_empty() {
+            return Ok(Some(text.to_string()));
         }
     }
     Ok(None)
@@ -130,6 +175,41 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("no age key"), "{error}");
+    }
+
+    #[test]
+    fn reads_a_private_payload_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "anix-keychain-{}-private.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            r#"{"version":1,"age_key":"AGE-SECRET-KEY-1TEST","bundle":"sops: {}"}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let parsed = read_file(&path).unwrap();
+        assert_eq!(parsed.age_key, "AGE-SECRET-KEY-1TEST");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_a_payload_file_others_can_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "anix-keychain-{}-shared.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, r#"{"version":1,"age_key":"AGE-SECRET-KEY-1TEST","bundle":"x"}"#)
+            .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = read_file(&path).unwrap_err().to_string();
+        assert!(error.contains("chmod 600"), "{error}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

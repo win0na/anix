@@ -23,3 +23,7 @@ pkgs/*/target/
 
 # Vale packages fetched by `vale sync`; `scripts/check.sh` refetches them.
 styles/Google/
+
+# The apw-exported sops bootstrap (mode 0600); this checkout is often
+# ~/.config/anix, so keep the payload out of git.
+/sops-bootstrap.json

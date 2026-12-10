@@ -1,24 +1,21 @@
 # Install
 
 anix installs on Windows 11 with WSL2, Ubuntu 24.04 or newer on WSL2,
-NixOS-WSL, or macOS 15 or newer. Windows needs virtualization and admin rights.
-Ubuntu WSL needs systemd and elevated interop. Run as your user, not root, and
-allow about 5 GB of disk.
+NixOS-WSL, or macOS 15 or newer. Windows needs virtualization and admin rights;
+Ubuntu WSL needs systemd and elevated interop. Run as your user and allow about
+5 GB of disk.
 
 The shell installer adds Nix when it is missing. `anix install` detects your
-user and time zone, defaults the project root and Mac identity, asks you to
-confirm them, and shows one plan before the first switch.
+user and time zone, defaults the project root and Mac identity, and shows one
+plan before the first switch.
 
 ## Windows
-
-Windows is the default path.
 
 1. Open PowerShell.
 2. Run `irm "https://raw.githubusercontent.com/win0na/anix/main/install.ps1" | iex`.
 3. Approve the elevation prompt. The run installs WSL and NixOS-WSL and
    provisions your user.
-4. Answer the host prompts. If WSL is missing, restart Windows when asked and
-   rerun the command.
+4. Answer the prompts. If WSL is missing, restart Windows and rerun.
 5. Run `wsl -d NixOS`, then `anix doctor`. It exits 0 when the host is ready.
 
 With Tailscale on, the installer also installs it and names the Windows node
@@ -27,16 +24,20 @@ With Tailscale on, the installer also installs it and names the Windows node
 
 ## macOS
 
-Nothing needs copying. Sign in to iCloud with Keychain sync, then run
-`anix apw install` and `anix apw bootstrap` on anix once. The installer reads
-both from Apple Passwords.
+An unsigned Nix build cannot read the Apple Passwords item. Run this where
+`apw` can open the vault; on the Mac itself, after `apw login` and `apw join`:
 
-1. Run `bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")`.
-2. Answer the prompts, then wait for the switch.
+```sh
+apw export anix-sops-bootstrap --out ~/.config/anix/sops-bootstrap.json
+```
 
-FileVault is disabled by default so auto-login can work. `--keep-filevault`
-keeps it on and breaks auto-login. Remove the old Tailscale app and its `amac`
-node before the switch. `--minimal` seeds Tailscale and Rex off.
+1. From another host, move the 0600 file to that path.
+   `ANIX_SOPS_BOOTSTRAP_FILE` overrides it.
+2. Run `bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")`.
+3. Answer the prompts, wait for the switch, then delete the file.
+
+FileVault is off by default so auto-login can work; `--keep-filevault` breaks
+that. Remove the old Tailscale `amac` node first. `--minimal` seeds Tailscale and Rex off.
 
 ## Ubuntu WSL
 
@@ -48,8 +49,7 @@ and starts the install in tmux.
    `gsudo wsl -d Ubuntu`.
 2. Run `bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")`.
 3. Answer the prompts.
-4. Attach with
-   `wsl -d NixOS -u USER --exec /run/current-system/sw/bin/tmux attach -t anix-install`.
+4. Attach with `wsl -d NixOS -u USER --exec /run/current-system/sw/bin/tmux attach -t anix-install`.
 5. Run `anix doctor` inside NixOS.
 
 The installer stops on WSL1 and on WSL2 without systemd, and names the fix. It

@@ -28,7 +28,8 @@ It writes `local/anix.toml`, `local/.sops.yaml`, `local/secrets/secrets.yaml`,
 `local/host.toml`, and `local/mac-builder.pub`, all gitignored.
 
 Run `anix apw install` and `anix apw bootstrap` on anix to store the age key
-and secrets bundle in Apple Passwords. The Mac installer reads both.
+and secrets bundle in Apple Passwords. The Mac installer reads a 0600 file
+exported by `apw export`, because an unsigned build cannot read the item.
 
 ## Command line
 
