@@ -333,6 +333,7 @@ fn bootstrap(ui: &Ui) -> Result<u8> {
         return Ok(OK);
     }
     let Some(program) = require(ui) else {
+        ui.hint("run `anix apw install` and `anix apw login` first");
         return Ok(UNAVAILABLE);
     };
     store_secret(ui, &program, BOOTSTRAP_NAME, &payload, None)
