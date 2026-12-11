@@ -87,10 +87,20 @@ pub fn run(ui: &Ui, args: Args) -> Result<u8> {
         ui.fail("apw needs a command; see --help for usage");
         return Ok(USAGE);
     };
-    // The self-test is hermetic and is the only apw path CI runs on macOS.
-    if cfg!(target_os = "macos") && !matches!(&command, Command::SelfTest) {
-        ui.fail("anix apw is not supported on macOS yet");
-        ui.hint("run apw directly for now; macOS support is planned");
+    // The command line works on macOS; the bootstrap writer and the installer
+    // stay Linux-only.
+    if cfg!(target_os = "macos")
+        && !matches!(
+            &command,
+            Command::SelfTest
+                | Command::Version
+                | Command::Available
+                | Command::Login
+                | Command::Sync
+        )
+    {
+        ui.fail("this anix apw command is not supported on macOS");
+        ui.hint("run `apw login` and `apw sync`; the Mac install reads a 0600 file or `apw export`");
         return Ok(UNAVAILABLE);
     }
     match command {
@@ -141,7 +151,7 @@ enum Lookup {
     Unavailable,
 }
 
-fn find() -> Option<PathBuf> {
+pub(crate) fn find() -> Option<PathBuf> {
     if let Some(value) = env::var_os("APW_BIN").filter(|value| !value.is_empty()) {
         let bin = PathBuf::from(value);
         return starts(&bin).then_some(bin);

@@ -24,20 +24,20 @@ With Tailscale on, the installer also installs it and names the Windows node
 
 ## macOS
 
-An unsigned Nix build cannot read the Apple Passwords item. Run this where
-`apw` can open the vault; on the Mac itself, after `apw login` and `apw join`:
+An unsigned Nix build cannot read the Apple Passwords item. The installer asks
+`apw` for it, then reads a 0600 file. Prepare once:
+
+1. Install `apw`, run `apw login`, `apw join` if needed, then `apw sync`.
+2. Run `bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")`.
+3. Answer the prompts, wait for the switch. If `apw` cannot open the vault,
+   export on another host and move the file:
 
 ```sh
 apw export anix-sops-bootstrap --out ~/.config/anix/sops-bootstrap.json
 ```
 
-1. From another host, move the 0600 file to that path.
-   `ANIX_SOPS_BOOTSTRAP_FILE` overrides it.
-2. Run `bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")`.
-3. Answer the prompts, wait for the switch, then delete the file.
-
-FileVault is off by default so auto-login can work; `--keep-filevault` breaks
-that. Remove the old Tailscale `amac` node first. `--minimal` seeds Tailscale and Rex off.
+FileVault is off by default; `--keep-filevault` breaks auto-login. Remove the
+old Tailscale `amac` node first. `ANIX_SOPS_BOOTSTRAP_FILE` overrides the path.
 
 ## Ubuntu WSL
 
