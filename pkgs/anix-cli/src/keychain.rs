@@ -40,9 +40,11 @@ pub(crate) struct Payload {
 /// `ANIX_SOPS_BOOTSTRAP` carries the same JSON for tests and as an explicit
 /// unattended fallback. `ANIX_SOPS_BOOTSTRAP_FILE`, or
 /// `~/.config/anix/sops-bootstrap.json`, carries a file produced by
-/// `apw export --out` on a host that can read Apple Passwords. The macOS
-/// keychain is tried last: an unsigned Nix build cannot join the item's
-/// `com.apple.cfnetwork` access group, so that read normally returns nothing.
+/// `apw export --out` on a host that can read Apple Passwords. On macOS the
+/// installed `apw` is asked first; the keychain is the next fallback. An
+/// unsigned Nix build cannot join the item's `com.apple.cfnetwork` access
+/// group, so that read normally returns nothing. The default file is last so
+/// a stale export cannot shadow a live item.
 pub fn bootstrap() -> Result<Option<Bootstrap>> {
     if let Some(text) = env::var_os("ANIX_SOPS_BOOTSTRAP") {
         return parse_payload(&text.to_string_lossy()).map(Some);
@@ -74,7 +76,7 @@ pub fn bootstrap() -> Result<Option<Bootstrap>> {
 
 /// Ask an installed `apw` for the same item. This is the native CloudKit path
 /// and needs no keychain entitlement; a missing session or key simply falls
-/// through to the keychain and then to `None`.
+/// through to the keychain and then the default file.
 #[cfg(target_os = "macos")]
 fn read_from_apw() -> Option<String> {
     let bin = crate::apw::find()?;

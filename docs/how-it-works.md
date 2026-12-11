@@ -1,8 +1,8 @@
 # How it works
 
-The task pages say what you run and see. This page holds the behavior behind
-them. [Reference](reference.md) has flags, paths, and exit codes, and
-[Rex](rex.md) has Rex's service, app, and OpenCode hooks.
+This page holds the behavior behind the task pages. [Reference](reference.md)
+has flags, paths, and exit codes, and [Rex](rex.md) has Rex's service, app, and
+OpenCode hooks.
 
 ## Install and first switch
 
@@ -30,8 +30,7 @@ macOS reads `cfg.amac`. On WSL it checks `.wslconfig` before the switch and
 stops at exit 3 when `wsl --shutdown` is needed.
 
 The guided path detects the user and time zone, defaults the project root and
-Mac identity, asks for confirmation, and shows one plan. `--yes` accepts the
-plan.
+Mac identity, and shows one plan. `--yes` accepts it.
 
 The switch runs `nixos-rebuild switch` with temp and build directories on the
 Linux filesystem. A switch that exits 4 is accepted when every failed unit is
@@ -157,9 +156,9 @@ exists, and runs a tunnel named `anix`. On the Mac a launchd agent starts at
 login and runs `amac`. Install asks for the GitHub login; `--yes` prints the
 command.
 
-`apw` is Linux-only; macOS returns a stub. `anix apw install` builds a pinned
-commit with cargo and zig and installs `~/.local/bin/apw`. `anix apw login` and
-`anix apw sync` proxy to apw, and neither pushes the age key.
+`anix apw install` builds a pinned `apw` with cargo and zig into
+`~/.local/bin/apw`; the macOS build is CLI-only. `anix apw login` and
+`anix apw sync` proxy to apw and never push the age key.
 
 `anix apw backup` compares the stored `anix-sops-age-key` secret with the local
 key. `anix doctor` checks platform, interop, host, checkout, config, secrets,

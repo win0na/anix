@@ -72,12 +72,12 @@ The personal age key does not match the recipients in `local/.sops.yaml`. Run
 
 ## `secrets exist but ~/.config/sops/age/keys.txt is missing`
 
-The age key is gone. On a Mac, rerun `anix install`; it asks `apw`, then the
-keychain, then `~/.config/anix/sops-bootstrap.json` or
-`ANIX_SOPS_BOOTSTRAP_FILE`. If none has it, run `anix apw bootstrap` on anix
-and `apw export anix-sops-bootstrap --out ~/.config/anix/sops-bootstrap.json`;
-keep that file 0600. It creates a missing builder key; `No Mac builder key at ~/.ssh/mac-builder` takes the same
-fix. Back up the age key, builder key, and `local/`.
+The key is gone. Rerun `anix install`; it reads
+`ANIX_SOPS_BOOTSTRAP_FILE` first, then `apw`, the keychain, and the default
+file. Otherwise, run `anix apw bootstrap` on anix, or `apw export
+anix-sops-bootstrap --out FILE`, move the 0600 file, and set it. It adds a
+missing builder key; the builder-key error takes the same fix. Back up the age
+key, builder key, and `local/`.
 
 ## `projectsDir` must not be …
 

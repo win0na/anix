@@ -379,7 +379,8 @@ enum StoredBootstrap {
 }
 
 /// The ids of items whose exact title and account match. An empty list is the
-/// normal "not stored" state.
+/// normal "not stored" state. `apw get` matches a title by substring, so the
+/// title is checked again here; a `-backup` entry must not be migrated.
 fn bootstrap_ids(ui: &Ui, program: &str, username: &str) -> Result<Vec<String>> {
     let output = ui.capture(
         program,
@@ -406,14 +407,24 @@ fn bootstrap_ids(ui: &Ui, program: &str, username: &str) -> Result<Vec<String>> 
         .unwrap_or_default();
     Ok(data
         .iter()
+        .filter(|entry| entry_field(entry, "title") == crate::keychain::BOOTSTRAP_ACCOUNT)
         .filter_map(|entry| entry.get("id").and_then(|value| value.as_str()))
         .map(str::to_string)
         .collect())
 }
 
-/// Every item with `username`, with its password. Only used to find a bootstrap
-/// item whose title sidecar is missing and whose label is the fallback.
-fn account_entries(ui: &Ui, program: &str, username: &str) -> Result<Vec<(String, String)>> {
+fn entry_field<'a>(entry: &'a serde_json::Value, key: &str) -> &'a str {
+    entry.get(key).and_then(|value| value.as_str()).unwrap_or("")
+}
+
+/// Every item with `username`, with its title, URL, and password. Used to find
+/// a bootstrap item whose title sidecar is missing and whose label is the
+/// fallback.
+fn account_entries(
+    ui: &Ui,
+    program: &str,
+    username: &str,
+) -> Result<Vec<(String, String, String, String)>> {
     let output = ui.capture(program, &["get", USERNAME, "--username", username, "--json"])?;
     if output.status.code() == Some(3) {
         return Ok(Vec::new());
@@ -433,7 +444,12 @@ fn account_entries(ui: &Ui, program: &str, username: &str) -> Result<Vec<(String
         .filter_map(|entry| {
             let id = entry.get("id")?.as_str()?;
             let password = entry.get("password")?.as_str()?;
-            Some((id.to_string(), password.to_string()))
+            Some((
+                id.to_string(),
+                entry_field(entry, "title").to_string(),
+                entry_field(entry, "url").to_string(),
+                password.to_string(),
+            ))
         })
         .collect())
 }
@@ -454,7 +470,9 @@ fn is_bootstrap_payload(text: &str) -> bool {
 }
 
 /// The old bootstrap item used the account `anix`. Prefer its exact title and
-/// fall back to a payload-shaped item when the title sidecar is missing.
+/// fall back to a payload-shaped item when the title sidecar is missing. The
+/// title or URL must still identify the bootstrap: a `cachix-token` entry that
+/// happens to hold the payload is not a copy of this item.
 fn legacy_item_id(ui: &Ui, program: &str) -> Result<Option<String>> {
     let ids = bootstrap_ids(ui, program, USERNAME)?;
     match ids.as_slice() {
@@ -467,10 +485,16 @@ fn legacy_item_id(ui: &Ui, program: &str) -> Result<Option<String>> {
     }
     let matches: Vec<_> = account_entries(ui, program, USERNAME)?
         .into_iter()
-        .filter(|(_, password)| is_bootstrap_payload(password))
+        .filter(|(_, title, url, password)| {
+            let named = title == crate::keychain::BOOTSTRAP_ACCOUNT
+                || url == "https://anix.invalid/anix-sops-bootstrap"
+                || url == "https://anix.invalid";
+            named && is_bootstrap_payload(password)
+        })
+        .map(|(id, _, _, _)| id)
         .collect();
     match matches.as_slice() {
-        [(id, _)] => Ok(Some(id.clone())),
+        [id] => Ok(Some(id.clone())),
         [] => Ok(None),
         _ => {
             ui.warn("several old bootstrap items; not migrating");
@@ -522,7 +546,10 @@ fn store_bootstrap(ui: &Ui, program: &str, payload: &str) -> Result<StoredBootst
         crate::keychain::BOOTSTRAP_ACCOUNT,
         crate::keychain::BOOTSTRAP_ACCOUNT,
     )? {
-        Lookup::Found(value) if value == payload => Ok(StoredBootstrap::Saved(id.clone())),
+        Lookup::Found(value) if value == payload => {
+            ui.info("stored anix-sops-bootstrap");
+            Ok(StoredBootstrap::Saved(id.clone()))
+        }
         _ => {
             ui.fail("the bootstrap account did not read back the payload");
             Ok(StoredBootstrap::Unavailable)
@@ -1113,8 +1140,8 @@ mod tests {
         let reply = serde_json::json!({
             "status": 0,
             "data": [
-                {"id": "secret", "password": "s3cret"},
-                {"id": "boot", "password": payload}
+                {"id": "secret", "title": "cachix-token", "url": "https://anix.invalid/cachix-token", "password": "s3cret"},
+                {"id": "boot", "title": "anix-sops-bootstrap", "url": "https://anix.invalid/anix-sops-bootstrap", "password": payload}
             ]
         });
         let reply_path = dir.path.join("reply.json");
@@ -1133,6 +1160,55 @@ mod tests {
     }
 
     #[test]
+    fn a_title_suffix_is_not_the_bootstrap() {
+        let dir = tempdir();
+        let reply = serde_json::json!({
+            "status": 0,
+            "data": [{
+                "id": "backup",
+                "title": "anix-sops-bootstrap-backup",
+                "url": "https://anix.invalid/anix-sops-bootstrap-backup",
+                "password": "not-the-bootstrap"
+            }]
+        });
+        let reply_path = dir.path.join("reply.json");
+        fs::write(&reply_path, reply.to_string()).unwrap();
+        let script = format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n  'get anix-sops-bootstrap') cat '{}' ;;\n  'get anix') exit 3 ;;\n  *) exit 2 ;;\nesac\n",
+            reply_path.display()
+        );
+        let bin = fake(&dir, "apw", &script);
+        let program = bin.to_string_lossy().into_owned();
+        let ui = Ui::new(true, false);
+        assert_eq!(legacy_item_id(&ui, &program).unwrap(), None);
+    }
+
+    #[test]
+    fn a_foreign_secret_with_the_payload_is_not_the_bootstrap() {
+        let dir = tempdir();
+        let payload = r#"{"version":1,"age_key":"AGE-SECRET-KEY-1TEST","bundle":"x"}"#;
+        let reply = serde_json::json!({
+            "status": 0,
+            "data": [{
+                "id": "token",
+                "title": "cachix-token",
+                "url": "https://anix.invalid/cachix-token",
+                "password": payload
+            }]
+        });
+        let reply_path = dir.path.join("reply.json");
+        fs::write(&reply_path, reply.to_string()).unwrap();
+        let script = format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n  'get anix-sops-bootstrap') exit 3 ;;\n  'get anix') cat '{}' ;;\n  *) exit 2 ;;\nesac\n",
+            reply_path.display()
+        );
+        let bin = fake(&dir, "apw", &script);
+        let program = bin.to_string_lossy().into_owned();
+        let ui = Ui::new(true, false);
+        assert_eq!(legacy_item_id(&ui, &program).unwrap(), None);
+    }
+
+    #[test]
     fn store_bootstrap_adds_the_unique_account() {
         let dir = tempdir();
         let payload = r#"{"version":1,"age_key":"AGE-SECRET-KEY-1TEST","bundle":"x"}"#;
@@ -1140,7 +1216,7 @@ mod tests {
         fs::write(&payload_path, payload).unwrap();
         let reply = serde_json::json!({
             "status": 0,
-            "data": [{"id": "new", "password": payload}]
+            "data": [{"id": "new", "title": "anix-sops-bootstrap", "url": "https://anix.invalid/anix-sops-bootstrap", "password": payload}]
         });
         fs::write(dir.path.join("reply.json"), reply.to_string()).unwrap();
         let script = format!(
