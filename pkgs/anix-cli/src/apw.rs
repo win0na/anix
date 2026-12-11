@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::proc::{self, Mode, Output};
 use crate::ui::Ui;
@@ -41,8 +41,9 @@ pub enum Command {
     Backup,
     /// Back up the age key and secrets bundle for a Mac install.
     Bootstrap {
-        /// Print the payload instead of storing it. On the Mac, read it from a
-        /// 0600 file or set ANIX_SOPS_BOOTSTRAP when the keychain read fails.
+        /// Print the payload instead of storing it. On the Mac, the installer
+        /// asks apw for the item, then reads a 0600 file; set
+        /// ANIX_SOPS_BOOTSTRAP to pass the JSON directly.
         #[arg(long)]
         print: bool,
     },
@@ -319,7 +320,8 @@ fn check_backup(ui: &Ui) -> Result<u8> {
 }
 
 /// Store one item that carries both the age key and the encrypted bundle.
-/// A fresh Mac reads it from the native keychain, so it needs no copied files.
+/// The Mac installer reads it through `apw export` or a 0600 file; an
+/// unsigned binary cannot read the Apple Passwords item itself.
 fn bootstrap(ui: &Ui, print: bool) -> Result<u8> {
     if env::consts::OS != "linux" {
         ui.fail("apw runs on Linux only");
@@ -356,54 +358,195 @@ fn bootstrap(ui: &Ui, print: bool) -> Result<u8> {
         return Ok(UNAVAILABLE);
     };
     let legacy = legacy_item_id(ui, &program)?;
-    let code = store_secret(
-        ui,
-        &program,
-        crate::keychain::BOOTSTRAP_ACCOUNT,
-        &payload,
-        None,
-        crate::keychain::BOOTSTRAP_ACCOUNT,
-    )?;
-    if code != OK {
-        return Ok(code);
+    match store_bootstrap(ui, &program, &payload)? {
+        StoredBootstrap::Saved(new_id) => {
+            if let Some(legacy_id) = legacy {
+                if legacy_id != new_id {
+                    migrate_legacy_item(ui, &program, &legacy_id, &new_id, &payload)?;
+                }
+            }
+            Ok(OK)
+        }
+        StoredBootstrap::Usage => Ok(USAGE),
+        StoredBootstrap::Unavailable => Ok(UNAVAILABLE),
     }
-    if let Some(id) = legacy {
-        migrate_legacy_item(ui, &program, &id, &payload)?;
-    }
-    Ok(OK)
 }
 
-/// The old bootstrap item used the account `anix`. Find it by that account,
-/// not by name: its title may be the default `anix.invalid (anix)` label.
-fn legacy_item_id(ui: &Ui, program: &str) -> Result<Option<String>> {
+enum StoredBootstrap {
+    Saved(String),
+    Usage,
+    Unavailable,
+}
+
+/// The ids of items whose exact title and account match. An empty list is the
+/// normal "not stored" state.
+fn bootstrap_ids(ui: &Ui, program: &str, username: &str) -> Result<Vec<String>> {
     let output = ui.capture(
         program,
-        &["get", "anix", "--username", "anix", "--json"],
+        &[
+            "get",
+            crate::keychain::BOOTSTRAP_ACCOUNT,
+            "--username",
+            username,
+            "--json",
+        ],
     )?;
-    if output.status.code() != Some(0) {
-        return Ok(None);
+    if output.status.code() == Some(3) {
+        return Ok(Vec::new());
     }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&output.stdout) else {
-        return Ok(None);
-    };
+    if !output.success() {
+        bail!("cannot read Apple Passwords: {}", output.stderr.trim());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(&output.stdout).context("apw get --json did not return JSON")?;
     let data = value
         .get("data")
         .and_then(|value| value.as_array())
         .cloned()
         .unwrap_or_default();
-    if data.len() != 1 {
-        return Ok(None);
-    }
-    Ok(data[0]
-        .get("id")
-        .and_then(|value| value.as_str())
-        .map(str::to_string))
+    Ok(data
+        .iter()
+        .filter_map(|entry| entry.get("id").and_then(|value| value.as_str()))
+        .map(str::to_string)
+        .collect())
 }
 
-/// Remove the old-account item only after the new item reads back correctly.
-/// The old item then has 30 days in Recently Deleted, not a second live copy.
-fn migrate_legacy_item(ui: &Ui, program: &str, id: &str, payload: &str) -> Result<()> {
-    match lookup(ui, program, crate::keychain::BOOTSTRAP_ACCOUNT)? {
+/// Every item with `username`, with its password. Only used to find a bootstrap
+/// item whose title sidecar is missing and whose label is the fallback.
+fn account_entries(ui: &Ui, program: &str, username: &str) -> Result<Vec<(String, String)>> {
+    let output = ui.capture(program, &["get", USERNAME, "--username", username, "--json"])?;
+    if output.status.code() == Some(3) {
+        return Ok(Vec::new());
+    }
+    if !output.success() {
+        bail!("cannot read Apple Passwords: {}", output.stderr.trim());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(&output.stdout).context("apw get --json did not return JSON")?;
+    let data = value
+        .get("data")
+        .and_then(|value| value.as_array())
+        .cloned()
+        .unwrap_or_default();
+    Ok(data
+        .iter()
+        .filter_map(|entry| {
+            let id = entry.get("id")?.as_str()?;
+            let password = entry.get("password")?.as_str()?;
+            Some((id.to_string(), password.to_string()))
+        })
+        .collect())
+}
+
+fn is_bootstrap_payload(text: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    value.get("version").and_then(|value| value.as_u64()) == Some(1)
+        && value
+            .get("age_key")
+            .and_then(|value| value.as_str())
+            .is_some_and(|key| key.starts_with("AGE-SECRET-KEY-"))
+        && value
+            .get("bundle")
+            .and_then(|value| value.as_str())
+            .is_some_and(|bundle| !bundle.trim().is_empty())
+}
+
+/// The old bootstrap item used the account `anix`. Prefer its exact title and
+/// fall back to a payload-shaped item when the title sidecar is missing.
+fn legacy_item_id(ui: &Ui, program: &str) -> Result<Option<String>> {
+    let ids = bootstrap_ids(ui, program, USERNAME)?;
+    match ids.as_slice() {
+        [id] => return Ok(Some(id.clone())),
+        [] => {}
+        _ => {
+            ui.warn("several old bootstrap items; not migrating");
+            return Ok(None);
+        }
+    }
+    let matches: Vec<_> = account_entries(ui, program, USERNAME)?
+        .into_iter()
+        .filter(|(_, password)| is_bootstrap_payload(password))
+        .collect();
+    match matches.as_slice() {
+        [(id, _)] => Ok(Some(id.clone())),
+        [] => Ok(None),
+        _ => {
+            ui.warn("several old bootstrap items; not migrating");
+            Ok(None)
+        }
+    }
+}
+
+/// Store the new account item, or update it by id. The title is not enough:
+/// an old item shares the title and every `anix apw secret` item shares the
+/// old account, so both the title and the account must match.
+fn store_bootstrap(ui: &Ui, program: &str, payload: &str) -> Result<StoredBootstrap> {
+    let existing = bootstrap_ids(ui, program, crate::keychain::BOOTSTRAP_ACCOUNT)?;
+    let arguments = match existing.as_slice() {
+        [] => vec![
+            "add",
+            "login",
+            "https://anix.invalid",
+            "--username",
+            crate::keychain::BOOTSTRAP_ACCOUNT,
+            "--title",
+            crate::keychain::BOOTSTRAP_ACCOUNT,
+            "--password-stdin",
+        ],
+        [id] => vec!["edit", "--id", id.as_str(), "--password-stdin"],
+        _ => {
+            ui.fail("the bootstrap account matches more than one entry");
+            return Ok(StoredBootstrap::Usage);
+        }
+    };
+    let input = format!("{payload}\n");
+    let output = proc::run_capture_stdin(program, &arguments, &[], input.as_bytes())?;
+    if !output.success() {
+        ui.fail(&failure("could not store anix-sops-bootstrap", &output));
+        return Ok(StoredBootstrap::Unavailable);
+    }
+    if !ui.capture(program, &["sync"])?.success() {
+        ui.warn("saved anix-sops-bootstrap locally; run `apw sync` to push it");
+        return Ok(StoredBootstrap::Unavailable);
+    }
+    let ids = bootstrap_ids(ui, program, crate::keychain::BOOTSTRAP_ACCOUNT)?;
+    let [id] = ids.as_slice() else {
+        ui.fail("the bootstrap account did not read back uniquely");
+        return Ok(StoredBootstrap::Unavailable);
+    };
+    match lookup_account(
+        ui,
+        program,
+        crate::keychain::BOOTSTRAP_ACCOUNT,
+        crate::keychain::BOOTSTRAP_ACCOUNT,
+    )? {
+        Lookup::Found(value) if value == payload => Ok(StoredBootstrap::Saved(id.clone())),
+        _ => {
+            ui.fail("the bootstrap account did not read back the payload");
+            Ok(StoredBootstrap::Unavailable)
+        }
+    }
+}
+
+/// Remove the old-account item only after the new account item reads back.
+fn migrate_legacy_item(
+    ui: &Ui,
+    program: &str,
+    legacy_id: &str,
+    new_id: &str,
+    payload: &str,
+) -> Result<()> {
+    if legacy_id == new_id {
+        return Ok(());
+    }
+    match lookup_account(
+        ui,
+        program,
+        crate::keychain::BOOTSTRAP_ACCOUNT,
+        crate::keychain::BOOTSTRAP_ACCOUNT,
+    )? {
         Lookup::Found(value) if value == payload => {}
         Lookup::Found(_) => {
             ui.warn("the new bootstrap item does not match; the old item was kept");
@@ -414,7 +557,7 @@ fn migrate_legacy_item(ui: &Ui, program: &str, id: &str, payload: &str) -> Resul
             return Ok(());
         }
     }
-    let deleted = ui.capture(program, &["rm", "--id", id, "--yes"])?;
+    let deleted = ui.capture(program, &["rm", "--id", legacy_id, "--yes"])?;
     if deleted.status.code() != Some(0) {
         ui.warn("stored the new bootstrap item but could not delete the old one");
         return Ok(());
@@ -638,7 +781,19 @@ fn secret_verify(ui: &Ui, name: &str) -> Result<u8> {
 
 fn lookup(ui: &Ui, program: &str, name: &str) -> Result<Lookup> {
     let output = ui.capture(program, &["get", name, "--password-only"])?;
-    Ok(match output.status.code() {
+    Ok(classify(&output))
+}
+
+fn lookup_account(ui: &Ui, program: &str, name: &str, username: &str) -> Result<Lookup> {
+    let output = ui.capture(
+        program,
+        &["get", name, "--username", username, "--password-only"],
+    )?;
+    Ok(classify(&output))
+}
+
+fn classify(output: &Output) -> Lookup {
+    match output.status.code() {
         Some(0) => {
             let text = output.stdout.strip_suffix('\n').unwrap_or(&output.stdout);
             if text.is_empty() {
@@ -652,7 +807,7 @@ fn lookup(ui: &Ui, program: &str, name: &str) -> Result<Lookup> {
         Some(3) => Lookup::Absent,
         Some(2) => Lookup::Duplicate,
         _ => Lookup::Unavailable,
-    })
+    }
 }
 
 fn check_name(ui: &Ui, name: &str) -> Option<u8> {
@@ -754,7 +909,7 @@ fn self_test(ui: &Ui) -> Result<u8> {
         }
     }
     fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
-    if !matches!(crate::keychain::bootstrap(), Err(_)) {
+    if crate::keychain::bootstrap().is_ok() {
         ui.fail("self-test: a shared bootstrap file was accepted");
         return Ok(MISMATCH);
     }
@@ -902,6 +1057,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_macos_stub_leaves_self_test_working() {
+        let dir = tempdir();
+        let _env = EnvGuard::set("APW_BIN", &dir.path.join("missing"));
         let ui = Ui::new(true, false);
         assert_eq!(
             run(
@@ -947,5 +1104,91 @@ mod tests {
             lookup(&ui, &program, "empty").unwrap(),
             Lookup::Unavailable
         ));
+    }
+
+    #[test]
+    fn a_secret_with_the_old_account_is_not_the_bootstrap() {
+        let dir = tempdir();
+        let payload = r#"{"version":1,"age_key":"AGE-SECRET-KEY-1TEST","bundle":"x"}"#;
+        let reply = serde_json::json!({
+            "status": 0,
+            "data": [
+                {"id": "secret", "password": "s3cret"},
+                {"id": "boot", "password": payload}
+            ]
+        });
+        let reply_path = dir.path.join("reply.json");
+        fs::write(&reply_path, reply.to_string()).unwrap();
+        let script = format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n  'get anix-sops-bootstrap') exit 3 ;;\n  'get anix') cat '{}' ;;\n  *) exit 2 ;;\nesac\n",
+            reply_path.display()
+        );
+        let bin = fake(&dir, "apw", &script);
+        let program = bin.to_string_lossy().into_owned();
+        let ui = Ui::new(true, false);
+        assert_eq!(
+            legacy_item_id(&ui, &program).unwrap().as_deref(),
+            Some("boot")
+        );
+    }
+
+    #[test]
+    fn store_bootstrap_adds_the_unique_account() {
+        let dir = tempdir();
+        let payload = r#"{"version":1,"age_key":"AGE-SECRET-KEY-1TEST","bundle":"x"}"#;
+        let payload_path = dir.path.join("payload");
+        fs::write(&payload_path, payload).unwrap();
+        let reply = serde_json::json!({
+            "status": 0,
+            "data": [{"id": "new", "password": payload}]
+        });
+        fs::write(dir.path.join("reply.json"), reply.to_string()).unwrap();
+        let script = format!(
+            "#!/bin/sh\nstate='{}'\nlog=\"$state/log\"\necho \"$*\" >> \"$log\"\ncase \"$1\" in\n  get)\n    if [ \"$2\" = \"anix-sops-bootstrap\" ]; then\n      case \"$*\" in\n        *--password-only*) cat \"$state/payload\" ;;\n        *) [ -f \"$state/added\" ] && cat \"$state/reply.json\" || exit 3 ;;\n      esac\n    else\n      exit 3\n    fi\n    ;;\n  add) cat >/dev/null; : > \"$state/added\" ;;\n  edit) exit 1 ;;\n  sync) ;;\n  *) exit 2 ;;\nesac\n",
+            dir.path.display()
+        );
+        let bin = fake(&dir, "apw", &script);
+        let program = bin.to_string_lossy().into_owned();
+        let ui = Ui::new(true, false);
+        match store_bootstrap(&ui, &program, payload).unwrap() {
+            StoredBootstrap::Saved(id) => assert_eq!(id, "new"),
+            _ => panic!("the new account item was not saved"),
+        }
+        let log = fs::read_to_string(dir.path.join("log")).unwrap();
+        assert!(
+            log.contains("add login https://anix.invalid --username anix-sops-bootstrap --title anix-sops-bootstrap --password-stdin"),
+            "{log}"
+        );
+        assert!(!log.contains("edit"), "{log}");
+    }
+
+    #[test]
+    fn migration_requires_the_new_payload() {
+        let dir = tempdir();
+        let script = format!(
+            "#!/bin/sh\nstate='{}'\necho \"$*\" >> \"$state/log\"\ncase \"$1\" in\n  get) printf 'other\\n' ;;\n  rm) exit 0 ;;\n  sync) ;;\n  *) exit 2 ;;\nesac\n",
+            dir.path.display()
+        );
+        let bin = fake(&dir, "apw", &script);
+        let program = bin.to_string_lossy().into_owned();
+        let ui = Ui::new(true, false);
+        migrate_legacy_item(&ui, &program, "legacy", "new", "expected").unwrap();
+        let log = fs::read_to_string(dir.path.join("log")).unwrap();
+        assert!(!log.contains("rm --id legacy"), "{log}");
+    }
+
+    #[test]
+    fn migration_removes_the_old_id_after_a_match() {
+        let dir = tempdir();
+        let script = format!(
+            "#!/bin/sh\nstate='{}'\necho \"$*\" >> \"$state/log\"\ncase \"$1\" in\n  get) printf 'expected\\n' ;;\n  rm) exit 0 ;;\n  sync) ;;\n  *) exit 2 ;;\nesac\n",
+            dir.path.display()
+        );
+        let bin = fake(&dir, "apw", &script);
+        let program = bin.to_string_lossy().into_owned();
+        let ui = Ui::new(true, false);
+        migrate_legacy_item(&ui, &program, "legacy", "new", "expected").unwrap();
+        let log = fs::read_to_string(dir.path.join("log")).unwrap();
+        assert!(log.contains("rm --id legacy --yes"), "{log}");
     }
 }

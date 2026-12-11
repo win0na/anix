@@ -35,7 +35,7 @@ pub(crate) struct Payload {
     pub(crate) bundle: String,
 }
 
-/// Read the bootstrap item from a 0600 file or the macOS iCloud Keychain.
+/// Read the bootstrap payload from apw, a 0600 file, or the macOS keychain.
 ///
 /// `ANIX_SOPS_BOOTSTRAP` carries the same JSON for tests and as an explicit
 /// unattended fallback. `ANIX_SOPS_BOOTSTRAP_FILE`, or
@@ -51,53 +51,49 @@ pub fn bootstrap() -> Result<Option<Bootstrap>> {
     if let Some(raw) = env::var_os(BOOTSTRAP_FILE_ENV) {
         return read_file(Path::new(&raw)).map(Some);
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(text) = read_from_apw() {
+            return parse_payload(&text).map(Some);
+        }
+        if let Some(text) = read_item()? {
+            return parse_payload(&text).map(Some);
+        }
+    }
+
+    // A default file is a one-time export from another host. Try the live
+    // sources first so a stale file cannot shadow a current item.
     if let Some(path) = default_bootstrap_file() {
         if path.is_file() {
             return read_file(&path).map(Some);
         }
     }
-
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(text) = read_from_apw()? {
-            return parse_payload(&text).map(Some);
-        }
-        let Some(text) = read_item()? else {
-            return Ok(None);
-        };
-        return parse_payload(&text).map(Some);
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(None)
-    }
+    Ok(None)
 }
 
 /// Ask an installed `apw` for the same item. This is the native CloudKit path
 /// and needs no keychain entitlement; a missing session or key simply falls
 /// through to the keychain and then to `None`.
 #[cfg(target_os = "macos")]
-fn read_from_apw() -> Result<Option<String>> {
-    let Some(bin) = crate::apw::find() else {
-        return Ok(None);
-    };
+fn read_from_apw() -> Option<String> {
+    let bin = crate::apw::find()?;
     let program = bin.to_string_lossy();
-    let output = crate::proc::run(
-        &program,
-        &["export", "anix-sops-bootstrap"],
-        crate::proc::Mode::Capture,
-    )
-    .context("cannot run `apw export anix-sops-bootstrap`")?;
-    if !output.success() {
-        return Ok(None);
+    for username in [crate::keychain::BOOTSTRAP_ACCOUNT, "anix"] {
+        let output = crate::proc::run(
+            &program,
+            &["export", BOOTSTRAP_ACCOUNT, "--username", username],
+            crate::proc::Mode::Capture,
+        )
+        .ok()?;
+        if output.success() {
+            let text = output.stdout.trim_end_matches(['\n', '\r']);
+            if !text.is_empty() {
+                return Some(text.to_string());
+            }
+        }
     }
-    let text = output.stdout.trim_end_matches(['\n', '\r']);
-    if text.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(text.to_string()))
-    }
+    None
 }
 
 /// Read a payload file. The mode check rejects a file another local user can
@@ -120,21 +116,27 @@ fn read_file(path: &Path) -> Result<Bootstrap> {
 
 fn parse_payload(text: &str) -> Result<Bootstrap> {
     let payload: Payload =
-        serde_json::from_str(text).context("the keychain bootstrap item is not valid JSON")?;
+        serde_json::from_str(text).context("the bootstrap payload is not valid JSON")?;
     if payload.version != 1 {
-        bail!("unsupported keychain bootstrap version {}", payload.version);
+        bail!("unsupported bootstrap payload version {}", payload.version);
     }
     let age_key = payload.age_key.trim().to_string();
     if !age_key.starts_with("AGE-SECRET-KEY-") {
-        bail!("the keychain bootstrap item has no age key");
+        bail!("the bootstrap payload has no age key");
     }
     if payload.bundle.trim().is_empty() {
-        bail!("the keychain bootstrap item has no secrets bundle");
+        bail!("the bootstrap payload has no secrets bundle");
     }
     Ok(Bootstrap {
         age_key,
         bundle: Some(payload.bundle),
     })
+}
+
+/// A missing item and a denied access group both mean "not readable here".
+#[cfg(target_os = "macos")]
+fn missing_item(code: i32) -> bool {
+    code == -25300 || code == -34018
 }
 
 /// `apw` writes an internet-password item. `cloud_sync(MatchSyncAny)` is what
@@ -152,8 +154,9 @@ fn read_item() -> Result<Option<String>> {
         .search();
     let results = match results {
         Ok(results) => results,
-        // errSecItemNotFound is the normal "not stored yet" state.
-        Err(error) if error.code() == -25300 => return Ok(None),
+        // errSecItemNotFound or errSecMissingEntitlement is the normal state
+        // for an unsigned build that cannot join com.apple.cfnetwork.
+        Err(error) if missing_item(error.code()) => return Ok(None),
         Err(error) => {
             return Err(error)
                 .context("could not read anix-sops-bootstrap from the keychain")
@@ -239,6 +242,14 @@ mod tests {
         let error = read_file(&path).unwrap_err().to_string();
         assert!(error.contains("chmod 600"), "{error}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_and_denied_keychain_codes_are_absent() {
+        assert!(missing_item(-25300));
+        assert!(missing_item(-34018));
+        assert!(!missing_item(-25293));
     }
 
     #[test]

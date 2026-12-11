@@ -198,7 +198,7 @@ impl<'a> Secrets<'a> {
             let value = age_key
                 .lines()
                 .find(|line| line.starts_with("AGE-SECRET-KEY-"))
-                .context("the keychain item has no age key")?;
+                .context("the bootstrap payload has no age key")?;
             if let Some(parent) = key.parent() {
                 fs::create_dir_all(parent)?;
                 fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;

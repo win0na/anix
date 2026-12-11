@@ -82,9 +82,11 @@ builder key, `secrets.yaml`, and the host recipient. It creates a recovery key
 when the encrypted file lists no other recipient; `--yes` skips that step.
 
 `anix apw bootstrap` stores the age key and the encrypted bundle as one
-`anix-sops-bootstrap` item in Apple Passwords. A fresh Mac reads that item from
-the native keychain before its first switch, writes the key and bundle, and
-derives the builder key from the bundle. No files need copying.
+`anix-sops-bootstrap` item in Apple Passwords. A fresh Mac gets it through
+`apw export` (apw reads its own CloudKit snapshot), or from a 0600 file exported
+on another host, before its first switch. It writes the key and bundle, then
+derives the builder key from the bundle. An unsigned build cannot read the item
+from the keychain itself.
 
 A switch adds a missing host recipient before sops activation and refuses when
 it cannot update it, including a Mac without the personal key and without that

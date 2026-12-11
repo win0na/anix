@@ -132,7 +132,7 @@ Back up the age key and secrets bundle for a Mac install
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `--print` |  | Print the payload instead of storing it. On the Mac, read it from a 0600 file or set ANIX_SOPS_BOOTSTRAP when the keychain read fails |
+| `--print` |  | Print the payload instead of storing it. On the Mac, the installer asks apw for the item, then reads a 0600 file; set ANIX_SOPS_BOOTSTRAP to pass the JSON directly |
 
 ### `anix apw secret`
 

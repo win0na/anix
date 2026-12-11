@@ -490,7 +490,7 @@ fn only_local(path: &Path) -> bool {
     !names.is_empty()
         && names
             .iter()
-            .all(|name| name == "local" || name == ".DS_Store")
+            .all(|name| name == "local" || name == ".DS_Store" || name == "sops-bootstrap.json")
 }
 
 /// Whether a partial clone (only `.git`) may be removed and cloned again. A
@@ -1181,6 +1181,8 @@ mod tests {
         fs::create_dir_all(dir.join("local")).unwrap();
         assert!(only_local(&dir));
         fs::write(dir.join(".DS_Store"), "").unwrap();
+        assert!(only_local(&dir));
+        fs::write(dir.join("sops-bootstrap.json"), "").unwrap();
         assert!(only_local(&dir));
         fs::write(dir.join("flake.nix"), "").unwrap();
         assert!(!only_local(&dir));

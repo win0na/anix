@@ -722,13 +722,13 @@ fn mac(
     if !secrets.personal_key_present() || !secrets.secrets_present() {
         if let Some(bootstrap) = crate::keychain::bootstrap()? {
             secrets.restore_bootstrap(&bootstrap.age_key, bootstrap.bundle.as_deref())?;
-            ui.ok("read the sops bootstrap from Apple Passwords");
+            ui.ok("loaded the sops bootstrap");
         }
     }
     let public = secrets.ensure_personal_key(true)?;
     if !secrets.secrets_present() {
         bail!(
-            "{} is missing; run `anix apw bootstrap` on anix, or copy local/secrets/secrets.yaml",
+            "{} is missing; run `anix apw bootstrap` on anix, set ANIX_SOPS_BOOTSTRAP_FILE to a 0600 export, or run `apw export anix-sops-bootstrap` on this Mac",
             secrets.file().display()
         );
     }
