@@ -29,8 +29,22 @@ runs:
           throw "ubuntu base checksum mismatch: $hash"
         }
 
-        wsl --import $distro $location $rootfs --version 2
-        if ($LASTEXITCODE -ne 0) { throw "wsl --import $distro failed with $LASTEXITCODE" }
+        # A fresh runner can hang the WSL service and return ERROR_TIMEOUT from
+        # the import itself; unregister, reset the service, and retry before
+        # failing the job.
+        $attempts = 3
+        for ($i = 1; $i -le $attempts; $i++) {
+          wsl --import $distro $location $rootfs --version 2
+          $code = $LASTEXITCODE
+          if ($code -eq 0) { break }
+          Write-Host "wsl --import $distro failed with $code (attempt $i of $attempts)"
+          if ($i -eq $attempts) { throw "wsl --import $distro failed with $code after $attempts attempts" }
+          wsl --unregister $distro 2>$null
+          wsl --shutdown
+          Start-Sleep -Seconds 10
+          Remove-Item -LiteralPath $location -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $location | Out-Null
+        }
 
         $setup = @"
         set -euo pipefail
