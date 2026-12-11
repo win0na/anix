@@ -10,25 +10,33 @@ use crate::nix::{self, Nix};
 use crate::proc::{self, Mode};
 use crate::ui::Ui;
 
-/// Pinned apw commit.
-pub const REV: &str = "8b6a206f8e128af616b64bc1c14a955a03307eb0";
+/// Pinned apw release and commit.
+pub const VERSION: &str = "0.5.2";
+pub const REV: &str = "ddc273c86f0edbb70faaade521e6e4edc7372cc5";
 
 #[derive(Debug, Args)]
 pub struct InstallArgs {
-    /// Install from a local checkout instead of GitHub.
+    /// Install from a local checkout instead of GitHub (Linux).
     #[arg(long)]
     pub path: Option<PathBuf>,
 
-    /// Rebuild and replace an existing install.
+    /// Reinstall or rebuild and replace an existing install.
     #[arg(long)]
     pub force: bool,
 }
 
 pub fn run(ui: &Ui, args: InstallArgs) -> Result<u8> {
-    if env::consts::OS != "linux" {
-        ui.fail("apw runs on Linux only");
-        return Ok(1);
+    match env::consts::OS {
+        "linux" => run_linux(ui, args),
+        "macos" => run_macos(ui, args),
+        other => {
+            ui.fail(&format!("apw install is not supported on {other}"));
+            Ok(1)
+        }
     }
+}
+
+fn run_linux(ui: &Ui, args: InstallArgs) -> Result<u8> {
     let triple = match env::consts::ARCH {
         "x86_64" => "x86_64-unknown-linux-gnu",
         "aarch64" => "aarch64-unknown-linux-gnu",
@@ -182,6 +190,161 @@ pub fn run(ui: &Ui, args: InstallArgs) -> Result<u8> {
     Ok(0)
 }
 
+/// Install the pinned release tarball on macOS. The macOS build is the command
+/// line only and links no runtime libraries, so it needs no dbus or OpenTUI.
+fn run_macos(ui: &Ui, args: InstallArgs) -> Result<u8> {
+    if args.path.is_some() {
+        ui.fail("--path builds on Linux; macOS installs the pinned release");
+        return Ok(1);
+    }
+    let triple = match env::consts::ARCH {
+        "aarch64" => "aarch64-apple-darwin",
+        "x86_64" => "x86_64-apple-darwin",
+        other => {
+            ui.fail(&format!("unsupported architecture: {other}"));
+            return Ok(1);
+        }
+    };
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .context("HOME is not set")?;
+    let target = home.join(".local/bin/apw");
+    let stamp = home.join(".local/lib/apw/rev");
+    if !args.force
+        && installed(&target, &stamp, VERSION)
+        && ui
+            .run(&target.display().to_string(), &["--version"])?
+            .ok()
+    {
+        ui.info(&format!("apw: already installed at {}", target.display()));
+        ui.info("use --force to reinstall");
+        return Ok(0);
+    }
+
+    let asset = asset_name(triple);
+    let url = release_url(&asset);
+    if ui.dry_run {
+        ui.would(&format!("download {url}"));
+        ui.would(&format!(
+            "verify its checksum and install it at {}",
+            target.display()
+        ));
+        return Ok(0);
+    }
+
+    let cache = env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".cache"))
+        .join("anix/apw");
+    fs::create_dir_all(&cache)?;
+    let archive = cache.join(&asset);
+    let checksum = cache.join(format!("{asset}.sha256"));
+    ui.step(&format!("Downloading apw {VERSION} for {triple}"));
+    download(&url, &archive)?;
+    download(&format!("{url}.sha256"), &checksum)?;
+    verify_sha256(&archive, &checksum)?;
+
+    let stage = cache.join("stage");
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage)?;
+    let ran = ui.run(
+        "tar",
+        &[
+            "-xzf",
+            &archive.display().to_string(),
+            "-C",
+            &stage.display().to_string(),
+        ],
+    )?;
+    if !ran.ok() {
+        bail!("could not extract {}", archive.display());
+    }
+    let source = stage
+        .join(format!("apw-{VERSION}-{triple}"))
+        .join("bin/apw");
+    if !source.is_file() {
+        bail!("{} is missing from the tarball", source.display());
+    }
+    install_binary(&source, &target)?;
+    if !ui
+        .run(&target.display().to_string(), &["--version"])?
+        .ok()
+    {
+        bail!("the installed apw cannot run");
+    }
+    if let Some(parent) = stamp.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&stamp, format!("{VERSION}\n"))?;
+    let _ = fs::remove_dir_all(&stage);
+    ui.ok(&format!("apw {VERSION} installed at {}", target.display()));
+    Ok(0)
+}
+
+fn asset_name(triple: &str) -> String {
+    format!("apw-{VERSION}-{triple}.tar.gz")
+}
+
+fn release_url(asset: &str) -> String {
+    format!("https://github.com/win0na/apw/releases/download/v{VERSION}/{asset}")
+}
+
+fn download(url: &str, path: &Path) -> Result<()> {
+    let output = proc::run(
+        "curl",
+        &[
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--output",
+            &path.display().to_string(),
+            url,
+        ],
+        Mode::Capture,
+    )?;
+    if !output.success() {
+        bail!("download failed: {}", output.stderr.trim());
+    }
+    Ok(())
+}
+
+fn parse_checksum(text: &str) -> Option<String> {
+    let sum = text.split_whitespace().next()?;
+    (sum.len() == 64 && sum.chars().all(|character| character.is_ascii_hexdigit()))
+        .then(|| sum.to_ascii_lowercase())
+}
+
+fn verify_sha256(archive: &Path, checksum: &Path) -> Result<()> {
+    let expected = parse_checksum(&fs::read_to_string(checksum)?)
+        .context("the checksum file is malformed")?;
+    let output = proc::run(
+        "shasum",
+        &["-a", "256", &archive.display().to_string()],
+        Mode::Capture,
+    )?;
+    let actual = parse_checksum(&output.stdout).context("shasum did not return a checksum")?;
+    if !output.success() || actual != expected {
+        bail!("checksum mismatch for {}", archive.display());
+    }
+    Ok(())
+}
+
+fn install_binary(source: &Path, target: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(parent) = target.parent() else {
+        bail!("{} has no parent", target.display());
+    };
+    fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!(".apw.{}", std::process::id()));
+    let _ = fs::remove_file(&temporary);
+    fs::copy(source, &temporary)?;
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755))?;
+    fs::rename(&temporary, target)?;
+    Ok(())
+}
+
 fn want_rev() -> String {
     REV.to_string()
 }
@@ -284,4 +447,37 @@ fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_asset_names_follow_the_target() {
+        assert_eq!(
+            asset_name("aarch64-apple-darwin"),
+            "apw-0.5.2-aarch64-apple-darwin.tar.gz"
+        );
+        assert_eq!(
+            asset_name("x86_64-apple-darwin"),
+            "apw-0.5.2-x86_64-apple-darwin.tar.gz"
+        );
+    }
+
+    #[test]
+    fn the_release_url_is_pinned() {
+        assert_eq!(
+            release_url("apw-0.5.2-aarch64-apple-darwin.tar.gz"),
+            "https://github.com/win0na/apw/releases/download/v0.5.2/apw-0.5.2-aarch64-apple-darwin.tar.gz"
+        );
+    }
+
+    #[test]
+    fn checksums_are_64_hex_characters() {
+        let sum = "a".repeat(64);
+        assert_eq!(parse_checksum(&format!("{sum}  file.tar.gz\n")), Some(sum));
+        assert_eq!(parse_checksum("abc  file.tar.gz"), None);
+        assert_eq!(parse_checksum(&"z".repeat(64)), None);
+    }
 }

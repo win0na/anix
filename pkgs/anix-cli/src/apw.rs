@@ -49,7 +49,7 @@ pub enum Command {
     },
     /// Inspect or change one secret.
     Secret(SecretArgs),
-    /// Build and install the pinned apw binary (Linux only).
+    /// Build on Linux or download the pinned release on macOS.
     Install(crate::apw_install::InstallArgs),
     /// Run the adapter self-test.
     SelfTest,
@@ -88,8 +88,8 @@ pub fn run(ui: &Ui, args: Args) -> Result<u8> {
         ui.fail("apw needs a command; see --help for usage");
         return Ok(USAGE);
     };
-    // The command line works on macOS; the bootstrap writer and the installer
-    // stay Linux-only.
+    // The command line and the release-tarball installer work on macOS; the
+    // bootstrap writer stays Linux-only.
     if cfg!(target_os = "macos")
         && !matches!(
             &command,
@@ -98,10 +98,11 @@ pub fn run(ui: &Ui, args: Args) -> Result<u8> {
                 | Command::Available
                 | Command::Login
                 | Command::Sync
+                | Command::Install(_)
         )
     {
         ui.fail("this anix apw command is not supported on macOS");
-        ui.hint("run `apw login` and `apw sync`; the Mac install reads a 0600 file or `apw export`");
+        ui.hint("run `anix apw install`, then `apw login` and `apw sync`; the Mac install reads a 0600 file or `apw export`");
         return Ok(UNAVAILABLE);
     }
     match command {

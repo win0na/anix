@@ -103,7 +103,7 @@ Read and write Apple Passwords through apw (Linux; macOS stub)
 | `anix apw backup` | Check the local backup state |
 | `anix apw bootstrap` | Back up the age key and secrets bundle for a Mac install |
 | `anix apw secret` | Inspect or change one secret |
-| `anix apw install` | Build and install the pinned apw binary (Linux only) |
+| `anix apw install` | Build on Linux or download the pinned release on macOS |
 | `anix apw self-test` | Run the adapter self-test |
 
 ### `anix apw available`
@@ -190,12 +190,12 @@ Compare stdin with the stored value
 
 ### `anix apw install`
 
-Build and install the pinned apw binary (Linux only)
+Build on Linux or download the pinned release on macOS
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `--path <PATH>` |  | Install from a local checkout instead of GitHub |
-| `--force` |  | Rebuild and replace an existing install |
+| `--path <PATH>` |  | Install from a local checkout instead of GitHub (Linux) |
+| `--force` |  | Reinstall or rebuild and replace an existing install |
 
 ### `anix apw self-test`
 

@@ -24,12 +24,13 @@ With Tailscale on, the installer also installs it and names the Windows node
 
 ## macOS
 
-An unsigned Nix build cannot read the Apple Passwords item. The installer reads
+An unsigned build cannot read the Apple Passwords item. The installer reads
 `ANIX_SOPS_BOOTSTRAP_FILE` first, then asks `apw` and the keychain, then the
 default 0600 file. Sign in to iCloud with Keychain sync on, and prepare once:
 
-1. Install `apw` newer than 0.5.1, then run `apw login`, `apw join` if
-   needed, and `apw sync`.
+1. Run `nix run github:win0na/anix#anix -- apw install`, then
+   `~/.local/bin/apw login`, `~/.local/bin/apw join` if needed, and
+   `~/.local/bin/apw sync`.
 2. Run `bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")`.
 3. Answer the prompts, wait for the switch. If `apw` cannot open the vault,
    export on another host; [Troubleshooting](troubleshooting.md) has the path.

@@ -156,9 +156,9 @@ exists, and runs a tunnel named `anix`. On the Mac a launchd agent starts at
 login and runs `amac`. Install asks for the GitHub login; `--yes` prints the
 command.
 
-`anix apw install` builds a pinned `apw` with cargo and zig into
-`~/.local/bin/apw`; the macOS build is CLI-only. `anix apw login` and
-`anix apw sync` proxy to apw and never push the age key.
+`anix apw install` puts the pinned `apw` at `~/.local/bin/apw`, built on Linux
+or downloaded on macOS; macOS is CLI-only. `anix apw login` and `anix apw sync`
+proxy to apw and never push the age key.
 
 `anix apw backup` compares the stored `anix-sops-age-key` secret with the local
 key. `anix doctor` checks platform, interop, host, checkout, config, secrets,

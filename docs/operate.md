@@ -51,9 +51,11 @@ Rebuild both hosts after you change `local/anix.toml` or a shared module.
 
 ## apw
 
-apw is Linux-only. On macOS every subcommand except `self-test` exits 5.
+apw runs on Linux and macOS; the macOS build is the command line only, and
+`bootstrap` (the writer) stays Linux-only.
 
-- `anix apw install` builds the pinned binary at `~/.local/bin/apw`.
+- `anix apw install` builds the pinned binary on Linux or downloads the pinned
+  release on macOS to `~/.local/bin/apw`.
 - `anix apw login` signs in to Apple Passwords.
 - `anix apw backup` compares the stored `anix-sops-age-key` with the local age
   key.
