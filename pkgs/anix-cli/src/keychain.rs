@@ -59,6 +59,9 @@ pub fn bootstrap() -> Result<Option<Bootstrap>> {
 
     #[cfg(target_os = "macos")]
     {
+        if let Some(text) = read_from_apw()? {
+            return parse_payload(&text).map(Some);
+        }
         let Some(text) = read_item()? else {
             return Ok(None);
         };
@@ -68,6 +71,32 @@ pub fn bootstrap() -> Result<Option<Bootstrap>> {
     #[cfg(not(target_os = "macos"))]
     {
         Ok(None)
+    }
+}
+
+/// Ask an installed `apw` for the same item. This is the native CloudKit path
+/// and needs no keychain entitlement; a missing session or key simply falls
+/// through to the keychain and then to `None`.
+#[cfg(target_os = "macos")]
+fn read_from_apw() -> Result<Option<String>> {
+    let Some(bin) = crate::apw::find() else {
+        return Ok(None);
+    };
+    let program = bin.to_string_lossy();
+    let output = crate::proc::run(
+        &program,
+        &["export", "anix-sops-bootstrap"],
+        crate::proc::Mode::Capture,
+    )
+    .context("cannot run `apw export anix-sops-bootstrap`")?;
+    if !output.success() {
+        return Ok(None);
+    }
+    let text = output.stdout.trim_end_matches(['\n', '\r']);
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text.to_string()))
     }
 }
 
