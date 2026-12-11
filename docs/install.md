@@ -26,7 +26,7 @@ With Tailscale on, the installer also installs it and names the Windows node
 
 An unsigned build cannot read the Apple Passwords item. The installer reads
 `ANIX_SOPS_BOOTSTRAP_FILE` first, then asks `apw` and the keychain, then the
-default 0600 file. Sign in to iCloud with Keychain sync on, and prepare once:
+default 0600 file. On anix, run `anix apw bootstrap` once.
 
 1. Run `nix run github:win0na/anix#anix -- apw install`, then
    `~/.local/bin/apw login`, `~/.local/bin/apw join` if needed, and

@@ -270,7 +270,7 @@ impl<'a> Secrets<'a> {
         if !exists {
             if mac_side {
                 bail!(
-                    "restore the personal age key to {} first: on anix run `anix apw bootstrap`, or on this Mac set ANIX_SOPS_BOOTSTRAP_FILE to a 0600 `apw export anix-sops-bootstrap` file",
+                    "restore the personal age key to {} first: on anix run `anix apw bootstrap`, or on this Mac set ANIX_SOPS_BOOTSTRAP_FILE to a 0600 export",
                     key.display()
                 );
             }

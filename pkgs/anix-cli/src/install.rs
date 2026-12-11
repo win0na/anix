@@ -728,7 +728,7 @@ fn mac(
     let public = secrets.ensure_personal_key(true)?;
     if !secrets.secrets_present() {
         bail!(
-            "{} is missing; run `anix apw bootstrap` on anix, set ANIX_SOPS_BOOTSTRAP_FILE to a 0600 export, or run `apw export anix-sops-bootstrap` on this Mac",
+            "{} is missing; run `anix apw bootstrap` on anix or set ANIX_SOPS_BOOTSTRAP_FILE to a 0600 export",
             secrets.file().display()
         );
     }
