@@ -409,11 +409,18 @@ jobs:
           } finally {
             Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue
           }
-          if ($code -ne 3) { throw "the Tailscale action should report a rejected key as exit 3, got $code" }
-          if ($out -notmatch 'using the staged Tailscale key') {
-            throw "the Tailscale action failed before it exercised the key: $out"
+          if ($code -ne 3) {
+            Write-Host "install.ps1 exited $code"
+            Write-Host $out
+            throw "the Tailscale action should report a rejected key as exit 3, got $code"
           }
-          if (Get-ChildItem -Path $staged -ErrorAction SilentlyContinue) {
+          if ($out -notmatch 'using the staged Tailscale key') {
+            Write-Host $out
+            throw "the Tailscale action failed before it exercised the key"
+          }
+          $left = Get-ChildItem -Path $staged -ErrorAction SilentlyContinue
+          if ($left) {
+            Write-Host ($left | ForEach-Object FullName)
             throw "the Tailscale action left a staged key file behind"
           }
           Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue
