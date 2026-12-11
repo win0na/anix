@@ -81,18 +81,21 @@ pub fn bootstrap() -> Result<Option<Bootstrap>> {
 fn read_from_apw() -> Option<String> {
     let bin = crate::apw::find()?;
     let program = bin.to_string_lossy();
-    for username in [crate::keychain::BOOTSTRAP_ACCOUNT, "anix"] {
-        let output = crate::proc::run(
-            &program,
-            &["export", BOOTSTRAP_ACCOUNT, "--username", username],
-            crate::proc::Mode::Capture,
-        )
-        .ok()?;
-        if output.success() {
-            let text = output.stdout.trim_end_matches(['\n', '\r']);
-            if !text.is_empty() {
-                return Some(text.to_string());
-            }
+    let output = crate::proc::run(
+        &program,
+        &[
+            "export",
+            BOOTSTRAP_ACCOUNT,
+            "--username",
+            BOOTSTRAP_ACCOUNT,
+        ],
+        crate::proc::Mode::Capture,
+    )
+    .ok()?;
+    if output.success() {
+        let text = output.stdout.trim_end_matches(['\n', '\r']);
+        if !text.is_empty() {
+            return Some(text.to_string());
         }
     }
     None
