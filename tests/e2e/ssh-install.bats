@@ -23,7 +23,7 @@ setup() {
 
   assert_file "$(e2e_distro_home NixOS)/.config/anix/local/anix.toml"
   assert_file "$(e2e_distro_home NixOS)/.ssh/authorized_keys"
-  assert_file "$(e2e_distro_home NixOS)/src/proj-one"
+  assert_file "$(e2e_distro_home NixOS)/code/src/proj-one"
   # The config, secrets, and hooks landed in the fixture, not the source tree.
   [ "$(e2e_source_mutations)" = "$source_state" ]
 }

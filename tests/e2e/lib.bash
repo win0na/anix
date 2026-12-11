@@ -73,10 +73,10 @@ SOPS
 anix = "$E2E_USER"
 amac = "$E2E_USER"
 macHost = "amac"
-projectsDir = "src"
+projectsDir = "code/src"
 TOML
 
-  mkdir -p "$fx/home/src/proj-one" "$fx/home/notes" "$fx/home/.vscode/cli"
+  mkdir -p "$fx/home/code/src/proj-one" "$fx/home/notes" "$fx/home/.vscode/cli"
   printf '{}\n' >"$fx/home/.vscode/cli/token.json"
 
   git add -A

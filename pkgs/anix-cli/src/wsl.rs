@@ -623,7 +623,12 @@ fn remote_projects_parent(projects_dir: &str, parent: &str) -> String {
     if projects_dir.starts_with('/') {
         quote(parent)
     } else {
-        "\"$HOME\"".to_string()
+        // Keep the relative parent, so `code/src` lands at `$HOME/code/src`
+        // and the member is not flattened into `$HOME`.
+        match projects_dir.rsplit_once('/') {
+            Some((dir, _)) => format!("\"$HOME\"/{}", quote(dir)),
+            None => "\"$HOME\"".to_string(),
+        }
     }
 }
 
@@ -826,9 +831,18 @@ mod tests {
 
     #[test]
     fn a_relative_project_root_extracts_into_the_remote_home() {
+        assert_eq!(remote_projects_parent("src", "/home/runner"), "\"$HOME\"");
+    }
+
+    #[test]
+    fn a_nested_relative_project_root_keeps_its_parent() {
         assert_eq!(
-            remote_projects_parent("src", "/home/runner"),
-            "\"$HOME\""
+            remote_projects_parent("code/src", "/home/runner/code"),
+            "\"$HOME\"/code"
+        );
+        assert_eq!(
+            remote_projects_parent("a/b/c", "/home/runner/a/b"),
+            "\"$HOME\"/a/b"
         );
     }
 
