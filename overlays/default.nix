@@ -16,5 +16,11 @@ final: prev:
   rex-app = final.callPackage ../pkgs/rex-app { };
 }
 // prev.lib.optionalAttrs prev.stdenv.hostPlatform.isLinux {
+  libxml2Compat = final.callPackage ../pkgs/libxml2-compat { };
+  python39Lib = final.callPackage ../pkgs/python39-lib { };
+  simbox = final.callPackage ../pkgs/simbox {
+    poppler = final.poppler-utils;
+    inherit (final) libxml2Compat python39Lib;
+  };
   vscode-cli = final.callPackage ../pkgs/vscode-cli { };
 }

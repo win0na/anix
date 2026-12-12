@@ -10,7 +10,6 @@ use crate::config::Config;
 use crate::nix;
 use crate::proc::{self, Mode};
 use crate::secrets::Secrets;
-use crate::ssh::Remote;
 use crate::ui::{quote, Ui};
 
 pub fn hooks(root: &Path) -> Result<()> {
@@ -904,110 +903,6 @@ pub fn projects(ui: &Ui, cfg: &Config, names: &[String], dry_run: bool) -> Resul
         "projects ready"
     });
     Ok(0)
-}
-
-#[derive(Debug, clap::Args)]
-pub struct IosArgs {
-    /// Project path on the Mac, absolute or under the project root.
-    pub project: String,
-    /// Xcode scheme to build.
-    pub scheme: String,
-    /// Device UDID; required unless --build-only.
-    pub device: Option<String>,
-    #[arg(long)]
-    pub build_only: bool,
-    #[arg(long, default_value = "Release")]
-    pub configuration: String,
-}
-
-pub fn ios(ui: &Ui, cfg: &Config, args: IosArgs) -> Result<u8> {
-    if !args.build_only && args.device.is_none() {
-        bail!("a device UDID is required unless --build-only is set");
-    }
-    let body = format!(
-        r#"set -euo pipefail
-project={project}
-scheme={scheme}
-udid={udid}
-configuration={configuration}
-build_only={build_only}
-if [[ "$project" != /* ]]; then
-  project="${{ANIX_SRC_ROOT:-$HOME/src}}/$project"
-fi
-[[ -d "$project" ]] || {{ echo "error: project directory not found: $project" >&2; exit 1; }}
-command -v xcodebuild >/dev/null || {{ echo "error: xcodebuild not found" >&2; exit 1; }}
-shopt -s nullglob
-workspaces=("$project"/*.xcworkspace)
-xcodeproj=("$project"/*.xcodeproj)
-target_args=()
-if (( ${{#workspaces[@]}} > 0 )); then target_args=(-workspace "${{workspaces[0]}}");
-elif (( ${{#xcodeproj[@]}} > 0 )); then target_args=(-project "${{xcodeproj[0]}}");
-else echo "error: no .xcworkspace or .xcodeproj at the root of $project" >&2; exit 1; fi
-derived="$(mktemp -d "${{TMPDIR:-/tmp}}/anix-ios.XXXXXX")"
-log="${{XDG_STATE_HOME:-$HOME/.local/state}}/anix/ios.log"
-mkdir -p "$(dirname "$log")"
-trap 'rm -rf "$derived"' EXIT
-common=("${{target_args[@]}}" -scheme "$scheme" -configuration "$configuration" -destination "generic/platform=iOS" -derivedDataPath "$derived")
-xcodebuild "${{common[@]}}" -allowProvisioningUpdates -quiet build >"$log" 2>&1 || {{
-  status=$?
-  tail -n 30 "$log" >&2
-  echo "full log: $log" >&2
-  exit $status
-}}
-settings="$(xcodebuild "${{common[@]}}" -showBuildSettings 2>>"$log")"
-build_dir="$(printf '%s\n' "$settings" | awk -F' = ' '/ TARGET_BUILD_DIR = / {{ print $2; exit }}')"
-product="$(printf '%s\n' "$settings" | awk -F' = ' '/ FULL_PRODUCT_NAME = / {{ print $2; exit }}')"
-[[ -n "$build_dir" && -n "$product" ]] || {{ echo "error: could not read the build settings" >&2; exit 1; }}
-app="$build_dir/$product"
-echo "built $app"
-if [[ $build_only -eq 1 ]]; then
-  exit 0
-fi
-xcrun devicectl device install app --device "$udid" "$app"
-echo "installed $app"
-"#,
-        project = quote(&args.project),
-        scheme = quote(&args.scheme),
-        udid = quote(args.device.as_deref().unwrap_or("")),
-        configuration = quote(&args.configuration),
-        build_only = if args.build_only { 1 } else { 0 },
-    );
-
-    if env::consts::OS == "macos" {
-        let ran = ui.run("bash", &["-c", &body])?;
-        return if ran.ok() {
-            Ok(0)
-        } else {
-            ui.fail("ios build failed");
-            Ok(1)
-        };
-    }
-
-    // The Mac mounts the shared export at /Users/<amac>/<last segment of
-    // projectsDir>; the Linux path does not exist there.
-    let remote_root = match env::var("ANIX_SRC_ROOT") {
-        Ok(value) if !value.is_empty() => value,
-        _ => {
-            let name = Path::new(&cfg.projects_dir)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .filter(|name| !name.is_empty())
-                .context("empty project root")?;
-            format!("/Users/{}/{}", cfg.amac, name)
-        }
-    };
-    // Send the script on stdin to `bash -s`: ssh joins the remaining argv with
-    // spaces and the Mac's login shell re-parses it, which would drop
-    // `set -euo pipefail` and the failing exit status.
-    let script = format!("export ANIX_SRC_ROOT={};\n{body}", quote(&remote_root));
-    let remote = Remote::with_key(ui, &cfg.mac_host, &cfg.amac, None)?;
-    let ran = remote.key_run_stdin("bash -s", script.as_bytes())?;
-    if ran.ok() {
-        Ok(0)
-    } else {
-        ui.fail("ios build failed");
-        Ok(1)
-    }
 }
 
 #[cfg(test)]

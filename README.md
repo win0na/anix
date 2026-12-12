@@ -39,7 +39,7 @@ anix doctor        # what this machine is missing
 anix rebuild       # switch this host
 anix rebuild amac  # build the Mac from the NixOS machine
 anix mac           # prepare the Mac over SSH
-anix ios           # build an iOS app on the Mac
+anix ios run       # build and launch a simulator app
 ```
 
 Run `anix install` again to update a host. Commands that change a host accept
@@ -53,7 +53,7 @@ track nixpkgs 26.05 and stop when that channel does. Allow about 5 GB of disk.
 
 ## Docs
 
-[Install](docs/install.md) · [How it works](docs/how-it-works.md) · [Rex](docs/rex.md) · [Reference](docs/reference.md) · [Operate](docs/operate.md) · [Troubleshooting](docs/troubleshooting.md) · [Herdr](docs/herdr.md)
+[Install](docs/install.md) · [How it works](docs/how-it-works.md) · [Rex](docs/rex.md) · [Reference](docs/reference.md) · [Operate](docs/operate.md) · [Troubleshooting](docs/troubleshooting.md) · [Herdr](docs/herdr.md) · [iOS](docs/ios.md)
 
 ## License
 

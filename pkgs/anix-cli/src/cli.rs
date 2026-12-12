@@ -36,8 +36,9 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_progress: bool,
 
-    /// Print machine-readable JSON on stdout (doctor, tailscale status, rex
-    /// status, rex ide, rebuild); other commands reject it.
+    /// Print machine-readable JSON on stdout (doctor, ios doctor, ios devices,
+    /// tailscale status, rex status, rex ide, rebuild); other commands reject
+    /// it.
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -90,8 +91,8 @@ pub enum Command {
     Projects(ProjectsArgs),
     /// Build the CLI and push it to the binary cache.
     Cache(CacheArgs),
-    /// Build and install an iOS app on the Mac.
-    Ios(crate::commands::IosArgs),
+    /// Build, test, and run an iOS app, or inspect the toolchain.
+    Ios(crate::ios::IosArgs),
 }
 
 #[derive(Debug, Args)]

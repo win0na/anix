@@ -29,6 +29,7 @@ behavior belongs. A how-to links to it instead of explaining it.
 | a how-to: `install` | 70 | 450 |
 | a runbook: `operate` | 85 | 500 |
 | a how-to: `herdr` | 75 | 450 |
+| a how-to: `ios` | 85 | 480 |
 | an explanation: `how-it-works` | 190 | 1350 |
 | `troubleshooting.md` | 115 | 660 |
 | `rex.md` | 140 | 950 |

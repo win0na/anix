@@ -19,6 +19,7 @@ mod help;
 mod host;
 mod install;
 mod interop;
+mod ios;
 mod keychain;
 mod mac;
 mod nix;
@@ -89,6 +90,7 @@ fn parse_error(error: clap::Error, json: bool) -> ExitCode {
 fn json_supported(command: &Command) -> bool {
     match command {
         Command::Doctor(_) | Command::Rebuild(_) => true,
+        Command::Ios(args) => matches!(args.command, ios::Command::Doctor | ios::Command::Devices),
         Command::Tailscale(args) => matches!(&args.command, tailscale::Command::Status),
         Command::Rex(args) => matches!(&args.command, rex::Command::Status | rex::Command::Ide(_)),
         _ => false,
@@ -96,8 +98,8 @@ fn json_supported(command: &Command) -> bool {
 }
 
 const JSON_UNSUPPORTED: &str =
-    "--json is only supported by doctor, tailscale status, rex status, rex ide, and rebuild; \
-     other commands reject it";
+    "--json is only supported by doctor, ios doctor, ios devices, tailscale status, rex status, \
+     rex ide, and rebuild; other commands reject it";
 
 /// The error envelope a `--json` caller sees when the command cannot produce
 /// its normal payload. The struct keeps `ok` before `error` on the wire.
@@ -189,10 +191,7 @@ fn run(cli: Cli) -> Result<u8> {
             commands::projects(&ui, &config, &args.names, ui.dry_run)
         }
         Command::Cache(args) => cache::run(&ui, args),
-        Command::Ios(args) => {
-            let (_root, config) = context()?;
-            commands::ios(&ui, &config, args)
-        }
+        Command::Ios(args) => ios::run(&ui, args),
     }
 }
 

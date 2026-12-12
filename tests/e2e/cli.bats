@@ -474,12 +474,48 @@ SH
   assert_contains "$stderr" "would cache one Windows elevation"
 }
 
-@test "an ios dry run leaves stdout empty" {
-  e2e_run_split "$ANIX_CLI" ios --dry-run --build-only proj-one App
+@test "an ios dry run prints the plan on stderr" {
+  mkdir -p "$BATS_TEST_TMPDIR/ios-proj/Sources/App"
+  touch "$BATS_TEST_TMPDIR/ios-proj/project.yml"
+  cd "$BATS_TEST_TMPDIR/ios-proj/Sources/App"
+  e2e_run_split "$ANIX_CLI" ios build --dry-run
   [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
   [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
-  assert_contains "$stderr" "would run on amac: bash -s"
+  assert_contains "$stderr" "would run simbox dev build"
+  assert_contains "$stderr" "$BATS_TEST_TMPDIR/ios-proj"
 }
+
+@test "an ios setup plans without an ios project" {
+  cd "$BATS_TEST_TMPDIR"
+  e2e_run_split "$ANIX_CLI" ios setup --dry-run
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  assert_contains "$stderr" "would run simbox engine install --backend x86sim"
+  assert_contains "$stderr" "would run simbox dev setup all"
+}
+
+@test "an ios build passes the project and the device to simbox" {
+  export ANIX_E2E_SIMBOX_LOG=$BATS_TEST_TMPDIR/simbox.log
+  mkdir -p "$BATS_TEST_TMPDIR/ios-proj"
+  touch "$BATS_TEST_TMPDIR/ios-proj/project.yml"
+  e2e_run_split "$ANIX_CLI" ios --project "$BATS_TEST_TMPDIR/ios-proj" build \
+    --device ipad-pro-m5 --release --timeout 600
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  assert_file "$ANIX_E2E_SIMBOX_LOG"
+  grep -q "dev build $BATS_TEST_TMPDIR/ios-proj --device ipad-pro-m5 --release --timeout 600" \
+    "$ANIX_E2E_SIMBOX_LOG" || { cat "$ANIX_E2E_SIMBOX_LOG"; return 1; }
+}
+
+@test "a failed ios build exits one and keeps diagnostics off stdout" {
+  export ANIX_E2E_SIMBOX_LOG=$BATS_TEST_TMPDIR/simbox.log
+  export ANIX_E2E_SIMBOX_FAIL=1
+  mkdir -p "$BATS_TEST_TMPDIR/ios-proj"
+  touch "$BATS_TEST_TMPDIR/ios-proj/project.yml"
+  e2e_run_split "$ANIX_CLI" ios --project "$BATS_TEST_TMPDIR/ios-proj" build
+  [ "$status" -eq 1 ] || { echo "$stderr"; return 1; }
+  assert_contains "$stderr" "error: the e2e simbox failed"
+  [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
+}
+
 
 @test "tables follow a narrow terminal and wrap a long project name" {
   command -v script >/dev/null || skip "script is not available"

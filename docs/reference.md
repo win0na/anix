@@ -27,7 +27,7 @@ anix [OPTIONS] <COMMAND>
 | `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too. ANIX_QUIET sets the same count when the flag is absent. Quiet wins when both quiet and verbose are set. |
 | `-v, --verbose` | `0` | Add detail. The flag is still a count for compatibility, but levels above one add no detail. ANIX_VERBOSE sets the count when the flag is absent. Quiet wins when both quiet and verbose are set. |
 | `--no-progress` |  | Disable spinners and rom |
-| `--json` |  | Print machine-readable JSON on stdout (doctor, tailscale status, rex status, rex ide, rebuild); other commands reject it |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, ios doctor, ios devices, tailscale status, rex status, rex ide, rebuild); other commands reject it |
 | `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 Every subcommand accepts these options.
@@ -48,7 +48,7 @@ Every subcommand accepts these options.
 | `anix mount-src` | Mount the anix project root over NFS (macOS) |
 | `anix projects` | Move home directories under the shared project root |
 | `anix cache` | Build the CLI and push it to the binary cache |
-| `anix ios` | Build and install an iOS app on the Mac |
+| `anix ios` | Build, test, and run an iOS app, or inspect the toolchain |
 
 ### `anix version`
 
@@ -456,15 +456,98 @@ Build this system's CLI and push it to the cache
 
 ### `anix ios`
 
-Build and install an iOS app on the Mac
+Build, test, and run an iOS app, or inspect the toolchain
+
+| Command | What it does |
+| --- | --- |
+| `anix ios setup` | Install the simulator engine and the Mac-free Apple toolchain |
+| `anix ios doctor` | Check the toolchain, the simulator, and the project |
+| `anix ios build` | Build the app for a simulator |
+| `anix ios test` | Run the tests on a simulator |
+| `anix ios run` | Build, install, and launch the app on a simulator |
+| `anix ios devices` | List simulator devices |
+| `anix ios boot` | Boot a simulator and wait for its home screen |
+| `anix ios stop` | Stop a simulator |
+| `anix ios shot` | Capture a simulator screenshot |
+
+### `anix ios setup`
+
+Install the simulator engine and the Mac-free Apple toolchain
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `<project>` |  | Project path on the Mac, absolute or under the project root |
-| `<scheme>` |  | Xcode scheme to build |
-| `[device]` |  | Device UDID; required unless --build-only |
-| `--build-only` |  |  |
-| `--configuration <CONFIGURATION>` | `Release` |  |
+| `[step]` | `all` | Toolchain component to install |
+| `--xip <PATH>` |  | Path to a local Xcode.xip for the iOS SDK |
+
+### `anix ios doctor`
+
+Check the toolchain, the simulator, and the project
+
+### `anix ios build`
+
+Build the app for a simulator
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--device <NAME>` |  | Simulator device name, such as ipad-pro-m5 |
+| `--scheme <NAME>` |  | Xcode scheme. Required on macOS; simbox derives it on Linux |
+| `--release` |  | Build in the Release configuration |
+| `--timeout <SECONDS>` | `1800` | Seconds before the step is abandoned |
+
+### `anix ios test`
+
+Run the tests on a simulator
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--device <NAME>` |  | Simulator device name, such as ipad-pro-m5 |
+| `--scheme <NAME>` |  | Xcode scheme. Required on macOS; simbox derives it on Linux |
+| `--release` |  | Build in the Release configuration |
+| `--timeout <SECONDS>` | `1800` | Seconds before the step is abandoned |
+
+### `anix ios run`
+
+Build, install, and launch the app on a simulator
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--device <NAME>` |  | Simulator device name, such as ipad-pro-m5 |
+| `--scheme <NAME>` |  | Xcode scheme. Required on macOS; simbox derives it on Linux |
+| `--release` |  | Build in the Release configuration |
+| `--timeout <SECONDS>` | `1800` | Seconds before the step is abandoned |
+| `--start` |  | Boot the simulator first if it is stopped |
+| `--no-build` |  | Reuse the last build instead of rebuilding |
+
+### `anix ios devices`
+
+List simulator devices
+
+### `anix ios boot`
+
+Boot a simulator and wait for its home screen
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `<device>` |  | Simulator device name |
+| `--timeout <SECONDS>` | `180` | Seconds before the step is abandoned |
+
+### `anix ios stop`
+
+Stop a simulator
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `<device>` |  | Simulator device name |
+
+### `anix ios shot`
+
+Capture a simulator screenshot
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `<device>` |  | Simulator device name |
+| `--out <PATH>` |  | Output PNG path |
+| `--scale <SCALE>` |  | Integer scale divisor |
 <!-- cli:end -->
 
 ## Configuration

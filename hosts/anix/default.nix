@@ -83,6 +83,8 @@ in
     defaultUser = userName;
   };
 
+  anix.simbox.enable = true;
+
   programs.zsh.enable = true;
   users.users.${userName} = {
     shell = pkgs.zsh;

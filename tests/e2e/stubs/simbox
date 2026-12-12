@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# E2E stub for the simbox CLI. Every call is recorded so a test can assert the
+# argument vector anix built.
+printf '%s\n' "$*" >>"${ANIX_E2E_SIMBOX_LOG:-/dev/null}"
+if [[ ${ANIX_E2E_SIMBOX_FAIL:-0} == 1 ]]; then
+  echo "error: the e2e simbox failed" >&2
+  exit 1
+fi
+exit 0
