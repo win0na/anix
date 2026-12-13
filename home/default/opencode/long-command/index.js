@@ -54,7 +54,9 @@ const routerHead = (sessionID) =>
   `Your deepwork router head is \`.slim/deepwork/${sessionID}.md\`; the skill covers setup, planning, gates, and state rules.`
 
 async function deepworkInstructions(ctx) {
-  const skill = (await ctx.skill.list()).find((item) => item.id === "deepwork")
+  const result = await ctx.skill.list()
+  const skills = Array.isArray(result) ? result : (result?.data ?? [])
+  const skill = skills.find((item) => item.id === "deepwork")
   if (skill?.content?.trim()) return skill.content.trim()
   if (skill?.path) {
     return readFileSync(skill.path, "utf8")
