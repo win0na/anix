@@ -8,6 +8,14 @@
   // Debug logs grew to tens of gigabytes; opt in only while diagnosing.
   "debug": false,
 
+  // Long sessions should not stack summaries. Compress deliberately at a
+  // phase boundary with /dcp-compress; native compaction at 400k is the
+  // automatic backstop. Dedup and error purging still run automatically.
+  "manualMode": {
+    "enabled": true,
+    "automaticStrategies": true
+  },
+
   "compress": {
     "mode": "range",
     "permission": "allow",
