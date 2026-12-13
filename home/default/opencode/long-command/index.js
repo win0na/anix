@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs"
+
 const policy = (sessionID) => `The deepwork workflow is active for this session. Use its router head and
 progress file; do not restate the deepwork instructions.
 
@@ -48,6 +50,20 @@ next session from it; do not fork.
 First response: the remaining phase goal, the boundary, and the context numbers.
 Do not restate this prompt.`
 
+const routerHead = (sessionID) =>
+  `Your deepwork router head is \`.slim/deepwork/${sessionID}.md\`; the skill covers setup, planning, gates, and state rules.`
+
+async function deepworkInstructions(ctx) {
+  const skill = (await ctx.skill.list()).find((item) => item.id === "deepwork")
+  if (skill?.content?.trim()) return skill.content.trim()
+  if (skill?.path) {
+    return readFileSync(skill.path, "utf8")
+      .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "")
+      .trim()
+  }
+  return ""
+}
+
 const plugin = {
   id: "long-command",
   async setup(ctx) {
@@ -65,17 +81,26 @@ const plugin = {
             })
             return
           }
-          await ctx.session.command({
-            sessionID,
-            name: "deepwork",
-            text: task,
-            delivery: "queue",
-          })
-          await ctx.session.prompt({
-            sessionID,
-            text: policy(sessionID),
-            delivery: "queue",
-          })
+          const instructions = await deepworkInstructions(ctx)
+          if (!instructions) {
+            await ctx.session.prompt({
+              sessionID,
+              text: "The deepwork skill is not available. Enable it before using `/long`.",
+              delivery,
+            })
+            return
+          }
+          const text = [
+            instructions,
+            "",
+            routerHead(sessionID),
+            "",
+            "Task:",
+            task,
+            "",
+            policy(sessionID),
+          ].join("\n")
+          await ctx.session.prompt({ ...prompt, sessionID, text, delivery })
         },
       })
     })
