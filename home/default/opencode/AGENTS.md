@@ -20,9 +20,10 @@ do not commit it.
 
 ## Long sessions
 
-For long-running work, keep one session to one phase. Run `/long` when a
-session is already long-running; it applies the mid-session policy to the
-remainder. A session should not go through more than two native compactions.
+For long-running work, keep one session to one phase. Run `/long <task>` when
+starting or resuming a long-running deepwork session; it activates deepwork and
+applies the mid-session policy. A session should not go through more than two
+native compactions.
 At a phase boundary, write the objective, decisions, completed and active work,
 blockers, and next move to a progress file. Start the next session from that
 file; do not fork, because a fork inherits the parent's history. Delegate

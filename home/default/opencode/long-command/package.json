@@ -1,0 +1,14 @@
+{
+  "name": "@winona/opencode-long-command",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Registers /long: activate deepwork, then apply the long-session policy.",
+  "exports": {
+    ".": "./index.js"
+  },
+  "main": "./index.js",
+  "files": [
+    "index.js"
+  ]
+}
