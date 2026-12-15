@@ -33,10 +33,10 @@ IDA Free installer for this host under `~/.local/share/anix/rea/ida-free`.
 anix rea setup
 ```
 
-To set up HCLI login, run `hcli login` once, or create an API key with
-`hcli auth key create --name anix` and set `HCLI_API_KEY`. The command also
-downloads and verifies the pinned `ida-free-mcp` plugin, installs it under
-`~/.idapro/plugins`, and writes `~/.local/share/anix/rea/ida-mcp.json`.
+To set up HCLI login, run `hcli login`. On a remote host, create an API key at
+`https://my.hex-rays.com` and install it with `hcli auth key install` (or set
+`HCLI_API_KEY`). The command downloads the pinned `ida-free-mcp` plugin, installs
+it under `~/.idapro/plugins`, and writes `~/.local/share/anix/rea/ida-mcp.json`.
 
 To use an installer already on the host, pass `--ida-installer PATH`. It can
 be `.run`, `.deb`, `.tar.*`, `.zip`, `.dmg`, or `.pkg`. Archive installers

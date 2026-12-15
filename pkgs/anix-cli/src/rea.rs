@@ -587,7 +587,7 @@ fn run_hcli_download(hcli: &Path, tag: &str, dir: &Path) -> Result<PathBuf> {
     if !output.status.success() {
         if hcli_needs_auth(&detail) {
             bail!(
-                "HCLI is not logged in or cannot authenticate; run `hcli login` to set up HCLI, or create an API key with `hcli auth key create` and set `HCLI_API_KEY`, then rerun `anix rea setup`: {detail}"
+                "HCLI is not logged in or cannot authenticate; run `hcli login`, or create an API key at https://my.hex-rays.com and install it with `hcli auth key install` (or set `HCLI_API_KEY`), then rerun `anix rea setup`: {detail}"
             );
         }
         bail!("HCLI could not download {tag}: {detail}");
@@ -1288,6 +1288,7 @@ mod tests {
             .to_string();
         assert!(error.contains("not logged in"), "{error}");
         assert!(error.contains("hcli login"), "{error}");
+        assert!(error.contains("my.hex-rays.com"), "{error}");
         assert!(error.contains("HCLI_API_KEY"), "{error}");
 
         let empty = root.join("hcli-empty");
