@@ -766,7 +766,9 @@ SH
   e2e_run_split env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
     XDG_DATA_HOME="$home/.local/share" "$ANIX_CLI" rea setup --dry-run
   [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
-  assert_contains "$stderr" "IDA Free is not installed here"
+  assert_contains "$stderr" "would download the IDA Free installer with hcli"
+  assert_contains "$stderr" "ida-free:latest:"
+  assert_contains "$stderr" "would install IDA Free under"
   assert_contains "$stderr" "would download and verify"
   assert_contains "$stderr" "would write $home/.local/share/anix/rea/ida-mcp.json"
   [[ ! -e $home/.local/share/anix ]] || { echo "dry run wrote data files"; return 1; }
@@ -774,40 +776,42 @@ SH
 
   e2e_run_split env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
     XDG_DATA_HOME="$home/.local/share" "$ANIX_CLI" rea setup --dry-run \
-    --accept-ida-license
-  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
-  assert_contains "$stderr" "would download the IDA Free installer with hcli"
-  assert_contains "$stderr" "ida-free:latest:"
-  assert_contains "$stderr" "would install IDA Free under"
-  [[ ! -e $home/.local/share/anix ]] || { echo "dry run wrote data files"; return 1; }
-
-  e2e_run_split env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
-    XDG_DATA_HOME="$home/.local/share" "$ANIX_CLI" rea setup --dry-run \
     --ida-installer "$installer"
   [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
-  assert_contains "$stderr" "would confirm that"
   assert_contains "$stderr" "would install IDA Free from"
 }
 
-@test "rea setup requires an official installer and explicit licence acceptance" {
+@test "rea setup requires an existing local installer and rejects JSON" {
   local home=$BATS_TEST_TMPDIR/rea-license
-  local installer=$BATS_TEST_TMPDIR/ida-free.zip
   mkdir -p "$home"
-  : >"$installer"
   e2e_run_split env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
     XDG_DATA_HOME="$home/.local/share" "$ANIX_CLI" rea setup \
     --ida-installer "$BATS_TEST_TMPDIR/missing.zip"
   [ "$status" -eq 1 ] || { echo "$stderr" >&2; return 1; }
   assert_contains "$stderr" "IDA Free installer not found"
-
-  e2e_run_split env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
-    XDG_DATA_HOME="$home/.local/share" "$ANIX_CLI" rea setup --yes \
-    --ida-installer "$installer"
-  [ "$status" -eq 1 ] || { echo "$stderr" >&2; return 1; }
-  assert_contains "$stderr" "not confirmed; pass --accept-ida-license"
   [[ ! -e $home/.local/share/anix ]] || { echo "refused setup wrote data files"; return 1; }
 
   e2e_run_json "$ANIX_CLI" rea setup --dry-run --json
   [ "$status" -eq 2 ] || { echo "$output"; return 1; }
   jq -e '.ok == false and (.error | contains("rea status"))' <<<"$output" >/dev/null
+}
+
+@test "rea setup guides hcli login when hcli is not authenticated" {
+  local home=$BATS_TEST_TMPDIR/rea-hcli-login
+  local bin=$BATS_TEST_TMPDIR/rea-hcli-bin
+  mkdir -p "$home" "$bin"
+  cat >"$bin/hcli" <<'SH'
+#!/bin/sh
+printf 'You are not logged in. Use hcli login.\n'
+exit 1
+SH
+  chmod +x "$bin/hcli"
+  e2e_run_split env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
+    XDG_DATA_HOME="$home/.local/share" PATH="$bin:/usr/bin:/bin" \
+    "$ANIX_CLI" rea setup
+  [ "$status" -eq 1 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "hcli login"
+  assert_contains "$stderr" "HCLI_API_KEY"
+  [[ ! -e $home/.local/share/anix/rea/ida-free ]] || { echo "failed setup wrote IDA Free"; return 1; }
+  [[ ! -e $home/.local/share/anix/rea/ida-mcp.json ]] || { echo "failed setup wrote registration"; return 1; }
 }

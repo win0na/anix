@@ -51,10 +51,6 @@ pub struct SetupArgs {
     /// Local official IDA Free installer to unpack and inspect. Omit to download it with HCLI.
     #[arg(long, value_name = "PATH")]
     pub ida_installer: Option<PathBuf>,
-
-    /// Accept the IDA Free licence and allow HCLI to download it.
-    #[arg(long)]
-    pub accept_ida_license: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -427,7 +423,7 @@ fn check_ida(home: &Path, data: &Path) -> Check {
     Check::action(
         "ida",
         format!("missing {}", missing.join(", ")),
-        "run anix rea setup --accept-ida-license to download IDA Free with HCLI",
+        "run anix rea setup to download IDA Free with HCLI",
     )
     .detail(format!("config={}", config_path.display()))
 }
@@ -441,26 +437,9 @@ fn setup(ui: &Ui, options: SetupArgs) -> Result<()> {
         if !installer.is_file() {
             bail!("IDA Free installer not found: {}", installer.display());
         }
-        if !options.accept_ida_license {
-            if ui.dry_run {
-                ui.would(&format!(
-                    "confirm that {} comes from Hex-Rays and its licence is accepted",
-                    installer.display()
-                ));
-            } else if !ui.ask(
-                "Confirm you obtained this IDA Free installer from Hex-Rays and accept its licence?",
-                false,
-            )? {
-                bail!("IDA Free installation was not confirmed; pass --accept-ida-license");
-            }
-        }
         install_ida_free(ui, installer, &data)?;
     } else if find_ida_root(&data, &home).is_none() {
-        if !options.accept_ida_license {
-            ui.hint(
-                "IDA Free is not installed here; pass --accept-ida-license to download it with HCLI, or --ida-installer <path> with your official installer",
-            );
-        } else if ui.dry_run {
+        if ui.dry_run {
             let tag = ida_free_download_tag()?;
             ui.would(&format!("download the IDA Free installer with hcli ({tag})"));
             ui.would(&format!(
@@ -511,7 +490,7 @@ fn setup(ui: &Ui, options: SetupArgs) -> Result<()> {
         ui.detail(&format!("{} is current", config_path.display()));
     }
     if find_ida_root(&data, &home).is_none() {
-        ui.warn("IDA Free is not installed yet; rerun with --accept-ida-license");
+        ui.warn("IDA Free is not installed yet; rerun anix rea setup");
     }
     Ok(())
 }
@@ -606,12 +585,12 @@ fn run_hcli_download(hcli: &Path, tag: &str, dir: &Path) -> Result<PathBuf> {
         .with_context(|| format!("could not run {}", hcli.display()))?;
     let detail = combined_output(&output.stdout, &output.stderr);
     if !output.status.success() {
-        let suffix = if hcli_needs_auth(&detail) {
-            "; set HCLI_API_KEY or log in with hcli login"
-        } else {
-            ""
-        };
-        bail!("HCLI could not download {tag}: {detail}{suffix}");
+        if hcli_needs_auth(&detail) {
+            bail!(
+                "HCLI is not logged in or cannot authenticate; run `hcli login` to set up HCLI, or create an API key with `hcli auth key create` and set `HCLI_API_KEY`, then rerun `anix rea setup`: {detail}"
+            );
+        }
+        bail!("HCLI could not download {tag}: {detail}");
     }
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
         .with_context(|| format!("could not read {}", dir.display()))?
@@ -1308,6 +1287,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("not logged in"), "{error}");
+        assert!(error.contains("hcli login"), "{error}");
         assert!(error.contains("HCLI_API_KEY"), "{error}");
 
         let empty = root.join("hcli-empty");

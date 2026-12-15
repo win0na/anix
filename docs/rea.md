@@ -7,7 +7,7 @@ OpenCode, and prepares the IDA Free MCP plugin on anix and amac.
 
 - The managed packages run on anix, Apple silicon Macs, and Intel Macs.
 - Intel Macs have no Ghidra or JADX package in nixpkgs 26.05.
-- IDA Free needs a valid licence. HCLI needs a stored login or `HCLI_API_KEY`.
+- IDA Free needs a valid licence; setup accepts it automatically. HCLI needs a stored login or `HCLI_API_KEY`.
 - Analyze only software you own or are authorized to examine. Do not bypass
   DRM or licence checks.
 
@@ -26,22 +26,22 @@ OpenCode after the switch.
 
 ## Prepare IDA Free
 
-Run the setup with your licence acceptance. `hcli` downloads the official IDA
-Free installer for this host and installs it under `~/.local/share/anix/rea/ida-free`.
+The setup accepts the IDA Free licence and uses `hcli` to download the official
+IDA Free installer for this host under `~/.local/share/anix/rea/ida-free`.
 
 ```sh
-anix rea setup --accept-ida-license
+anix rea setup
 ```
 
-HCLI uses its stored login or `HCLI_API_KEY`. The command downloads and
-verifies the pinned `ida-free-mcp` plugin, installs it under
+To set up HCLI login, run `hcli login` once, or create an API key with
+`hcli auth key create --name anix` and set `HCLI_API_KEY`. The command also
+downloads and verifies the pinned `ida-free-mcp` plugin, installs it under
 `~/.idapro/plugins`, and writes `~/.local/share/anix/rea/ida-mcp.json`.
 
 To use an installer already on the host, pass `--ida-installer PATH`. It can
 be `.run`, `.deb`, `.tar.*`, `.zip`, `.dmg`, or `.pkg`. Archive installers
-unpack; `.run` installers run the official unattended install. Without
-`--accept-ida-license`, the command asks first. Use `--dry-run` to see the
-plan. The command never reads, stores, or activates licence keys.
+unpack; `.run` installers run the official unattended install. Use `--dry-run`
+to see the plan. The command never reads, stores, or activates licence keys.
 
 Open a binary in IDA Free, start the plugin with Ctrl+Alt+M, and select the
 `ida` provider in OpenCode.

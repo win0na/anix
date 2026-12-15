@@ -434,7 +434,6 @@ Install the IDA Free MCP plugin and write the managed IDA registration
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `--ida-installer <PATH>` |  | Local official IDA Free installer to unpack and inspect. Omit to download it with HCLI |
-| `--accept-ida-license` |  | Accept the IDA Free licence and allow HCLI to download it |
 
 ### `anix interop`
 
