@@ -31,13 +31,9 @@ Rebuild both hosts after you change `local/anix.toml` or a shared module.
 
 ## iOS
 
-- `anix ios <PROJECT> <SCHEME> <DEVICE_UDID>` builds the app and installs it on
-  that device.
-- `--build-only` stops after the build and needs no UDID.
-- `--configuration NAME` picks the Xcode configuration. The default is
-  `Release`.
-- From anix, `<PROJECT>` names a directory under the shared root, and the build
-  runs on the Mac over SSH.
+- `anix ios` runs on the Mac only; run `anix ios doctor` there to check Xcode
+  and the simulator runtimes.
+- [iOS](ios.md) covers builds, tests, launches, screenshots, and devices.
 
 ## Services
 

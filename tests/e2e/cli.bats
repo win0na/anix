@@ -474,46 +474,24 @@ SH
   assert_contains "$stderr" "would cache one Windows elevation"
 }
 
-@test "an ios dry run prints the plan on stderr" {
-  mkdir -p "$BATS_TEST_TMPDIR/ios-proj/Sources/App"
-  touch "$BATS_TEST_TMPDIR/ios-proj/project.yml"
-  cd "$BATS_TEST_TMPDIR/ios-proj/Sources/App"
+@test "an ios command refuses off macOS" {
+  if [[ $(uname -s) == Darwin ]]; then
+    skip "anix ios is allowed on macOS"
+  fi
   e2e_run_split "$ANIX_CLI" ios build --dry-run
-  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ "$status" -eq 2 ] || { echo "$stderr"; return 1; }
   [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
-  assert_contains "$stderr" "would run simbox dev build"
-  assert_contains "$stderr" "$BATS_TEST_TMPDIR/ios-proj"
+  assert_contains "$stderr" "anix ios runs on macOS"
+  assert_contains "$stderr" "xcodebuild"
 }
 
-@test "an ios setup plans without an ios project" {
-  cd "$BATS_TEST_TMPDIR"
-  e2e_run_split "$ANIX_CLI" ios setup --dry-run
-  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
-  assert_contains "$stderr" "would run simbox engine install --backend x86sim"
-  assert_contains "$stderr" "would run simbox dev setup all"
-}
-
-@test "an ios build passes the project and the device to simbox" {
-  export ANIX_E2E_SIMBOX_LOG=$BATS_TEST_TMPDIR/simbox.log
-  mkdir -p "$BATS_TEST_TMPDIR/ios-proj"
-  touch "$BATS_TEST_TMPDIR/ios-proj/project.yml"
-  e2e_run_split "$ANIX_CLI" ios --project "$BATS_TEST_TMPDIR/ios-proj" build \
-    --device ipad-pro-m5 --release --timeout 600
-  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
-  assert_file "$ANIX_E2E_SIMBOX_LOG"
-  grep -q "dev build $BATS_TEST_TMPDIR/ios-proj --device ipad-pro-m5 --release --timeout 600" \
-    "$ANIX_E2E_SIMBOX_LOG" || { cat "$ANIX_E2E_SIMBOX_LOG"; return 1; }
-}
-
-@test "a failed ios build exits one and keeps diagnostics off stdout" {
-  export ANIX_E2E_SIMBOX_LOG=$BATS_TEST_TMPDIR/simbox.log
-  export ANIX_E2E_SIMBOX_FAIL=1
-  mkdir -p "$BATS_TEST_TMPDIR/ios-proj"
-  touch "$BATS_TEST_TMPDIR/ios-proj/project.yml"
-  e2e_run_split "$ANIX_CLI" ios --project "$BATS_TEST_TMPDIR/ios-proj" build
-  [ "$status" -eq 1 ] || { echo "$stderr"; return 1; }
-  assert_contains "$stderr" "error: the e2e simbox failed"
-  [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
+@test "an ios JSON command reports the macOS-only error off macOS" {
+  if [[ $(uname -s) == Darwin ]]; then
+    skip "anix ios is allowed on macOS"
+  fi
+  e2e_run_json "$ANIX_CLI" ios doctor --json
+  [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and (.error | contains("anix ios runs on macOS"))' <<<"$output" >/dev/null
 }
 
 

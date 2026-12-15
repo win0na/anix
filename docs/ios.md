@@ -1,87 +1,80 @@
 # iOS
 
-Builds, tests, and runs an iOS app on a simulator from Linux, and with Xcode on
-a Mac. The project is found from the current directory, so run the commands from
-the app or pass `--project`.
+Builds, tests, and runs an iOS app on a simulator from the Mac. Run these
+commands on macOS; they exit 2 on other hosts.
 
 ## Requirements
 
-- Linux with `/dev/kvm`, user namespaces, and a Vulkan driver. simbox falls back
-  to software Vulkan, which works without a GPU and is slow.
-- A local `Xcode 26.xip` for the iOS SDK. simbox extracts the SDK from the file.
+- macOS 15 or newer with Xcode and an iOS simulator runtime.
+- `xcodegen` on `PATH` when a `project.yml` project has no `.xcodeproj`.
 - An iOS project: `project.yml`, an `.xcworkspace`, an `.xcodeproj`, or a
   `Package.swift`.
 
-`anix.simbox.enable` installs `simbox` and `vulkan-tools` on a NixOS host. The
-package carries the host libraries the UBI Swift toolchain expects. The module
-never installs an SDK or a simulator runtime.
+`build`, `test`, and `run` find the nearest project above the current directory
+and require `--scheme NAME`. Pass `--project DIR` from elsewhere.
 
-## Install the toolchain
+## Check Xcode
 
-Point setup at the Xcode archive once. The first run builds xtool from source
-(about seven minutes) and extracts the SDK. simbox keeps the engine, Swift,
-xtool, and the SDK in the user's data directories.
-
-```sh
-anix ios setup --xip ~/Downloads/Xcode.xip
-```
-
-Check the result before the first build. A failed `engine` or `toolchain` row
-stops the build, and setup is safe to rerun.
+Run the check from the project.
 
 ```sh
 anix ios doctor
 ```
 
+The report covers the project, `xcodebuild`, and the simulator runtimes. Exit
+0 means the toolchain is ready; exit 1 names the missing piece.
+
 ## Build and run
 
-List the simulators, then boot one.
+List the simulators.
 
 ```sh
 anix ios devices
-anix ios boot ipad-pro-m5
 ```
 
-Build the Debug configuration and launch the app. `--release` builds the Release
-configuration, `--no-build` reuses the last app, and `--start` boots a stopped
-simulator first.
+Boot a simulator with a name from that list.
 
 ```sh
-anix ios run --device ipad-pro-m5
+anix ios boot "iPhone 16"
 ```
 
-Build or test without launching. `test` runs XCTest and Swift Testing on the
-simulator.
+Build the Debug configuration, boot the simulator, and launch the app. Pass
+`--release` for the Release configuration and `--no-build` to reuse the last
+build.
 
 ```sh
-anix ios build --device ipad-pro-m5
-anix ios test --device ipad-pro-m5
+anix ios run --scheme App --device "iPhone 16"
+```
+
+Build without launching. The build uses a generic simulator destination when
+`--device` is omitted.
+
+```sh
+anix ios build --scheme App
+```
+
+Run the tests on a simulator. Pass the device that should run them.
+
+```sh
+anix ios test --scheme App --device "iPhone 16"
+```
+
+Stop the simulator when you finish.
+
+```sh
+anix ios stop "iPhone 16"
 ```
 
 ## Capture a screenshot
 
-A simulator screenshot is the evidence for a UI change. `--scale 2` halves the
-image.
+Save the current simulator screen as a PNG.
 
 ```sh
-anix ios shot ipad-pro-m5 --out /tmp/c41.png
-```
-
-
-## macOS
-
-On a Mac, the same commands use `xcodebuild` and `xcrun simctl`. Pass the scheme
-that Xcode sees, because there is no simbox to derive it.
-
-```sh
-anix ios run --scheme c41 --device "iPad Pro 13-inch (M4)"
+anix ios shot "iPhone 16" --out /tmp/app.png
 ```
 
 ## Limits
 
-- simbox runs Apple's simulators, not the Mac. Device builds and signing are a
-  separate step.
-- Software Vulkan is enough to check layout and behavior. It does not prove the
-  frame rate.
-- The engine and runtimes pin to an iOS 27.2 catalog. A build that targets iOS
-  26 still installs and runs there.
+- The commands target simulators. Device installs and signing stay in Xcode.
+
+[Reference](reference.md) lists every command, flag, and exit code.

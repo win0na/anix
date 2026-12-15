@@ -49,7 +49,7 @@ Every subcommand accepts these options.
 | `anix mount-src` | Mount the anix project root over NFS (macOS) |
 | `anix projects` | Move home directories under the shared project root |
 | `anix cache` | Build the CLI and push it to the binary cache |
-| `anix ios` | Build, test, and run an iOS app, or inspect the toolchain |
+| `anix ios` | Build, test, and run an iOS simulator app on macOS |
 
 ### `anix version`
 
@@ -478,32 +478,22 @@ Build this system's CLI and push it to the cache
 
 ### `anix ios`
 
-Build, test, and run an iOS app, or inspect the toolchain
+Build, test, and run an iOS simulator app on macOS
 
 | Command | What it does |
 | --- | --- |
-| `anix ios setup` | Install the simulator engine and the Mac-free Apple toolchain |
-| `anix ios doctor` | Check the toolchain, the simulator, and the project |
+| `anix ios doctor` | Check Xcode, the simulator runtimes, and the project |
 | `anix ios build` | Build the app for a simulator |
 | `anix ios test` | Run the tests on a simulator |
 | `anix ios run` | Build, install, and launch the app on a simulator |
 | `anix ios devices` | List simulator devices |
-| `anix ios boot` | Boot a simulator and wait for its home screen |
+| `anix ios boot` | Boot a simulator |
 | `anix ios stop` | Stop a simulator |
 | `anix ios shot` | Capture a simulator screenshot |
 
-### `anix ios setup`
-
-Install the simulator engine and the Mac-free Apple toolchain
-
-| Argument | Default | What it does |
-| --- | --- | --- |
-| `[step]` | `all` | Toolchain component to install |
-| `--xip <PATH>` |  | Path to a local Xcode.xip for the iOS SDK |
-
 ### `anix ios doctor`
 
-Check the toolchain, the simulator, and the project
+Check Xcode, the simulator runtimes, and the project
 
 ### `anix ios build`
 
@@ -511,10 +501,9 @@ Build the app for a simulator
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `--device <NAME>` |  | Simulator device name, such as ipad-pro-m5 |
-| `--scheme <NAME>` |  | Xcode scheme. Required on macOS; simbox derives it on Linux |
+| `--device <NAME>` |  | Simulator device name, such as "iPhone 16" |
+| `--scheme <NAME>` |  | Xcode scheme |
 | `--release` |  | Build in the Release configuration |
-| `--timeout <SECONDS>` | `1800` | Seconds before the step is abandoned |
 
 ### `anix ios test`
 
@@ -522,10 +511,9 @@ Run the tests on a simulator
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `--device <NAME>` |  | Simulator device name, such as ipad-pro-m5 |
-| `--scheme <NAME>` |  | Xcode scheme. Required on macOS; simbox derives it on Linux |
+| `--device <NAME>` |  | Simulator device name, such as "iPhone 16" |
+| `--scheme <NAME>` |  | Xcode scheme |
 | `--release` |  | Build in the Release configuration |
-| `--timeout <SECONDS>` | `1800` | Seconds before the step is abandoned |
 
 ### `anix ios run`
 
@@ -533,11 +521,9 @@ Build, install, and launch the app on a simulator
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `--device <NAME>` |  | Simulator device name, such as ipad-pro-m5 |
-| `--scheme <NAME>` |  | Xcode scheme. Required on macOS; simbox derives it on Linux |
+| `--device <NAME>` |  | Simulator device name, such as "iPhone 16" |
+| `--scheme <NAME>` |  | Xcode scheme |
 | `--release` |  | Build in the Release configuration |
-| `--timeout <SECONDS>` | `1800` | Seconds before the step is abandoned |
-| `--start` |  | Boot the simulator first if it is stopped |
 | `--no-build` |  | Reuse the last build instead of rebuilding |
 
 ### `anix ios devices`
@@ -546,12 +532,11 @@ List simulator devices
 
 ### `anix ios boot`
 
-Boot a simulator and wait for its home screen
+Boot a simulator
 
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `<device>` |  | Simulator device name |
-| `--timeout <SECONDS>` | `180` | Seconds before the step is abandoned |
 
 ### `anix ios stop`
 
@@ -569,7 +554,7 @@ Capture a simulator screenshot
 | --- | --- | --- |
 | `<device>` |  | Simulator device name |
 | `--out <PATH>` |  | Output PNG path |
-| `--scale <SCALE>` |  | Integer scale divisor |
+
 <!-- cli:end -->
 
 ## Configuration

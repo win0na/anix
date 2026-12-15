@@ -93,7 +93,7 @@ pub enum Command {
     Projects(ProjectsArgs),
     /// Build the CLI and push it to the binary cache.
     Cache(CacheArgs),
-    /// Build, test, and run an iOS app, or inspect the toolchain.
+    /// Build, test, and run an iOS simulator app on macOS.
     Ios(crate::ios::IosArgs),
 }
 

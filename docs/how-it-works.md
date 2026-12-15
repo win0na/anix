@@ -116,10 +116,10 @@ The host exports the project root over NFSv4 only, to `amac`, with `all_squash`
 to uid and gid 1000. A launchd daemon runs `anix mount-src` every 300 seconds.
 
 `amac` is the only distributed builder, over `ssh-ng` for both Darwin systems.
-`anix ios` builds on the Mac and installs with `xcrun devicectl device install`.
-It needs a device UDID unless `--build-only`, and keeps derived data in a
-temporary directory, not NFS. From Linux it sends the build script over SSH to
-the Mac path or `ANIX_SRC_ROOT`.
+`anix ios` runs only on the Mac and drives `xcodebuild` and `xcrun simctl` for
+simulator builds, tests, launches, and screenshots. It requires a scheme and
+uses the nearest Xcode project. `run` boots the simulator, installs the app,
+and launches its bundle identifier.
 
 ## Editor wiring
 

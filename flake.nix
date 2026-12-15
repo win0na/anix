@@ -301,7 +301,6 @@
         in
         {
           x86_64-linux.anix = (pkgsFor nixpkgs "x86_64-linux").anix-cli;
-          x86_64-linux.simbox = (pkgsFor nixpkgs "x86_64-linux").simbox;
           x86_64-linux.fff-mcp = (pkgsFor nixpkgs "x86_64-linux").fff-mcp;
           x86_64-linux.jadx-headless-mcp = (pkgsFor nixpkgs "x86_64-linux").jadx-headless-mcp;
           x86_64-linux.kuna = (pkgsFor nixpkgs "x86_64-linux").kuna;
