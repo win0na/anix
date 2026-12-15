@@ -16,7 +16,7 @@ jobs:
         include:
           - os: ubuntu-24.04
             system: x86_64-linux
-          - os: macos-15
+          - os: macos-26
             system: aarch64-darwin
           - os: macos-15-intel
             system: x86_64-darwin
