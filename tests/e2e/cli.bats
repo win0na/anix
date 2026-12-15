@@ -29,6 +29,29 @@ SH
   chmod +x "$BATS_TEST_TMPDIR/bin/rex"
 }
 
+# A fake hcli that records its argv and HCLI_API_KEY, then writes a file setup
+# rejects before it reaches the network.
+hcli_probe_stub() {
+  local bin=$1 log=$2
+  mkdir -p "$bin"
+  cat >"$bin/hcli" <<'SH'
+#!/bin/sh
+set -eu
+[ "$1" = "--disable-updates" ]
+[ "$2" = "download" ]
+[ "$3" = "--output-dir" ]
+[ -n "${ANIX_E2E_HCLI_LOG:-}" ] || exit 2
+printf '%s' "$*" >"$ANIX_E2E_HCLI_LOG.argv"
+if [ "${HCLI_API_KEY+x}" = x ]; then
+  printf '%s' "$HCLI_API_KEY" >"$ANIX_E2E_HCLI_LOG.key"
+else
+  printf '__unset__' >"$ANIX_E2E_HCLI_LOG.key"
+fi
+printf 'not an installer\n' >"$4/unsupported.txt"
+SH
+  chmod +x "$bin/hcli"
+}
+
 @test "anix version prints the crate version" {
   run "$ANIX_CLI" version
   [ "$status" -eq 0 ]
@@ -788,8 +811,109 @@ SH
     XDG_DATA_HOME="$home/.local/share" PATH="$bin:/usr/bin:/bin" \
     "$ANIX_CLI" rea setup
   [ "$status" -eq 1 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "anix rea key"
   assert_contains "$stderr" "hcli login"
   assert_contains "$stderr" "HCLI_API_KEY"
   [[ ! -e $home/.local/share/anix/rea/ida-free ]] || { echo "failed setup wrote IDA Free"; return 1; }
   [[ ! -e $home/.local/share/anix/rea/ida-mcp.json ]] || { echo "failed setup wrote registration"; return 1; }
+}
+
+@test "rea key --dry-run plans the prompt, stored key, and host switch" {
+  e2e_run_split "$ANIX_CLI" rea key --dry-run
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "would prompt for an HCLI API key and store it as hcli-api-key"
+  assert_contains "$stderr" "nixos-rebuild switch"
+  [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]] || { echo "dry run applied a switch"; return 1; }
+}
+
+@test "rea key prompts for and rotates hcli-api-key, then applies the switch" {
+  e2e_set_secret '["hcli-api-key"]' "hrp-old-key-123456"
+  local key=hrp-e2e-key-1234567890
+  run bash -c 'printf "%s\n" "$1" | "$2" rea key' _ "$key" "$ANIX_CLI"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  value=$(SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" \
+    sops decrypt --extract '["hcli-api-key"]' local/secrets/secrets.yaml)
+  [ "$value" = "$key" ]
+  assert_contains "$output" "hcli-api-key: stored"
+  assert_contains "$output" "stored hcli-api-key and applied the switch"
+  assert_file "$ANIX_E2E_SYSTEM/switch.ok"
+  [[ $output != *"$key"* ]] || { echo "$output"; return 1; }
+}
+
+@test "rea key --yes refuses to store without a prompt" {
+  local before
+  before=$(sha256sum local/secrets/secrets.yaml)
+  run "$ANIX_CLI" rea key --yes
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "without --yes"
+  [ "$(sha256sum local/secrets/secrets.yaml)" = "$before" ]
+  [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]] || { echo "refused key applied a switch"; return 1; }
+}
+
+@test "rea key rejects an invalid key without rewriting the secrets file" {
+  local before
+  before=$(sha256sum local/secrets/secrets.yaml)
+  for bad in "tskey-1234567890" "hrp-has space-123456" ""; do
+    run bash -c 'printf "%s\n" "$1" | "$2" rea key' _ "$bad" "$ANIX_CLI"
+    [ "$status" -eq 1 ] || { echo "accepted invalid key: $bad"; return 1; }
+    assert_contains "$output" "HCLI API key"
+    [ "$(sha256sum local/secrets/secrets.yaml)" = "$before" ]
+    if [[ -n $bad ]]; then
+      [[ $output != *"$bad"* ]] || { echo "error echoed the key"; return 1; }
+    fi
+  done
+  [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]] || { echo "invalid key applied a switch"; return 1; }
+}
+
+@test "rea key refuses a missing or zero-byte secrets file" {
+  local key=hrp-e2e-key-1234567890
+  rm -f local/secrets/secrets.yaml
+  run bash -c 'printf "%s\n" "$1" | "$2" rea key' _ "$key" "$ANIX_CLI"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "anix install"
+  [[ ! -e local/secrets/secrets.yaml ]] || { echo "created a partial secrets file"; return 1; }
+  [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]] || { echo "missing secrets applied a switch"; return 1; }
+
+  mkdir -p local/secrets
+  : >local/secrets/secrets.yaml
+  run bash -c 'printf "%s\n" "$1" | "$2" rea key' _ "$key" "$ANIX_CLI"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "anix install"
+  [ ! -s local/secrets/secrets.yaml ]
+  [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]] || { echo "empty secrets applied a switch"; return 1; }
+}
+
+@test "rea setup passes an explicit HCLI_API_KEY to hcli instead of the sops key" {
+  local bin=$BATS_TEST_TMPDIR/rea-hcli-env-bin
+  local log=$BATS_TEST_TMPDIR/rea-hcli-env-log
+  local sops_key=hrp-sops-key-123456
+  local env_key=hrp-explicit-env-key-123456
+  e2e_set_secret '["hcli-api-key"]' "$sops_key"
+  hcli_probe_stub "$bin" "$log"
+  e2e_run_split env HOME="$HOME" XDG_DATA_HOME="$BATS_TEST_TMPDIR/rea-env-data" \
+    PATH="$bin:$PATH" ANIX_E2E_HCLI_LOG="$log" HCLI_API_KEY="$env_key" \
+    "$ANIX_CLI" rea setup
+  [ "$status" -eq 1 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "unsupported IDA Free installer type"
+  assert_file "$log.argv"
+  [ "$(cat "$log.key")" = "$env_key" ]
+  ! grep -Fq -- "$env_key" "$log.argv"
+  ! grep -Fq -- "$sops_key" "$log.argv"
+}
+
+@test "rea setup passes the stored sops key to hcli without argv" {
+  local bin=$BATS_TEST_TMPDIR/rea-hcli-sops-bin
+  local log=$BATS_TEST_TMPDIR/rea-hcli-sops-log
+  local key=hrp-sops-only-key-123456
+  e2e_set_secret '["hcli-api-key"]' "$key"
+  hcli_probe_stub "$bin" "$log"
+  e2e_run_split env -u HCLI_API_KEY HOME="$HOME" \
+    XDG_DATA_HOME="$BATS_TEST_TMPDIR/rea-sops-data" \
+    PATH="$bin:$PATH" ANIX_E2E_HCLI_LOG="$log" \
+    "$ANIX_CLI" rea setup
+  [ "$status" -eq 1 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "unsupported IDA Free installer type"
+  assert_file "$log.argv"
+  [ "$(cat "$log.key")" = "$key" ]
+  ! grep -Fq -- "$key" "$log.argv"
 }

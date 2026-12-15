@@ -210,7 +210,7 @@ if git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     fail "scripts/check-values.nix is not staged; run git add"
 fi
 
-trees_needed=(off on ts rex no-secrets)
+trees_needed=(off on ts rex no-secrets no-hcli-key)
 if (( has_local )); then
   trees_needed+=(local)
 fi
@@ -236,7 +236,16 @@ placeholder_secrets() {
   # The placeholder must not be zero bytes: the runtime treats a zero-byte
   # file as an interrupted write and removes it, so an empty fixture would
   # test a shape production never keeps.
-  printf '# flags-on evaluation placeholder; never decrypted\n' \
+  printf '# flags-on evaluation placeholder; never decrypted\nhcli-api-key: ""\n' \
+    >"$trees/$name/local/secrets/secrets.yaml"
+}
+
+placeholder_secrets_without_hcli_key() {
+  local name=$1
+  mkdir -p "$trees/$name/local/secrets"
+  # Non-empty and with another top-level key, plus a commented key line, so
+  # the strict top-level check must ignore the comment and omit the secret.
+  printf '# flags-on evaluation placeholder without hcli-api-key\n# hcli-api-key: "" is only a comment\ncachix-token: ""\n' \
     >"$trees/$name/local/secrets/secrets.yaml"
 }
 
@@ -250,6 +259,9 @@ write_host_flags rex false true
 placeholder_secrets rex
 # The no-key flags-on path is the needs_login fallback.
 write_host_flags no-secrets true true
+# A secrets file without hcli-api-key must omit the secret on both hosts.
+write_host_flags no-hcli-key true true
+placeholder_secrets_without_hcli_key no-hcli-key
 
 for name in "${trees_needed[@]}"; do
   commit_tree "$trees/$name" || fail "could not commit the $name tree"
@@ -316,6 +328,12 @@ start_job build-no-secrets-anix "anix flags-on eval without secrets failed" \
 for config in amac amac-intel; do
   start_job "build-no-secrets-$config" "$config flags-on eval without secrets failed" \
     dry_build no-secrets "darwinConfigurations.$config"
+done
+start_job build-no-hcli-key-anix "anix eval with secrets lacking hcli-api-key failed" \
+  dry_build no-hcli-key nixosConfigurations.anix
+for config in amac amac-intel; do
+  start_job "build-no-hcli-key-$config" "$config eval with secrets lacking hcli-api-key failed" \
+    dry_build no-hcli-key "darwinConfigurations.$config"
 done
 
 failed=0
@@ -442,6 +460,45 @@ jq_cli -e '.anix.sops.names | index("tailscale-authkey") != null' "$values_on" >
   fail "flags-on anix does not declare sops.secrets.tailscale-authkey"
 [[ $(jq_cli -r '.anix.sops.modes["tailscale-authkey"]' "$values_on") == "0400" ]] ||
   fail "flags-on anix does not set tailscale-authkey mode 0400"
+jq_cli -e '.anix.sops.names | index("hcli-api-key") != null' "$values_on" >/dev/null ||
+  fail "flags-on anix does not declare sops.secrets.hcli-api-key"
+[[ $(jq_cli -r '.anix.sops.modes["hcli-api-key"]' "$values_on") == "0400" ]] ||
+  fail "flags-on anix does not set hcli-api-key mode 0400"
+[[ $(jq_cli -r '.anix.sops.owners["hcli-api-key"]' "$values_on") == "anix" ]] ||
+  fail "flags-on anix does not own hcli-api-key by anix"
+jq_cli -e '
+  def rawHcli:
+    ((.packageNames | map(select(
+      . == "hcli" or . == "ida-hcli"
+      or (test("^(ida-)?hcli-") and . != "hcli-with-sops")
+    ))) | length == 0)
+    and ((.packagePnames | map(select(. == "hcli" or . == "ida-hcli"))) | length == 0);
+  (.anix.hm.packageNames | index("hcli-with-sops") != null)
+  and (.anix.hm | rawHcli)
+' "$values_on" >/dev/null ||
+  fail "flags-on anix does not install only the hcli-with-sops wrapper"
+for i in "${!mac_configs[@]}"; do
+  config=${mac_configs[$i]}
+  key=${mac_keys[$i]}
+  jq_cli -e --arg k "$key" '.[$k].sopsNames | index("hcli-api-key") != null' \
+    "$values_on" >/dev/null ||
+    fail "$config flags-on does not declare sops.secrets.hcli-api-key"
+  [[ $(jq_cli -r --arg k "$key" '.[$k].sopsModes["hcli-api-key"]' "$values_on") == "0400" ]] ||
+    fail "$config flags-on does not set hcli-api-key mode 0400"
+  [[ $(jq_cli -r --arg k "$key" '.[$k].sopsOwners["hcli-api-key"]' "$values_on") == "amac" ]] ||
+    fail "$config flags-on does not own hcli-api-key by amac"
+  jq_cli -e --arg k "$key" '
+    def rawHcli:
+      ((.packageNames | map(select(
+        . == "hcli" or . == "ida-hcli"
+        or (test("^(ida-)?hcli-") and . != "hcli-with-sops")
+      ))) | length == 0)
+      and ((.packagePnames | map(select(. == "hcli" or . == "ida-hcli"))) | length == 0);
+    (.[$k].hm.packageNames | index("hcli-with-sops") != null)
+    and (.[$k].hm | rawHcli)
+  ' "$values_on" >/dev/null ||
+    fail "$config flags-on does not install only the hcli-with-sops wrapper"
+done
 for key in services.rex.tailscale.authKeyFile services.tailscale.authKeyFile; do
   case $key in
     services.rex.tailscale.authKeyFile) query='.anix.rex.tailscale.authKeyFile' ;;
@@ -474,6 +531,25 @@ for i in "${!mac_configs[@]}"; do
   jq_cli -e --arg k "$key" '.[$k].casks | index("tailscale-app") == null' \
     "$values_on" >/dev/null ||
     fail "$config flags-on still installs the tailscale-app cask"
+done
+
+values_no_hcli_key="$tmp_dir/values-no-hcli-key.json"
+echo "==> nix eval (flags on, secrets without hcli-api-key)"
+jq_cli -e '
+  .anix.sops.names != null
+  and (.anix.sops.names | index("hcli-api-key") == null)
+  and (.anix.sops.names | index("mac-builder-key") != null)
+' "$values_no_hcli_key" >/dev/null ||
+  fail "anix declares hcli-api-key when the secrets file lacks it"
+for i in "${!mac_configs[@]}"; do
+  config=${mac_configs[$i]}
+  key=${mac_keys[$i]}
+  jq_cli -e --arg k "$key" '
+    .[$k].sopsNames != null
+    and (.[$k].sopsNames | index("hcli-api-key") == null)
+    and (.[$k].sopsNames | index("mac-builder-key") != null)
+  ' "$values_no_hcli_key" >/dev/null ||
+    fail "$config declares hcli-api-key when the secrets file lacks it"
 done
 
 # Each feature must follow its own flag, not just the both-on/both-off pair.

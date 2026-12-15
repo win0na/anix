@@ -56,6 +56,10 @@ const REQUIRED_KEYS: [&str; 3] = ["mac-builder-key", "cachix-token", "mac-login-
 /// login.
 pub const TAILSCALE_AUTHKEY: &str = "tailscale-authkey";
 
+/// The optional HCLI API key. `anix rea setup` reads it when `HCLI_API_KEY`
+/// is not set, and the host wrapper exports it for `hcli`.
+pub const HCLI_API_KEY_NAME: &str = "hcli-api-key";
+
 /// A key staged by `install.ps1 -AuthKeyFile`. The Windows wrapper converts the
 /// path to its WSL form and passes it through `wsl.exe env`.
 pub const TAILSCALE_KEY_FILE_ENV: &str = "ANIX_TAILSCALE_KEY_FILE";
@@ -908,6 +912,59 @@ impl<'a> Secrets<'a> {
         Ok(())
     }
 
+    /// Read the optional HCLI API key for `anix rea setup`. Never prints it.
+    /// The encrypted file is checked directly first so a missing key line
+    /// costs no sops invocation.
+    pub fn hcli_api_key(&self) -> Option<String> {
+        if self.ui().dry_run || !self.file_has_content() {
+            return None;
+        }
+        let file = self.file();
+        let text = match fs::read_to_string(&file) {
+            Ok(text) if !text.trim().is_empty() => text,
+            _ => return None,
+        };
+        if !has_top_level_key_line(&text, HCLI_API_KEY_NAME) {
+            return None;
+        }
+        let Some(value) = self.get(HCLI_API_KEY_NAME) else {
+            self.ui().warn(&format!(
+                "{HCLI_API_KEY_NAME} could not be decrypted; continuing with hcli's own login"
+            ));
+            return None;
+        };
+        if is_empty_secret(&value) {
+            None
+        } else {
+            Some(value.trim().to_string())
+        }
+    }
+
+    /// Prompt for and replace the HCLI API key. The encrypted secrets file
+    /// must already exist: a fresh checkout belongs to `anix install`.
+    pub fn set_hcli_api_key(&self) -> Result<()> {
+        if self.ui().dry_run {
+            self.ui()
+                .would("prompt for an HCLI API key and store it as hcli-api-key");
+            return Ok(());
+        }
+        if self.ui().assume_yes {
+            bail!("storing an HCLI API key needs a prompt; rerun without --yes");
+        }
+        if !self.file_has_content() {
+            bail!(
+                "{} is missing or empty; run `anix install` before storing hcli-api-key",
+                self.file().display()
+            );
+        }
+        self.ensure_sops_for_existing()?;
+        let raw = self.ui().ask_secret("HCLI API key:")?;
+        let key = valid_hcli_api_key(&raw)?;
+        self.set_value(HCLI_API_KEY_NAME, key)?;
+        self.ui().info("hcli-api-key: stored");
+        Ok(())
+    }
+
     /// A restored secrets file may have lost local/.sops.yaml. Recreating it
     /// from the personal key keeps `tailscale key` from storing a value and
     /// then failing at the switch with a bare ENOENT.
@@ -1226,6 +1283,34 @@ fn valid_tailscale_key(value: &str) -> Result<&str> {
         bail!("that does not look like a Tailscale auth key (expected tskey-…)");
     }
     Ok(value)
+}
+
+/// A single-line HCLI key from the portal. Never include the candidate value
+/// in an error: it is a secret.
+fn valid_hcli_api_key(value: &str) -> Result<&str> {
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("HCLI API key must not be empty");
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("HCLI API key must be a single line without spaces or control characters");
+    }
+    if !value.starts_with("hrp-") || value.len() < 10 {
+        bail!("that does not look like an HCLI API key (expected hrp-…)");
+    }
+    Ok(value)
+}
+
+/// sops leaves top-level keys in plaintext and encrypts only the values. A
+/// quoted or bare key line at column 0 proves the file declares the key without
+/// running sops at all.
+fn has_top_level_key_line(text: &str, key: &str) -> bool {
+    let plain = format!("{key}:");
+    let double = format!("\"{key}\":");
+    let single = format!("'{key}':");
+    text.lines().any(|line| {
+        line.starts_with(&plain) || line.starts_with(&double) || line.starts_with(&single)
+    })
 }
 
 /// Read a staged key as text, accepting the BOM/UTF-16 shapes a Windows
@@ -1611,5 +1696,75 @@ mod tests {
         assert!(is_empty_secret("~"));
         assert!(is_empty_secret("\"\""));
         assert!(!is_empty_secret("'tskey-abc'"));
+    }
+
+    #[test]
+    fn the_hcli_key_line_must_be_top_level() {
+        assert!(has_top_level_key_line(
+            "hcli-api-key: ENC[AES256_GCM,data:abc]\n",
+            HCLI_API_KEY_NAME
+        ));
+        assert!(has_top_level_key_line(
+            "\"hcli-api-key\": ENC[AES256_GCM,data:abc]\n",
+            HCLI_API_KEY_NAME
+        ));
+        assert!(has_top_level_key_line(
+            "'hcli-api-key': ENC[AES256_GCM,data:abc]\n",
+            HCLI_API_KEY_NAME
+        ));
+        assert!(has_top_level_key_line(
+            "mac-builder-key: value\nhcli-api-key: value\n",
+            HCLI_API_KEY_NAME
+        ));
+        assert!(!has_top_level_key_line(
+            " hcli-api-key: value\n",
+            HCLI_API_KEY_NAME
+        ));
+        assert!(!has_top_level_key_line(
+            "other:\n  hcli-api-key: value\n",
+            HCLI_API_KEY_NAME
+        ));
+        assert!(!has_top_level_key_line(
+            "# hcli-api-key: value\n",
+            HCLI_API_KEY_NAME
+        ));
+        assert!(!has_top_level_key_line(
+            "other-hcli-api-key: value\n",
+            HCLI_API_KEY_NAME
+        ));
+        assert!(!has_top_level_key_line(
+            "hcli-api-key-note: value\n",
+            HCLI_API_KEY_NAME
+        ));
+        assert!(!has_top_level_key_line(
+            "mac-builder-key: value\n",
+            HCLI_API_KEY_NAME
+        ));
+        assert!(!has_top_level_key_line("", HCLI_API_KEY_NAME));
+    }
+
+    #[test]
+    fn the_hcli_api_key_validation_rejects_bad_shapes_without_echoing() {
+        assert_eq!(
+            valid_hcli_api_key("  hrp-1234567890 \n").unwrap(),
+            "hrp-1234567890"
+        );
+        assert_eq!(valid_hcli_api_key("hrp-123456").unwrap(), "hrp-123456");
+        for bad in [
+            "",
+            "   ",
+            "hrp-12345",
+            "tskey-1234567890",
+            "hrp-has space",
+            "hrp-has\ttab",
+            "hrp-has\nnewline",
+            "hrp-control\u{7}",
+        ] {
+            let error = valid_hcli_api_key(bad).unwrap_err().to_string();
+            assert!(!error.is_empty());
+            if !bad.trim().is_empty() {
+                assert!(!error.contains(bad.trim()), "{error}");
+            }
+        }
     }
 }

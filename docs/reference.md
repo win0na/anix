@@ -422,6 +422,7 @@ Set up REA and inspect reverse-engineering tools
 | --- | --- |
 | `anix rea status` | Report REA, OpenCode wiring, and reverse-engineering tools |
 | `anix rea setup` | Install the IDA Free MCP plugin and write the managed IDA registration |
+| `anix rea key` | Store or rotate the sops hcli-api-key |
 
 ### `anix rea status`
 
@@ -434,6 +435,10 @@ Install the IDA Free MCP plugin and write the managed IDA registration
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `--ida-installer <PATH>` |  | Local official IDA Free installer to unpack and inspect. Omit to download it with HCLI |
+
+### `anix rea key`
+
+Store or rotate the sops hcli-api-key
 
 ### `anix interop`
 
@@ -609,7 +614,7 @@ The managed `mcp.servers.rea` entry in `~/.config/opencode/opencode.json` sets t
 | `local/anix.toml` | Machine config |
 | `local/host.toml` | Host Tailscale and Rex feature flags |
 | `local/.sops.yaml` | sops recipients: personal, this host's recipient (and the Mac's once `anix mac` has run), and a recovery key when the encrypted secrets file lists no other recipient |
-| `local/secrets/secrets.yaml` | Encrypted secrets: `mac-builder-key`, `cachix-token`, `mac-login-password`, `tailscale-authkey` |
+| `local/secrets/secrets.yaml` | Encrypted secrets: `mac-builder-key`, `cachix-token`, `mac-login-password`, `tailscale-authkey`, optional `hcli-api-key` |
 | `local/mac-builder.pub` | Builder public key installed on the Mac |
 | `~/.config/sops/age/keys.txt` | Personal age key |
 | `~/.ssh/mac-builder` | Builder key used for host-to-host SSH |

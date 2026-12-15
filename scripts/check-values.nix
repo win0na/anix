@@ -19,8 +19,10 @@ let
     in
     {
       count = builtins.length names;
-      allRex = builtins.length names > 0 && builtins.all (name: users.${name}.programs.rex.enable) names;
-      anyRex = builtins.any (name: users.${name}.programs.rex.enable) names;
+      allRex = builtins.length names > 0 && builtins.all (name: users.${name}.programs.rex.enable or false) names;
+      anyRex = builtins.any (name: users.${name}.programs.rex.enable or false) names;
+      packageNames = builtins.concatMap (name: map (pkg: pkg.name or "") users.${name}.home.packages) names;
+      packagePnames = builtins.concatMap (name: map (pkg: pkg.pname or "") users.${name}.home.packages) names;
     };
 
   sopsNames =
@@ -37,6 +39,13 @@ let
     in
     if secrets == null then null else builtins.mapAttrs (_: secret: secret.mode or null) secrets;
 
+  sopsOwners =
+    config:
+    let
+      secrets = config.sops.secrets or null;
+    in
+    if secrets == null then null else builtins.mapAttrs (_: secret: secret.owner or null) secrets;
+
   darwin = config: {
     agents = builtins.attrNames config.launchd.user.agents;
     # nix-homebrew normalises each cask to an attrset; the checks only care
@@ -47,6 +56,8 @@ let
     postActivation = config.system.activationScripts.postActivation.text;
     power = config.system.activationScripts.power.text;
     sopsNames = sopsNames config;
+    sopsModes = sopsModes config;
+    sopsOwners = sopsOwners config;
     tailscale = {
       enable = config.services.tailscale.enable;
       daemon = builtins.hasAttr "anix-tailscale-up" config.launchd.daemons;
@@ -59,6 +70,7 @@ let
 in
 {
   anix = {
+    hm = homeManager anix;
     rex = {
       enable = rex.enable;
       socketPath = rex.socketPath or null;
@@ -84,6 +96,7 @@ in
     sops = {
       names = sopsNames anix;
       modes = sopsModes anix;
+      owners = sopsOwners anix;
     };
   };
 

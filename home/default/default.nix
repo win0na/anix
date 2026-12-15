@@ -4,17 +4,34 @@ let
   # rom has no x86_64-darwin package, so amac-intel falls back to the plain
   # rebuild log. anix and aarch64-darwin get the tree view.
   rom = inputs.rom.packages.${pkgs.stdenv.hostPlatform.system}.rom or null;
-  optionalPkg = name:
-    lib.optional
-      (builtins.hasAttr name pkgs
-        && lib.meta.availableOn pkgs.stdenv.hostPlatform pkgs.${name}
-        && !(pkgs.${name}.meta.broken or false)
-        && !(name == "jadx" && pkgs.stdenv.hostPlatform.system == "x86_64-darwin"))
-      pkgs.${name};
+  pkgAvailable = name:
+    builtins.hasAttr name pkgs
+    && lib.meta.availableOn pkgs.stdenv.hostPlatform pkgs.${name}
+    && !(pkgs.${name}.meta.broken or false)
+    && !(name == "jadx" && pkgs.stdenv.hostPlatform.system == "x86_64-darwin");
+  optionalPkg = name: lib.optional (pkgAvailable name) pkgs.${name};
+  hcliWrapper = pkgs.writeTextFile {
+    name = "hcli-with-sops";
+    destination = "/bin/hcli";
+    executable = true;
+    text = ''
+      #!/bin/sh
+      # Load the sops key only when the caller left HCLI_API_KEY unset.
+      if [ -z "''${HCLI_API_KEY+x}" ] &&
+        [ -r /run/secrets/hcli-api-key ] &&
+        [ -s /run/secrets/hcli-api-key ]; then
+        hcli_api_key=$(${pkgs.coreutils}/bin/cat /run/secrets/hcli-api-key 2>/dev/null || true)
+        if [ -n "$hcli_api_key" ]; then
+          HCLI_API_KEY=$hcli_api_key
+          export HCLI_API_KEY
+        fi
+      fi
+      exec ${pkgs.hcli}/bin/hcli "$@"
+    '';
+  };
   reaPackages =
     lib.concatMap optionalPkg [
       "rea"
-      "hcli"
       "kuna"
       "ghidra"
       "jdk25"
@@ -31,6 +48,7 @@ let
       "unblob"
       "pwntools"
     ]
+    ++ lib.optionals (pkgAvailable "hcli") [ hcliWrapper ]
     ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux (optionalPkg "gdb");
 in
 {

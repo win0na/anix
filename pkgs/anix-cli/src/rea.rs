@@ -8,6 +8,9 @@ use std::process::{Command as ProcessCommand, Stdio};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
+use crate::config;
+use crate::nix::Nix;
+use crate::secrets::Secrets;
 use crate::ui::Ui;
 
 const LINUX_PLUGIN_ASSET: &str = "ida_mcp-linux-x64.so";
@@ -44,6 +47,8 @@ pub enum Command {
     Status,
     /// Install the IDA Free MCP plugin and write the managed IDA registration.
     Setup(SetupArgs),
+    /// Store or rotate the sops hcli-api-key.
+    Key,
 }
 
 #[derive(Debug, clap::Args)]
@@ -111,7 +116,56 @@ pub fn run(ui: &Ui, args: Args) -> Result<u8> {
     match args.command {
         Command::Status => status(ui),
         Command::Setup(options) => setup(ui, options).map(|()| 0),
+        Command::Key => key(ui),
     }
+}
+
+fn host() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "amac"
+    } else {
+        "anix"
+    }
+}
+
+fn checkout() -> Option<PathBuf> {
+    let cwd = env::current_dir().ok()?;
+    config::checkout_root(&cwd)
+}
+
+fn require_checkout() -> Result<PathBuf> {
+    checkout().context("no anix checkout; run anix install first")
+}
+
+fn key(ui: &Ui) -> Result<u8> {
+    if crate::install::current_uid() == 0 {
+        ui.fail("run as your user, not root");
+        ui.hint("sudo would rewrite the encrypted secrets file as root");
+        return Ok(1);
+    }
+    let root = require_checkout()?;
+    let nix = Nix::new(ui, &root, host());
+    let secrets = Secrets::new(&nix);
+    if ui.dry_run {
+        ui.would("prompt for an HCLI API key and store it as hcli-api-key");
+        if cfg!(target_os = "macos") {
+            ui.would("run the first or normal darwin-rebuild switch");
+        } else {
+            ui.would(&format!(
+                "run sudo nixos-rebuild switch --flake {}#anix",
+                nix.flake()
+            ));
+        }
+        return Ok(0);
+    }
+    secrets.set_hcli_api_key()?;
+    if cfg!(target_os = "macos") {
+        crate::install::switch_mac(ui, &nix)?;
+    } else {
+        crate::install::switch_anix(ui, &nix)?;
+    }
+    ui.ok("stored hcli-api-key and applied the switch");
+    Ok(0)
 }
 
 fn status(ui: &Ui) -> Result<u8> {
@@ -540,6 +594,17 @@ fn ida_free_fallback_keys(platform: &str) -> Vec<String> {
         .collect()
 }
 
+fn sops_hcli_api_key(ui: &Ui) -> Option<String> {
+    let root = checkout()?;
+    let nix = Nix::new(ui, &root, host());
+    Secrets::new(&nix).hcli_api_key()
+}
+
+fn reset_download_dir(dir: &Path) -> Result<()> {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))
+}
+
 fn download_ida_free_installer(ui: &Ui, data: &Path) -> Result<PathBuf> {
     let hcli = find_on_path("hcli").context(
         "hcli binary not found on PATH; run anix rebuild to install the managed REA toolchain",
@@ -547,25 +612,24 @@ fn download_ida_free_installer(ui: &Ui, data: &Path) -> Result<PathBuf> {
     let platform = hcli_platform()?;
     let tag = ida_free_download_tag()?;
     let dir = ida_download_dir(data);
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+    let explicit_env = env::var_os("HCLI_API_KEY").is_some();
+    let sops_key = if explicit_env {
+        None
+    } else {
+        sops_hcli_api_key(ui)
+    };
+    reset_download_dir(&dir)?;
     ui.detail(&format!("downloading {tag} with HCLI"));
 
     let mut keys = vec![tag];
     keys.extend(ida_free_fallback_keys(platform));
     let mut last_error = None;
     for key in keys {
-        match run_hcli_download(&hcli, &key, &dir) {
+        match download_with_retry(&hcli, &key, &dir, sops_key.as_deref()) {
             Ok(path) => return Ok(path),
-            Err(error) if hcli_needs_auth(&error.to_string()) => {
-                let _ = fs::remove_dir_all(&dir);
-                return Err(error);
-            }
+            Err(error) if hcli_needs_auth(&error.to_string()) => return Err(error),
             Err(error) => last_error = Some(error),
         }
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)
-            .with_context(|| format!("could not create {}", dir.display()))?;
     }
     let _ = fs::remove_dir_all(&dir);
     match last_error {
@@ -574,20 +638,65 @@ fn download_ida_free_installer(ui: &Ui, data: &Path) -> Result<PathBuf> {
     }
 }
 
-fn run_hcli_download(hcli: &Path, tag: &str, dir: &Path) -> Result<PathBuf> {
-    let output = ProcessCommand::new(hcli)
+fn download_with_retry(
+    hcli: &Path,
+    tag: &str,
+    dir: &Path,
+    sops_key: Option<&str>,
+) -> Result<PathBuf> {
+    reset_download_dir(dir)?;
+    match run_hcli_download(hcli, tag, dir, sops_key) {
+        Ok(path) => Ok(path),
+        Err(error) if hcli_needs_auth(&error.to_string()) => {
+            if sops_key.is_none() {
+                let _ = fs::remove_dir_all(dir);
+                return Err(error);
+            }
+            // A stale or revoked sops key must not hide a valid hcli login.
+            // Pass an explicit empty value: if the variable were unset, the
+            // managed hcli wrapper would inject /run/secrets/hcli-api-key
+            // again. An empty caller-set value makes the wrapper skip the
+            // secret, and hcli treats empty as unset for its stored login.
+            reset_download_dir(dir)?;
+            match run_hcli_download(hcli, tag, dir, Some("")) {
+                Ok(path) => Ok(path),
+                Err(_) => {
+                    let _ = fs::remove_dir_all(dir);
+                    Err(error)
+                }
+            }
+        }
+        Err(error) => {
+            let _ = fs::remove_dir_all(dir);
+            Err(error)
+        }
+    }
+}
+
+fn run_hcli_download(
+    hcli: &Path,
+    tag: &str,
+    dir: &Path,
+    api_key: Option<&str>,
+) -> Result<PathBuf> {
+    let mut command = ProcessCommand::new(hcli);
+    command
         .env("HCLI_DISABLE_UPDATES", "1")
         .args(["--disable-updates", "download", "--output-dir"])
         .arg(dir)
         .arg(tag)
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    if let Some(key) = api_key {
+        command.env("HCLI_API_KEY", key);
+    }
+    let output = command
         .output()
         .with_context(|| format!("could not run {}", hcli.display()))?;
     let detail = combined_output(&output.stdout, &output.stderr);
     if !output.status.success() {
         if hcli_needs_auth(&detail) {
             bail!(
-                "HCLI is not logged in or cannot authenticate; run `hcli login`, or create an API key at https://my.hex-rays.com and install it with `hcli auth key install` (or set `HCLI_API_KEY`), then rerun `anix rea setup`: {detail}"
+                "HCLI is not logged in or cannot authenticate; run `anix rea key` to replace the stored key, run `hcli login`, or create an API key at https://my.hex-rays.com and set `HCLI_API_KEY`, then rerun `anix rea setup`: {detail}"
             );
         }
         bail!("HCLI could not download {tag}: {detail}");
@@ -1256,10 +1365,77 @@ mod tests {
         .unwrap();
         set_mode(&script, 0o755).unwrap();
         let installer =
-            run_hcli_download(&script, "ida-free:latest:x64linux", &dir).unwrap();
+            run_hcli_download(&script, "ida-free:latest:x64linux", &dir, None).unwrap();
         assert_eq!(
             installer.file_name().unwrap().to_string_lossy(),
             "ida-free-pc_94_x64linux.run"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hcli_download_passes_the_api_key_only_in_the_environment() {
+        let root = env::temp_dir().join(format!(
+            "anix-rea-hcli-env-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir = root.join("downloads");
+        fs::create_dir_all(&dir).unwrap();
+        let script = root.join("hcli");
+        let key = "hrp-secret-key-123456";
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nset -eu\n[ \"$1\" = \"--disable-updates\" ]\n[ \"$2\" = \"download\" ]\n[ \"$3\" = \"--output-dir\" ]\n[ \"$5\" = \"ida-free:latest:x64linux\" ]\n[ \"${{HCLI_API_KEY:-}}\" = \"{key}\" ] || {{ echo 'missing HCLI_API_KEY' >&2; exit 1; }}\ncase \" $* \" in *\"{key}\"*) echo 'key leaked into argv' >&2; exit 1 ;; esac\nprintf '#!/bin/sh\\n' > \"$4/ida-free.run\"\n"
+            ),
+        )
+        .unwrap();
+        set_mode(&script, 0o755).unwrap();
+        let installer = run_hcli_download(
+            &script,
+            "ida-free:latest:x64linux",
+            &dir,
+            Some(key),
+        )
+        .unwrap();
+        assert_eq!(
+            installer.file_name().unwrap().to_string_lossy(),
+            "ida-free.run"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_stale_sops_key_falls_back_to_hcli_login_and_cleans_staging() {
+        let root = env::temp_dir().join(format!(
+            "anix-rea-hcli-fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir = root.join("downloads");
+        let script = root.join("hcli");
+        let key = "hrp-stale-key-123456";
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nset -eu\n[ \"$1\" = \"--disable-updates\" ]\n[ \"$2\" = \"download\" ]\n[ \"$3\" = \"--output-dir\" ]\nif [ \"${{HCLI_API_KEY+x}}\" != x ]; then\n  # Simulate the managed wrapper injecting the stored secret when unset.\n  HCLI_API_KEY=\"{key}\"\nfi\nif [ \"$HCLI_API_KEY\" = \"{key}\" ]; then\n  printf 'partial' > \"$4/partial.bin\"\n  echo 'Authentication failed' >&2\n  exit 1\nfi\n[ \"${{HCLI_API_KEY+x}}\" = x ] && [ -z \"$HCLI_API_KEY\" ] || {{ echo 'retry was not set-but-empty' >&2; exit 1; }}\n[ ! -e \"$4/partial.bin\" ] || {{ echo 'stale staging file survived' >&2; exit 1; }}\nprintf '#!/bin/sh\\n' > \"$4/ida-free.run\"\n"
+            ),
+        )
+        .unwrap();
+        set_mode(&script, 0o755).unwrap();
+        let installer =
+            download_with_retry(&script, "ida-free:latest:x64linux", &dir, Some(key)).unwrap();
+        assert_eq!(
+            installer.file_name().unwrap().to_string_lossy(),
+            "ida-free.run"
         );
         let _ = fs::remove_dir_all(&root);
     }
@@ -1283,18 +1459,26 @@ mod tests {
         )
         .unwrap();
         set_mode(&denied, 0o755).unwrap();
-        let error = run_hcli_download(&denied, "ida-free:latest:x64linux", &dir)
-            .unwrap_err()
-            .to_string();
+        let secret = "hrp-secret-value-123456";
+        let error = run_hcli_download(
+            &denied,
+            "ida-free:latest:x64linux",
+            &dir,
+            Some(secret),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("not logged in"), "{error}");
+        assert!(error.contains("anix rea key"), "{error}");
         assert!(error.contains("hcli login"), "{error}");
         assert!(error.contains("my.hex-rays.com"), "{error}");
         assert!(error.contains("HCLI_API_KEY"), "{error}");
+        assert!(!error.contains(secret), "{error}");
 
         let empty = root.join("hcli-empty");
         fs::write(&empty, "#!/bin/sh\nexit 0\n").unwrap();
         set_mode(&empty, 0o755).unwrap();
-        let error = run_hcli_download(&empty, "ida-free:latest:x64linux", &dir)
+        let error = run_hcli_download(&empty, "ida-free:latest:x64linux", &dir, None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("did not download"), "{error}");

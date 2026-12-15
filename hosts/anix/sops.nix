@@ -1,9 +1,14 @@
-{ inputs, lib, rexEnabled, tailscaleEnabled, ... }:
+{ inputs, lib, rexEnabled, tailscaleEnabled, userName, ... }:
 
 let
   # Gitignored; flake and CLI refs use `path:` so this file is visible.
   sopsFile = ../../local/secrets/secrets.yaml;
   enabled = builtins.pathExists sopsFile;
+  hasHcliKey = import ../sops-key.nix {
+    inherit lib;
+    file = sopsFile;
+    key = "hcli-api-key";
+  };
 in
 {
   imports = lib.optional enabled inputs.sops-nix.nixosModules.sops;
@@ -24,6 +29,11 @@ in
     # Declared only when a feature that reads it is enabled, so a Mac-only or
     # CI tree does not fail the switch for a key it never uses.
     secrets."tailscale-authkey" = lib.mkIf (tailscaleEnabled || rexEnabled) {
+      mode = "0400";
+    };
+
+    secrets."hcli-api-key" = lib.mkIf hasHcliKey {
+      owner = userName;
       mode = "0400";
     };
   };

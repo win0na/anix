@@ -7,13 +7,11 @@ OpenCode, and prepares the IDA Free MCP plugin on anix and amac.
 
 - The managed packages run on anix, Apple silicon Macs, and Intel Macs.
 - Intel Macs have no Ghidra or JADX package in nixpkgs 26.05.
-- IDA Free needs a valid licence; setup accepts it automatically. HCLI needs a stored login or `HCLI_API_KEY`.
+- IDA Free needs a valid licence; setup accepts it automatically. HCLI needs a stored login, a sops `hcli-api-key`, or `HCLI_API_KEY`.
 - Analyze only software you own or are authorized to examine. Do not bypass
   DRM or licence checks.
 
 ## Install
-
-Run a rebuild on the host.
 
 ```sh
 anix rebuild
@@ -28,14 +26,20 @@ OpenCode after the switch.
 
 The setup accepts the IDA Free licence and uses `hcli` to download the official
 IDA Free installer for this host under `~/.local/share/anix/rea/ida-free`.
+To authenticate HCLI, create an API key at `https://my.hex-rays.com` and store
+it in sops. The command applies the host switch so `hcli` commands receive the
+key as `HCLI_API_KEY`.
+
+```sh
+anix rea key
+```
 
 ```sh
 anix rea setup
 ```
 
-To set up HCLI login, run `hcli login`. On a remote host, create an API key at
-`https://my.hex-rays.com` and install it with `hcli auth key install` (or set
-`HCLI_API_KEY`). The command downloads the pinned `ida-free-mcp` plugin, installs
+The setup reads the stored key directly. An explicit `HCLI_API_KEY` overrides
+it; `hcli login` works without a stored key. It downloads the pinned `ida-free-mcp` plugin, installs
 it under `~/.idapro/plugins`, and writes `~/.local/share/anix/rea/ida-mcp.json`.
 
 To use an installer already on the host, pass `--ida-installer PATH`. It can
@@ -48,8 +52,6 @@ Open a binary in IDA Free, start the plugin with Ctrl+Alt+M, and select the
 
 ## Check the setup
 
-Run the status command after the rebuild.
-
 ```sh
 anix rea status
 ```
@@ -60,11 +62,9 @@ passes, 3 needs an action, and 1 fails.
 
 ## Limits
 
-- Frida instrumentation needs the optional npm `frida` binding, which the
-  pinned Nix package does not build. The `frida` command-line tools are
-  installed.
+- Frida instrumentation needs the optional npm `frida` binding, which the pinned
+  Nix package does not build. The `frida` command-line tools are installed.
 - Binary Ninja is not a REA provider and is not installed.
-- `anix rea setup` fetches the IDA plugin from its pinned release. HCLI
-  downloads IDA Free from Hex-Rays, or you pass a local installer.
+- `anix rea setup` fetches the pinned IDA plugin and downloads IDA Free through HCLI, or uses a local installer.
 
 [Reference](reference.md) lists the managed paths and exit codes.
