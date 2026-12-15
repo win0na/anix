@@ -117,8 +117,8 @@ case "$action" in
     fi
     # Real install.ps1 narrates through Say, which writes to stdout. Keeping
     # that on the stub makes `--json` prove it redirects child stdout.
-    printf '%s\n' '==> Tailscale is up as apc'
     if [[ -n $auth_key_file ]]; then
+      printf '%s\n' '==> using the staged Tailscale key'
       if [[ -f $auth_key_file ]]; then
         bytes=$(wc -c <"$auth_key_file")
         prefix=$(head -c 6 "$auth_key_file")

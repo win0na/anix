@@ -622,7 +622,7 @@ function Set-Tailscale {
   # A node named apc that is stopped or waiting for login is not up. Only a
   # running node skips the enrollment/rename branch.
   if ($status -and $status.BackendState -eq 'Running' -and (Test-TailscaleApc $status)) {
-    Say 'Tailscale is up as apc'; return $true
+    return $true
   }
   if ($AuthKeyFile -and -not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
     Fail "-AuthKeyFile $AuthKeyFile does not exist or is not a file"
@@ -651,7 +651,7 @@ function Set-Tailscale {
       Start-Sleep -Seconds 2
       $status = Get-TailscaleStatus $exe
       if ($status -and $status.BackendState -eq 'Running' -and (Test-TailscaleApc $status)) {
-        Say 'Tailscale is up as apc'; return $true
+        return $true
       }
     }
     if ($status -and $status.BackendState -eq 'Running') {

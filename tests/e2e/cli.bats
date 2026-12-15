@@ -406,7 +406,7 @@ SH
   assert_file "$fx/tailscale.state.set"
   grep -qxF -- 'set --hostname=anix --accept-dns=true --accept-routes=false' \
     "$fx/tailscale.state.set"
-  assert_contains "$output" "host Tailscale is up as anix"
+  [[ $output != *"Tailscale is up"* ]] || { echo "$output"; return 1; }
 
   # The same repair path under --json keeps stdout to one object, with no
   # human result line mixed in. A fresh state proves the collision is repaired.
@@ -418,7 +418,8 @@ SH
   [[ $output != *"host Tailscale"* ]] || { echo "$output"; return 1; }
   # The PowerShell stub narrates on stdout like install.ps1. Under --json that
   # stream must land on stderr, so stdout stays one object.
-  assert_contains "$stderr" "==> Tailscale is up as apc"
+  assert_contains "$stderr" "==> using the staged Tailscale key"
+  [[ $stderr != *"Tailscale is up"* ]] || { echo "$stderr"; return 1; }
   assert_file "$fx/tailscale-json.state.set"
   grep -qxF -- 'set --hostname=anix --accept-dns=true --accept-routes=false' \
     "$fx/tailscale-json.state.set"
@@ -439,7 +440,7 @@ SH
   assert_file "$fx/tailscale.state.set"
   grep -qxF -- 'set --hostname=anix --accept-dns=true --accept-routes=false' \
     "$fx/tailscale.state.set"
-  assert_contains "$output" "host Tailscale is up as anix"
+  [[ $output != *"Tailscale is up"* ]] || { echo "$output"; return 1; }
 }
 
 @test "rebuild --dry-run --update prints the update and the switch" {

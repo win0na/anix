@@ -644,13 +644,19 @@ fn rom_pipeline(ui: &Ui, program: &str, args: &[String], log: &Path) -> String {
     pipeline.push_str(" --log-format internal-json 2>&1 | tee ");
     pipeline.push_str(&quote(&raw_text));
     let filter = format!(
-        "BEGIN {{ noise = \"{REBUILD_NOISE}\" }} $0 !~ noise {{ print; fflush() }}"
+        "BEGIN {{ noise = \"{REBUILD_NOISE}\"; lists = 0 }} {{ if ($0 ~ /action\":\"msg/) {{ if ($0 ~ /msg\":\"these [0-9]+ (derivations|paths) will be (built|fetched)/) {{ lists = 1; next }} if (lists && $0 ~ /msg\":\"  \\/nix\\/store\\//) next; lists = 0 }} else lists = 0; if ($0 !~ noise) {{ print; fflush() }} }}"
     );
     pipeline.push_str(" | awk ");
     pipeline.push_str(&quote(&filter));
     // The raw stream is kept for `tail_failed`, so keep the live view quiet:
-    // a successful switch needs the graph, not every builder log line.
-    pipeline.push_str(" | rom --log-lines=0");
+    // a successful switch needs the graph, not every builder log line. rom
+    // still emits a suppression marker when it hides a builder's logs, and
+    // draws its output on stderr; filter both before the terminal sees them.
+    pipeline.push_str(" | rom --log-lines=0 2>&1 | awk ");
+    pipeline.push_str(&quote(
+        "{ if ($0 !~ /further build logs suppressed/) { print; fflush() } }",
+    ));
+    pipeline.push_str(" >&2");
     pipeline
 }
 
@@ -1098,7 +1104,20 @@ mod tests {
             pipeline.contains("tee /tmp/anix-state/anix/rebuild.log.raw | awk "),
             "{pipeline}"
         );
-        assert!(pipeline.ends_with("| rom --log-lines=0"), "{pipeline}");
+        assert!(
+            pipeline.contains("these [0-9]+ (derivations|paths) will be (built|fetched)"),
+            "{pipeline}"
+        );
+        assert!(pipeline.contains("/msg\":\"  \\/nix\\/store\\//"), "{pipeline}");
+        assert!(
+            pipeline.contains("| rom --log-lines=0 2>&1 | awk "),
+            "{pipeline}"
+        );
+        assert!(
+            pipeline.contains("further build logs suppressed"),
+            "{pipeline}"
+        );
+        assert!(pipeline.ends_with(" >&2"), "{pipeline}");
         assert!(!pipeline.contains("| rom --log-lines=0 | tee"), "{pipeline}");
         assert!(pipeline.contains("fflush()"), "{pipeline}");
     }

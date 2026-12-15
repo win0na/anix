@@ -1064,9 +1064,9 @@ pub(crate) fn repair_host_name(ui: &Ui, root: &Path) {
     for attempt in 0..5 {
         if let Ok(status) = status_json(ui) {
             // A daemon that drops during the poll must not be reported up just
-            // because its HostName still says `anix`.
+            // because its HostName still says `anix`. Success stays silent so
+            // a rebuild only reports Tailscale when it needs attention.
             if running_as(&summarize(&status), "anix") {
-                ui.ok("host Tailscale is up as anix");
                 return;
             }
         }
