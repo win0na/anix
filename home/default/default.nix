@@ -14,6 +14,7 @@ let
   reaPackages =
     lib.concatMap optionalPkg [
       "rea"
+      "hcli"
       "kuna"
       "ghidra"
       "jdk25"

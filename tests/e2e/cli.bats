@@ -721,7 +721,7 @@ SH
     "$ANIX_CLI" rea status --json
   [ "$status" -eq 3 ] || { echo "$output"; return 1; }
   jq -e '.ok == false and .exit_code == 3' <<<"$output" >/dev/null
-  jq -e '[.checks[].id] == ["rea", "opencode", "skill", "kuna", "ghidra", "native-core", "android", "capture", "firmware", "runtime", "ida"]' \
+  jq -e '[.checks[].id] == ["rea", "hcli", "opencode", "skill", "kuna", "ghidra", "native-core", "android", "capture", "firmware", "runtime", "ida"]' \
     <<<"$output" >/dev/null
   jq -e '[.checks[] | select(.status != "action")] | length == 0' <<<"$output" >/dev/null
   jq -e '.checks[] | select(.id == "skill") | .fix | contains("anix rebuild")' \
@@ -771,6 +771,15 @@ SH
   assert_contains "$stderr" "would write $home/.local/share/anix/rea/ida-mcp.json"
   [[ ! -e $home/.local/share/anix ]] || { echo "dry run wrote data files"; return 1; }
   [[ ! -e $home/.idapro ]] || { echo "dry run wrote the plugin directory"; return 1; }
+
+  e2e_run_split env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
+    XDG_DATA_HOME="$home/.local/share" "$ANIX_CLI" rea setup --dry-run \
+    --accept-ida-license
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "would download the IDA Free installer with hcli"
+  assert_contains "$stderr" "ida-free:latest:"
+  assert_contains "$stderr" "would install IDA Free under"
+  [[ ! -e $home/.local/share/anix ]] || { echo "dry run wrote data files"; return 1; }
 
   e2e_run_split env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
     XDG_DATA_HOME="$home/.local/share" "$ANIX_CLI" rea setup --dry-run \

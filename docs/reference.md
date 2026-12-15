@@ -433,8 +433,8 @@ Install the IDA Free MCP plugin and write the managed IDA registration
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `--ida-installer <PATH>` |  | Local official IDA Free installer to unpack and inspect |
-| `--accept-ida-license` |  | Confirm your own official IDA Free copy and accept its licence |
+| `--ida-installer <PATH>` |  | Local official IDA Free installer to unpack and inspect. Omit to download it with HCLI |
+| `--accept-ida-license` |  | Accept the IDA Free licence and allow HCLI to download it |
 
 ### `anix interop`
 
@@ -631,7 +631,7 @@ The managed `mcp.servers.rea` entry in `~/.config/opencode/opencode.json` sets t
 | `~/.ssh/mac-builder` | Builder key used for host-to-host SSH |
 | `~/.local/bin/apw` | Installed apw binary |
 | `~/.config/opencode/skills/reverse-engineer-anything` | Managed REA workflow skill files |
-| `~/.local/share/anix/rea/ida-free` | IDA Free installed from a local official installer |
+| `~/.local/share/anix/rea/ida-free` | IDA Free installed from an official local or HCLI-downloaded installer |
 | `~/.local/share/anix/rea/ida-free-mcp` | Verified `ida-free-mcp` plugin staged by `anix rea setup` |
 | `~/.local/share/anix/rea/ida-mcp.json` | REA registration pointing at the local IDA MCP endpoint |
 | `~/.idapro/plugins/ida_mcp.so` | IDA MCP plugin on Linux (`ida_mcp.dylib` on macOS) |

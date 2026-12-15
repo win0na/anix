@@ -7,7 +7,7 @@ OpenCode, and prepares the IDA Free MCP plugin on anix and amac.
 
 - The managed packages run on anix, Apple silicon Macs, and Intel Macs.
 - Intel Macs have no Ghidra or JADX package in nixpkgs 26.05.
-- IDA Free needs your own official installer and a valid licence.
+- IDA Free needs a valid licence. HCLI needs a stored login or `HCLI_API_KEY`.
 - Analyze only software you own or are authorized to examine. Do not bypass
   DRM or licence checks.
 
@@ -26,22 +26,22 @@ OpenCode after the switch.
 
 ## Prepare IDA Free
 
-Put the official IDA Free installer on the host. The installer can be `.run`,
-`.deb`, `.tar.*`, `.zip`, `.dmg`, or `.pkg`.
+Run the setup with your licence acceptance. `hcli` downloads the official IDA
+Free installer for this host and installs it under `~/.local/share/anix/rea/ida-free`.
 
 ```sh
-anix rea setup --ida-installer PATH_TO_INSTALLER --accept-ida-license
+anix rea setup --accept-ida-license
 ```
 
-Archive installers unpack under `~/.local/share/anix/rea/ida-free`; `.run`
-installers run the official silent install. The command downloads and verifies
-the pinned `ida-free-mcp` plugin, installs it under `~/.idapro/plugins`, and
-writes `~/.local/share/anix/rea/ida-mcp.json`. Without `--accept-ida-license`,
-it asks first.
+HCLI uses its stored login or `HCLI_API_KEY`. The command downloads and
+verifies the pinned `ida-free-mcp` plugin, installs it under
+`~/.idapro/plugins`, and writes `~/.local/share/anix/rea/ida-mcp.json`.
 
-To prepare only the plugin and registration, omit `--ida-installer`. Use
-`--dry-run` to see the plan. The command never reads, stores, or activates
-licence keys.
+To use an installer already on the host, pass `--ida-installer PATH`. It can
+be `.run`, `.deb`, `.tar.*`, `.zip`, `.dmg`, or `.pkg`. Archive installers
+unpack; `.run` installers run the official unattended install. Without
+`--accept-ida-license`, the command asks first. Use `--dry-run` to see the
+plan. The command never reads, stores, or activates licence keys.
 
 Open a binary in IDA Free, start the plugin with Ctrl+Alt+M, and select the
 `ida` provider in OpenCode.
@@ -54,9 +54,9 @@ Run the status command after the rebuild.
 anix rea status
 ```
 
-The report covers REA, the OpenCode entry, the skill, each tool group, and the
-IDA plugin and registration. Pass `--json` for one document. Exit 0 passes,
-3 needs an action, and 1 fails.
+The report covers REA, HCLI, the OpenCode entry, the skill, each tool group,
+and the IDA plugin and registration. Pass `--json` for one document. Exit 0
+passes, 3 needs an action, and 1 fails.
 
 ## Limits
 
@@ -64,7 +64,7 @@ IDA plugin and registration. Pass `--json` for one document. Exit 0 passes,
   pinned Nix package does not build. The `frida` command-line tools are
   installed.
 - Binary Ninja is not a REA provider and is not installed.
-- `anix rea setup` fetches the IDA plugin from its pinned release. IDA Free
-  comes only from an installer you provide.
+- `anix rea setup` fetches the IDA plugin from its pinned release. HCLI
+  downloads IDA Free from Hex-Rays, or you pass a local installer.
 
 [Reference](reference.md) lists the managed paths and exit codes.

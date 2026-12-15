@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command as ProcessCommand;
+use std::process::{Command as ProcessCommand, Stdio};
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -19,6 +19,7 @@ const MACOS_PLUGIN_SHA256: &str =
 const IDA_PLUGIN_URL: &str =
     "https://github.com/0xshlomil/ida-free-mcp/releases/download/v1.1.4";
 const IDA_REGISTRATION: &str = "{\n  \"mode\": \"attached\",\n  \"protocol\": \"native\",\n  \"url\": \"http://127.0.0.1:13337/mcp\"\n}\n";
+const IDA_FREE_TAG: &str = "ida-free:latest";
 const SKILL_FILES: &[&str] = &[
     "SKILL.md",
     "references/connection-and-recovery.md",
@@ -47,11 +48,11 @@ pub enum Command {
 
 #[derive(Debug, clap::Args)]
 pub struct SetupArgs {
-    /// Local official IDA Free installer to unpack and inspect.
+    /// Local official IDA Free installer to unpack and inspect. Omit to download it with HCLI.
     #[arg(long, value_name = "PATH")]
     pub ida_installer: Option<PathBuf>,
 
-    /// Confirm your own official IDA Free copy and accept its licence.
+    /// Accept the IDA Free licence and allow HCLI to download it.
     #[arg(long)]
     pub accept_ida_license: bool,
 }
@@ -172,6 +173,7 @@ fn inspect() -> Vec<Check> {
     let mut checks = Vec::new();
 
     checks.push(check_rea());
+    checks.push(check_hcli());
     checks.push(check_opencode(&config));
     checks.push(check_skill(&config));
     checks.push(check_single_tool("kuna", "Kuna", "kuna"));
@@ -221,6 +223,32 @@ fn check_rea() -> Check {
         None => "REA installed".to_string(),
     };
     Check::ok("rea", summary).detail(path.display().to_string())
+}
+
+fn check_hcli() -> Check {
+    let Some(path) = find_on_path("hcli") else {
+        return Check::action(
+            "hcli",
+            "hcli binary not found on PATH",
+            "run anix rebuild to install the managed REA toolchain",
+        );
+    };
+    let version = ProcessCommand::new(&path)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .rsplit("version ")
+                .next()
+                .map(|version| format!("HCLI {}", version.trim()))
+                .unwrap_or_else(|| format!("HCLI {value}"))
+        });
+    let summary = version.unwrap_or_else(|| "HCLI installed".to_string());
+    Check::ok("hcli", summary).detail(path.display().to_string())
 }
 
 fn check_opencode(config_home: &Path) -> Check {
@@ -399,7 +427,7 @@ fn check_ida(home: &Path, data: &Path) -> Check {
     Check::action(
         "ida",
         format!("missing {}", missing.join(", ")),
-        "run anix rea setup --ida-installer <official IDA Free installer>",
+        "run anix rea setup --accept-ida-license to download IDA Free with HCLI",
     )
     .detail(format!("config={}", config_path.display()))
 }
@@ -428,9 +456,23 @@ fn setup(ui: &Ui, options: SetupArgs) -> Result<()> {
         }
         install_ida_free(ui, installer, &data)?;
     } else if find_ida_root(&data, &home).is_none() {
-        ui.hint(
-            "IDA Free is not installed here; pass --ida-installer <path> with your official installer",
-        );
+        if !options.accept_ida_license {
+            ui.hint(
+                "IDA Free is not installed here; pass --accept-ida-license to download it with HCLI, or --ida-installer <path> with your official installer",
+            );
+        } else if ui.dry_run {
+            let tag = ida_free_download_tag()?;
+            ui.would(&format!("download the IDA Free installer with hcli ({tag})"));
+            ui.would(&format!(
+                "install IDA Free under {}",
+                data.join("ida-free").display()
+            ));
+        } else {
+            let installer = download_ida_free_installer(ui, &data)?;
+            let result = install_ida_free(ui, &installer, &data);
+            let _ = fs::remove_dir_all(ida_download_dir(&data));
+            result?;
+        }
     }
 
     let asset = plugin_asset()?;
@@ -469,9 +511,158 @@ fn setup(ui: &Ui, options: SetupArgs) -> Result<()> {
         ui.detail(&format!("{} is current", config_path.display()));
     }
     if find_ida_root(&data, &home).is_none() {
-        ui.warn("IDA Free is not installed yet; rerun with --ida-installer <path>");
+        ui.warn("IDA Free is not installed yet; rerun with --accept-ida-license");
     }
     Ok(())
+}
+
+fn hcli_platform_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some("x64linux"),
+        ("linux", "aarch64") => Some("armlinux"),
+        ("macos", "aarch64") => Some("armmac"),
+        ("macos", "x86_64") => Some("x64mac"),
+        _ => None,
+    }
+}
+
+fn hcli_platform() -> Result<&'static str> {
+    hcli_platform_for(env::consts::OS, env::consts::ARCH).with_context(|| {
+        format!(
+            "HCLI has no IDA Free platform tag for {}/{}",
+            env::consts::OS,
+            env::consts::ARCH
+        )
+    })
+}
+
+fn ida_free_download_tag() -> Result<String> {
+    Ok(format!("{IDA_FREE_TAG}:{}", hcli_platform()?))
+}
+
+fn ida_download_dir(data: &Path) -> PathBuf {
+    data.join("ida-download")
+}
+
+fn ida_free_fallback_keys(platform: &str) -> Vec<String> {
+    let suffix = match platform {
+        "x64linux" => "x64linux.run",
+        "armlinux" => "armlinux.run",
+        "armmac" => "armmac.app.zip",
+        "x64mac" => "x64mac.app.zip",
+        _ => return Vec::new(),
+    };
+    ["9.5", "9.4", "9.3", "9.2"]
+        .into_iter()
+        .map(|version| {
+            let compact = version.replace('.', "");
+            format!("release/ida-free/{version}/ida-free-pc_{compact}_{suffix}")
+        })
+        .collect()
+}
+
+fn download_ida_free_installer(ui: &Ui, data: &Path) -> Result<PathBuf> {
+    let hcli = find_on_path("hcli").context(
+        "hcli binary not found on PATH; run anix rebuild to install the managed REA toolchain",
+    )?;
+    let platform = hcli_platform()?;
+    let tag = ida_free_download_tag()?;
+    let dir = ida_download_dir(data);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+    ui.detail(&format!("downloading {tag} with HCLI"));
+
+    let mut keys = vec![tag];
+    keys.extend(ida_free_fallback_keys(platform));
+    let mut last_error = None;
+    for key in keys {
+        match run_hcli_download(&hcli, &key, &dir) {
+            Ok(path) => return Ok(path),
+            Err(error) if hcli_needs_auth(&error.to_string()) => {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(error);
+            }
+            Err(error) => last_error = Some(error),
+        }
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("could not create {}", dir.display()))?;
+    }
+    let _ = fs::remove_dir_all(&dir);
+    match last_error {
+        Some(error) => Err(error),
+        None => bail!("could not download an IDA Free installer for {platform}"),
+    }
+}
+
+fn run_hcli_download(hcli: &Path, tag: &str, dir: &Path) -> Result<PathBuf> {
+    let output = ProcessCommand::new(hcli)
+        .env("HCLI_DISABLE_UPDATES", "1")
+        .args(["--disable-updates", "download", "--output-dir"])
+        .arg(dir)
+        .arg(tag)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("could not run {}", hcli.display()))?;
+    let detail = combined_output(&output.stdout, &output.stderr);
+    if !output.status.success() {
+        let suffix = if hcli_needs_auth(&detail) {
+            "; set HCLI_API_KEY or log in with hcli login"
+        } else {
+            ""
+        };
+        bail!("HCLI could not download {tag}: {detail}{suffix}");
+    }
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .with_context(|| format!("could not read {}", dir.display()))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.is_file()
+                && !path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+        })
+        .collect();
+    files.sort();
+    match files.len() {
+        1 => Ok(files.remove(0)),
+        0 => {
+            let suffix = if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            };
+            bail!("HCLI did not download an IDA Free installer for {tag}{suffix}");
+        }
+        _ => bail!(
+            "HCLI downloaded more than one IDA Free installer for {tag} into {}",
+            dir.display()
+        ),
+    }
+}
+
+fn combined_output(stdout: &[u8], stderr: &[u8]) -> String {
+    [
+        String::from_utf8_lossy(stderr).trim().to_string(),
+        String::from_utf8_lossy(stdout).trim().to_string(),
+    ]
+    .into_iter()
+    .filter(|text| !text.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+fn hcli_needs_auth(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    [
+        "not logged in",
+        "not authenticated",
+        "authentication failed",
+        "unauthorized",
+        "credentials",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 struct PluginAsset {
@@ -661,7 +852,8 @@ fn install_ida_free(ui: &Ui, installer: &Path, data: &Path) -> Result<()> {
                 .with_context(|| format!("could not copy {}", installer.display()))?;
             set_mode(&local, 0o700)?;
             let output = ProcessCommand::new(&local)
-                .args(["-i", "silent"])
+                .args(["--mode", "unattended", "--prefix"])
+                .arg(&destination)
                 .output()
                 .context("could not run the IDA Free installer")?;
             let _ = fs::remove_file(&local);
@@ -669,7 +861,7 @@ fn install_ida_free(ui: &Ui, installer: &Path, data: &Path) -> Result<()> {
                 bail!(
                     "IDA Free installer failed ({}); install it manually or unpack an archive form: {}",
                     output.status,
-                    String::from_utf8_lossy(&output.stderr).trim()
+                    combined_output(&output.stdout, &output.stderr)
                 );
             }
         }
@@ -1041,7 +1233,91 @@ mod tests {
             installer_kind(Path::new("ida-free.zip")),
             Some(InstallerKind::Zip)
         );
+        assert_eq!(
+            installer_kind(Path::new("ida-free-pc_94_x64linux.run")),
+            Some(InstallerKind::Shell)
+        );
+        assert_eq!(
+            installer_kind(Path::new("ida-free-pc_94_armmac.app.zip")),
+            Some(InstallerKind::Zip)
+        );
         assert_eq!(installer_kind(Path::new("README")), None);
+    }
+
+    #[test]
+    fn maps_hosts_to_hcli_platform_tags() {
+        assert_eq!(hcli_platform_for("linux", "x86_64"), Some("x64linux"));
+        assert_eq!(hcli_platform_for("linux", "aarch64"), Some("armlinux"));
+        assert_eq!(hcli_platform_for("macos", "aarch64"), Some("armmac"));
+        assert_eq!(hcli_platform_for("macos", "x86_64"), Some("x64mac"));
+        assert_eq!(hcli_platform_for("windows", "x86_64"), None);
+        assert_eq!(
+            ida_free_download_tag().unwrap(),
+            format!("ida-free:latest:{}", hcli_platform().unwrap())
+        );
+    }
+
+    #[test]
+    fn hcli_download_returns_the_single_installer_file() {
+        let root = env::temp_dir().join(format!(
+            "anix-rea-hcli-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir = root.join("downloads");
+        fs::create_dir_all(&dir).unwrap();
+        let script = root.join("hcli");
+        fs::write(
+            &script,
+            "#!/bin/sh\nset -eu\n[ \"$1\" = \"--disable-updates\" ]\n[ \"$2\" = \"download\" ]\n[ \"$3\" = \"--output-dir\" ]\n[ \"$5\" = \"ida-free:latest:x64linux\" ]\nprintf '#!/bin/sh\\n' > \"$4/ida-free-pc_94_x64linux.run\"\n",
+        )
+        .unwrap();
+        set_mode(&script, 0o755).unwrap();
+        let installer =
+            run_hcli_download(&script, "ida-free:latest:x64linux", &dir).unwrap();
+        assert_eq!(
+            installer.file_name().unwrap().to_string_lossy(),
+            "ida-free-pc_94_x64linux.run"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hcli_download_errors_explain_authentication_and_empty_results() {
+        let root = env::temp_dir().join(format!(
+            "anix-rea-hcli-error-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir = root.join("downloads");
+        fs::create_dir_all(&dir).unwrap();
+        let denied = root.join("hcli-denied");
+        fs::write(
+            &denied,
+            "#!/bin/sh\nprintf 'You are not logged in. Use hcli login.\\n'\nexit 1\n",
+        )
+        .unwrap();
+        set_mode(&denied, 0o755).unwrap();
+        let error = run_hcli_download(&denied, "ida-free:latest:x64linux", &dir)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not logged in"), "{error}");
+        assert!(error.contains("HCLI_API_KEY"), "{error}");
+
+        let empty = root.join("hcli-empty");
+        fs::write(&empty, "#!/bin/sh\nexit 0\n").unwrap();
+        set_mode(&empty, 0o755).unwrap();
+        let error = run_hcli_download(&empty, "ida-free:latest:x64linux", &dir)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("did not download"), "{error}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

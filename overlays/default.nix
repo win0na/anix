@@ -3,6 +3,7 @@ final: prev:
 {
   anix-cli = final.callPackage ../pkgs/anix-cli { };
   fff-mcp = final.callPackage ../pkgs/fff-mcp { };
+  hcli = final.callPackage ../pkgs/hcli { };
   jadx-headless-mcp = final.callPackage ../pkgs/jadx-headless-mcp { };
   kuna = final.callPackage ../pkgs/kuna { };
   rea = final.callPackage ../pkgs/rea { };
