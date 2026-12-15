@@ -8,11 +8,12 @@
   // Debug logs grew to tens of gigabytes; opt in only while diagnosing.
   "debug": false,
 
-  // Long sessions should not stack summaries. Compress deliberately at a
-  // phase boundary with /dcp-compress; native compaction at 400k is the
-  // automatic backstop. Dedup and error purging still run automatically.
+  // Compress automatically at the soft limits. The dcp-fix plugin's compress
+  // guard rejects any range that touches an existing compressed block, so
+  // summaries cannot nest; native compaction at 400k remains the hard reset.
+  // Dedup and error purging still run automatically.
   "manualMode": {
-    "enabled": true,
+    "enabled": false,
     "automaticStrategies": true
   },
 
@@ -21,11 +22,10 @@
     "permission": "allow",
 
     // Absolute token limits keep the same ceiling on any model.
-    // 180k max / 150k min: the session settles around 170k, so the
-    // strong nudge only fires above 180k and the agent is not pushed
-    // into small recent-tail compressions to chase a lower ceiling.
-    "maxContextLimit": 180000,
-    "minContextLimit": 150000,
+    // 250k max / 180k min: strong nudges start above 250k, softer reminders
+    // above 180k, leaving room under native compaction at 400k.
+    "maxContextLimit": 250000,
+    "minContextLimit": 180000,
 
     // Remind at most every 10th fetch, not every one.
     "nudgeFrequency": 10,
@@ -34,7 +34,7 @@
     "nudgeForce": "soft",
 
     // Summary tokens count toward context but do not raise the ceiling;
-    // the 180k target stays fixed instead of drifting upward.
+    // the 250k target stays fixed instead of drifting upward.
     "summaryBuffer": false,
     "protectUserMessages": false
   },

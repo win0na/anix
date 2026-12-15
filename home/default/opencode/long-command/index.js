@@ -24,14 +24,16 @@ Then decide:
   Hand off.
 
 Context rules for the remainder:
-- DCP is in manual mode. Do not compress autonomously. If \`/dcp\` shows this
-  session still in automatic mode, stop and ask me to toggle it.
-- When I send \`/dcp-compress\`, make exactly one pass over a closed raw span,
-  then stop. Never start at a \`bN\` block or fold an existing summary. Keep the
-  active working set. Skip if the widest closed span is under 20 messages or
-  20k removed tokens. If the only candidate is a summary block, skip it and say
-  the session should be handed off.
-- Native compaction at 400k with a 20k retained tail is the backstop. If it
+- DCP compresses automatically at its soft limits (250k max / 180k min). When
+  a nudge fires, fold only a closed span of raw messages after the last active
+  compressed block. Never use a block ID as a boundary or fold an existing
+  summary; the dcp-fix compress guard rejects ranges that touch active blocks.
+  If only summaries or the active working set remain, skip the compression and
+  let native compaction reset the session. Keep the active working set.
+- \`/dcp-compress\` remains available at a phase boundary. Make one pass over a
+  closed raw span after any active block, then stop; if no eligible raw span
+  exists, say the session should be handed off.
+- Native compaction at 400k with a 20k retained tail is the hard backstop. If it
   fires, accept the new baseline and continue from the progress file; do not
   rebuild the old transcript.
 - Work from artifacts, not memory. Do not re-read files or logs already

@@ -15,11 +15,16 @@
  * The first stops pasted or re-sent reminders. The second stops a model that
  * echoes a block back into its reply.
  *
+ * A third seam keeps DCP from stacking summaries:
+ *
+ *   tool.hook("execute.before")   reject compress ranges touching active blocks
+ *
  * Options arrive through the object form of a plugin entry:
  *
  *   plugins: [{ package: "/home/winona/opencode-dcp-fix", options: { messageRefs: false } }]
  */
 
+import { activeCompressedBlocks, assertCompressRangeAllowed } from "./lib/compress-guard.js"
 import { resolveOptions, sanitize } from "./lib/sanitize.js"
 import { createSseFilter } from "./lib/sse.js"
 
@@ -74,8 +79,15 @@ async function setup(ctx) {
     })
   })
 
+  const compressGuard = await ctx.tool.hook("execute.before", async (event) => {
+    if (event?.tool !== "compress" || typeof event.sessionID !== "string") return
+    const active = await activeCompressedBlocks(event.sessionID)
+    assertCompressRangeAllowed(event.input, active)
+  })
+
   return async () => {
     await prompt?.dispose?.()
     await response?.dispose?.()
+    await compressGuard?.dispose?.()
   }
 }

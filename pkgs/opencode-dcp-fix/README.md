@@ -16,8 +16,8 @@ They are addressed to the agent and are meant to be invisible.
 
 ## What it does
 
-Two seams, because a leak enters at one end or the other. Both are verified
-against a running 2.2.5 server.
+Three seams cover metadata leaks at both ends and keep DCP from stacking
+summaries. The two scrubbing seams are verified against a running 2.2.5 server.
 
 **Prompt scrubbing.** `ctx.session.hook("prompt")` rewrites `event.prompt.text`
 before the prompt is admitted, so a reminder that was pasted or re-sent never
@@ -42,6 +42,12 @@ fires. Instrumented runs on 2.2.5 logged `language hook registered` and then no
 event at all, across two providers and two SDK adapters (`opencode-go`,
 `@ai-sdk/openai-compatible`). `http.response` does fire, and the core Snowflake
 provider already replaces whole responses through it.
+
+**Compression guard.** `ctx.tool.hook("execute.before")` rejects a DCP `compress`
+call when a boundary names a compressed block or the raw range overlaps an
+active block in `~/.local/share/opencode/storage/plugin/dcp/<sessionID>.json`.
+DCP still compresses automatically; it just cannot fold an existing summary into
+a new one.
 
 ## What it cannot do
 
@@ -125,9 +131,9 @@ than a real sentinel.
 node --test test/
 ```
 
-38 tests: block and reference scrubbing, deltas that split a sentinel across
-chunks, SSE framing and chunk boundaries, tool-argument preservation, and the
-plugin wiring against a stub context.
+49 tests: block and reference scrubbing, deltas that split a sentinel across
+chunks, SSE framing and chunk boundaries, tool-argument preservation,
+compress-guard overlap checks, and the plugin wiring against a stub context.
 
 ## For existing history
 

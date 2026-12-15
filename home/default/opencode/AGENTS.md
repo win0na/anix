@@ -23,7 +23,9 @@ do not commit it.
 For long-running work, keep one session to one phase. Run `/long <task>` when
 starting or resuming a long-running deepwork session; it activates deepwork and
 applies the mid-session policy. A session should not go through more than two
-native compactions.
+native compactions. DCP compresses automatically; never fold an existing
+compressed block into a new range or use a block ID as a boundary, because the
+compress guard rejects it and native compaction at 400k is the hard reset.
 At a phase boundary, write the objective, decisions, completed and active work,
 blockers, and next move to a progress file. Start the next session from that
 file; do not fork, because a fork inherits the parent's history. Delegate

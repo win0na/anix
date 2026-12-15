@@ -7,12 +7,18 @@ const BLOCK = "<system-reminder>opened a.ts</system-reminder>"
 
 /** Minimal stand-in for the OpenCode plugin context. */
 function fakeContext(options) {
-  const hooks = { prompt: [], "http.response": [], disposed: 0 }
+  const hooks = { prompt: [], "http.response": [], tool: [], disposed: 0 }
   const ctx = {
     options,
     session: {
       hook: async (name, handler) => {
         hooks[name].push(handler)
+        return { dispose: async () => void (hooks.disposed += 1) }
+      },
+    },
+    tool: {
+      hook: async (name, handler) => {
+        hooks.tool.push({ name, handler })
         return { dispose: async () => void (hooks.disposed += 1) }
       },
     },
@@ -31,14 +37,38 @@ test("exposes the plugin shape OpenCode loads", () => {
   assert.equal(typeof plugin.setup, "function")
 })
 
-test("registers both hooks and returns a cleanup", async () => {
+test("registers both session hooks, the tool guard, and returns a cleanup", async () => {
   const { ctx, hooks } = fakeContext({})
   const cleanup = await plugin.setup(ctx)
   assert.equal(hooks.prompt.length, 1)
   assert.equal(hooks["http.response"].length, 1)
+  assert.equal(hooks.tool.length, 1)
+  assert.equal(hooks.tool[0].name, "execute.before")
   assert.equal(typeof cleanup, "function")
   await cleanup()
-  assert.equal(hooks.disposed, 2)
+  assert.equal(hooks.disposed, 3)
+})
+
+test("rejects a compress call that names a compressed block boundary", async () => {
+  const { ctx, hooks } = fakeContext({})
+  await plugin.setup(ctx)
+  const event = {
+    tool: "compress",
+    sessionID: "ses_missing",
+    input: { topic: "old phase", content: [{ startId: "@b1@", endId: "@12@", summary: "x" }] },
+  }
+  await assert.rejects(() => hooks.tool[0].handler(event), /compressed block/)
+})
+
+test("ignores non-compress tools in the guard", async () => {
+  const { ctx, hooks } = fakeContext({})
+  await plugin.setup(ctx)
+  const event = {
+    tool: "shell",
+    sessionID: "ses_missing",
+    input: { startId: "@b1@", endId: "@12@" },
+  }
+  await hooks.tool[0].handler(event)
 })
 
 test("strips a reminder out of a submitted prompt", async () => {
