@@ -37,7 +37,8 @@ export default Plugin.define({
   id: "scrollbar-orientation",
   setup(context) {
     return createScrollbarSync({
-      readSize: () => terminalSize(context.renderer, process.stdout),
+      readSize: (event) =>
+        terminalSize(context.renderer, process.stdout, event),
       initialHidden: !scrollbarVisibleFromConfig(configText()),
       // The session command is registered after the first tick. Dispatching
       // during setup silently does nothing, so wait until it appears.

@@ -243,6 +243,35 @@ test("prefers the renderer region over the process stream", () => {
   assert.deepEqual(terminalSize(undefined, undefined), [undefined, undefined]);
 });
 
+test("uses the fresh size from the resize source event", () => {
+  const renderer = { width: 120, height: 40 };
+  const stdout = { columns: 51, rows: 54 };
+  assert.deepEqual(
+    terminalSize(renderer, stdout, {
+      source: "stdout",
+      columns: 51,
+      rows: 54,
+    }),
+    [51, 54],
+  );
+  assert.deepEqual(
+    terminalSize(
+      { width: 120, height: 40 },
+      { columns: 120, rows: 40 },
+      { source: "renderer", columns: 51, rows: 54 },
+    ),
+    [51, 54],
+  );
+  assert.deepEqual(
+    terminalSize(
+      { width: 120, height: 40 },
+      { columns: undefined, rows: undefined },
+      { source: "stdout", columns: undefined, rows: undefined },
+    ),
+    [120, 40],
+  );
+});
+
 test("subscribes to renderer and stdout resize events", () => {
   const renderer = resizeEmitter();
   const stdout = resizeEmitter();
@@ -261,6 +290,79 @@ test("subscribes to renderer and stdout resize events", () => {
   unsubscribe();
   assert.equal(renderer.count, 0);
   assert.equal(stdout.count, 0);
+});
+
+test("passes the resize source and dimensions to the callback", () => {
+  const renderer = resizeEmitter();
+  const stdout = resizeEmitter();
+  stdout.columns = 51;
+  stdout.rows = 54;
+  const events = [];
+  const unsubscribe = subscribeResize({
+    renderer,
+    stdout,
+    callback: (event) => events.push(event),
+  });
+  renderer.emit(72, 30);
+  stdout.emit();
+  assert.deepEqual(events, [
+    { source: "renderer", columns: 72, rows: 30 },
+    { source: "stdout", columns: 51, rows: 54 },
+  ]);
+  unsubscribe();
+});
+
+test("follows a stdout resize before the renderer debounce updates", () => {
+  const renderer = resizeEmitter();
+  const stdout = resizeEmitter();
+  renderer.width = 120;
+  renderer.height = 40;
+  stdout.columns = 120;
+  stdout.rows = 40;
+  let calls = 0;
+  const cleanup = createScrollbarSync({
+    readSize: (event) => terminalSize(renderer, stdout, event),
+    dispatch: () => calls++,
+    subscribe: (callback) =>
+      subscribeResize({ renderer, stdout, callback }),
+  });
+  assert.equal(calls, 0);
+
+  stdout.columns = 51;
+  stdout.rows = 54;
+  stdout.emit();
+  assert.equal(calls, 1);
+
+  renderer.width = 51;
+  renderer.height = 54;
+  renderer.emit(51, 54);
+  assert.equal(calls, 1);
+
+  cleanup();
+});
+
+test("follows a renderer resize when stdout does not fire", () => {
+  const renderer = resizeEmitter();
+  const stdout = resizeEmitter();
+  renderer.width = 120;
+  renderer.height = 40;
+  stdout.columns = 120;
+  stdout.rows = 40;
+  let calls = 0;
+  const cleanup = createScrollbarSync({
+    readSize: (event) => terminalSize(renderer, stdout, event),
+    dispatch: () => calls++,
+    subscribe: (callback) =>
+      subscribeResize({ renderer, stdout, callback }),
+  });
+  assert.equal(calls, 0);
+
+  renderer.width = 51;
+  renderer.height = 54;
+  renderer.emit(51, 54);
+  assert.equal(calls, 1);
+
+  cleanup();
 });
 
 test("toggles once when both sources report one resize", () => {
