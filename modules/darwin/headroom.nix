@@ -15,7 +15,7 @@ let
   # checkout.
   headroom = pkgs.writeShellScript "anix-headroom" ''
     exec ${pkgs.uv}/bin/uvx --python 3.13 \
-      --from 'headroom-ai[all]==0.42.0' \
+      --from 'headroom-ai[all]==0.46.0' \
       headroom proxy --host 127.0.0.1 --port ${toString port}
   '';
 in
@@ -36,7 +36,7 @@ in
         HOME = home;
         HEADROOM_PORT = toString port;
         HEADROOM_HOST = "127.0.0.1";
-        HEADROOM_MODE = "token";
+        HEADROOM_MODE = "cache";
         HEADROOM_BACKEND = "anthropic";
         HEADROOM_EMBEDDER_RUNTIME = "cpu";
         HEADROOM_KOMPRESS_BACKEND = "onnx";

@@ -176,8 +176,9 @@ in
         fi
       }
       mkdir -p "$HOME/.config/opencode/opencode-quota"
-      # opencode.ai stays off Headroom: its Responses WebSocket path dials
-      # OpenAI and returns 401 for an OpenCode token.
+      # OpenCode Go routes through Headroom over HTTP: Headroom 0.46.0's
+      # Responses WebSocket path still dials OpenAI and 401s for an OpenCode
+      # token, so the provider sets settings.transport = http.
       install_config ${opencodeConfig} "$HOME/.config/opencode/opencode.json"
       install_rea_skill
       install_cli_config ${./cli.json} "$HOME/.config/opencode/cli.json"

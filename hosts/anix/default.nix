@@ -243,14 +243,14 @@ in
     environment = {
       HEADROOM_PORT = "8787";
       HEADROOM_HOST = "127.0.0.1";
-      HEADROOM_MODE = "token";
+      HEADROOM_MODE = "cache";
       HEADROOM_BACKEND = "anthropic";
       HEADROOM_EMBEDDER_RUNTIME = "cpu";
       HEADROOM_KOMPRESS_BACKEND = "onnx";
       HEADROOM_ALLOW_UNAUTHENTICATED_BIND = "1";
     };
     serviceConfig = {
-      ExecStart = "${pkgs.uv}/bin/uvx --python 3.14 --from 'headroom-ai[all]==0.42.0' headroom proxy --host 127.0.0.1 --port 8787";
+      ExecStart = "${pkgs.uv}/bin/uvx --python 3.14 --from 'headroom-ai[all]==0.46.0' headroom proxy --host 127.0.0.1 --port 8787";
       Restart = "on-failure";
       RestartSec = 5;
     };

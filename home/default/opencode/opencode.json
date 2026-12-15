@@ -26,7 +26,7 @@
           "--python",
           "3.14",
           "--from",
-          "headroom-ai[all]==0.42.0",
+          "headroom-ai[all]==0.46.0",
           "headroom",
           "mcp",
           "serve"
@@ -70,10 +70,7 @@
     {
       "package": "headroom-opencode@latest",
       "options": {
-        "proxyUrl": "http://127.0.0.1:8787",
-        "excludeHosts": [
-          "opencode.ai"
-        ]
+        "proxyUrl": "http://127.0.0.1:8787"
       }
     },
     "./dcp-fix",
@@ -144,6 +141,11 @@
             "output": 384000
           }
         }
+      }
+    },
+    "opencode-go": {
+      "settings": {
+        "transport": "http"
       }
     }
   },
