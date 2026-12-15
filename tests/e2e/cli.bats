@@ -712,3 +712,93 @@ SH
   assert_contains "$stderr" "would write"
   assert_contains "$stderr" "tailscale = true, rex = true"
 }
+
+@test "rea status --json reports every check" {
+  local home=$BATS_TEST_TMPDIR/rea-status
+  mkdir -p "$home" "$BATS_TEST_TMPDIR/empty-bin"
+  e2e_run_json env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
+    XDG_DATA_HOME="$home/.local/share" PATH="$BATS_TEST_TMPDIR/empty-bin" \
+    "$ANIX_CLI" rea status --json
+  [ "$status" -eq 3 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and .exit_code == 3' <<<"$output" >/dev/null
+  jq -e '[.checks[].id] == ["rea", "opencode", "skill", "kuna", "ghidra", "native-core", "android", "capture", "firmware", "runtime", "ida"]' \
+    <<<"$output" >/dev/null
+  jq -e '[.checks[] | select(.status != "action")] | length == 0' <<<"$output" >/dev/null
+  jq -e '.checks[] | select(.id == "skill") | .fix | contains("anix rebuild")' \
+    <<<"$output" >/dev/null
+}
+
+@test "rea status reports real skill files and rejects a linked skill directory" {
+  local home=$BATS_TEST_TMPDIR/rea-skill
+  local skill=$home/.config/opencode/skills/reverse-engineer-anything
+  mkdir -p "$BATS_TEST_TMPDIR/empty-bin" "$skill/references"
+  printf '{"mcp":{"servers":{"rea":{"type":"local"}}}}\n' \
+    >"$home/.config/opencode/opencode.json"
+  for file in SKILL.md \
+    references/connection-and-recovery.md references/native-and-artifacts.md \
+    references/javascript-applications.md references/android-applications.md \
+    references/runtime-observation.md references/evidence-workflows.md \
+    references/environments.md references/desktop-build.md; do
+    printf 'test\n' >"$skill/$file"
+  done
+  e2e_run_json env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
+    XDG_DATA_HOME="$home/.local/share" PATH="$BATS_TEST_TMPDIR/empty-bin" \
+    "$ANIX_CLI" rea status --json
+  [ "$status" -eq 3 ] || { echo "$output"; return 1; }
+  jq -e '.checks[] | select(.id == "opencode") | .status == "ok"' <<<"$output" >/dev/null
+  jq -e '.checks[] | select(.id == "skill") | .status == "ok"' <<<"$output" >/dev/null
+
+  rm -rf "$skill"
+  ln -s "$home" "$skill"
+  e2e_run_json env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
+    XDG_DATA_HOME="$home/.local/share" PATH="$BATS_TEST_TMPDIR/empty-bin" \
+    "$ANIX_CLI" rea status --json
+  [ "$status" -eq 3 ] || { echo "$output"; return 1; }
+  jq -e '.checks[] | select(.id == "skill") | .status == "action" and (.summary | contains("symbolic link"))' \
+    <<<"$output" >/dev/null
+}
+
+@test "rea setup --dry-run plans IDA plugin setup without writing" {
+  local home=$BATS_TEST_TMPDIR/rea-setup
+  local installer=$BATS_TEST_TMPDIR/ida-free.tar.gz
+  mkdir -p "$home"
+  : >"$installer"
+  e2e_run_split env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
+    XDG_DATA_HOME="$home/.local/share" "$ANIX_CLI" rea setup --dry-run
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "IDA Free is not installed here"
+  assert_contains "$stderr" "would download and verify"
+  assert_contains "$stderr" "would write $home/.local/share/anix/rea/ida-mcp.json"
+  [[ ! -e $home/.local/share/anix ]] || { echo "dry run wrote data files"; return 1; }
+  [[ ! -e $home/.idapro ]] || { echo "dry run wrote the plugin directory"; return 1; }
+
+  e2e_run_split env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
+    XDG_DATA_HOME="$home/.local/share" "$ANIX_CLI" rea setup --dry-run \
+    --ida-installer "$installer"
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "would confirm that"
+  assert_contains "$stderr" "would install IDA Free from"
+}
+
+@test "rea setup requires an official installer and explicit licence acceptance" {
+  local home=$BATS_TEST_TMPDIR/rea-license
+  local installer=$BATS_TEST_TMPDIR/ida-free.zip
+  mkdir -p "$home"
+  : >"$installer"
+  e2e_run_split env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
+    XDG_DATA_HOME="$home/.local/share" "$ANIX_CLI" rea setup \
+    --ida-installer "$BATS_TEST_TMPDIR/missing.zip"
+  [ "$status" -eq 1 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "IDA Free installer not found"
+
+  e2e_run_split env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
+    XDG_DATA_HOME="$home/.local/share" "$ANIX_CLI" rea setup --yes \
+    --ida-installer "$installer"
+  [ "$status" -eq 1 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "not confirmed; pass --accept-ida-license"
+  [[ ! -e $home/.local/share/anix ]] || { echo "refused setup wrote data files"; return 1; }
+
+  e2e_run_json "$ANIX_CLI" rea setup --dry-run --json
+  [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and (.error | contains("rea status"))' <<<"$output" >/dev/null
+}

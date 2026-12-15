@@ -4,6 +4,33 @@ let
   # rom has no x86_64-darwin package, so amac-intel falls back to the plain
   # rebuild log. anix and aarch64-darwin get the tree view.
   rom = inputs.rom.packages.${pkgs.stdenv.hostPlatform.system}.rom or null;
+  optionalPkg = name:
+    lib.optional
+      (builtins.hasAttr name pkgs
+        && lib.meta.availableOn pkgs.stdenv.hostPlatform pkgs.${name}
+        && !(pkgs.${name}.meta.broken or false)
+        && !(name == "jadx" && pkgs.stdenv.hostPlatform.system == "x86_64-darwin"))
+      pkgs.${name};
+  reaPackages =
+    lib.concatMap optionalPkg [
+      "rea"
+      "kuna"
+      "ghidra"
+      "jdk25"
+      "rizin"
+      "binutils"
+      "patchelf"
+      "frida-tools"
+      "jadx"
+      "jadx-headless-mcp"
+      "apktool"
+      "mitmproxy"
+      "wireshark-cli"
+      "binwalk"
+      "unblob"
+      "pwntools"
+    ]
+    ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux (optionalPkg "gdb");
 in
 {
   imports = [
@@ -26,7 +53,7 @@ in
     (lib.hiPrio pkgs.rust-analyzer)
     pkgs.rustup
     pkgs.trzsz-ssh
-  ] ++ lib.optional (rom != null) rom;
+  ] ++ reaPackages ++ lib.optional (rom != null) rom;
 
   # Only a host with the rom package gets rom's config. xdg.configFile follows
   # XDG_CONFIG_HOME, which home.file.$HOME/.config does not.

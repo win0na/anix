@@ -303,6 +303,9 @@
           x86_64-linux.anix = (pkgsFor nixpkgs "x86_64-linux").anix-cli;
           x86_64-linux.simbox = (pkgsFor nixpkgs "x86_64-linux").simbox;
           x86_64-linux.fff-mcp = (pkgsFor nixpkgs "x86_64-linux").fff-mcp;
+          x86_64-linux.jadx-headless-mcp = (pkgsFor nixpkgs "x86_64-linux").jadx-headless-mcp;
+          x86_64-linux.kuna = (pkgsFor nixpkgs "x86_64-linux").kuna;
+          x86_64-linux.rea = (pkgsFor nixpkgs "x86_64-linux").rea;
           x86_64-linux.frex = (pkgsFor nixpkgs "x86_64-linux").frex;
           x86_64-linux.herdr = (pkgsFor nixpkgs "x86_64-linux").herdr;
           x86_64-linux.herdr-bar = (pkgsFor nixpkgs "x86_64-linux").herdr-bar;
@@ -314,6 +317,9 @@
           aarch64-darwin.anix = (pkgsFor nixpkgs-2605 "aarch64-darwin").anix-cli;
           aarch64-darwin.brew-shim = (pkgsFor nixpkgs-2605 "aarch64-darwin").brew-shim;
           aarch64-darwin.fff-mcp = (pkgsFor nixpkgs-2605 "aarch64-darwin").fff-mcp;
+          aarch64-darwin.jadx-headless-mcp = (pkgsFor nixpkgs-2605 "aarch64-darwin").jadx-headless-mcp;
+          aarch64-darwin.kuna = (pkgsFor nixpkgs-2605 "aarch64-darwin").kuna;
+          aarch64-darwin.rea = (pkgsFor nixpkgs-2605 "aarch64-darwin").rea;
           aarch64-darwin.frex = (pkgsFor nixpkgs-2605 "aarch64-darwin").frex;
           aarch64-darwin.herdr = (pkgsFor nixpkgs-2605 "aarch64-darwin").herdr;
           aarch64-darwin.herdr-sidebar = (pkgsFor nixpkgs-2605 "aarch64-darwin").herdr-sidebar;
@@ -321,6 +327,9 @@
           x86_64-darwin.anix = (pkgsFor nixpkgs-2605 "x86_64-darwin").anix-cli;
           x86_64-darwin.brew-shim = (pkgsFor nixpkgs-2605 "x86_64-darwin").brew-shim;
           x86_64-darwin.fff-mcp = (pkgsFor nixpkgs-2605 "x86_64-darwin").fff-mcp;
+          x86_64-darwin.jadx-headless-mcp = (pkgsFor nixpkgs-2605 "x86_64-darwin").jadx-headless-mcp;
+          x86_64-darwin.kuna = (pkgsFor nixpkgs-2605 "x86_64-darwin").kuna;
+          x86_64-darwin.rea = (pkgsFor nixpkgs-2605 "x86_64-darwin").rea;
           x86_64-darwin.frex = (pkgsFor nixpkgs-2605 "x86_64-darwin").frex;
           x86_64-darwin.herdr = (pkgsFor nixpkgs-2605 "x86_64-darwin").herdr;
           x86_64-darwin.herdr-sidebar = (pkgsFor nixpkgs-2605 "x86_64-darwin").herdr-sidebar;

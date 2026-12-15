@@ -1,0 +1,1153 @@
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
+
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+
+use crate::ui::Ui;
+
+const LINUX_PLUGIN_ASSET: &str = "ida_mcp-linux-x64.so";
+const LINUX_PLUGIN_SHA256: &str =
+    "fff82074f694f12e33ab8ed7c69140a0903f68b78810489283ba7e2490a292aa";
+const MACOS_PLUGIN_ASSET: &str = "ida_mcp-macos-universal.dylib";
+const MACOS_PLUGIN_SHA256: &str =
+    "29d7e6e8a302da7ee43842763ad0ca44b4837a5f13f7e5a596a9261e90c471d1";
+const IDA_PLUGIN_URL: &str =
+    "https://github.com/0xshlomil/ida-free-mcp/releases/download/v1.1.4";
+const IDA_REGISTRATION: &str = "{\n  \"mode\": \"attached\",\n  \"protocol\": \"native\",\n  \"url\": \"http://127.0.0.1:13337/mcp\"\n}\n";
+const SKILL_FILES: &[&str] = &[
+    "SKILL.md",
+    "references/connection-and-recovery.md",
+    "references/native-and-artifacts.md",
+    "references/javascript-applications.md",
+    "references/android-applications.md",
+    "references/runtime-observation.md",
+    "references/evidence-workflows.md",
+    "references/environments.md",
+    "references/desktop-build.md",
+];
+
+#[derive(Debug, clap::Args)]
+pub struct Args {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum Command {
+    /// Report REA, OpenCode wiring, and reverse-engineering tools.
+    Status,
+    /// Install the IDA Free MCP plugin and write the managed IDA registration.
+    Setup(SetupArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SetupArgs {
+    /// Local official IDA Free installer to unpack and inspect.
+    #[arg(long, value_name = "PATH")]
+    pub ida_installer: Option<PathBuf>,
+
+    /// Confirm your own official IDA Free copy and accept its licence.
+    #[arg(long)]
+    pub accept_ida_license: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Status {
+    Ok,
+    Action,
+    Fail,
+}
+
+#[derive(Debug, Serialize)]
+struct Check {
+    id: &'static str,
+    status: Status,
+    summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fix: Option<String>,
+}
+
+impl Check {
+    fn ok(id: &'static str, summary: impl Into<String>) -> Self {
+        Self {
+            id,
+            status: Status::Ok,
+            summary: summary.into(),
+            detail: None,
+            fix: None,
+        }
+    }
+
+    fn action(id: &'static str, summary: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self {
+            id,
+            status: Status::Action,
+            summary: summary.into(),
+            detail: None,
+            fix: Some(fix.into()),
+        }
+    }
+
+    fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct Report {
+    version: &'static str,
+    ok: bool,
+    exit_code: u8,
+    checks: Vec<Check>,
+}
+
+pub fn run(ui: &Ui, args: Args) -> Result<u8> {
+    match args.command {
+        Command::Status => status(ui),
+        Command::Setup(options) => setup(ui, options).map(|()| 0),
+    }
+}
+
+fn status(ui: &Ui) -> Result<u8> {
+    let checks = inspect();
+    let code = exit_code(&checks);
+    let report = Report {
+        version: env!("CARGO_PKG_VERSION"),
+        ok: code == 0,
+        exit_code: code,
+        checks,
+    };
+    if ui.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_human(ui, &report);
+    }
+    Ok(code)
+}
+
+fn exit_code(checks: &[Check]) -> u8 {
+    if checks.iter().any(|check| check.status == Status::Fail) {
+        1
+    } else if checks.iter().any(|check| check.status == Status::Action) {
+        3
+    } else {
+        0
+    }
+}
+
+fn print_human(ui: &Ui, report: &Report) {
+    let rows: Vec<Vec<String>> = report
+        .checks
+        .iter()
+        .map(|check| {
+            let status = match check.status {
+                Status::Ok => "ok",
+                Status::Action => "action",
+                Status::Fail => "fail",
+            };
+            let mut detail = check.summary.clone();
+            if let Some(fix) = &check.fix {
+                detail.push_str(" - ");
+                detail.push_str(fix);
+            }
+            vec![check.id.to_string(), status.to_string(), detail]
+        })
+        .collect();
+    ui.table(&["Check", "Status", "Detail"], &rows);
+}
+
+fn inspect() -> Vec<Check> {
+    let home = home_dir();
+    let data = data_dir();
+    let config = config_home();
+    let mut checks = Vec::new();
+
+    checks.push(check_rea());
+    checks.push(check_opencode(&config));
+    checks.push(check_skill(&config));
+    checks.push(check_single_tool("kuna", "Kuna", "kuna"));
+    checks.push(check_tools("ghidra", "Ghidra and JDK", &["ghidra", "java"]));
+    let mut core = vec!["rizin", "objdump", "readelf", "nm", "strings", "patchelf"];
+    if cfg!(target_os = "linux") {
+        core.push("gdb");
+    }
+    checks.push(check_tools("native-core", "Native analysis core", &core));
+    checks.push(check_tools("android", "Android tools", &["jadx", "apktool"]));
+    checks.push(check_tools(
+        "capture",
+        "Network capture tools",
+        &["mitmdump", "tshark", "capinfos"],
+    ));
+    checks.push(check_tools(
+        "firmware",
+        "Firmware tools",
+        &["binwalk", "unblob"],
+    ));
+    checks.push(check_tools(
+        "runtime",
+        "Runtime and rewrite tools",
+        &["frida", "pwn"],
+    ));
+    checks.push(check_ida(&home, &data));
+    checks
+}
+
+fn check_rea() -> Check {
+    let Some(path) = find_on_path("rea") else {
+        return Check::action(
+            "rea",
+            "rea binary not found on PATH",
+            "run anix rebuild to install the managed REA toolchain",
+        );
+    };
+    let version = ProcessCommand::new(&path)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|value| !value.is_empty());
+    let summary = match version {
+        Some(version) => format!("REA {version}"),
+        None => "REA installed".to_string(),
+    };
+    Check::ok("rea", summary).detail(path.display().to_string())
+}
+
+fn check_opencode(config_home: &Path) -> Check {
+    let path = config_home.join("opencode/opencode.json");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => {
+            return Check::action(
+                "opencode",
+                format!("cannot read {}", path.display()),
+                "run anix rebuild to install the managed OpenCode config",
+            )
+            .detail(error.to_string())
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(error) => {
+            return Check::action(
+                "opencode",
+                format!("cannot parse {}", path.display()),
+                "repair the managed OpenCode config",
+            )
+            .detail(error.to_string())
+        }
+    };
+    let registered = value
+        .pointer("/mcp/servers/rea")
+        .or_else(|| value.pointer("/mcp/rea"))
+        .is_some();
+    if registered {
+        Check::ok("opencode", "REA MCP is registered").detail(path.display().to_string())
+    } else {
+        Check::action(
+            "opencode",
+            "REA MCP is missing from the OpenCode config",
+            "run anix rebuild to install the managed OpenCode config",
+        )
+        .detail(path.display().to_string())
+    }
+}
+
+fn check_skill(config_home: &Path) -> Check {
+    let dir = config_home.join("opencode/skills/reverse-engineer-anything");
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Check::action(
+                "skill",
+                "REA skill directory is a symbolic link",
+                "run anix rebuild to install the workflow as real files",
+            )
+            .detail(dir.display().to_string());
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            return Check::action(
+                "skill",
+                "REA skill path is not a directory",
+                "run anix rebuild to reinstall the workflow",
+            )
+            .detail(dir.display().to_string());
+        }
+        Err(_) => {
+            return Check::action(
+                "skill",
+                "REA workflow skill not found",
+                "run anix rebuild to install the managed REA skill",
+            )
+            .detail(dir.display().to_string());
+        }
+        Ok(_) => {}
+    }
+    if let Ok(metadata) = fs::symlink_metadata(dir.join("references")) {
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Check::action(
+                "skill",
+                "REA skill references directory is not a real directory",
+                "run anix rebuild to install the workflow as real files",
+            )
+            .detail(dir.join("references").display().to_string());
+        }
+    }
+    let missing: Vec<&str> = SKILL_FILES
+        .iter()
+        .copied()
+        .filter(|rel| {
+            !fs::symlink_metadata(dir.join(rel))
+                .map(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+                .unwrap_or(false)
+        })
+        .collect();
+    if missing.is_empty() {
+        Check::ok(
+            "skill",
+            format!("REA workflow skill is installed ({} files)", SKILL_FILES.len()),
+        )
+        .detail(dir.display().to_string())
+    } else {
+        Check::action(
+            "skill",
+            format!("REA skill files missing or linked: {}", missing.join(", ")),
+            "run anix rebuild to install the workflow as real files",
+        )
+        .detail(dir.display().to_string())
+    }
+}
+
+fn check_single_tool(id: &'static str, label: &str, tool: &str) -> Check {
+    match find_on_path(tool) {
+        Some(path) => Check::ok(id, format!("{label}: {tool}")).detail(path.display().to_string()),
+        None => Check::action(
+            id,
+            format!("{label}: {tool} not found"),
+            "run anix rebuild to install the managed REA toolchain",
+        ),
+    }
+}
+
+fn check_tools(id: &'static str, label: &str, tools: &[&str]) -> Check {
+    let mut found = Vec::new();
+    let mut missing = Vec::new();
+    for tool in tools {
+        match find_on_path(tool) {
+            Some(path) => found.push(format!("{tool}={}", path.display())),
+            None => missing.push(*tool),
+        }
+    }
+    if missing.is_empty() {
+        Check::ok(id, format!("{label}: all {} found", found.len())).detail(found.join(", "))
+    } else {
+        Check::action(
+            id,
+            format!("{label}: missing {}", missing.join(", ")),
+            "run anix rebuild to install the managed REA toolchain",
+        )
+        .detail(found.join(", "))
+    }
+}
+
+fn check_ida(home: &Path, data: &Path) -> Check {
+    let root = find_ida_root(data, home);
+    let config_path = data.join("ida-mcp.json");
+    let config_ok = fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some_and(|value| {
+            value.get("mode").and_then(|v| v.as_str()) == Some("attached")
+                && value.get("protocol").and_then(|v| v.as_str()) == Some("native")
+                && value.get("url").and_then(|v| v.as_str())
+                    == Some("http://127.0.0.1:13337/mcp")
+        });
+    let plugin_name = plugin_file_name();
+    let plugin_user = home.join(".idapro/plugins").join(plugin_name);
+    let plugin_ok = plugin_user.is_file()
+        || root
+            .as_ref()
+            .is_some_and(|root| ida_plugin_dir(root).join(plugin_name).is_file());
+
+    if root.is_some() && config_ok && plugin_ok {
+        let mut detail = format!("config={}", config_path.display());
+        if let Some(root) = root {
+            detail.push_str(&format!("; ida={}", root.display()));
+        }
+        return Check::ok("ida", "IDA Free, MCP plugin, and registration are present").detail(detail);
+    }
+
+    let mut missing = Vec::new();
+    if root.is_none() {
+        missing.push("IDA Free installation");
+    }
+    if !config_ok {
+        missing.push("IDA MCP registration");
+    }
+    if !plugin_ok {
+        missing.push("IDA MCP plugin");
+    }
+    Check::action(
+        "ida",
+        format!("missing {}", missing.join(", ")),
+        "run anix rea setup --ida-installer <official IDA Free installer>",
+    )
+    .detail(format!("config={}", config_path.display()))
+}
+
+fn setup(ui: &Ui, options: SetupArgs) -> Result<()> {
+    let home = home_dir();
+    let data = data_dir();
+    let plugin_name = plugin_file_name();
+
+    if let Some(installer) = &options.ida_installer {
+        if !installer.is_file() {
+            bail!("IDA Free installer not found: {}", installer.display());
+        }
+        if !options.accept_ida_license {
+            if ui.dry_run {
+                ui.would(&format!(
+                    "confirm that {} comes from Hex-Rays and its licence is accepted",
+                    installer.display()
+                ));
+            } else if !ui.ask(
+                "Confirm you obtained this IDA Free installer from Hex-Rays and accept its licence?",
+                false,
+            )? {
+                bail!("IDA Free installation was not confirmed; pass --accept-ida-license");
+            }
+        }
+        install_ida_free(ui, installer, &data)?;
+    } else if find_ida_root(&data, &home).is_none() {
+        ui.hint(
+            "IDA Free is not installed here; pass --ida-installer <path> with your official installer",
+        );
+    }
+
+    let asset = plugin_asset()?;
+    let staged = data.join("ida-free-mcp").join(plugin_name);
+    if ui.dry_run {
+        ui.would(&format!("download and verify {}", asset.url));
+        ui.would(&format!("install plugin to {}", staged.display()));
+        if let Some(root) = find_ida_root(&data, &home) {
+            ui.would(&format!(
+                "install plugin to {}",
+                ida_plugin_dir(&root).join(plugin_name).display()
+            ));
+        }
+        ui.would(&format!(
+            "install plugin to {}",
+            home.join(".idapro/plugins").join(plugin_name).display()
+        ));
+        ui.would(&format!("write {}", data.join("ida-mcp.json").display()));
+        ui.ok("dry run complete; no files were changed");
+        return Ok(());
+    }
+
+    ensure_plugin(ui, &asset, &staged)?;
+    let mut targets = vec![home.join(".idapro/plugins")];
+    if let Some(root) = find_ida_root(&data, &home) {
+        targets.push(ida_plugin_dir(&root));
+    }
+    for target in targets {
+        install_plugin(ui, &staged, &target.join(plugin_name))?;
+    }
+
+    let config_path = data.join("ida-mcp.json");
+    if write_if_changed(&config_path, IDA_REGISTRATION.as_bytes(), 0o644)? {
+        ui.ok(&format!("wrote {}", config_path.display()));
+    } else {
+        ui.detail(&format!("{} is current", config_path.display()));
+    }
+    if find_ida_root(&data, &home).is_none() {
+        ui.warn("IDA Free is not installed yet; rerun with --ida-installer <path>");
+    }
+    Ok(())
+}
+
+struct PluginAsset {
+    url: String,
+    sha256: &'static str,
+}
+
+fn plugin_asset() -> Result<PluginAsset> {
+    let (asset, sha256) = if cfg!(target_os = "macos") {
+        (MACOS_PLUGIN_ASSET, MACOS_PLUGIN_SHA256)
+    } else if cfg!(target_os = "linux") {
+        (LINUX_PLUGIN_ASSET, LINUX_PLUGIN_SHA256)
+    } else {
+        bail!("REA setup supports Linux and macOS hosts");
+    };
+    Ok(PluginAsset {
+        url: format!("{IDA_PLUGIN_URL}/{asset}"),
+        sha256,
+    })
+}
+
+fn plugin_file_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "ida_mcp.dylib"
+    } else {
+        "ida_mcp.so"
+    }
+}
+
+fn ensure_plugin(ui: &Ui, asset: &PluginAsset, staged: &Path) -> Result<()> {
+    if let Ok(bytes) = fs::read(staged) {
+        if sha256_bytes(&bytes)? == asset.sha256 {
+            ui.detail(&format!("{} is current", staged.display()));
+            return Ok(());
+        }
+    }
+    let parent = staged.parent().context("plugin destination has no parent")?;
+    fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
+    let tmp = parent.join(format!(".ida_mcp.download.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let output = ProcessCommand::new("curl")
+        .args([
+            "--fail",
+            "--location",
+            "--silent",
+            "--show-error",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--output",
+        ])
+        .arg(&tmp)
+        .arg(&asset.url)
+        .output()
+        .context("could not run curl to download the IDA MCP plugin")?;
+    if !output.status.success() {
+        let _ = fs::remove_file(&tmp);
+        bail!(
+            "could not download {}: {}",
+            asset.url,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let bytes = fs::read(&tmp).with_context(|| format!("could not read {}", tmp.display()))?;
+    let actual = sha256_bytes(&bytes)?;
+    if actual != asset.sha256 {
+        let _ = fs::remove_file(&tmp);
+        bail!(
+            "IDA MCP plugin checksum mismatch: expected {}, got {actual}",
+            asset.sha256
+        );
+    }
+    set_mode(&tmp, 0o755)?;
+    fs::rename(&tmp, staged).with_context(|| format!("could not install {}", staged.display()))?;
+    ui.ok(&format!("downloaded and verified {}", staged.display()));
+    Ok(())
+}
+
+fn install_plugin(ui: &Ui, source: &Path, destination: &Path) -> Result<()> {
+    let parent = destination
+        .parent()
+        .context("plugin destination has no parent")?;
+    fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
+    let bytes = fs::read(source).with_context(|| format!("could not read {}", source.display()))?;
+    if write_if_changed(destination, &bytes, 0o755)? {
+        ui.ok(&format!("installed IDA MCP plugin at {}", destination.display()));
+    } else {
+        ui.detail(&format!("{} is current", destination.display()));
+    }
+    Ok(())
+}
+
+fn install_ida_free(ui: &Ui, installer: &Path, data: &Path) -> Result<()> {
+    let destination = data.join("ida-free");
+    let kind = installer_kind(installer).with_context(|| {
+        format!(
+            "unsupported IDA Free installer type: {}",
+            installer.display()
+        )
+    })?;
+    if ui.dry_run {
+        ui.would(&format!(
+            "install IDA Free from {} into {}",
+            installer.display(),
+            destination.display()
+        ));
+        return Ok(());
+    }
+    fs::create_dir_all(&destination)
+        .with_context(|| format!("could not create {}", destination.display()))?;
+
+    match kind {
+        InstallerKind::Deb => {
+            require_tool("dpkg-deb")?;
+            run_os("dpkg-deb", &[OsStr::new("-x"), installer.as_os_str(), destination.as_os_str()])
+                .context("could not unpack the IDA Free .deb installer")?;
+        }
+        InstallerKind::Tar => {
+            require_tool("tar")?;
+            run_os(
+                "tar",
+                &[
+                    OsStr::new("-xf"),
+                    installer.as_os_str(),
+                    OsStr::new("-C"),
+                    destination.as_os_str(),
+                ],
+            )
+            .context("could not unpack the IDA Free archive")?;
+        }
+        InstallerKind::Zip => {
+            if cfg!(target_os = "macos") {
+                require_tool("ditto")?;
+                run_os(
+                    "ditto",
+                    &[
+                        OsStr::new("-x"),
+                        OsStr::new("-k"),
+                        installer.as_os_str(),
+                        destination.as_os_str(),
+                    ],
+                )
+                .context("could not unpack the IDA Free archive")?;
+            } else {
+                require_tool("unzip")?;
+                run_os(
+                    "unzip",
+                    &[
+                        OsStr::new("-q"),
+                        OsStr::new("-o"),
+                        installer.as_os_str(),
+                        OsStr::new("-d"),
+                        destination.as_os_str(),
+                    ],
+                )
+                .context("could not unpack the IDA Free archive")?;
+            }
+        }
+        InstallerKind::Dmg => {
+            install_dmg(installer, &destination)?;
+        }
+        InstallerKind::Pkg => {
+            if !cfg!(target_os = "macos") {
+                bail!("IDA Free .pkg installers are macOS-only");
+            }
+            require_tool("pkgutil")?;
+            let expanded = data.join("ida-pkg");
+            let _ = fs::remove_dir_all(&expanded);
+            fs::create_dir_all(&expanded)?;
+            run_os(
+                "pkgutil",
+                &[
+                    OsStr::new("--expand-full"),
+                    installer.as_os_str(),
+                    expanded.as_os_str(),
+                ],
+            )
+            .context("could not expand the IDA Free .pkg installer")?;
+            let app = find_app(&expanded)
+                .context("no IDA Free application was found in the package")?;
+            fs::create_dir_all(&destination)?;
+            copy_dir(&app, &destination.join("IDA Free.app"))?;
+        }
+        InstallerKind::Shell => {
+            let local = data.join(".ida-installer.run");
+            fs::copy(installer, &local)
+                .with_context(|| format!("could not copy {}", installer.display()))?;
+            set_mode(&local, 0o700)?;
+            let output = ProcessCommand::new(&local)
+                .args(["-i", "silent"])
+                .output()
+                .context("could not run the IDA Free installer")?;
+            let _ = fs::remove_file(&local);
+            if !output.status.success() {
+                bail!(
+                    "IDA Free installer failed ({}); install it manually or unpack an archive form: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+        }
+    }
+
+    if find_ida_root(data, &home_dir()).is_none() {
+        bail!(
+            "IDA Free files were not found after installing {}; check the installer or use an archive installer",
+            installer.display()
+        );
+    }
+    ui.ok(&format!("installed IDA Free under {}", destination.display()));
+    Ok(())
+}
+
+fn install_dmg(installer: &Path, destination: &Path) -> Result<()> {
+    if !cfg!(target_os = "macos") {
+        bail!("IDA Free .dmg installers are macOS-only");
+    }
+    require_tool("hdiutil")?;
+    require_tool("ditto")?;
+    let mount = destination
+        .parent()
+        .context("destination has no parent")?
+        .join("ida-mount");
+    let _ = fs::remove_dir_all(&mount);
+    fs::create_dir_all(&mount)?;
+    if let Err(error) = run_os(
+        "hdiutil",
+        &[
+            OsStr::new("attach"),
+            OsStr::new("-nobrowse"),
+            OsStr::new("-readonly"),
+            OsStr::new("-mountpoint"),
+            mount.as_os_str(),
+            installer.as_os_str(),
+        ],
+    ) {
+        let _ = fs::remove_dir_all(&mount);
+        return Err(error).context("could not mount the IDA Free disk image");
+    }
+    let result = (|| -> Result<()> {
+        let app = find_app(&mount).context("no IDA Free application was found in the disk image")?;
+        copy_dir(&app, &destination.join("IDA Free.app"))?;
+        Ok(())
+    })();
+    let _ = run_os("hdiutil", &[OsStr::new("detach"), OsStr::new("-quiet"), mount.as_os_str()]);
+    let _ = fs::remove_dir_all(&mount);
+    result
+}
+
+fn copy_dir(source: &Path, destination: &Path) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        run_os(
+            "ditto",
+            &[source.as_os_str(), destination.as_os_str()],
+        )
+        .with_context(|| format!("could not copy {} to {}", source.display(), destination.display()))?;
+        return Ok(());
+    }
+    let status = ProcessCommand::new("cp")
+        .arg("-a")
+        .arg(source)
+        .arg(destination)
+        .status()
+        .context("could not run cp")?;
+    if !status.success() {
+        bail!("could not copy {} to {}", source.display(), destination.display());
+    }
+    Ok(())
+}
+
+fn installer_kind(path: &Path) -> Option<InstallerKind> {
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if name.ends_with(".tar.gz")
+        || name.ends_with(".tgz")
+        || name.ends_with(".tar.xz")
+        || name.ends_with(".tar.bz2")
+        || name.ends_with(".tar")
+    {
+        return Some(InstallerKind::Tar);
+    }
+    match path.extension()?.to_string_lossy().to_ascii_lowercase().as_str() {
+        "deb" => Some(InstallerKind::Deb),
+        "zip" => Some(InstallerKind::Zip),
+        "dmg" => Some(InstallerKind::Dmg),
+        "pkg" => Some(InstallerKind::Pkg),
+        "run" | "sh" => Some(InstallerKind::Shell),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallerKind {
+    Deb,
+    Tar,
+    Zip,
+    Dmg,
+    Pkg,
+    Shell,
+}
+
+fn managed_ida_root(data: &Path) -> Option<PathBuf> {
+    let managed = data.join("ida-free");
+    if let Some(app) = find_app(&managed) {
+        return Some(app);
+    }
+    find_ida_binary_dir(&managed, 0)
+}
+
+fn find_ida_root(data: &Path, home: &Path) -> Option<PathBuf> {
+    if let Some(root) = managed_ida_root(data) {
+        return Some(root);
+    }
+    if cfg!(target_os = "macos") {
+        for directory in [PathBuf::from("/Applications"), home.join("Applications")] {
+            if let Some(app) = find_ida_app_in(&directory) {
+                return Some(app);
+            }
+        }
+    }
+    if cfg!(target_os = "linux") {
+        if let Ok(entries) = fs::read_dir(home) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if path.is_dir() && (name.starts_with("ida-free") || name.starts_with("idafree")) {
+                    if let Some(root) = find_ida_binary_dir(&path, 0) {
+                        return Some(root);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_ida_app_in(directory: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(directory).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if path.is_dir() && name.ends_with(".app") && name.contains("ida") && name.contains("free") {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn find_app(root: &Path) -> Option<PathBuf> {
+    find_app_depth(root, 0)
+}
+
+fn find_app_depth(directory: &Path, depth: u8) -> Option<PathBuf> {
+    if depth > 4 || !directory.is_dir() {
+        return None;
+    }
+    if directory
+        .extension()
+        .is_some_and(|ext| ext == "app")
+    {
+        return Some(directory.to_path_buf());
+    }
+    let entries = fs::read_dir(directory).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_app_depth(&path, depth + 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_ida_binary_dir(directory: &Path, depth: u8) -> Option<PathBuf> {
+    if depth > 4 || !directory.is_dir() {
+        return None;
+    }
+    let entries = fs::read_dir(directory).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if path.is_file() && matches!(name.as_str(), "ida" | "ida64" | "idat" | "idat64") {
+            return Some(directory.to_path_buf());
+        }
+        if path.is_dir() {
+            if let Some(found) = find_ida_binary_dir(&path, depth + 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn ida_plugin_dir(root: &Path) -> PathBuf {
+    if root.extension().is_some_and(|ext| ext == "app") {
+        root.join("Contents/MacOS/plugins")
+    } else {
+        root.join("plugins")
+    }
+}
+
+fn write_if_changed(path: &Path, bytes: &[u8], mode: u32) -> Result<bool> {
+    if fs::read(path).ok().as_deref() == Some(bytes) {
+        return Ok(false);
+    }
+    let parent = path.parent().context("managed file has no parent")?;
+    fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "rea".to_string()),
+        std::process::id()
+    ));
+    fs::write(&tmp, bytes).with_context(|| format!("could not write {}", tmp.display()))?;
+    set_mode(&tmp, mode)?;
+    fs::rename(&tmp, path).with_context(|| format!("could not replace {}", path.display()))?;
+    Ok(true)
+}
+
+fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_mode(mode);
+    fs::set_permissions(path, permissions)?;
+    Ok(())
+}
+
+fn sha256_bytes(bytes: &[u8]) -> Result<String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("shasum", &["-a", "256"]), ("sha256sum", &[])]
+    } else {
+        &[("sha256sum", &[]), ("shasum", &["-a", "256"])]
+    };
+    for (program, args) in candidates {
+        let Ok(mut child) = ProcessCommand::new(program)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(bytes);
+        }
+        let Ok(output) = child.wait_with_output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        if let Some(hash) = String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .next()
+        {
+            return Ok(hash.to_ascii_lowercase());
+        }
+    }
+    bail!("could not compute SHA256; install sha256sum or shasum")
+}
+
+fn require_tool(program: &str) -> Result<()> {
+    if find_on_path(program).is_some() {
+        Ok(())
+    } else {
+        bail!("required host tool not found on PATH: {program}")
+    }
+}
+
+fn run_os(program: &str, args: &[&OsStr]) -> Result<()> {
+    let output = ProcessCommand::new(program)
+        .args(args)
+        .output()
+        .with_context(|| format!("could not run {program}"))?;
+    if !output.status.success() {
+        bail!(
+            "{program} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    for directory in env::split_paths(&path) {
+        let candidate = directory.join(name);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_executable(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+fn home_dir() -> PathBuf {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn xdg_dir(variable: &str, fallback: &str) -> PathBuf {
+    match env::var_os(variable) {
+        Some(value) if Path::new(&value).is_absolute() => PathBuf::from(value),
+        _ => home_dir().join(fallback),
+    }
+}
+
+fn data_dir() -> PathBuf {
+    xdg_dir("XDG_DATA_HOME", ".local/share").join("anix/rea")
+}
+
+fn config_home() -> PathBuf {
+    xdg_dir("XDG_CONFIG_HOME", ".config")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chooses_the_platform_plugin_asset() {
+        let asset = plugin_asset().unwrap();
+        if cfg!(target_os = "macos") {
+            assert!(asset.url.ends_with(MACOS_PLUGIN_ASSET));
+            assert_eq!(asset.sha256, MACOS_PLUGIN_SHA256);
+        } else {
+            assert!(asset.url.ends_with(LINUX_PLUGIN_ASSET));
+            assert_eq!(asset.sha256, LINUX_PLUGIN_SHA256);
+        }
+    }
+
+    #[test]
+    fn recognizes_installer_kinds() {
+        assert_eq!(
+            installer_kind(Path::new("ida-free_9.1.run")),
+            Some(InstallerKind::Shell)
+        );
+        assert_eq!(
+            installer_kind(Path::new("ida-free.deb")),
+            Some(InstallerKind::Deb)
+        );
+        assert_eq!(
+            installer_kind(Path::new("ida-free.tar.gz")),
+            Some(InstallerKind::Tar)
+        );
+        assert_eq!(
+            installer_kind(Path::new("ida-free.dmg")),
+            Some(InstallerKind::Dmg)
+        );
+        assert_eq!(
+            installer_kind(Path::new("ida-free.pkg")),
+            Some(InstallerKind::Pkg)
+        );
+        assert_eq!(
+            installer_kind(Path::new("ida-free.zip")),
+            Some(InstallerKind::Zip)
+        );
+        assert_eq!(installer_kind(Path::new("README")), None);
+    }
+
+    #[test]
+    fn ida_registration_is_attached_native_loopback() {
+        let value: serde_json::Value = serde_json::from_str(IDA_REGISTRATION).unwrap();
+        assert_eq!(value["mode"], "attached");
+        assert_eq!(value["protocol"], "native");
+        assert_eq!(value["url"], "http://127.0.0.1:13337/mcp");
+    }
+
+    #[test]
+    fn finds_an_ida_tree_and_its_plugin_directory() {
+        let root = env::temp_dir().join(format!(
+            "anix-rea-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let install = root.join("ida-free-9.4");
+        fs::create_dir_all(&install).unwrap();
+        fs::write(install.join("ida64"), b"").unwrap();
+        assert_eq!(
+            find_ida_binary_dir(&install, 0),
+            Some(install.clone())
+        );
+        assert_eq!(ida_plugin_dir(&install), install.join("plugins"));
+        let app = root.join("IDA Free.app");
+        fs::create_dir_all(&app).unwrap();
+        assert_eq!(ida_plugin_dir(&app), app.join("Contents/MacOS/plugins"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writes_only_when_content_changes() {
+        let root = env::temp_dir().join(format!(
+            "anix-rea-write-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("nested/ida-mcp.json");
+        assert!(write_if_changed(&path, IDA_REGISTRATION.as_bytes(), 0o644).unwrap());
+        assert!(!write_if_changed(&path, IDA_REGISTRATION.as_bytes(), 0o644).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), IDA_REGISTRATION);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignores_an_empty_managed_ida_directory() {
+        let root = env::temp_dir().join(format!(
+            "anix-rea-ida-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data = root.join("data");
+        fs::create_dir_all(data.join("ida-free")).unwrap();
+        assert_eq!(managed_ida_root(&data), None);
+        fs::write(data.join("ida-free/ida64"), b"").unwrap();
+        assert_eq!(managed_ida_root(&data), Some(data.join("ida-free")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skill_check_requires_real_bundled_files() {
+        let root = env::temp_dir().join(format!(
+            "anix-rea-skill-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = root.join("config");
+        let skill = config.join("opencode/skills/reverse-engineer-anything");
+        fs::create_dir_all(skill.join("references")).unwrap();
+        for rel in SKILL_FILES {
+            fs::write(skill.join(rel), b"test").unwrap();
+        }
+        assert_eq!(check_skill(&config).status, Status::Ok);
+        fs::remove_file(skill.join("references/desktop-build.md")).unwrap();
+        assert_eq!(check_skill(&config).status, Status::Action);
+        let other = root.join("broken-config");
+        let linked = other.join("opencode/skills/reverse-engineer-anything");
+        fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&skill, &linked).unwrap();
+        assert_eq!(check_skill(&other).status, Status::Action);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn xdg_dir_uses_an_absolute_override_only() {
+        let previous = env::var_os("XDG_DATA_HOME");
+        env::set_var("XDG_DATA_HOME", "/tmp/example-data");
+        assert_eq!(data_dir(), PathBuf::from("/tmp/example-data/anix/rea"));
+        env::set_var("XDG_DATA_HOME", "relative");
+        assert!(data_dir().ends_with("anix/rea"));
+        match previous {
+            Some(value) => env::set_var("XDG_DATA_HOME", value),
+            None => env::remove_var("XDG_DATA_HOME"),
+        }
+    }
+}

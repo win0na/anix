@@ -828,6 +828,7 @@ docs/herdr.md 75 450
 docs/troubleshooting.md 115 660
 docs/how-it-works.md 190 1350
 docs/rex.md 140 950
+docs/rea.md 70 450
 EOF
 
 echo "==> docs voice"

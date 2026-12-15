@@ -53,7 +53,7 @@ track nixpkgs 26.05 and stop when that channel does. Allow about 5 GB of disk.
 
 ## Docs
 
-[Install](docs/install.md) · [How it works](docs/how-it-works.md) · [Rex](docs/rex.md) · [Reference](docs/reference.md) · [Operate](docs/operate.md) · [Troubleshooting](docs/troubleshooting.md) · [Herdr](docs/herdr.md) · [iOS](docs/ios.md)
+[Install](docs/install.md) · [How it works](docs/how-it-works.md) · [Rex](docs/rex.md) · [Reference](docs/reference.md) · [Operate](docs/operate.md) · [Troubleshooting](docs/troubleshooting.md) · [Herdr](docs/herdr.md) · [iOS](docs/ios.md) · [REA](docs/rea.md)
 
 ## License
 

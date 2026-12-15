@@ -3,6 +3,12 @@ final: prev:
 {
   anix-cli = final.callPackage ../pkgs/anix-cli { };
   fff-mcp = final.callPackage ../pkgs/fff-mcp { };
+  jadx-headless-mcp = final.callPackage ../pkgs/jadx-headless-mcp { };
+  kuna = final.callPackage ../pkgs/kuna { };
+  rea = final.callPackage ../pkgs/rea { };
+  # mitmproxy 12.3's TLS tests reject two expired vendor certificates when
+  # built after 2026-12; skip the test suite so the package remains usable.
+  mitmproxy = prev.mitmproxy.overrideAttrs (_: { doInstallCheck = false; });
   opencode-official = final.callPackage ../pkgs/opencode-official { };
   opencode-launcher = final.callPackage ../pkgs/opencode-launcher { };
   ttt = final.callPackage ../pkgs/ttt { };

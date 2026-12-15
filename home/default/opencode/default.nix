@@ -1,5 +1,56 @@
-{ lib, pkgs, ... }:
+{ config, lib, pkgs, ... }:
 
+let
+  available = name:
+    builtins.hasAttr name pkgs
+    && lib.meta.availableOn pkgs.stdenv.hostPlatform pkgs.${name}
+    && !(pkgs.${name}.meta.broken or false);
+  reaEnvironment =
+    {
+      REA_KUNA_COMMAND = "${pkgs.kuna}/bin/kuna";
+      REA_JADX_MCP_JAR =
+        "${pkgs.jadx-headless-mcp}/share/jadx-headless-mcp/jadx-headless-mcp-0.8.0-all.jar";
+      REA_OBJDUMP_COMMAND = "${pkgs.binutils}/bin/objdump";
+      REA_RIZIN_COMMAND = "${pkgs.rizin}/bin/rizin";
+      REA_APKTOOL_COMMAND = "${pkgs.apktool}/bin/apktool";
+      REA_MITMDUMP_COMMAND = "${pkgs.mitmproxy}/bin/mitmdump";
+      REA_TSHARK_COMMAND = "${pkgs.wireshark-cli}/bin/tshark";
+      REA_CAPINFOS_COMMAND = "${pkgs.wireshark-cli}/bin/capinfos";
+      REA_BINWALK_COMMAND = "${pkgs.binwalk}/bin/binwalk";
+      REA_IDA_MCP_CONFIG = "${config.xdg.dataHome}/anix/rea/ida-mcp.json";
+    }
+    // lib.optionalAttrs (available "ghidra") {
+      GHIDRA_INSTALL_DIR = "${pkgs.ghidra}/lib/ghidra";
+    }
+    // lib.optionalAttrs (available "jdk25") {
+      JAVA_HOME = pkgs.jdk25.home;
+    }
+    // lib.optionalAttrs (pkgs.stdenv.hostPlatform.isLinux && available "gdb") {
+      REA_GDB_COMMAND = "${pkgs.gdb}/bin/gdb";
+    };
+  opencodeBase = builtins.fromJSON (builtins.readFile ./opencode.json);
+  opencodeConfig = pkgs.writeText "opencode.json" (
+    builtins.toJSON (
+      opencodeBase
+      // {
+        mcp = (opencodeBase.mcp or { }) // {
+          servers = (opencodeBase.mcp.servers or { }) // {
+            rea = {
+              type = "local";
+              command = [
+                "${pkgs.nodejs}/bin/node"
+                "${pkgs.rea}/lib/node_modules/rea-agents/scripts/rea.mjs"
+                "mcp"
+              ];
+              environment = reaEnvironment;
+            };
+          };
+        };
+      }
+    )
+    + "\n"
+  );
+in
 {
   imports = [ ./service.nix ];
 
@@ -66,6 +117,45 @@
         fi
         install -m 644 "$src" "$dst"
       }
+      # REA checks the installed workflow as real files, not symlinks, so copy
+      # the bundled skill from the pinned package instead of linking it.
+      install_rea_skill() {
+        src=${pkgs.rea}/share/rea/skills/reverse-engineer-anything
+        dst="$HOME/.config/opencode/skills/reverse-engineer-anything"
+        [ -d "$src" ] || return 0
+        changed=0
+        if [ -L "$dst" ] || [ ! -d "$dst" ]; then
+          changed=1
+        else
+          for rel in \
+            SKILL.md \
+            references/connection-and-recovery.md \
+            references/native-and-artifacts.md \
+            references/javascript-applications.md \
+            references/android-applications.md \
+            references/runtime-observation.md \
+            references/evidence-workflows.md \
+            references/environments.md \
+            references/desktop-build.md; do
+            if ! cmp -s "$src/$rel" "$dst/$rel" 2>/dev/null; then
+              changed=1
+              break
+            fi
+          done
+        fi
+        if [ "$changed" -eq 0 ]; then return 0; fi
+        if [ -e "$dst" ] && [ ! -L "$dst" ]; then
+          backup_dir="$HOME/.local/state/anix/opencode-backups"
+          mkdir -p "$backup_dir"
+          backup="$backup_dir/reverse-engineer-anything.$(date +%Y%m%d%H%M%S).$$"
+          cp -a "$dst" "$backup"
+          echo "anix: backed up $dst to $backup"
+        fi
+        rm -rf "$dst"
+        mkdir -p "$(dirname "$dst")"
+        cp -r "$src" "$dst"
+        chmod -R u+w,go-w "$dst"
+      }
       # `session.scrollbar` is a persisted toggle, not a managed default.
       # Keep the live value when installing cli.json so a switch does not
       # turn the scrollbar back on in a running TUI.
@@ -88,7 +178,8 @@
       mkdir -p "$HOME/.config/opencode/opencode-quota"
       # opencode.ai stays off Headroom: its Responses WebSocket path dials
       # OpenAI and returns 401 for an OpenCode token.
-      install_config ${./opencode.json} "$HOME/.config/opencode/opencode.json"
+      install_config ${opencodeConfig} "$HOME/.config/opencode/opencode.json"
+      install_rea_skill
       install_cli_config ${./cli.json} "$HOME/.config/opencode/cli.json"
       install_config ${./oh-my-opencode-slim.json} "$HOME/.config/opencode/oh-my-opencode-slim.json"
       install_config ${./opencode-quota/settings.jsonc} "$HOME/.config/opencode/opencode-quota/settings.jsonc"

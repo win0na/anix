@@ -26,6 +26,7 @@ mod nix;
 mod probe;
 mod proc;
 mod provision;
+mod rea;
 mod rex;
 mod rex_mac;
 mod secrets;
@@ -93,13 +94,14 @@ fn json_supported(command: &Command) -> bool {
         Command::Ios(args) => matches!(args.command, ios::Command::Doctor | ios::Command::Devices),
         Command::Tailscale(args) => matches!(&args.command, tailscale::Command::Status),
         Command::Rex(args) => matches!(&args.command, rex::Command::Status | rex::Command::Ide(_)),
+        Command::Rea(args) => matches!(args.command, rea::Command::Status),
         _ => false,
     }
 }
 
 const JSON_UNSUPPORTED: &str =
     "--json is only supported by doctor, ios doctor, ios devices, tailscale status, rex status, \
-     rex ide, and rebuild; other commands reject it";
+     rex ide, rea status, and rebuild; other commands reject it";
 
 /// The error envelope a `--json` caller sees when the command cannot produce
 /// its normal payload. The struct keeps `ok` before `error` on the wire.
@@ -141,6 +143,7 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Doctor(args) => doctor::run(&ui, args),
         Command::Tailscale(args) => tailscale::run(&ui, &args),
         Command::Rex(args) => rex::run(&ui, &args),
+        Command::Rea(args) => rea::run(&ui, args),
         Command::Interop(args) => interop::run(&ui, &args),
         Command::Install(args) => install::run(&ui, &args),
         Command::Mac(args) => {

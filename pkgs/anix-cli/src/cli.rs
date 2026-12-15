@@ -37,8 +37,8 @@ pub struct Cli {
     pub no_progress: bool,
 
     /// Print machine-readable JSON on stdout (doctor, ios doctor, ios devices,
-    /// tailscale status, rex status, rex ide, rebuild); other commands reject
-    /// it.
+    /// tailscale status, rex status, rex ide, rea status, rebuild); other
+    /// commands reject it.
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -81,6 +81,8 @@ pub enum Command {
     Tailscale(crate::tailscale::Args),
     /// Operate the Rex server.
     Rex(crate::rex::Args),
+    /// Set up REA and inspect reverse-engineering tools.
+    Rea(crate::rea::Args),
     /// Check Windows interop and elevation, and print the fix (WSL).
     Interop(InteropArgs),
     /// Rebuild a host.

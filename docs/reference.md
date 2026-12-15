@@ -27,7 +27,7 @@ anix [OPTIONS] <COMMAND>
 | `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too. ANIX_QUIET sets the same count when the flag is absent. Quiet wins when both quiet and verbose are set. |
 | `-v, --verbose` | `0` | Add detail. The flag is still a count for compatibility, but levels above one add no detail. ANIX_VERBOSE sets the count when the flag is absent. Quiet wins when both quiet and verbose are set. |
 | `--no-progress` |  | Disable spinners and rom |
-| `--json` |  | Print machine-readable JSON on stdout (doctor, ios doctor, ios devices, tailscale status, rex status, rex ide, rebuild); other commands reject it |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, ios doctor, ios devices, tailscale status, rex status, rex ide, rea status, rebuild); other commands reject it |
 | `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 Every subcommand accepts these options.
@@ -43,6 +43,7 @@ Every subcommand accepts these options.
 | `anix doctor` | Check this machine and report what is missing |
 | `anix tailscale` | Report or change host Tailscale |
 | `anix rex` | Operate the Rex server |
+| `anix rea` | Set up REA and inspect reverse-engineering tools |
 | `anix interop` | Check Windows interop and elevation, and print the fix (WSL) |
 | `anix rebuild` | Rebuild a host |
 | `anix mount-src` | Mount the anix project root over NFS (macOS) |
@@ -413,6 +414,28 @@ Enable Rex in local/host.toml and switch
 
 Disable Rex, remove the enrolment record, and remove the macOS agent plists
 
+### `anix rea`
+
+Set up REA and inspect reverse-engineering tools
+
+| Command | What it does |
+| --- | --- |
+| `anix rea status` | Report REA, OpenCode wiring, and reverse-engineering tools |
+| `anix rea setup` | Install the IDA Free MCP plugin and write the managed IDA registration |
+
+### `anix rea status`
+
+Report REA, OpenCode wiring, and reverse-engineering tools
+
+### `anix rea setup`
+
+Install the IDA Free MCP plugin and write the managed IDA registration
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--ida-installer <PATH>` |  | Local official IDA Free installer to unpack and inspect |
+| `--accept-ida-license` |  | Confirm your own official IDA Free copy and accept its licence |
+
 ### `anix interop`
 
 Check Windows interop and elevation, and print the fix (WSL)
@@ -571,6 +594,20 @@ The `anix` login is `[a-z_][a-z0-9_-]*`. `amac` accepts letters, digits, dot, un
 
 A fresh install writes both as `true`. An existing checkout with no `host.toml` keeps both off until `anix tailscale enable` or `anix install --tailscale` (host node) or `anix rex enable` (Rex). A Mac with a copied `local/` counts as existing. `--no-tailscale` writes both off. The file is host-local and machine-written: comments survive a rewrite, and an unknown key is rejected.
 
+The managed `mcp.servers.rea` entry in `~/.config/opencode/opencode.json` sets these environment defaults for the REA MCP server:
+
+| Variable | Value |
+| --- | --- |
+| `REA_KUNA_COMMAND` | Managed `kuna` binary |
+| `REA_JADX_MCP_JAR` | Managed `jadx-headless-mcp` JAR |
+| `REA_IDA_MCP_CONFIG` | `$XDG_DATA_HOME/anix/rea/ida-mcp.json`, default `~/.local/share/anix/rea/ida-mcp.json` |
+| `REA_OBJDUMP_COMMAND`, `REA_RIZIN_COMMAND`, `REA_APKTOOL_COMMAND` | Managed `objdump`, `rizin`, and `apktool` |
+| `REA_MITMDUMP_COMMAND`, `REA_TSHARK_COMMAND`, `REA_CAPINFOS_COMMAND` | Managed `mitmdump`, `tshark`, and `capinfos` |
+| `REA_BINWALK_COMMAND` | Managed `binwalk` |
+| `REA_GDB_COMMAND` | Managed `gdb` on Linux |
+| `GHIDRA_INSTALL_DIR` | Managed Ghidra install directory when available |
+| `JAVA_HOME` | Managed JDK 25 home when available |
+
 ## Exit codes
 
 | Code | Meaning |
@@ -578,7 +615,7 @@ A fresh install writes both as `true`. An existing checkout with no `host.toml` 
 | 0 | The command finished |
 | 1 | The command failed |
 | 2 | Bad usage or an invalid value |
-| 3 | A human has to act first: a password, Tailscale login or key, Rex enrollment, WSL networking, App Management, FileVault, Remote Login |
+| 3 | A human has to act first: a password, Tailscale login or key, Rex enrollment, WSL networking, App Management, FileVault, Remote Login, REA setup |
 | 5 | apw is unavailable or not supported on this host |
 
 ## Paths
@@ -593,6 +630,11 @@ A fresh install writes both as `true`. An existing checkout with no `host.toml` 
 | `~/.config/sops/age/keys.txt` | Personal age key |
 | `~/.ssh/mac-builder` | Builder key used for host-to-host SSH |
 | `~/.local/bin/apw` | Installed apw binary |
+| `~/.config/opencode/skills/reverse-engineer-anything` | Managed REA workflow skill files |
+| `~/.local/share/anix/rea/ida-free` | IDA Free installed from a local official installer |
+| `~/.local/share/anix/rea/ida-free-mcp` | Verified `ida-free-mcp` plugin staged by `anix rea setup` |
+| `~/.local/share/anix/rea/ida-mcp.json` | REA registration pointing at the local IDA MCP endpoint |
+| `~/.idapro/plugins/ida_mcp.so` | IDA MCP plugin on Linux (`ida_mcp.dylib` on macOS) |
 | `~/.config/anix/install.status` | Exit status written when the tmux install finishes |
 | `~/.local/lib/apw` | apw stamp and GC roots |
 
