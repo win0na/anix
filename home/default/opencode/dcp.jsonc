@@ -10,8 +10,10 @@
 
   // Compress automatically at the soft limits. The dcp-fix plugin's compress
   // guard rejects any range that touches an existing compressed block, so
-  // summaries cannot nest; native compaction at 400k remains the hard reset.
-  // Dedup and error purging still run automatically.
+  // summaries cannot nest. Max-context warnings require compression of an
+  // eligible raw span even mid-task; native compaction at 400k remains the
+  // hard backstop, not the normal path. Dedup and error purging still run
+  // automatically.
   "manualMode": {
     "enabled": false,
     "automaticStrategies": true
@@ -22,19 +24,20 @@
     "permission": "allow",
 
     // Absolute token limits keep the same ceiling on any model.
-    // 250k max / 180k min: strong nudges start above 250k, softer reminders
-    // above 180k, leaving room under native compaction at 400k.
-    "maxContextLimit": 250000,
-    "minContextLimit": 180000,
+    // 160k max / 120k min: mandatory max warnings start above 160k, softer
+    // reminders above 120k, leaving enough headroom for compression before
+    // native compaction at 400k.
+    "maxContextLimit": 160000,
+    "minContextLimit": 120000,
 
-    // Remind at most every 10th fetch, not every one.
-    "nudgeFrequency": 10,
-    // Iteration reminders only after 60 messages without user input.
-    "iterationNudgeThreshold": 60,
+    // Remind every 2nd eligible message above the limit.
+    "nudgeFrequency": 2,
+    // Iteration reminders after 30 messages without user input.
+    "iterationNudgeThreshold": 30,
     "nudgeForce": "soft",
 
     // Summary tokens count toward context but do not raise the ceiling;
-    // the 250k target stays fixed instead of drifting upward.
+    // the 160k target stays fixed instead of drifting upward.
     "summaryBuffer": false,
     "protectUserMessages": false
   },

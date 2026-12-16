@@ -1,10 +1,11 @@
 SPAN SIZE
-A compress call must fold a whole finished phase, not a few recent messages.
-- HARD FLOOR: the range must cover at least 20 messages or 20k removed tokens, whichever is larger. If the widest closed span is smaller, do not call compress; keep working and wait for the next phase boundary.
-- Prefer the oldest closed raw span. Never compress the most recent tail just because a nudge arrived.
-- Never compress the active working set or a span that is still under investigation.
+A compress call folds a closed span of raw messages, not the active working set or a short tail of recent messages.
+- HARD FLOOR: the range must cover at least 20 messages or 20k removed tokens, whichever is larger. If no eligible raw span meets the floor, do not call compress.
+- Prefer the oldest closed raw span and one wide range over several small ones. Batch every independent eligible range into one call.
+- A max-context warning requires immediate action: if an eligible raw span after the last active compressed block exists, compress it before continuing, even in the middle of a task. Do not defer to a phase boundary. Finish only a critical atomic step first.
+- Never compress the active working set (files under edit, investigation still open, plan not yet executed) or the most recent raw tail just because a reminder arrived.
 - Never include an existing compressed block. Select only raw messages after the last active block's end ID.
-- Batch every independent eligible range into one call.
+- If only summaries or the active working set remain, do not call compress; continue and let native compaction at 400k reset the session.
 
 Collapse a range in the conversation into a detailed summary.
 

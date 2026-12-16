@@ -1,5 +1,5 @@
-You have been iterating for a while. Check whether a wide, closed portion of raw history is now ready to fold.
+You have been iterating for a while without a user message. Context growth from repeated tool output is now the main risk.
 
-Compress only when the span is large and clearly resolved: at least 20 messages or 20k removed tokens, ideally at least a fifth of the current context. Pick the widest safe range of raw messages after any active compressed block and batch independent ranges in a single call.
+If an eligible raw span of at least 20 messages or 20k removed tokens exists after the last active compressed block, call the `compress` tool on the widest closed span now before continuing. Compress even mid-task; a phase boundary is not required. Prefer one wide range and batch independent ranges in one call.
 
-Never include or start at an existing compressed block, and never select a span overlapping one. Do not compress the working set or a short tail of recent messages. If no raw span meets the floor, do not call compress; ignore this reminder and continue working.
+Leave the active working set and newest raw tail uncompressed. Never start at, overlap, or include an existing compressed block. If no raw span meets the floor, continue working and keep new tool output small.

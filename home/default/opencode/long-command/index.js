@@ -24,12 +24,15 @@ Then decide:
   Hand off.
 
 Context rules for the remainder:
-- DCP compresses automatically at its soft limits (250k max / 180k min). When
-  a nudge fires, fold only a closed span of raw messages after the last active
-  compressed block. Never use a block ID as a boundary or fold an existing
-  summary; the dcp-fix compress guard rejects ranges that touch active blocks.
-  If only summaries or the active working set remain, skip the compression and
-  let native compaction reset the session. Keep the active working set.
+- DCP compresses automatically at its soft limits (160k max / 120k min). Above
+  the max, the context-limit warning is mandatory when an eligible raw span
+  exists: fold the oldest closed raw messages after the last active compressed
+  block before continuing, even mid-task. At the min, scheduled and iteration
+  reminders keep context from drifting. Never use a block ID as a boundary or
+  fold an existing summary; the dcp-fix compress guard rejects ranges that
+  touch active blocks.
+- If only summaries or the active working set remain, skip compression and let
+  native compaction reset the session. Keep the active working set.
 - \`/dcp-compress\` remains available at a phase boundary. Make one pass over a
   closed raw span after any active block, then stop; if no eligible raw span
   exists, say the session should be handed off.
@@ -39,7 +42,9 @@ Context rules for the remainder:
 - Work from artifacts, not memory. Do not re-read files or logs already
   distilled in the progress file. Delegate new exploration to subagents and
   require 1-2k-token summaries.
-- Keep large tool output out of the main context.
+- Keep large tool output out of the main context: scope reads and searches, and
+  inspect the saved output file for truncated shell results instead of dumping
+  whole files or logs.
 
 Working rules stay unchanged: fff for search, focused checks while editing, the
 full gate before a signed commit, one concern per commit, and leave unrelated

@@ -1,5 +1,5 @@
-Before compressing, size the opportunity.
+Evaluate the conversation for compressible ranges.
 
-Compress only if a wide, closed span of raw messages has accumulated since your last compression and since the last active compressed block: at least 20 messages or 20k removed tokens, ideally at least a fifth of the current context. Prefer the widest safe range and batch independent ranges in one call.
+When context is at or above the soft min, fold the widest closed raw span after the last active compressed block now, even mid-task, if it meets the hard floor of at least 20 messages or 20k removed tokens. Batch independent ranges in one call.
 
-Never start at or include an existing compressed block. If no raw span meets that floor, do not call compress. Ignore this reminder and continue working - a compression that saves little costs more than it saves.
+Prefer one wide range over several small ones. Leave the active working set and newest raw tail uncompressed. Never start at, overlap, or include an existing compressed block. If no raw span meets the floor, continue working; do not compress blocks or active work.
