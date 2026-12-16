@@ -390,7 +390,7 @@ in
     useUserPackages = true;
     backupFileExtension = "hm-backup";
     sharedModules = [ ../../modules/home ];
-    extraSpecialArgs = { inherit inputs userName macUserName macHost projectsDir projectsPath; };
+    extraSpecialArgs = { inherit inputs userName macUserName macHost projectsDir projectsPath rexEnabled; };
     users.${userName} = {
       imports = [
         ../../home/default

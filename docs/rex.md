@@ -28,6 +28,10 @@ machine.
 `anix rex disable` writes `rex = false` and removes enrollment. On macOS it
 also unloads all four LaunchAgents; the app stays open until you quit it.
 
+A switch also installs the `rex` skill for OpenCode in
+`~/.agents/skills/rex`. Run `rex skill setup --agent opencode` to refresh it
+without a switch.
+
 ## Linux
 
 The server runs as your user in the `rex` group. Its socket is

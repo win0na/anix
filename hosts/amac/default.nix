@@ -524,7 +524,7 @@ in
       inputs.rex.homeManagerModules.default
     ];
     extraSpecialArgs = {
-      inherit inputs userName macHost anixHost anixUser projectsDir builderKey;
+      inherit inputs userName macHost anixHost anixUser projectsDir builderKey rexEnabled;
       projectsPath = mountPoint;
       macUserName = null;
     };

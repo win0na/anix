@@ -1,6 +1,15 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, inputs, rexEnabled ? false, ... }:
 
 let
+  # Rex ships a stub skill that tells an agent to load the guide from the
+  # installed CLI. `rex skill setup` writes it under ~/.agents/skills/rex,
+  # which OpenCode scans through its compatibility source. Intel macOS uses
+  # the helper in the app bundle because the Rex flake has no Intel build.
+  rexPackage = inputs.rex.packages.${pkgs.stdenv.hostPlatform.system}.rex or null;
+  rexBin =
+    if rexPackage != null
+    then "${rexPackage}/bin/rex"
+    else "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
   available = name:
     builtins.hasAttr name pkgs
     && lib.meta.availableOn pkgs.stdenv.hostPlatform pkgs.${name}
@@ -206,6 +215,20 @@ in
       find "$HOME/.config/opencode/logs/dcp" -type d -empty -delete 2>/dev/null || true
     fi
   '';
+
+  # Rex's skill is a stub that follows the installed CLI, so rerun setup on
+  # every switch to keep it current. A foreign skill is left alone and
+  # reported as a warning instead of failing the switch.
+  home.activation.rexSkill = lib.mkIf rexEnabled (lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    if [ -z "''${DRY_RUN:-}" ]; then
+      rex=${lib.escapeShellArg rexBin}
+      if [ -x "$rex" ]; then
+        if ! output=$("$rex" skill setup --agent opencode 2>&1); then
+          echo "anix: rex skill setup failed: $output" >&2
+        fi
+      fi
+    fi
+  '');
 
   # The official binary self-updates in place; activation supplies the pinned
   # seed only when that copy is missing, so upgrades survive a rebuild.
