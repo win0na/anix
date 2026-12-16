@@ -1548,7 +1548,8 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
     // the switch can drop an SSH session before any post-switch step runs.
     let windows_named = crate::tailscale::prepare_host_switch(ui, nix.root)?;
     ui.step("switching anix");
-    let flake = format!("{}#anix", nix.flake());
+    let staged = crate::commands::stage_checkout(nix.root)?;
+    let flake = staged.flake("anix");
     // `/tmp` is a tmpfs and a from-source build fills it, which shows up
     // as SIGBUS or EIO. `/var/lib/anix-build` and `/var/lib/anix-tmp` are on
     // the root disk, and their parent `/var/lib` is 0755, not world-writable:
@@ -1581,6 +1582,7 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
         &log,
         "rebuilding anix",
     )?;
+    drop(staged);
     match ran.code() {
         Some(0) => {}
         Some(4) => {

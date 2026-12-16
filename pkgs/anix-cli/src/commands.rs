@@ -1,7 +1,9 @@
 use std::env;
 use std::fs;
 use std::io::IsTerminal;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
 use serde_json::json;
@@ -162,7 +164,15 @@ pub fn rebuild(
             // A rebuild is also a switch: rename Windows first, then repair
             // the Linux node's DNS label afterwards.
             let windows_named = crate::tailscale::prepare_host_switch(ui, root)?;
-            let flake = format!("{}#anix", nix.flake());
+            let staged = if ui.dry_run {
+                None
+            } else {
+                Some(stage_checkout(root)?)
+            };
+            let flake = match &staged {
+                Some(staged) => staged.flake("anix"),
+                None => format!("{}#anix", nix.flake()),
+            };
             // `/tmp` is a tmpfs and a from-source build fills it, which
             // shows up as SIGBUS or EIO. `/var/lib/anix-build` and
             // `/var/lib/anix-tmp` are on the root disk, and their parent
@@ -205,6 +215,7 @@ pub fn rebuild(
                 &log,
                 supports_log_format("nixos-rebuild"),
             )?;
+            drop(staged);
             if !ran.ok() {
                 ui.fail("rebuild failed");
                 tail_failed(ui, &log);
@@ -490,7 +501,15 @@ fn rebuild_mac_local(ui: &Ui, nix: &nix::Nix) -> Result<u8> {
         }
         other => bail!("unsupported Mac architecture: {other}"),
     };
-    let flake = format!("{}#{attr}", nix.flake());
+    let staged = if ui.dry_run {
+        None
+    } else {
+        Some(stage_checkout(nix.root)?)
+    };
+    let flake = match &staged {
+        Some(staged) => staged.flake(attr),
+        None => format!("{}#{attr}", nix.flake()),
+    };
     let log = rebuild_log();
     if !ui.dry_run {
         let sudo = ui.run("sudo", &["-v"])?;
@@ -511,6 +530,7 @@ fn rebuild_mac_local(ui: &Ui, nix: &nix::Nix) -> Result<u8> {
         &log,
         supports_log_format("darwin-rebuild"),
     )?;
+    drop(staged);
     if !ran.ok() {
         ui.fail("rebuild failed");
         tail_failed(ui, &log);
@@ -555,6 +575,65 @@ pub(crate) fn tail_failed(ui: &Ui, log: &Path) {
     if raw.exists() {
         ui.note(&format!("raw log: {}", raw.display()));
     }
+}
+
+static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A throwaway copy of the checkout inputs for a `path:` flake. The leaf keeps
+/// the checkout's basename so Nix's source name stays stable across runs;
+/// `Drop` removes the whole staging parent.
+pub(crate) struct StagedCheckout {
+    parent: PathBuf,
+    root: PathBuf,
+}
+
+impl StagedCheckout {
+    pub(crate) fn flake(&self, attr: &str) -> String {
+        format!("path:{}#{attr}", self.root.display())
+    }
+}
+
+impl Drop for StagedCheckout {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.parent);
+    }
+}
+
+/// Copy only the source inputs a flake needs. Untracked Cargo `target` trees
+/// otherwise dominate the copy a `path:` flake makes on every switch.
+pub(crate) fn stage_checkout(root: &Path) -> Result<StagedCheckout> {
+    let id = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let parent = env::temp_dir().join(format!("anix-stage-{}-{id}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&parent)
+        .with_context(|| format!("could not create {}", parent.display()))?;
+    let leaf = root
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("anix"));
+    let staged = StagedCheckout {
+        root: parent.join(leaf),
+        parent,
+    };
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&staged.root)
+        .with_context(|| format!("could not create {}", staged.root.display()))?;
+    let script = format!(
+        "set -o pipefail; tar -C {} --exclude='./.git' --exclude='./node_modules' --exclude='./target' --exclude='./pkgs/*/target' --exclude='./result' --exclude='./result-*' -cf - . | tar -C {} -xf -",
+        quote(&root.display().to_string()),
+        quote(&staged.root.display().to_string())
+    );
+    let copied = proc::run("bash", &["-c", &script], Mode::Capture)?;
+    if !copied.success() {
+        bail!(
+            "could not stage the checkout for the switch: {}",
+            copied.stderr.trim()
+        );
+    }
+    Ok(staged)
 }
 
 fn rebuild_log() -> PathBuf {
@@ -612,10 +691,11 @@ fn rebuild_label(args: &[String]) -> Option<&'static str> {
 const REBUILD_NOISE: &str = r"^(building the system configuration[.][.][.]|Checking switch inhibitors[.][.][.] done|switching to system configuration |activating the configuration[.][.][.]|setting up /(run/booted-system|bin|sbin|etc|sbin/init shim)[.][.][.]|sops-install-secrets: Imported |reloading user units for |restarting the following user units: |restarting sysinit-reactivation[.]target$|finished switching to system configuration |Done[.] The new configuration is |debug: nixos_rebuild[.])";
 
 /// The rom pipeline: `tee` keeps the raw `--log-format internal-json` stream
-/// for debugging, and awk drops nixos-rebuild's routine switch chatter while
-/// leaving errors and warnings. rom renders the build on stderr; `tail_failed`
-/// replays the raw stream on failure rather than a rendered file. `pipefail`
-/// makes a failed switch fail the pipeline.
+/// for debugging, and awk drops nixos-rebuild's routine switch chatter and raw
+/// builder log records while leaving errors and warnings. rom renders the
+/// build directly on stderr; `tail_failed` replays the raw stream on failure
+/// rather than a rendered file. `pipefail` makes a failed switch fail the
+/// pipeline.
 fn rom_pipeline(ui: &Ui, program: &str, args: &[String], log: &Path) -> String {
     let log_text = log.display().to_string();
     let raw_text = format!("{log_text}.raw");
@@ -644,19 +724,16 @@ fn rom_pipeline(ui: &Ui, program: &str, args: &[String], log: &Path) -> String {
     pipeline.push_str(" --log-format internal-json 2>&1 | tee ");
     pipeline.push_str(&quote(&raw_text));
     let filter = format!(
-        "BEGIN {{ noise = \"{REBUILD_NOISE}\"; lists = 0 }} {{ if ($0 ~ /action\":\"msg/) {{ if ($0 ~ /msg\":\"these [0-9]+ (derivations|paths) will be (built|fetched)/) {{ lists = 1; next }} if (lists && $0 ~ /msg\":\"  \\/nix\\/store\\//) next; lists = 0 }} else lists = 0; if ($0 !~ noise) {{ print; fflush() }} }}"
+        "BEGIN {{ noise = \"{REBUILD_NOISE}\"; lists = 0 }} {{ if ($0 ~ /action\":\"result/ && $0 ~ /type\":101/) next; if ($0 ~ /action\":\"msg/) {{ if ($0 ~ /msg\":\"these [0-9]+ (derivations|paths) will be (built|fetched)/) {{ lists = 1; next }} if (lists && $0 ~ /msg\":\"  \\/nix\\/store\\//) next; lists = 0 }} else lists = 0; if ($0 !~ noise) {{ print; fflush() }} }}"
     );
     pipeline.push_str(" | awk ");
     pipeline.push_str(&quote(&filter));
     // The raw stream is kept for `tail_failed`, so keep the live view quiet:
-    // a successful switch needs the graph, not every builder log line. rom
-    // still emits a suppression marker when it hides a builder's logs, and
-    // draws its output on stderr; filter both before the terminal sees them.
-    pipeline.push_str(" | rom --log-lines=0 2>&1 | awk ");
-    pipeline.push_str(&quote(
-        "{ if ($0 !~ /further build logs suppressed/) { print; fflush() } }",
-    ));
-    pipeline.push_str(" >&2");
+    // a successful switch needs the graph, not every builder log line. Drop
+    // Nix builder result records (type 101) before rom sees them, or rom turns
+    // them into suppression markers. rom draws directly to stderr so its live
+    // view stays attached to the terminal.
+    pipeline.push_str(" | rom --log-lines=0 >&2");
     pipeline
 }
 
@@ -1110,15 +1187,84 @@ mod tests {
         );
         assert!(pipeline.contains("/msg\":\"  \\/nix\\/store\\//"), "{pipeline}");
         assert!(
-            pipeline.contains("| rom --log-lines=0 2>&1 | awk "),
+            pipeline.contains("action\":\"result/ && $0 ~ /type\":101/"),
             "{pipeline}"
         );
         assert!(
-            pipeline.contains("further build logs suppressed"),
+            pipeline.ends_with("| rom --log-lines=0 >&2"),
             "{pipeline}"
         );
-        assert!(pipeline.ends_with(" >&2"), "{pipeline}");
+        assert!(
+            !pipeline.contains("further build logs suppressed"),
+            "{pipeline}"
+        );
+        assert!(!pipeline.contains("| rom --log-lines=0 2>&1"), "{pipeline}");
+        assert!(!pipeline.contains("2>&1 | awk"), "{pipeline}");
         assert!(!pipeline.contains("| rom --log-lines=0 | tee"), "{pipeline}");
         assert!(pipeline.contains("fflush()"), "{pipeline}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_checkout_skips_build_outputs_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "anix-stage-test-{}-{}",
+            std::process::id(),
+            STAGE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in [
+            "local",
+            ".git",
+            "node_modules/pkg",
+            "pkgs/anix-cli/target/debug",
+            "pkgs/brew-shim/target",
+            "pkgs/other/src",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for (path, body) in [
+            ("flake.nix", "{}\n"),
+            ("local/host.toml", "tailscale = true\n"),
+            ("pkgs/other/src/lib.rs", "pub fn main() {}\n"),
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            ("node_modules/pkg/index.js", ""),
+            ("pkgs/anix-cli/target/debug/out", "target"),
+            ("pkgs/brew-shim/target/out", "target"),
+            ("result", "symlink"),
+            ("result-1", "symlink"),
+        ] {
+            std::fs::write(root.join(path), body).unwrap();
+        }
+        let staged = stage_checkout(&root).unwrap();
+        let parent = staged.parent.clone();
+        let mode = std::fs::metadata(&parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        assert_eq!(
+            staged.root.file_name().unwrap(),
+            root.file_name().unwrap()
+        );
+        assert_eq!(
+            staged.flake("anix"),
+            format!("path:{}#anix", staged.root.display())
+        );
+        assert!(staged.root.join("flake.nix").is_file());
+        assert!(staged.root.join("local/host.toml").is_file());
+        assert!(staged.root.join("pkgs/other/src/lib.rs").is_file());
+        assert!(!staged.root.join(".git").exists());
+        assert!(!staged.root.join("node_modules").exists());
+        assert!(!staged.root.join("pkgs/anix-cli/target").exists());
+        assert!(!staged.root.join("pkgs/brew-shim/target").exists());
+        assert!(!staged.root.join("result").exists());
+        assert!(!staged.root.join("result-1").exists());
+        drop(staged);
+        assert!(!parent.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
