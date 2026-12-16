@@ -60,6 +60,10 @@ pub const TAILSCALE_AUTHKEY: &str = "tailscale-authkey";
 /// is not set, and the host wrapper exports it for `hcli`.
 pub const HCLI_API_KEY_NAME: &str = "hcli-api-key";
 
+/// The optional Apify API token. The OpenCode launcher exports it as
+/// `APIFY_TOKEN` when it is set.
+pub const APIFY_API_KEY_NAME: &str = "apify-api-key";
+
 /// A key staged by `install.ps1 -AuthKeyFile`. The Windows wrapper converts the
 /// path to its WSL form and passes it through `wsl.exe env`.
 pub const TAILSCALE_KEY_FILE_ENV: &str = "ANIX_TAILSCALE_KEY_FILE";
@@ -965,6 +969,31 @@ impl<'a> Secrets<'a> {
         Ok(())
     }
 
+    /// Prompt for and replace the Apify API token. The encrypted secrets file
+    /// must already exist: a fresh checkout belongs to `anix install`.
+    pub fn set_apify_api_key(&self) -> Result<()> {
+        if self.ui().dry_run {
+            self.ui()
+                .would("prompt for an Apify API token and store it as apify-api-key");
+            return Ok(());
+        }
+        if self.ui().assume_yes {
+            bail!("storing an Apify API token needs a prompt; rerun without --yes");
+        }
+        if !self.file_has_content() {
+            bail!(
+                "{} is missing or empty; run `anix install` before storing apify-api-key",
+                self.file().display()
+            );
+        }
+        self.ensure_sops_for_existing()?;
+        let raw = self.ui().ask_secret("Apify API token:")?;
+        let token = valid_apify_api_token(&raw)?;
+        self.set_value(APIFY_API_KEY_NAME, token)?;
+        self.ui().info("apify-api-key: stored");
+        Ok(())
+    }
+
     /// A restored secrets file may have lost local/.sops.yaml. Recreating it
     /// from the personal key keeps `tailscale key` from storing a value and
     /// then failing at the switch with a bare ENOENT.
@@ -1297,6 +1326,22 @@ fn valid_hcli_api_key(value: &str) -> Result<&str> {
     }
     if !value.starts_with("hrp-") || value.len() < 10 {
         bail!("that does not look like an HCLI API key (expected hrp-…)");
+    }
+    Ok(value)
+}
+
+/// A single-line Apify API token from the console. Never include the candidate
+/// value in an error: it is a secret.
+fn valid_apify_api_token(value: &str) -> Result<&str> {
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("Apify API token must not be empty");
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("Apify API token must be a single line without spaces or control characters");
+    }
+    if !value.starts_with("apify_api_") || value.len() <= "apify_api_".len() {
+        bail!("that does not look like an Apify API token (expected apify_api_…)");
     }
     Ok(value)
 }
@@ -1761,6 +1806,35 @@ mod tests {
             "hrp-control\u{7}",
         ] {
             let error = valid_hcli_api_key(bad).unwrap_err().to_string();
+            assert!(!error.is_empty());
+            if !bad.trim().is_empty() {
+                assert!(!error.contains(bad.trim()), "{error}");
+            }
+        }
+        assert!(has_top_level_key_line(
+            "apify-api-key: ENC[AES256_GCM,data:abc]\n",
+            APIFY_API_KEY_NAME
+        ));
+    }
+
+    #[test]
+    fn the_apify_api_token_validation_rejects_bad_shapes_without_echoing() {
+        assert_eq!(
+            valid_apify_api_token("  apify_api_1234567890 \n").unwrap(),
+            "apify_api_1234567890"
+        );
+        assert!(valid_apify_api_token("apify_api_").is_err());
+        assert!(valid_apify_api_token("apify_api").is_err());
+        for bad in [
+            "",
+            "   ",
+            "hrp-1234567890",
+            "apify_api_has space",
+            "apify_api_has\ttab",
+            "apify_api_has\nnewline",
+            "apify_api_control\u{7}",
+        ] {
+            let error = valid_apify_api_token(bad).unwrap_err().to_string();
             assert!(!error.is_empty());
             if !bad.trim().is_empty() {
                 assert!(!error.contains(bad.trim()), "{error}");

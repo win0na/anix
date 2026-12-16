@@ -91,12 +91,12 @@ A switch adds a missing host recipient before sops activation and refuses when
 it cannot update it, including a Mac without the personal key and without that
 recipient.
 
-Three key names must exist: `mac-builder-key`, `cachix-token`, and
-`mac-login-password`. Optional values may be empty. The host reads the first
-two, amac the third, and `hcli` reads `hcli-api-key`. On Linux,
-`tailscale` or `rex` also require
-`tailscale-authkey`. A fresh `--yes` install with Tailscale on and no key
-continues with no secrets file and leaves both nodes in `needs_login`. One
+Required: `mac-builder-key`, `cachix-token`, and `mac-login-password`; optional
+values may be empty. The host reads the first two, amac the third, `hcli`
+reads `hcli-api-key`, and OpenCode reads `apify-api-key` as `APIFY_TOKEN`.
+On Linux, `tailscale` or `rex` also require `tailscale-authkey`. A fresh
+`--yes` install with Tailscale on and no key continues with no secrets file and
+leaves both nodes in `needs_login`. One
 reusable key serves the host node, the Rex node, and Windows. On macOS the key
 is optional because the apps log in through their GUIs. The builder key is at
 `/etc/nix/mac-builder` with mode 0400, and a missing file warns and asks for

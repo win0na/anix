@@ -44,6 +44,7 @@ Every subcommand accepts these options.
 | `anix tailscale` | Report or change host Tailscale |
 | `anix rex` | Operate the Rex server |
 | `anix rea` | Set up REA and inspect reverse-engineering tools |
+| `anix apify` | Store the Apify API token in sops |
 | `anix interop` | Check Windows interop and elevation, and print the fix (WSL) |
 | `anix rebuild` | Rebuild a host |
 | `anix mount-src` | Mount the anix project root over NFS (macOS) |
@@ -440,6 +441,18 @@ Install the IDA Free MCP plugin and write the managed IDA registration
 
 Store or rotate the sops hcli-api-key
 
+### `anix apify`
+
+Store the Apify API token in sops
+
+| Command | What it does |
+| --- | --- |
+| `anix apify key` | Store or rotate the sops apify-api-key |
+
+### `anix apify key`
+
+Store or rotate the sops apify-api-key
+
 ### `anix interop`
 
 Check Windows interop and elevation, and print the fix (WSL)
@@ -614,7 +627,7 @@ The managed `mcp.servers.rea` entry in `~/.config/opencode/opencode.json` sets t
 | `local/anix.toml` | Machine config |
 | `local/host.toml` | Host Tailscale and Rex feature flags |
 | `local/.sops.yaml` | sops recipients: personal, this host's recipient (and the Mac's once `anix mac` has run), and a recovery key when the encrypted secrets file lists no other recipient |
-| `local/secrets/secrets.yaml` | Encrypted secrets: `mac-builder-key`, `cachix-token`, `mac-login-password`, `tailscale-authkey`, optional `hcli-api-key` |
+| `local/secrets/secrets.yaml` | Encrypted secrets: `mac-builder-key`, `cachix-token`, `mac-login-password`, `tailscale-authkey`, optional `hcli-api-key`, optional `apify-api-key` |
 | `local/mac-builder.pub` | Builder public key installed on the Mac |
 | `~/.config/sops/age/keys.txt` | Personal age key |
 | `~/.ssh/mac-builder` | Builder key used for host-to-host SSH |

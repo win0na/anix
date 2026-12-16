@@ -884,6 +884,71 @@ SH
   [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]] || { echo "empty secrets applied a switch"; return 1; }
 }
 
+@test "apify key --dry-run plans the prompt, stored key, and host switch" {
+  e2e_run_split "$ANIX_CLI" apify key --dry-run
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "would prompt for an Apify API token and store it as apify-api-key"
+  assert_contains "$stderr" "nixos-rebuild switch"
+  [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]] || { echo "dry run applied a switch"; return 1; }
+}
+
+@test "apify key prompts for and rotates apify-api-key, then applies the switch" {
+  e2e_set_secret '["apify-api-key"]' "apify_api_old_token_123456"
+  local token=apify_api_e2e_token_1234567890
+  run bash -c 'printf "%s\n" "$1" | "$2" apify key' _ "$token" "$ANIX_CLI"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  value=$(SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt" \
+    sops decrypt --extract '["apify-api-key"]' local/secrets/secrets.yaml)
+  [ "$value" = "$token" ]
+  assert_contains "$output" "apify-api-key: stored"
+  assert_contains "$output" "stored apify-api-key and applied the switch"
+  assert_file "$ANIX_E2E_SYSTEM/switch.ok"
+  [[ $output != *"$token"* ]] || { echo "$output"; return 1; }
+}
+
+@test "apify key --yes refuses to store without a prompt" {
+  local before
+  before=$(sha256sum local/secrets/secrets.yaml)
+  run "$ANIX_CLI" apify key --yes
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "without --yes"
+  [ "$(sha256sum local/secrets/secrets.yaml)" = "$before" ]
+  [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]] || { echo "refused key applied a switch"; return 1; }
+}
+
+@test "apify key rejects an invalid token without rewriting the secrets file" {
+  local before
+  before=$(sha256sum local/secrets/secrets.yaml)
+  for bad in "hrp-1234567890" "apify_api_has space-123456" ""; do
+    run bash -c 'printf "%s\n" "$1" | "$2" apify key' _ "$bad" "$ANIX_CLI"
+    [ "$status" -eq 1 ] || { echo "accepted invalid token: $bad"; return 1; }
+    assert_contains "$output" "Apify API token"
+    [ "$(sha256sum local/secrets/secrets.yaml)" = "$before" ]
+    if [[ -n $bad ]]; then
+      [[ $output != *"$bad"* ]] || { echo "error echoed the token"; return 1; }
+    fi
+  done
+  [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]] || { echo "invalid token applied a switch"; return 1; }
+}
+
+@test "apify key refuses a missing or zero-byte secrets file" {
+  local token=apify_api_e2e_token_1234567890
+  rm -f local/secrets/secrets.yaml
+  run bash -c 'printf "%s\n" "$1" | "$2" apify key' _ "$token" "$ANIX_CLI"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "anix install"
+  [[ ! -e local/secrets/secrets.yaml ]] || { echo "created a partial secrets file"; return 1; }
+  [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]] || { echo "missing secrets applied a switch"; return 1; }
+
+  mkdir -p local/secrets
+  : >local/secrets/secrets.yaml
+  run bash -c 'printf "%s\n" "$1" | "$2" apify key' _ "$token" "$ANIX_CLI"
+  [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "anix install"
+  [ ! -s local/secrets/secrets.yaml ]
+  [[ ! -e "$ANIX_E2E_SYSTEM/switch.ok" ]] || { echo "empty secrets applied a switch"; return 1; }
+}
+
 @test "rea setup passes an explicit HCLI_API_KEY to hcli instead of the sops key" {
   local bin=$BATS_TEST_TMPDIR/rea-hcli-env-bin
   local log=$BATS_TEST_TMPDIR/rea-hcli-env-log

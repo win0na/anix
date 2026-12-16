@@ -83,6 +83,8 @@ pub enum Command {
     Rex(crate::rex::Args),
     /// Set up REA and inspect reverse-engineering tools.
     Rea(crate::rea::Args),
+    /// Store the Apify API token in sops.
+    Apify(crate::apify::Args),
     /// Check Windows interop and elevation, and print the fix (WSL).
     Interop(InteropArgs),
     /// Rebuild a host.

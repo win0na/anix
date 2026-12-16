@@ -65,6 +65,7 @@ SOPS
     printf 'mac-login-password: "macpass"\n'
     printf 'tailscale-authkey: "tskey-test"\n'
     printf 'hcli-api-key: ""\n'
+    printf 'apify-api-key: ""\n'
   } >"$plain"
   sops --encrypt --age "$pub,$recovery" "$plain" >local/secrets/secrets.yaml
   rm -f "$plain"

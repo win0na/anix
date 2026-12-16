@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 
+mod apify;
 mod apw;
 mod apw_install;
 mod cache;
@@ -144,6 +145,7 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Tailscale(args) => tailscale::run(&ui, &args),
         Command::Rex(args) => rex::run(&ui, &args),
         Command::Rea(args) => rea::run(&ui, args),
+        Command::Apify(args) => apify::run(&ui, args),
         Command::Interop(args) => interop::run(&ui, &args),
         Command::Install(args) => install::run(&ui, &args),
         Command::Mac(args) => {
