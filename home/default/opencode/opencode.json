@@ -62,7 +62,7 @@
         "url": "https://mcp.apify.com",
         "oauth": false,
         "headers": {
-          "Authorization": "Bearer {env:APIFY_TOKEN}"
+          "Authorization": "Bearer {file:/run/secrets/apify-api-key}"
         }
       }
     }
