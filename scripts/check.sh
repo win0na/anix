@@ -236,7 +236,7 @@ placeholder_secrets() {
   # The placeholder must not be zero bytes: the runtime treats a zero-byte
   # file as an interrupted write and removes it, so an empty fixture would
   # test a shape production never keeps.
-  printf '# flags-on evaluation placeholder; never decrypted\nhcli-api-key: ""\n' \
+  printf '# flags-on evaluation placeholder; never decrypted\nhcli-api-key: ""\napify-api-key: ""\n' \
     >"$trees/$name/local/secrets/secrets.yaml"
 }
 
@@ -466,6 +466,12 @@ jq_cli -e '.anix.sops.names | index("hcli-api-key") != null' "$values_on" >/dev/
   fail "flags-on anix does not set hcli-api-key mode 0400"
 [[ $(jq_cli -r '.anix.sops.owners["hcli-api-key"]' "$values_on") == "anix" ]] ||
   fail "flags-on anix does not own hcli-api-key by anix"
+jq_cli -e '.anix.sops.names | index("apify-api-key") != null' "$values_on" >/dev/null ||
+  fail "flags-on anix does not declare sops.secrets.apify-api-key"
+[[ $(jq_cli -r '.anix.sops.modes["apify-api-key"]' "$values_on") == "0400" ]] ||
+  fail "flags-on anix does not set apify-api-key mode 0400"
+[[ $(jq_cli -r '.anix.sops.owners["apify-api-key"]' "$values_on") == "anix" ]] ||
+  fail "flags-on anix does not own apify-api-key by anix"
 jq_cli -e '
   def rawHcli:
     ((.packageNames | map(select(
@@ -487,6 +493,13 @@ for i in "${!mac_configs[@]}"; do
     fail "$config flags-on does not set hcli-api-key mode 0400"
   [[ $(jq_cli -r --arg k "$key" '.[$k].sopsOwners["hcli-api-key"]' "$values_on") == "amac" ]] ||
     fail "$config flags-on does not own hcli-api-key by amac"
+  jq_cli -e --arg k "$key" '.[$k].sopsNames | index("apify-api-key") != null' \
+    "$values_on" >/dev/null ||
+    fail "$config flags-on does not declare sops.secrets.apify-api-key"
+  [[ $(jq_cli -r --arg k "$key" '.[$k].sopsModes["apify-api-key"]' "$values_on") == "0400" ]] ||
+    fail "$config flags-on does not set apify-api-key mode 0400"
+  [[ $(jq_cli -r --arg k "$key" '.[$k].sopsOwners["apify-api-key"]' "$values_on") == "amac" ]] ||
+    fail "$config flags-on does not own apify-api-key by amac"
   jq_cli -e --arg k "$key" '
     def rawHcli:
       ((.packageNames | map(select(
@@ -538,6 +551,7 @@ echo "==> nix eval (flags on, secrets without hcli-api-key)"
 jq_cli -e '
   .anix.sops.names != null
   and (.anix.sops.names | index("hcli-api-key") == null)
+  and (.anix.sops.names | index("apify-api-key") == null)
   and (.anix.sops.names | index("mac-builder-key") != null)
 ' "$values_no_hcli_key" >/dev/null ||
   fail "anix declares hcli-api-key when the secrets file lacks it"
@@ -547,6 +561,7 @@ for i in "${!mac_configs[@]}"; do
   jq_cli -e --arg k "$key" '
     .[$k].sopsNames != null
     and (.[$k].sopsNames | index("hcli-api-key") == null)
+    and (.[$k].sopsNames | index("apify-api-key") == null)
     and (.[$k].sopsNames | index("mac-builder-key") != null)
   ' "$values_no_hcli_key" >/dev/null ||
     fail "$config declares hcli-api-key when the secrets file lacks it"

@@ -56,6 +56,14 @@
       "gh_grep": {
         "type": "remote",
         "url": "https://mcp.grep.app"
+      },
+      "apify": {
+        "type": "remote",
+        "url": "https://mcp.apify.com",
+        "oauth": false,
+        "headers": {
+          "Authorization": "Bearer {env:APIFY_TOKEN}"
+        }
       }
     }
   },
@@ -85,6 +93,10 @@
       "tokens": 20000
     },
     "buffer": 600000
+  },
+  "tool_output": {
+    "max_lines": 500,
+    "max_bytes": 20000
   },
   "providers": {
     "orcarouter": {

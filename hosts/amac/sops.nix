@@ -8,6 +8,11 @@ let
     file = sopsFile;
     key = "hcli-api-key";
   };
+  hasApifyKey = import ../sops-key.nix {
+    inherit lib;
+    file = sopsFile;
+    key = "apify-api-key";
+  };
 in
 {
   imports = lib.optional enabled inputs.sops-nix-2605.darwinModules.sops;
@@ -38,6 +43,11 @@ in
     };
 
     secrets."hcli-api-key" = lib.mkIf hasHcliKey {
+      owner = userName;
+      mode = "0400";
+    };
+
+    secrets."apify-api-key" = lib.mkIf hasApifyKey {
       owner = userName;
       mode = "0400";
     };

@@ -31,6 +31,11 @@ blockers, and next move to a progress file. Start the next session from that
 file; do not fork, because a fork inherits the parent's history. Delegate
 exploration to subagents that return a short summary.
 
+## X/Twitter search
+
+Use the `apify` MCP server with the `apidojo/tweet-scraper` actor for X/Twitter
+search instead of scraping x.com directly.
+
 ## Documentation
 - When writing or rewriting README.md or any other Markdown doc (CONTRIBUTING.md, files in docs/, guides, references), load the ghostwriter skill. For README.md it reads its `references/readme.md`; for other docs it reads its `references/docs.md`.
 - Ghostwriter takes its voice from `~/.config/ghostwriter/` (or `GHOSTWRITER_HOME`): `soul.md` for the constant voice, `readme.md` for README work, and `docs.md` for other docs. Without a profile it falls back to plain prose.

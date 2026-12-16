@@ -5,6 +5,7 @@
   lib,
   writeShellScriptBin,
   opencode-official,
+  coreutils,
 }:
 
 (writeShellScriptBin "opencode" ''
@@ -23,6 +24,18 @@
       if [ -n "$session" ]; then
         export REX_SESSION="$session"
       fi
+    fi
+  fi
+
+  # MCP clients such as Apify authenticate from the process environment. Load
+  # the sops secret only when the caller left APIFY_TOKEN unset.
+  if [ -z "''${APIFY_TOKEN+x}" ] &&
+    [ -r /run/secrets/apify-api-key ] &&
+    [ -s /run/secrets/apify-api-key ]; then
+    apify_token=$(${coreutils}/bin/cat /run/secrets/apify-api-key 2>/dev/null || true)
+    if [ -n "$apify_token" ]; then
+      APIFY_TOKEN=$apify_token
+      export APIFY_TOKEN
     fi
   fi
 
