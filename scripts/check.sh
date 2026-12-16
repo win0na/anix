@@ -942,6 +942,7 @@ for rel in \
   rex-resume/index.js rex-resume/osc.js rex-resume/tui.js \
   rex-session-env/core.js rex-session-env/index.js \
   scrollbar-orientation/core.js scrollbar-orientation/tui.js \
+  compaction-auto-hide/core.js compaction-auto-hide/tui.js \
   herdr-opencode/tui.js; do
   grep -Fq "install_config \${./$rel}" "$opencode_nix" ||
     fail "OpenCode plugin $rel is not installed as a real file"

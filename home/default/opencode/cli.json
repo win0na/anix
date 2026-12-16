@@ -10,7 +10,13 @@
     "./herdr-opencode",
     "./oc-title-strip",
     "./rex-status",
-    "./scrollbar-orientation"
+    "./scrollbar-orientation",
+    {
+      "package": "./compaction-auto-hide",
+      "options": {
+        "autoHide": true
+      }
+    }
   ],
   "session": {
     "scrollbar": true,
