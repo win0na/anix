@@ -277,17 +277,38 @@
       # share one definition.
       bootstrapFor = system: pkgs:
         let
+          # The guest root has no dynamic loader at the absolute /nix/store
+          # paths a native glibc binary names in PT_INTERP. On Linux the
+          # archive therefore carries static musl CLI, Nix and BusyBox
+          # binaries. Darwin's simulator fixture only exercises manifest and
+          # resource handling, so it keeps the native nixpkgs binaries.
+          staticPkgs = pkgs.pkgsStatic;
+          isLinux = pkgs.stdenv.hostPlatform.isLinux;
           # The bootstrap only needs the CLI binary. Its test suite includes
           # privilege-dependent anix-emu tests that the Nix sandbox cannot
           # run; scripts/check.sh runs the tests outside the sandbox.
-          cli = pkgs.anix.overrideAttrs (old: {
-            doCheck = false;
-            # The CLI's meta.platforms omits aarch64-linux, the real iOS
-            # target; the bootstrap variant needs it to evaluate.
-            meta = (old.meta or { }) // {
-              platforms = lib.platforms.unix;
-            };
-          });
+          cli = (if isLinux then staticPkgs.callPackage ./crates/anix { } else pkgs.anix)
+            .overrideAttrs (old: {
+              doCheck = false;
+              # The CLI's meta.platforms omits aarch64-linux, the real iOS
+              # target; the bootstrap variant needs it to evaluate.
+              meta = (old.meta or { }) // {
+                platforms = lib.platforms.unix;
+              };
+            });
+          # Nix 2.35 uses SYS_close_range without including <sys/syscall.h>,
+          # which breaks the musl static build. Force-include the header in
+          # every Nix component so the static binary compiles.
+          nixStatic = staticPkgs.nixVersions.nix_2_35.overrideAllMesonComponents (
+            finalAttrs: prevAttrs: {
+              env = (prevAttrs.env or { }) // {
+                NIX_CFLAGS_COMPILE =
+                  ((prevAttrs.env or { }).NIX_CFLAGS_COMPILE or "") + " -include sys/syscall.h";
+              };
+            }
+          );
+          nixPackage = if isLinux then nixStatic else pkgs.nix;
+          busyboxPackage = if isLinux then staticPkgs.busybox else pkgs.busybox;
           emuVersion =
             (builtins.fromTOML (builtins.readFile ./crates/anix-emu/Cargo.toml)).package.version;
           hostVersion =
@@ -332,17 +353,17 @@
           # Nix from nixpkgs. The wrapper output is a tree of symlinks into the
           # real store paths; dereference them so the sealed archive carries
           # regular files only.
-          cp -rL ${pkgs.nix}/. "$root/nix/"
+          cp -rL ${nixPackage}/. "$root/nix/"
 
           # BusyBox is the base userland on Linux. The applet symlinks are
           # installed from the single binary at activation, so the archive
           # carries one copy. Darwin has no BusyBox, so the simulator fixture
           # carries bash instead.
-          ${lib.optionalString pkgs.stdenv.isDarwin ''
+          ${lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
             install -Dm755 ${pkgs.bash}/bin/bash "$root/bin/bash"
           ''}
-          ${lib.optionalString (!pkgs.stdenv.isDarwin) ''
-            install -Dm755 ${pkgs.busybox}/bin/busybox "$root/bin/busybox"
+          ${lib.optionalString (!pkgs.stdenv.hostPlatform.isDarwin) ''
+            install -Dm755 ${busyboxPackage}/bin/busybox "$root/bin/busybox"
           ''}
 
           # The runtime is linked into the iOS app; the marker records which
