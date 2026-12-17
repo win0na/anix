@@ -4,10 +4,10 @@ This plan rescopes anix around an iOS app and CLI-first product. The iOS app
 supplies the user-mode NixOS userland and the CLI on iPhone and iPad. The CLI
 and config repository supply and manage the Nix configuration for all hosts.
 
-The plan lives on branch `plan/ios-rescope`. Implementation work runs on
-`rewrite/ios-first` in each repository: the `anix` branch starts from
-`plan/ios-rescope` so this plan is carried into implementation, and `anix-config`
-gets its own `rewrite/ios-first` branch from the extraction commit. Both `main`
+The plan lives on branch `plan/ios-rescope`. In `anix`, create
+`rewrite/ios-first` from current `main` and merge `plan/ios-rescope` into it, so
+implementation starts with both histories. `anix-config` gets its own
+`rewrite/ios-first` branch from its filtered extraction commit. Both `main`
 branches stay clean until the rewrite is complete and gated.
 
 ## Outcome
@@ -35,10 +35,10 @@ launcher.
 | Area | Decision |
 | --- | --- |
 | Runtime | Clean-room user-mode Linux runtime with ARM64 interpreter and optional JIT. No Linux kernel or systemd. |
-| License | GPLv3-or-later for the `anix` app repository, runtime, CLI, and config template. The personal `anix-config` repository keeps its existing MIT license unless its owner relicenses it. Compatible MIT, BSD, Apache-2.0, MPL, and other GPLv3-compatible libraries are allowed after license audit. |
+| License | GPLv3-or-later for the `anix` app repository, runtime, CLI, app, and `templates/config/`. The extracted personal `anix-config` keeps MIT for existing files unless relicensed; files copied from the template retain a GPLv3-or-later notice. New config repos created from the template default to GPLv3-or-later. Compatible MIT, BSD, Apache-2.0, MPL, and other GPLv3-compatible libraries are allowed after license audit. |
 | Languages | Rust core and CLI workspace with SwiftUI iOS app. Native terminal uses `libghostty-vt`. |
 | App identity | Display name `anix`, bundle ID `moe.winona.anix`, universal iPhone and iPad, iOS 26 and newer. |
-| Distribution | Sideload first, with unsigned or ad-hoc IPAs for user re-signing through AltStore or SideStore. CI publishes the IPA, AltStore source, tarballs, and CLI artifacts. No App Store release in v1. Capabilities depend on the user's provisioning profile and degrade gracefully. |
+| Distribution | Sideload first, with unsigned release IPAs for user re-signing through AltStore or SideStore; simulator builds are ad-hoc signed. CI publishes the IPA, bootstrap archive, AltStore source, source tarballs, and CLI artifacts. No App Store release in v1. Capabilities depend on the user's provisioning profile and degrade gracefully. |
 | iOS build and test | GitHub Actions only, including the simulator. No Mac is available or required. The `xcode-27` runner runs Xcode 27.2 and XcodeGen 2.49.1, with Linux checks in a separate job. |
 | Userland | User-mode adapted NixOS modules with userspace activation. Compatible parity tracked by a concrete parity matrix for every host tool group and package. |
 | Local builds | First-class single-user Nix builds on device with `sandbox = false` and CPU, memory, and thermal limits. |
@@ -59,6 +59,8 @@ launcher.
 
 ```text
 anix/
+  flake.nix                  # app flake: CLI, runtime, userland, iOS dependencies
+  flake.lock
   Cargo.toml                 # Rust workspace
   crates/
     anix/                    # CLI binary `anix`
@@ -72,6 +74,9 @@ anix/
     RustLib/                 # Cargo static libraries staged during builds
   .github/workflows/         # Linux checks, simulator tests, device build, release
   .github/actionlint.yaml    # declares the xcode-27 self-hosted runner label
+  .github/actions/ubuntu-wsl/ # generic WSL bootstrap CI action
+  install.ps1                # generic Windows and WSL host bootstrapper
+  install.sh                 # generic NixOS host bootstrapper
   templates/config/          # Nix config repository template
   nix/                       # Packaging for CLI, runtime, and iOS dependencies
   tests/                     # Rust, node, UI, and e2e tests
@@ -80,16 +85,22 @@ anix/
 ```
 
 `anix` owns no personal or default host inventory. It carries the template only.
-The template ships with the app so new config repos match the CLI and runtime
-version that created them.
+The app flake exposes CLI, runtime, bootstrap, userland, and iOS dependency
+packages; config repositories consume it as a flake input. The app repository
+starts new flake history, while the existing personal flake history belongs to
+`anix-config`. The template ships with the app and pins the `anix` input by URL
+and locked revision and records the supported inventory schema version, so new
+config repos match the app that created them. Onboarding validates the pinned
+revision and schema version against its app validator.
 
 ### `anix-config` config repository
 
 `anix-config` is extracted from the current anix repository with git history
 preserved. It contains:
 
-- The flake and pinned inputs that evaluate host configurations.
-- `hosts/inventory.toml` plus local overrides.
+- The existing personal flake and pinned inputs that evaluate host
+  configurations, with history preserved from the current repository.
+- `hosts/inventory.toml` plus local overrides, registry, and gate files.
 - `hosts/`, `modules/`, `home/default/`, `overlays/`, and config-supporting
   packages such as tools used by Home Manager and NixOS hosts.
 - sops declarations and public recipient metadata. Private keys never enter the
@@ -97,36 +108,52 @@ preserved. It contains:
 - Config-side documentation and checks.
 
 Host configurations consume the `anix` app repository as a flake input for the
-CLI and, for iOS hosts, the runtime or userland packages they need. The config
+CLI and, for iOS hosts, the runtime or userland packages they need. The app
+repository provides a standalone `flake.nix` and `flake.lock` for this input;
+the existing personal flake history stays in `anix-config`. The config
 repository never contains app source. The app repository never hard-codes the
 personal config repository.
 
 ### Repository split and branch model
 
-`plan/ios-rescope` holds this plan. The `anix` implementation creates
-`rewrite/ios-first` from `plan/ios-rescope`, which carries the plan commits into
-implementation history. The `anix-config` extraction has its own
-`rewrite/ios-first` branch created from the extraction commit. Neither `main`
-branch receives rewrite commits until the rewrite is complete and gated.
+`plan/ios-rescope` holds this plan. In `anix`, create `rewrite/ios-first` from
+current `main` and merge `plan/ios-rescope` into it. Let that integration commit
+be `R0`. `anix/main` stays at its clean pre-rewrite state.
 
-The split uses `git filter-repo` with `--path` and `--path-rename` selections so
-file history stays with each file. Tracked ownership is split as follows:
+`anix-config` starts as a new repository extracted from a fresh clone of `anix`
+at `R0` with `git filter-repo` using `--path` and `--path-rename` selections for
+the config paths in the table below. The filtered result becomes
+`anix-config/main`: original config file history plus the ownership layout,
+without app source or rewrite changes. Create
+`anix-config/rewrite/ios-first` from `anix-config/main`. Both repositories use
+signed commits and must pass their own gate before merge.
+
+Tracked ownership is split as follows:
 
 | Content | Repository |
 | --- | --- |
-| New Rust workspace under `crates/`; `crates/anix` from the existing `pkgs/anix-cli` lineage | `anix` |
-| `apps/ios/`, generated FFI bindings, `nix/` runtime and iOS packaging, and iOS dependencies | `anix` |
-| `templates/config/`, app CI in `.github/workflows/`, app tests, app `scripts/check.sh`, app docs, and release packaging | `anix` |
-| `flake.nix`, `flake.lock`, `hosts/`, `modules/`, `home/`, `overlays/`, and config or userland tool packages under `pkgs/` except the CLI lineage | `anix-config` |
-| Host installers generated for hosts (`install.ps1`, `install.sh` and WSL provisioning scripts), config tests, shell checks, docs, styles, `typos.toml`, `.sops.yaml`, and encrypted `secrets/` | `anix-config` |
-| `local/` overrides and uncommitted files | untracked, recreated per checkout as needed |
+| New Rust workspace under `crates/`; `crates/anix` from existing `pkgs/anix-cli` lineage; new app `flake.nix` and `flake.lock` | `anix` |
+| `apps/ios/`, committed FFI bindings, `nix/` runtime and iOS packaging, and iOS dependencies | `anix` |
+| `templates/config/`, app `.github/workflows/`, `.github/actionlint.yaml`, app `scripts/check.sh`, app tests and docs, and release packaging | `anix` |
+| Generic host bootstrappers `install.ps1`, `install.sh`, `.github/actions/ubuntu-wsl`, and the installer-to-CLI pin check | `anix` |
+| Existing `flake.nix` and `flake.lock` history, `hosts/`, `modules/`, `home/`, `overlays/`, config or userland tool packages under `pkgs/` except the CLI lineage, `.sops.yaml.example`, and tracked `secrets/` | `anix-config` |
+| Existing `tests/` (`tests/e2e/` and `tests/opencode/`), existing host/config `docs/` except `docs/ios-rescope-plan.md`, `assets/`, `styles/`, `.vale.ini`, `typos.toml`, `scripts/check-values.nix`, existing `scripts/check.sh`, existing `.github/workflows/` (`cache.yml`, `check.yml`, `e2e.yml`), `.githooks/`, `.editorconfig`, `.gitattributes`, `.ignore`, `.shellcheckrc`, and `.vscode/` | `anix-config` |
+| Root `LICENSE`, `README.md`, and `AGENTS.md` | `anix`; `anix-config` adds fresh root license, README, and agent notes for its own gate |
+| `local/` overrides and uncommitted files; app device-local storage | untracked or app-local, recreated per checkout or device |
 
-`anix-config` carries its own gate: inventory schema validation, Nix evaluation
-of every declared host, shell and PowerShell checks, config tests, docs checks,
-sops recipient consistency against `.sops.yaml` and inventory declarations, and
-typos. Its template pins the `anix` flake input URL and revision and checks the
-inventory schema version against the app validator. Both repositories use
-signed commits and pass their gate before merge.
+`anix` owns the rewritten app gate. It covers Rust fmt, clippy, and workspace
+tests; Swift format and Swift tests where supported; FFI regeneration diff;
+docs budgets, Vale, and typos; actionlint and workflow checks; app shell and
+PowerShell checks; and the bootstrapper image pin check against the moved
+`crates/anix` WSL code. It does not evaluate host configurations.
+
+`anix-config` owns the host gate. It covers inventory schema and merge rules,
+Nix evaluation of every declared host using the class mapping defined under
+host inventory, shell and PowerShell host checks, config e2e tests, docs budgets
+and Vale, typos, sops recipient consistency against `.sops.yaml` and inventory,
+and the parity matrix. Its template pins the `anix` flake input URL and revision
+and checks the inventory schema version with the app validator. Both
+repositories are gated before merge.
 
 ### Host inventory
 
@@ -142,22 +169,35 @@ The merged inventory has three layers in order:
 2. An optional gitignored `local/inventory.toml` override file.
 3. App device-local storage for the local iOS device entry.
 
-A local layer may override fields of a committed entry by matching `name` or
-add a local-only entry. Duplicate names within one layer fail validation.
-Every merged entry must pass the same schema. The wizard writes the local iOS
-device entry to device-local storage by default. Committing an iOS entry to the
-shared inventory is optional and carries no device-local identifier.
+Merge rules are deterministic. Duplicate names within one layer fail
+validation. A local entry matches by host `name`; local-only entries append.
+For a matched entry, scalar fields replace, arrays replace the whole array,
+and nested tables such as `deploy` merge field by field with the local value
+winning. `null` is invalid, and the merged entry must pass schema. The device
+layer merges last and may only add or override the entry for the local iOS
+device host. The wizard writes that entry to device-local storage by default.
+Committing an iOS entry to the shared inventory is optional and carries no
+device-local identifier.
+
+A git flake cannot see gitignored layers. Nix reads committed
+`hosts/inventory.toml` with `builtins.fromTOML` from the git flake. When local
+layers exist, the CLI or app writes the merged result to gitignored
+`local/inventory.merged.toml` and evaluates with a `path:` flake reference
+(`nix ... "path:${repo_root}#..."`), matching how local config evaluates now.
+CI evaluates committed inventory with the git flake and evaluates fixture local
+merges with path flakes. The app evaluates its device-local layer in the native
+parser and includes it in materialized files for host builds.
 
 | Field | Type | Rule |
 | --- | --- | --- |
 | `version` | integer | Top-level required value `1`. |
-| `name` | string | Required, unique across the merged inventory, lowercase `a*` host name. `anix` is reserved and rejected. |
+| `name` | string | Required, unique across the merged inventory. Lowercase `a` followed by letters, digits, and hyphens, matching `^a[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`, 1 to 32 characters, no trailing hyphen. `anix` is reserved and rejected. |
 | `class` | string | Required. One of `nixos`, `nixos-wsl`, `darwin`, `ios`, `windows`. |
 | `system` | string | Required for `nixos`, `nixos-wsl`, `darwin`, and `ios`; must be absent for `windows`. |
-| `roles` | array of strings | Required. Validated against the config repo role registry, such as `dev`, `desktop`, `wsl`, `ios-userland`, `tailscale-endpoint`. |
+| `roles` | array of strings | Required. Validated against the `roles` array in `hosts/registry.toml`, such as `dev`, `desktop`, `wsl`, `ios-userland`, `tailscale-endpoint`. |
 | `tags` | array of strings | Optional labels for display and filtering. |
-| `modules` | array of strings | Optional, default empty. Validated against the config repo module registry. |
-| `secrets` | array of strings | Optional, default empty. Each value names a sops file or secret set declared in the config repo. |
+| `modules` | array of strings | Optional, default empty. Each name must key an entry in the `modules` table in `hosts/registry.toml`, which maps the name to a relative module path. |
+| `secrets` | array of strings | Optional, default empty. Each value is a relative tracked path `secrets/<name>.yaml` with no `..`; the file must exist and declare matching recipients in `.sops.yaml` and sops metadata. |
 | `deploy` | table | Allowed for `nixos`, `nixos-wsl`, and `darwin`; rejected for `ios` and `windows`. Fields: `transport = "ssh"` required; `user` and `port` optional with default port 22; `host_key` optional until the first verified connection, then pinned as a SHA-256 host key fingerprint. |
 
 Example shape:
@@ -172,7 +212,7 @@ system = "x86_64-linux"
 roles = ["dev", "wsl"]
 tags = ["personal"]
 modules = ["base", "dev"]
-secrets = ["hosts/awsl.yaml"]
+secrets = ["secrets/awsl.yaml"]
 
 [hosts.deploy]
 transport = "ssh"
@@ -184,7 +224,7 @@ system = "x86_64-linux"
 roles = ["desktop"]
 tags = ["personal"]
 modules = ["base", "desktop"]
-secrets = ["hosts/apc.yaml"]
+secrets = ["secrets/apc.yaml"]
 
 [hosts.deploy]
 transport = "ssh"
@@ -196,7 +236,7 @@ system = "aarch64-darwin"
 roles = ["desktop"]
 tags = ["personal"]
 modules = ["base", "desktop"]
-secrets = ["hosts/amac.yaml"]
+secrets = ["secrets/amac.yaml"]
 
 [hosts.deploy]
 transport = "ssh"
@@ -208,7 +248,7 @@ system = "x86_64-darwin"
 roles = ["desktop"]
 tags = ["personal"]
 modules = ["base", "desktop"]
-secrets = ["hosts/amac-intel.yaml"]
+secrets = ["secrets/amac-intel.yaml"]
 
 [hosts.deploy]
 transport = "ssh"
@@ -220,7 +260,7 @@ system = "aarch64-linux"
 roles = ["ios-userland"]
 tags = ["personal"]
 modules = ["base", "ios-userland"]
-secrets = ["hosts/aphone.yaml"]
+secrets = ["secrets/aphone.yaml"]
 
 [[hosts]]
 name = "awin"
@@ -234,12 +274,24 @@ secrets = []
 The `windows` class records provisioning and Tailscale endpoint metadata for
 `awin`. It is not a NixOS host and has no `system` or `deploy` table.
 
+Each class evaluates to a defined Nix output:
+
+| Class | Output | Config gate behavior |
+| --- | --- | --- |
+| `nixos`, `nixos-wsl` | `nixosConfigurations.<name>` | Evaluate the configuration; require the output. |
+| `darwin` | `darwinConfigurations.<name>` | Evaluate the configuration; require the output. |
+| `ios` | `packages.<system>.<name>-ios-userland` | Evaluate the userland package; require the output. |
+| `windows` | None; metadata only | Validate schema, roles, and inventory references only. |
+
 Validation runs in the config repo gate and in the CLI. It rejects duplicate
 names, unknown classes, missing required systems, systems on `windows`,
 unknown roles, modules, or secret declarations, `deploy` tables on unsupported
 classes, and the reserved name `anix`. The template ships schema version `1`
-with one non-colliding example entry per class using `example-nixos`,
-`example-wsl`, `example-darwin`, `example-ios`, and `example-windows` names.
+with one non-colliding example entry per class using `atemplate-nixos`,
+`atemplate-wsl`, `atemplate-darwin`, `atemplate-ios`, and `atemplate-windows`
+names. The config gate includes a template-validation test that creates a repo
+from the template, validates every example, and evaluates every declared host
+output. Rust/CLI, Nix, and app validators run the same schema fixture vectors.
 
 ### Host naming and migration
 
@@ -248,35 +300,65 @@ named `apc`, and the Windows host is named `awin`. No host is named `anix`; the
 app, project, and CLI keep that name. Host names are disambiguated by command
 argument position, as in `anix rebuild apc`.
 
-Host-derived values rename as follows:
+Host-derived values and legacy local settings rename as follows:
 
 | Item | Before | After |
 | --- | --- | --- |
 | WSL host directory and flake output | `hosts/anix`, `nixosConfigurations.anix` | `hosts/awsl`, `nixosConfigurations.awsl` |
-| Host defaults | `anixHost` default, `networking.hostName`, Tailscale `--hostname=anix`, Rex node `rex-anix` | `awsl` values |
-| Local configuration | `local/anix.toml` key `anix` | Per-host local override for `awsl` in `anix-config` |
+| Host defaults and names | `anixHost` default, `networking.hostName`, Tailscale `--hostname=anix`, Rex node `rex-anix` | `awsl` values |
+| Linux user login | `local/anix.toml` key `anix` (a login name) | `hosts.awsl.login` and default `linux_login` in gitignored `local/preferences.toml` |
+| macOS user login | `local/anix.toml` key `amac` | `hosts.amac.login`, `hosts.amac-intel.login`, and default `mac_login` in `local/preferences.toml` |
+| Mac target reference | `local/anix.toml` key `macHost` | Optional `hosts.awsl.remote_mac` integration setting, default `amac` |
+| Projects path | `local/anix.toml` key `projectsDir` | `defaults.projects_dir` with per-host `hosts.<name>.projects_dir` overrides |
+| Time zone | optional `local/anix.toml` key `timeZone` | `defaults.time_zone` with per-host `hosts.<name>.time_zone` overrides |
 | Windows host and Tailscale node | `apc` | `awin` |
 | Shared Mac config | `hosts/amac` used by `amac` and `amac-intel` | Unchanged and still shared |
 | App and project identifiers | `anix` CLI, repo paths, `ANIX_*` environment names, `anix-rex-*` launchd labels | Unchanged |
 
-Migration includes these changes:
+`anix` and `amac` in the old file are login names, never host names. Local
+preferences live in gitignored `local/preferences.toml` and app storage, not in
+committed inventory. Existing `local/anix.toml` is migrated to that file and
+then retired; no host field takes the old key names.
 
-- Rename the current `hosts/anix` configuration to `hosts/awsl` and rename the
-  `nixosConfigurations.anix` output to `nixosConfigurations.awsl`.
-- Update host defaults, local config keys, paths, Tailscale hostnames, and Rex
-  node names that currently assume the WSL host is `anix`.
-- Create `hosts/apc` for the future NixOS PC host and `hosts/awin` metadata for
-  the Windows host.
-- Add `awsl`, `apc`, `awin`, `amac`, and `amac-intel` entries to
-  `hosts/inventory.toml`; add local iOS entries for `aphone` and `apad` through
-  device-local storage or an optional committed inventory entry.
-- Keep `amac` and `amac-intel` and their existing shared host directory.
-- Update CLI code, tests, bats e2e cases, docs, stubs, and `scripts/check.sh`
-  references for the renamed host values.
-- Preserve git history during the split into `anix-config`.
-- Move encrypted secrets from gitignored `local/secrets/secrets.yaml` to
-  tracked `secrets/` paths in `anix-config` after rewrapping them for per-host
-  and per-device recipients. Private keys never enter git.
+Migration runs in this order:
+
+1. Rename the existing Windows Tailscale node from `apc` to `awin` in Tailscale
+   and in the generated installer metadata, CLI, tests, and stubs. This frees
+   the `apc` host name for the new NixOS PC host.
+2. Rename `hosts/anix` to `hosts/awsl` and `nixosConfigurations.anix` to
+   `nixosConfigurations.awsl`. Update host defaults, local preference mappings,
+   paths, Tailscale hostnames, and Rex node names that assume the WSL host is
+   `anix`.
+3. Create `hosts/apc` for the NixOS PC host and `hosts/awin` metadata for the
+   Windows host. Add inventory entries for `awsl`, `apc`, `awin`, `amac`, and
+   `amac-intel`; add local iOS entries for `aphone` and `apad` through
+   device-local storage or optional committed entries.
+4. Keep `amac` and `amac-intel` and their shared host directory. Collect and
+   verify the existing SSH host key fingerprints for `awsl`, `amac`, and
+   `amac-intel` from `known_hosts` or out of band, and pin them in each host's
+   `hosts.deploy.host_key`.
+5. Migrate existing Mac key material without copying private keys into the
+   repository. `local/mac-host-key.b64` becomes the pinned fingerprint for the
+   Mac hosts while the host private key stays on the Mac. `local/mac-builder.pub`
+   and `mac-builder-key` move to `secrets/awsl.yaml` (or a Keychain deploy key)
+   for the WSL remote builder, and `mac-login-password` moves to
+   `secrets/awsl.yaml`. Enroll new per-host and per-device public keys in each
+   host's `authorized_keys`, verify access, then remove the old shared key and
+   password entries after cutover.
+6. Create fresh per-host sops files under tracked `secrets/<host>.yaml`, not by
+   copying old ciphertext. Decrypt the existing gitignored
+   `local/secrets/secrets.yaml` with the old profile, then encrypt each secret
+   for its host recipients: `hcli-api-key`, `apify-api-key`, `cachix-token`,
+   and `tailscale-authkey` go to each host that reads them (starting with
+   `secrets/awsl.yaml`, `secrets/amac.yaml`, and later `secrets/apc.yaml`);
+   `mac-builder-key` and `mac-login-password` go to `secrets/awsl.yaml`. Update
+   module `sops.secrets` references to per-host files, import the old personal
+   age key into device Keychain, verify decryption on every host, then remove
+   the old shared recipient after all targets have individual keys.
+7. Update CLI code, tests, bats e2e cases, docs, stubs, and `scripts/check.sh`
+   references for the renamed host values. Rotate or revoke old shared keys as
+   described under secrets migration. Preserve git history during the split
+   into `anix-config`; private keys never enter git.
 
 ## Product architecture
 
@@ -304,47 +386,101 @@ guest process.
 
 CLI command changes:
 
-- `anix dev` owns development checks and GitHub Actions integration. It
-  dispatches CI workflows, follows logs, downloads screenshot and result
-  artifacts, and runs an optional Linux `xtool` build with the local SDK as
-  `anix dev build`. CI owns authoritative app builds and tests.
-- `anix ios` is reserved for app and device management: pairing, provisioning,
-  bootstrap, config, and status.
-- The existing macOS simulator subcommands under `anix ios` (`doctor`,
-  `devices`, `boot`, `build`, `test`, `run`, and `shot`) are removed. The c-41
-  reference name `anix ios build` is not carried over; the optional Linux
-  compile check is `anix dev build`.
-- Platform scope: `anix dev` runs on Linux workstations and dispatches GitHub
-  Actions. Device management through `anix ios` runs natively in the iOS app
-  and on Linux or macOS CLI over SSH or the local API where supported. No local
-  macOS simulator path exists.
-- Existing host, secrets, macOS, Rex, tools, dev integrations, and Windows/WSL
-  command groups remain available. Host arguments replace the hard-coded
-  `Anix` and `Amac` enum where they limit multiple hosts.
+`anix dev` is the Linux and macOS CLI for local checks and GitHub Actions
+commands whose tooling exists on the current platform. Other platforms exit 3
+when a command needs unavailable tooling:
+
+- `anix dev check [--fast] [--json]` runs the local gate (`./scripts/check.sh`,
+  or the iteration gate with `--fast`).
+- `anix dev ci [--workflow ci] [--ref <branch|sha>] [--watch] [--json]`
+  dispatches a workflow on the active remote and optionally follows its status
+  and log summary.
+- `anix dev logs <run-id> [--job <name>] [--follow] [--json]` streams selected
+  job logs.
+- `anix dev artifacts <run-id> [--out <dir>] [--json]` downloads simulator
+  screenshots, logs, and `.xcresult` artifacts into `<dir>`.
+- `anix dev build [--sdk <path>] [--json]` runs the optional Linux `xtool`
+  compile check with a local SDK. It is not UI or simulator evidence.
+
+`anix dev` takes no host selector and does not read a config repository for CI
+operations.
+
+`anix ios` is device and app management. It runs natively in the iOS app and
+from Linux or macOS CLI over SSH or the local app API. There is no Windows CLI
+in v1, and unsupported platforms exit 3:
+
+- `anix ios pair [--host <a*>] [--code <value>] [--json]`
+- `anix ios provision [--host <a*>] [--method github|local] [--dry-run] [--json]`
+- `anix ios bootstrap [--host <a*>] [--image <path>] [--dry-run] [--json]`
+- `anix ios config show [--repo <path>] [--json]`
+- `anix ios config validate [--host <a*>] [--json]`
+- `anix ios config sync [--repo <path>] [--host <a*>] [--dry-run] [--json]`
+- `anix ios status [--host <a*>] [--json]`
+
+Host resolution for every host-taking command (`anix ios`, `install`, `mac`,
+`rebuild`, `tailscale`, `rex`, `doctor`, `mount-src`, and `cache push`) is:
+`--host <name>` wins; otherwise `ANIX_HOST` names the default host; otherwise
+the command uses the local device or active inventory default when one exists;
+otherwise it exits 2 with the valid host list. The selected host must exist in
+the merged inventory and have a class compatible with the command. No
+compile-time default host constant remains, and no host name derives from the
+CLI name. Old environment variables that encoded a host name map to `--host` or
+`ANIX_HOST`.
+
+Every `--json` command writes one envelope on stdout and no narration:
+`{ "ok": bool, "command": string, "data": ..., "error": { "code": string,
+"message": string } }`. Human output uses the regular `ui` text. Exit codes are
+fixed across new commands: 0 success; 1 operation failed such as a failed gate,
+CI run, or remote step; 2 usage, schema, inventory, or host-resolution error;
+3 platform, entitlement, or dependency unavailable; 4 authentication, network,
+or SSH transport error.
+
+The old `anix ios` simulator subcommands (`doctor`, `devices`, `boot`, `build`,
+`test`, `run`, and `shot`) are removed from the CLI, `docs/ios.md`, generated
+`docs/reference.md`, CLI unit tests, and bats e2e tests. The c-41 reference name
+`anix ios build` is not carried over; its optional Linux compile check is
+`anix dev build`. Acceptance tests cover command parsing, `--json` envelope
+shape, every exit code, host resolution precedence, platform guards, unknown-host
+failures, and regenerated reference output.
 
 ### Secret and SSH broker
 
-Private age X25519 keys and SSH private keys live only in Keychain or Secure
-Enclave. They never enter the guest filesystem, guest process memory, logs, or
-the config repository. Native `anix-host` and `anix-ios` operations own
-secrets, SSH authentication, Git signing, and deploy workflows behind
-capability-scoped broker APIs.
+Private keys owned by the iOS app live only in Keychain or Secure Enclave.
+These are the device age X25519 key and the device P-256 ECDSA SSH key. They
+never enter the guest filesystem, guest process memory, logs, or the config
+repository. Host age X25519 keys live only on their host with mode `0400`
+outside the repository, host SSH host keys stay in host SSH configuration, and
+`authorized_keys` files hold only public keys. The app never receives another
+host's private host keys.
 
-The native framework exposes those operations to Swift and App Intents with
-biometric confirmation or a short-lived user-approved session. The guest
-`anix` CLI keeps local guest work such as Nix, files, local builds, and config
+Native `anix-host` and `anix-ios` operations own secrets, SSH authentication,
+Git signing, and deploy workflows behind capability-scoped broker APIs. The
+native framework exposes those operations to Swift and App Intents with
+biometric confirmation or a short-lived user-approved session. The guest `anix`
+CLI keeps local guest work such as Nix, files, local builds, and config
 rendering. For secrets, SSH, and deploy operations it connects to the broker
-through a guest-visible Unix socket at `/run/anix/broker.sock` with a
-per-operation capability token. The broker performs age decryption and
-rewrap, SSH agent signing, Git commit signing, and deploy authorization without
+through a guest-visible Unix socket at `/run/anix/broker.sock`.
+
+Broker authorization uses a native-issued, operation-bound, single-use
+capability for each request. Sensitive operations always require native user
+approval showing the action, host, and reason. The capability is bound to the
+operation arguments and caller peer identity where feasible, expires quickly,
+and is never persisted in the guest filesystem; replay, expired, or mismatched
+capability requests are refused. The broker performs age decryption and rewrap,
+SSH agent signing, Git commit signing, and deploy authorization without
 returning private key material across the socket.
 
-When userspace activation needs decrypted values, the broker sends them over a
-per-operation channel into an ephemeral guest tmpfs path. Activation consumes
-and removes that path, and the values are never written to guest home, the
-guest store, or logs. Tests verify that guest root cannot read host Keychain
-items, private keys, or arbitrary host paths, and that expired or unauthorized
-token requests are refused.
+When trusted userspace activation needs decrypted values, the broker sends
+them over a per-operation channel into an ephemeral guest tmpfs path.
+Activation consumes and removes that path, and values are never written to
+guest home, the guest store, or logs. Because the guest runs under one guest
+root and has no kernel privilege boundary, any process running as guest root
+during activation can read those values; they are not protected from guest
+root. Untrusted builds run in a separate guest runtime instance with broker
+access disabled and no activation mount, which isolates them from secrets.
+Tests verify that guest root cannot read host Keychain items, key files, or
+arbitrary host paths, that untrusted builds have no broker access, and that
+expired, replayed, or unauthorized capability requests fail.
 
 ### iOS app
 
@@ -388,71 +524,101 @@ GitHub Actions is the only iOS build, test, and simulator path. No Mac is
 available locally, and local simulator support is dropped. The workflow mirrors
 the `~/src/c-41` pattern: Xcode 27.2 selected and asserted on the `xcode-27`
 runner, XcodeGen 2.49.1, generated `.xcodeproj` ignored, and actions pinned by
-commit SHA.
+commit SHA. Tool versions, URLs, and SHA-256 checksums live in
+`nix/toolchains.lock` for XcodeGen, Swift 6.4.3, Rust, Vale 3.31.0, the UniFFI
+binding generator, and simulator companions. The Swift formatter is the
+`swift format` tool shipped in the pinned Swift 6.4.3 toolchain.
 
 The workflow has these jobs:
 
-- Change filter: a `changes` job uses a path filter for `crates/**`,
-  `apps/ios/**`, `templates/**`, `nix/**`, `Cargo.toml`, `Cargo.lock`,
-  `apps/ios/project.yml`, `apps/ios/Package.swift`, `apps/ios/Package.resolved`,
-  `scripts/**`, and `.github/workflows/ci.yml`. Docs-only changes skip the
-  simulator and device jobs.
+- Change filter: a `changes` job on `ubuntu-latest` evaluates path globs
+  `crates/**`, `apps/ios/**`, `templates/**`, `nix/**`, `Cargo.toml`,
+  `Cargo.lock`, `apps/ios/project.yml`, `apps/ios/Package.swift`,
+  `apps/ios/Package.resolved`, `scripts/**`, and `.github/workflows/ci.yml`.
+  For `v*` tags and `workflow_dispatch` with `mode=release`, the job sets
+  `run_full=true`, which forces every required job regardless of changed paths.
+  Docs-only pushes and pull requests skip simulator and device jobs; a release
+  tag or release dispatch never skips them.
 - Linux check job: runs on `ubuntu-24.04` with pinned Swift 6.4.3, Rust stable
   with rustfmt and clippy, and Vale 3.31.0 installed from checksummed archives.
   It caches Cargo and tool caches and runs `./scripts/check.sh`.
 - Actionlint job: a separate job runs pinned `raven-actions/actionlint`.
   `.github/actionlint.yaml` declares the `xcode-27` self-hosted runner label.
   The Linux check job does not duplicate actionlint.
-- Simulator job: runs on `xcode-27` after `changes`, only when the path filter
-  matches, with a 60-minute timeout. It selects
+- Bootstrap job: runs on the pinned Linux runner after the app sources are
+  available. It builds the sealed `aarch64-linux` bootstrap archive containing
+  runtime, Nix, CLI, and base userland; emits the compressed archive, SHA-256
+  manifest, and schema version; generates `BootstrapManifest.generated.swift`
+  with the archive hash and schema version; and runs an extraction and
+  verification test. It uploads `bootstrap` artifacts used by the device job
+  and release publication.
+- Native CLI jobs: build the CLI on native runners rather than the macOS Xcode
+  runner. `cli-linux-x86_64` runs on `ubuntu-24.04`, `cli-linux-aarch64` runs
+  on `ubuntu-24.04-arm`, and macOS `aarch64-apple-darwin` and
+  `x86_64-apple-darwin` builds run on the pinned macOS runner images. Each uses
+  `cargo build --locked --release -p anix --target <target>`, records the
+  target and checksum, and uploads its artifact.
+- Simulator job: runs on `xcode-27` after `changes` when paths match or
+  `run_full` is true, with a 60-minute timeout. It selects
   `sudo xcode-select -s /Applications/Xcode_27.2.app`, asserts
-  `xcodebuild -version` starts with `Xcode 27.2`, installs XcodeGen 2.49.1 from
-  a checksummed archive, adds the `aarch64-apple-ios-sim` Rust target, runs
+  `xcodebuild -version` starts with `Xcode 27.2`, installs XcodeGen 2.49.1 and
+  the pinned toolchain archives from checksummed copies, adds the
+  `aarch64-apple-ios-sim` Rust target, runs
   `cargo build --locked --release -p anix-ios --target aarch64-apple-ios-sim`,
-  and copies the static library to `apps/ios/RustLib/`. It runs
-  `xcodegen generate --spec apps/ios/project.yml` and
+  and copies the static library to `apps/ios/RustLib/`. It downloads and
+  embeds the bootstrap artifact for app resources, runs
+  `xcodegen generate --spec apps/ios/project.yml`, and runs
   `xcodebuild build-for-testing -scheme anix -destination 'generic/platform=iOS Simulator' -parallel-testing-enabled NO ONLY_ACTIVE_ARCH=YES ARCHS=arm64 ENABLE_MODULE_VERIFIER=NO`.
 - Simulator runs: boot an iPad Pro 13-inch (M5) with `simctl bootstatus -b`,
   find the `.xctestrun` in DerivedData, and run unit and UI tests with
   `xcodebuild test-without-building`. Re-run key UI tests in dark appearance
   with `simctl ui ... appearance dark`, export screenshots with
   `xcresulttool export attachments`, shut down simulators in an always step,
-  then repeat on an iPhone 18 Pro Max.
+  then repeat on an iPhone 18 Pro Max. Simulator tests use fixture data and do
+  not require device capabilities.
 - Artifacts: upload a `simulator` artifact with iPad and iPhone light and dark
   screenshots, `xcodebuild.log`, and boot logs on every run. Upload separate
-  `.xcresult` bundles such as `simulator-xcresult` on failure. Stop simulators
-  in an always step and pin upload actions by commit SHA.
-- FFI bindings: generated C headers and Swift bindings from `anix-ios` are
+  `.xcresult` bundles such as `simulator-xcresult` on failure. Always upload
+  available logs and stop simulators, and pin upload actions by commit SHA.
+- FFI bindings: generated C headers and Swift bindings from UniFFI are
   committed under `apps/ios/Sources/AnixCore/Generated`. CI regenerates them
-  with the pinned generator and fails on diff. XcodeGen links the Cargo static
-  libraries staged in `apps/ios/RustLib/`.
-- Device and release job: runs on a `v*` tag or `workflow_dispatch` after
-  checks pass. It selects Xcode 27.2 on `xcode-27`, installs XcodeGen 2.49.1 on
-  a fresh runner, adds the `aarch64-apple-ios` Rust target, runs
+  with the pinned UniFFI generator from `nix/toolchains.lock`, runs
+  `swift format lint --strict` from the pinned Swift toolchain, and fails on
+  any diff. XcodeGen links the Cargo static libraries staged in
+  `apps/ios/RustLib/`.
+- Device job: runs on `v*` tags or `workflow_dispatch` `mode=release`, after
+  Linux check, actionlint, bootstrap, native CLI matrix, and simulator pass.
+  It selects Xcode 27.2 on `xcode-27`, installs pinned XcodeGen from checksum,
+  adds the `aarch64-apple-ios` Rust target, runs
   `cargo build --locked --release -p anix-ios --target aarch64-apple-ios`,
-  copies static libraries to `apps/ios/RustLib/`, and runs
+  copies static libraries to `apps/ios/RustLib/`, downloads the bootstrap
+  artifact and embeds it, and runs
   `xcodegen generate --spec apps/ios/project.yml`. It archives with
   `xcodebuild archive -scheme anix -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""`,
-  packages the unsigned IPA (`Payload/anix.app` zip) for AltStore or SideStore
-  re-signing, records SHA-256 checksums and provenance, creates source tarballs
-  with `git archive`, and builds CLI artifacts for `x86_64-unknown-linux-gnu`,
-  `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, and
-  `x86_64-apple-darwin`. Windows onboarding uses the generated PowerShell
-  installer script from the app; no native Windows CLI binary is required in
-  v1.
-- Release publication: after device build, simulator, Linux check, and
-  actionlint pass, the release job validates and publishes the IPA, source
-  tarballs, CLI artifacts, checksums, and AltStore `source.json` with fields
-  for name, identifier `moe.winona.anix`, version, `minOSVersion` `26.0`,
-  download URL, size, SHA-256, source URL, and date. Job permissions default to
-  `contents: read`; only the release job receives `contents: write`.
+  verifies the embedded bootstrap hash matches the compiled manifest, packages
+  the unsigned IPA (`Payload/anix.app` zip) for AltStore or SideStore
+  re-signing, and uploads IPA, bootstrap archive and manifest, source tarballs
+  from `git archive`, CLI artifacts, SHA-256 checksums, and provenance data.
+- Release publication: after all required jobs pass, the release job publishes
+  the IPA, bootstrap archive and manifest, source tarballs, CLI artifacts,
+  checksums, GitHub artifact provenance attestation, and AltStore `source.json`
+  with fields for name, identifier `moe.winona.anix`, version, `minOSVersion`
+  `26.0`, download URL, size, SHA-256, source URL, and date. Job permissions
+  default to `contents: read`; only the release job receives `contents: write`,
+  `id-token: write`, and `attestations: write` for build provenance.
 
+Trust root and signing are explicit. The embedded bootstrap is verified against
+the SHA-256 and schema version compiled into the app's generated
+`BootstrapManifest` and covered by the IPA bundle after user re-signing.
+External bootstrap and release artifacts are accepted only when their SHA-256
+matches the published release checksum and GitHub build provenance attestation;
+CLI and developer workflows can verify them with `gh attestation verify`.
 Simulator builds use ad-hoc signing, and the release IPA is unsigned for user
-re-signing. CI holds no signing certificate or secret. Local Linux checks run
-`./scripts/check.sh` and do not need a Mac. The optional `anix dev build` Linux
-`xtool` compile check is not evidence for UI or simulator work. A passing build
-is not enough for interface changes: simulator screenshots or recorded
-interactions from CI artifacts are the UI evidence.
+re-signing. CI holds no signing certificate or long-lived signing secret. Local
+Linux checks run `./scripts/check.sh` and do not need a Mac. The optional
+`anix dev build` Linux `xtool` compile check is not evidence for UI or
+simulator work. A passing build is not enough for interface changes: simulator
+screenshots or recorded interactions from CI artifacts are the UI evidence.
 
 ### Runtime and userland
 
@@ -649,12 +815,17 @@ The app provisions every host class:
 - Mac prep over SSH using the existing Mac setup capabilities, including host
   key confirmation.
 - Windows and WSL for the `awin` Windows host and `awsl` NixOS-WSL host. The
-  app records `awin` and `awsl` inventory entries, generates a PowerShell
-  installer and QR or link, and the user runs the installer locally as
-  administrator. It installs WSL and `awsl`, prepares SSH access with public
-  enrollment keys, and writes the Windows and Tailscale endpoint metadata for
-  `awin`. The app verifies the `awsl` SSH host key before connecting and then
-  manages `awsl` over SSH.
+  app records `awin` and `awsl` inventory entries and creates a per-host
+  parameter bundle delivered by QR or link. The parameter bundle carries only
+  the host name, public enrollment keys, and a one-time join token, never
+  private keys or secrets. The static PowerShell installer is a generic release
+  artifact from pinned app CI, not generated per host. The user verifies its
+  SHA-256 and provenance, downloads it from the pinned `anix` release, and runs
+  it locally as administrator with the parameter bundle. It installs WSL and
+  `awsl`, prepares SSH access with the public enrollment keys, and writes
+  `awin` Windows and Tailscale endpoint metadata. The app verifies the `awsl`
+  SSH host key before connecting, validates the enrollment receipt, and
+  consumes the token once; it then manages `awsl` over SSH.
 - Other iOS devices through GitHub Releases artifacts, config instructions, and
   QR or link setup.
 
@@ -674,12 +845,17 @@ for other hosts. Those functions remain host, cache, or CI responsibilities.
   A mismatch cancels the flow. Privileged steps use the SSH user's `sudo`
   prompt or a temporary install key with explicit approval, never a stored sudo
   password. Temporary install keys are removed afterward.
-- Windows installer: the installer comes from a pinned release manifest, and the
-  user verifies its SHA-256 digest and signature before running it. It contains
-  only public SSH and age enrollment keys plus a short-lived one-time join
-  token, never private keys or plaintext secrets. The token expires or is
-  revoked after enrollment. The app verifies the `awsl` host key before its
-  first connection.
+- Windows installer: the generic PowerShell installer is built from app repo
+  source and published from a pinned release with a SHA-256 digest and GitHub
+  build provenance attestation; the user verifies them before running. The
+  per-host parameter bundle contains only public SSH and age enrollment keys
+  plus a one-time join token, never private keys or plaintext secrets. The app
+  stores a hash of the token bound to the host name, public keys, and enrollment
+  session, with a 15-minute expiry and single use. The installer refuses an
+  expired token and writes a receipt containing the token hash. The app
+  verifies the `awsl` host key, checks the receipt against the pending token,
+  consumes the token once, and rejects expired, replayed, or mismatched
+  receipts. The installer contains no signing key or reusable secret.
 - Host mutations: deploy, rebuild, provisioning, and destructive host actions
   require foreground confirmation and biometry or typed confirmation where the
   platform allows. App Intents, Shortcuts, URL actions, QR codes, and the command
@@ -715,13 +891,22 @@ keys are pinned separately by fingerprint and may use Ed25519 or ECDSA.
 #### Secrets migration and lifecycle
 
 - Existing encrypted secrets in gitignored `local/secrets/secrets.yaml` move to
-  tracked `secrets/` paths in `anix-config`. sops metadata lists each file's
-  recipients, and the config gate verifies that those recipients match
-  `.sops.yaml` and that inventory secret references exist.
+  tracked per-host files `secrets/<host>.yaml` in `anix-config`. Migration
+  decrypts the old file and creates fresh sops files encrypted to per-host
+  recipients; it does not copy old ciphertext. Inventory secret references use
+  `secrets/<host>.yaml` paths. `hcli-api-key`, `apify-api-key`, `cachix-token`,
+  and `tailscale-authkey` go to each host file whose modules read them,
+  starting with `secrets/awsl.yaml` and `secrets/amac.yaml` and later
+  `secrets/apc.yaml`. `mac-builder-key` and `mac-login-password` go to
+  `secrets/awsl.yaml`. Shared modules receive the host secret-file path as an
+  argument, or use `sops.secrets.<name>.sopsFile = ../../secrets/<host>.yaml`.
+  The config gate verifies that inventory paths exist, `.sops.yaml` creation
+  rules match, and sops metadata recipients match declared keys.
 - Provisioning generates a host age X25519 key on the host with mode `0400`
   outside the repository and enrolls its public key in `.sops.yaml` and sops
   metadata. The host SSH server key is pinned, and device P-256 SSH public keys
-  are enrolled as deploy authorized keys.
+  are enrolled as deploy authorized keys. Private host age keys and SSH host
+  keys stay on their hosts and never enter the app or config repository.
 - Migration imports an existing personal age key into device Keychain through an
   encrypted QR or import flow after biometric confirmation, rewraps files for
   per-host and per-device recipients, verifies decryption on each target, then
@@ -740,11 +925,20 @@ last-writer-wins plus a conflict copy, and schema versions are validated before
 apply. Without iCloud, defaults stay local.
 
 Account defaults apply only when creating a new host or device entry. They
-cover default Nix modules and packages, integration preferences such as
-Tailscale, Rex, cache, and remote builders, Git and authentication preferences,
-and default secret references. Creating an entry copies those values into the
-new entry. Later default changes do not rewrite existing entries, and secret
-material is never part of defaults.
+seed the creation form and files; they do not add fields the inventory schema
+lacks. Defaults cover modules and secret references supported by the inventory
+schema, plus local host preferences for login names, `projects_dir`,
+`time_zone`, and integrations such as Tailscale, Rex, cache, and remote
+builders. Creating an entry copies chosen defaults into inventory fields and
+gitignored `local/preferences.toml`; the user reviews the entry before commit.
+Later default changes do not rewrite existing entries, and secret material is
+never part of defaults.
+
+`local/preferences.toml` holds `defaults` (`linux_login`, `mac_login`,
+`projects_dir`, `time_zone`) and per-host `hosts.<name>` overrides (`login`,
+`projects_dir`, `time_zone`, optional `remote_mac`, and integration options).
+Legacy `local/anix.toml` keys map to these entries as described under host
+migration; `anix` and `amac` there are login names, never host names.
 
 Each config repository has an isolated namespace keyed by a stable repository
 ID. The namespace holds the repo checkout, local override file, guest rootfs,
@@ -789,8 +983,9 @@ the same scene pattern.
 The app uses `WindowGroup` and `UIWindowScene` with `openWindow`,
 `dismissWindow`, and scene activation. An app-level runtime and model controller
 stays alive across scene disconnects, handles scene restoration, and supplies
-scene roles such as the desktop scene, guest window scenes, and an external
-display scene where the platform supports one. Closing the desktop scene
+scene roles such as the desktop scene, guest window scenes, and one external
+display scene where the platform supports one. The external display extends the
+desktop scene and does not create a second workspace. Closing the desktop scene
 returns to the launcher or background while the guest runtime remains until
 the app suspends or the user stops it. Guest scenes reopen when the desktop
 scene reconnects.
@@ -910,7 +1105,8 @@ Guest window chrome follows the system appearance.
   Activities for bootstrap and builds, notifications, URL actions, and QR
   setup. Mutating actions open the same foreground confirmation flow as the UI.
 - Multitasking and displays: per-window scenes, Stage Manager and Split View,
-  external display scene output where supported, and window state restoration.
+  one external display scene extending the desktop where supported, and window
+  state restoration.
 - Background keepalive: `BGContinuedProcessingTask` where the entitlement and
   provisioning profile allow it, plus opt-in audio or location keepalive. The
   expiration handler checkpoints guest state and releases file locks before
@@ -948,19 +1144,23 @@ lacks it.
 
 ## Security and isolation
 
-Guest processes run under the dedicated guest root and explicit mount table
-described in the isolation boundary. They cannot reach the host app container
-outside that tree, host Keychain items, Secure Enclave keys, age keys, SSH
-private keys, or arbitrary host paths. All host calls pass through
-capability-scoped bridges and the broker socket. Private key operations happen
-natively and never return key material to the guest.
+Guest containment, broker authorization, and activation limits are defined in
+the isolation boundary and secret and SSH broker sections. The acceptance
+properties are: guest processes can reach only the dedicated guest root and
+approved bookmarks; host Keychain items, app-owned private keys, and host key
+files are not reachable from the guest; sensitive broker operations require
+native approval and reject expired, replayed, or mismatched capabilities; and
+untrusted builds run in a separate guest runtime instance without broker access
+or activation mounts. Activation values are visible to guest root during the
+brief activation window, as noted in the broker section, and are never
+persisted to the guest store or home.
 
 Sharing uses explicit user opt-in with biometric confirmation where secrets are
 involved. Clipboard and file mounts share only user-selected content. Host
 mutations such as deploy, rebuild, and provisioning require foreground
 confirmation and a redacted audit record. Secrets never enter logs or config
 repository fixtures. Tests exercise malicious-guest escape attempts, broker
-authorization failures, and mount permission boundaries.
+authorization failures, activation cleanup, and mount permission boundaries.
 
 ## Implementation phases
 
@@ -982,10 +1182,13 @@ checkpoints.
   template with non-colliding example entries. Scaffold the `anix-config` gate
   and flake input pin to `anix`.
 - Build the baseline compatible parity matrix in `anix-config/docs/parity.md`
-  and make the config gate reject missing packages.
+  and make the config gate verify the matrix is complete from Phase 0. Phase 4
+  completes statuses and exclusions, not the gate itself.
 - Update the `anix` repository `LICENSE` and README metadata to
-  GPLv3-or-later, keep the personal `anix-config` license MIT unless relicensed,
-  and audit moved source and dependencies for compatibility.
+  GPLv3-or-later. The extracted personal `anix-config` keeps MIT for existing
+  files unless relicensed; template-derived files retain GPLv3-or-later notices,
+  and new config repos created from the template default to GPLv3-or-later.
+  Audit moved source and dependencies for compatibility.
 - Add `apps/ios/project.yml`, `Package.swift`, committed generated bindings
   under `apps/ios/Sources/AnixCore/Generated`, `.github/actionlint.yaml`, and
   `.github/workflows/ci.yml` with change filter, Linux check, actionlint,
@@ -1033,6 +1236,13 @@ shell and Nix command, and complete a local Nix build.
 - Start performance parity work early with interpreter tuning, GPU fast paths,
   and device benchmarks.
 
+Exit criteria: a physical device opens Wayland and XWayland sample apps as
+guest scenes, workspace switching uses scene activation or the single-scene
+fallback without pretending OS-level hide, the GPU probe selects VirGL, Venus,
+or llvmpipe and renders a test frame, an audio route plays and captures, the
+iPhone compact hub fallback passes simulator UI tests with fixture data, and
+light and dark screenshot artifacts cover the shell and compact layout.
+
 ### Phase 3: host hub and integrations
 
 - Build the full host hub UI and host onboarding wizards.
@@ -1050,6 +1260,15 @@ shell and Nix command, and complete a local Nix build.
   checkpoints, App Intents, Shortcuts, widgets, Live Activities, notifications,
   URL and QR actions, clipboard and input, Files sharing, audio, multitasking,
   and external display support.
+
+Exit criteria: a provisioning dry run and a real test host pass preflight,
+typed confirmation, host-key pinning, and post-install verification; the
+Windows installer bundle flow accepts one enrollment token and rejects expiry,
+replay, and host mismatch; broker tests approve and deny sensitive operations
+as specified; repository switching preserves per-repo namespaces and checks
+dirty state; iCloud, background keepalive, and capability fallbacks work or are
+explicitly marked unavailable on the current provisioning profile; and audit
+records redact secrets.
 
 ### Phase 4: parity, hardening, and release
 
@@ -1072,6 +1291,12 @@ shell and Nix command, and complete a local Nix build.
 - Run the full gate and device checkpoint set. Merge `rewrite/ios-first` to
   `main` only after the rewrite is accepted.
 
+Exit criteria: every parity matrix row has a status, both repository gates are
+green, CI release publishes the signed-provenance artifacts and validated
+AltStore `source.json`, migration of `awsl`, `apc`, `awin`, `amac`,
+`amac-intel`, and iOS entries is complete, the manual device checklist is
+checked off, and the merge is approved.
+
 ## Verification
 
 All automated iOS builds and tests run on GitHub Actions. Each milestone also
@@ -1087,7 +1312,8 @@ has documented manual physical-device checks:
 - GitHub Actions simulator job builds the app with Xcode 27.2 and runs unit and
   UI tests on iPad Pro 13-inch (M5) and iPhone 18 Pro Max, including light and
   dark appearance checks, the first-run wizard, shell and workspace switching,
-  Files browser, capability fallback states, and the single-scene fallback.
+  Files browser, compact hub fallback states, capability fallback states, and
+  the single-scene fallback.
 - GitHub Actions uploads screenshots, logs, and separate `.xcresult` failure
   bundles as simulator artifacts. UI changes cite those artifacts; there is no
   local simulator or Mac.
@@ -1098,7 +1324,8 @@ has documented manual physical-device checks:
 - Physical-device checklists for bootstrap, terminal, local Nix build, JIT on
   and off, GPU paths and software fallback, Wayland and XWayland export, audio,
   input and IME, background keepalive, iCloud backup and bookmark mounts, Files,
-  provisioning trust flows, and secrets broker behavior.
+  external display scene, provisioning trust flows, and secrets broker
+  behavior.
 - Full gate before any merge to `main`. Commits are signed.
 
 ## Known limits and risks
@@ -1113,7 +1340,8 @@ has documented manual physical-device checks:
   devices use automatic limits and the compact fallback.
 - iPadOS controls scene visibility and placement. Workspaces can open, activate,
   and request dismissal of scenes, but the app cannot guarantee OS-level hiding
-  in Stage Manager.
+  in Stage Manager. External display support is one scene extending the desktop,
+  not a second workspace.
 - Sideloaded capability support varies with the user's provisioning profile.
   iCloud, CloudKit, App Groups, FileProvider, associated domains, and continued
   background tasks may be unavailable without a paid profile.
