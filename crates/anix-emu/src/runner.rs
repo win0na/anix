@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use crate::host::HeadlessHost;
 use crate::loader::{self, LoadError, DEFAULT_STACK_SIZE, DEFAULT_STACK_TOP};
-use crate::memory::AddressSpace;
+use crate::memory::{AddressSpace, PAGE_SIZE};
 use crate::process::{Process, RunOutcome};
 use crate::syscall::Kernel;
 use crate::vfs::Vfs;
@@ -32,6 +32,9 @@ pub const DEFAULT_LOAD_BIAS: u64 = 0x0040_0000;
 
 /// Process id the guest sees from `getpid`.
 const GUEST_PID: u32 = 1;
+
+/// Default initial heap size mapped for the program break.
+pub const DEFAULT_HEAP_SIZE: u64 = 16 * 1024 * 1024;
 
 /// Configuration for a standalone guest run.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +49,8 @@ pub struct RunnerOptions {
     pub max_instructions: Option<u64>,
     /// Load bias added to `ET_DYN` images; ignored for `ET_EXEC`.
     pub load_bias: u64,
+    /// Initial heap bytes mapped for `brk` after the loaded image.
+    pub heap_size: u64,
 }
 
 impl RunnerOptions {
@@ -57,6 +62,7 @@ impl RunnerOptions {
             env: Vec::new(),
             max_instructions: None,
             load_bias: DEFAULT_LOAD_BIAS,
+            heap_size: DEFAULT_HEAP_SIZE,
         }
     }
 }
@@ -145,7 +151,18 @@ pub fn run_image(image: &[u8], options: &RunnerOptions) -> Result<RunResult, Run
         &loaded.auxv(),
     )?;
 
+    let heap_base = loaded
+        .end
+        .checked_add(PAGE_SIZE - 1)
+        .map(|end| end & !(PAGE_SIZE - 1))
+        .ok_or(LoadError::Memory(crate::memory::MemoryError::OutOfRange {
+            addr: loaded.end,
+            len: PAGE_SIZE,
+        }))?;
     let mut process = Process::new(GUEST_PID, memory, loaded.entry, sp);
+    process
+        .enable_heap(heap_base, options.heap_size)
+        .map_err(LoadError::Memory)?;
     let mut kernel = Kernel::new(vfs, HeadlessHost::new());
 
     let mut instructions = 0u64;

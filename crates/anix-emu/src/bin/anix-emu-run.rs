@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use anix_emu::runner::{run_file, RunnerOptions, DEFAULT_LOAD_BIAS};
+use anix_emu::runner::{run_file, DEFAULT_HEAP_SIZE, RunnerOptions, DEFAULT_LOAD_BIAS};
 
 const EXIT_RUNTIME_ERROR: i32 = 1;
 const EXIT_USAGE: i32 = 2;
@@ -90,6 +90,7 @@ fn run_main() -> i32 {
         env,
         max_instructions,
         load_bias: bias,
+        heap_size: DEFAULT_HEAP_SIZE,
     };
     let result = match run_file(&program, &options) {
         Ok(result) => result,
