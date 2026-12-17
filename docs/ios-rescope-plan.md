@@ -114,6 +114,41 @@ the existing personal flake history stays in `anix-config`. The config
 repository never contains app source. The app repository never hard-codes the
 personal config repository.
 
+### Host checkout and bootstrap
+
+Host checkouts contain only an active config repository. The default checkout
+path is `~/.config/anix-config`, overridden by `--config-dir` or
+`ANIX_CONFIG_DIR`; on iOS each active config repo lives in its own namespace.
+Host commands validate that the checkout has `flake.nix` and
+`hosts/inventory.toml`, then evaluate the config flake. The config flake
+re-exports the pinned app CLI package and app as `packages.<system>.anix` and
+`apps.<system>.anix`, so host scripts run `nix run "$config_dir#anix" -- <command>`
+without requiring a second app checkout.
+
+Generic bootstrappers `install.sh` and `install.ps1` from the `anix` app repo
+take the config repository explicitly. `install.sh` accepts
+`--config-repo <url>` and `--config-ref <branch|tag|sha>`, or
+`ANIX_CONFIG_REPO` and `ANIX_CONFIG_REF`. `install.ps1` accepts
+`-ConfigRepo`, `-ConfigRef`, and the same environment variables. Both accept
+`--config-dir`/`-ConfigDir` and `--host`/`-Host`. They clone or fetch the config
+repo into the checkout, verify the requested commit, validate the inventory
+schema with the pinned app validator, then run the CLI from that config flake.
+No personal repo URL or host name is compiled into the app, CLI, or installers.
+The legacy `ANIX_FLAKE` default `github:win0na/anix` is removed and its role is
+split into the config repo URL and ref settings. The app provisioning parameter
+bundle supplies the active config repo URL and ref, and QR links encode the
+same values.
+
+Host selection requires a declared entry. The entry must exist in the config
+repo's merged inventory layer before provisioning or `anix install --host <name>`
+runs. The app creates the target entry first during provisioning or wizard
+flows; CLI users declare or commit the entry in the config repo. If no matching
+entry exists, host-taking commands exit 2 with the valid host list. `install`
+never invents a hidden host or writes into the config repo without showing the
+change. Existing hosts keep their config checkout under Git, and `anix rebuild`
+fetches the checkout at its requested ref and uses the config flake's pinned
+app input.
+
 ### Repository split and branch model
 
 `plan/ios-rescope` holds this plan. In `anix`, create `rewrite/ios-first` from
@@ -134,25 +169,42 @@ Tracked ownership is split as follows:
 | --- | --- |
 | New Rust workspace under `crates/`; `crates/anix` from existing `pkgs/anix-cli` lineage; new app `flake.nix` and `flake.lock` | `anix` |
 | `apps/ios/`, committed FFI bindings, `nix/` runtime and iOS packaging, and iOS dependencies | `anix` |
-| `templates/config/`, app `.github/workflows/`, `.github/actionlint.yaml`, app `scripts/check.sh`, app tests and docs, and release packaging | `anix` |
+| `templates/config/`; app `.github/workflows/ci.yml` and `.github/actionlint.yaml`; app `docs/reference.md`, `docs/ios.md`, fresh app docs style files, app tests, fresh app `scripts/check.sh`, and release packaging | `anix` |
 | Generic host bootstrappers `install.ps1`, `install.sh`, `.github/actions/ubuntu-wsl`, and the installer-to-CLI pin check | `anix` |
 | Existing `flake.nix` and `flake.lock` history, `hosts/`, `modules/`, `home/`, `overlays/`, config or userland tool packages under `pkgs/` except the CLI lineage, `.sops.yaml.example`, and tracked `secrets/` | `anix-config` |
-| Existing `tests/` (`tests/e2e/` and `tests/opencode/`), existing host/config `docs/` except `docs/ios-rescope-plan.md`, `assets/`, `styles/`, `.vale.ini`, `typos.toml`, `scripts/check-values.nix`, existing `scripts/check.sh`, existing `.github/workflows/` (`cache.yml`, `check.yml`, `e2e.yml`), `.githooks/`, `.editorconfig`, `.gitattributes`, `.ignore`, `.shellcheckrc`, and `.vscode/` | `anix-config` |
+| Existing `tests/e2e/` and `tests/opencode/`, existing host/config `docs/` except `docs/ios-rescope-plan.md`, `docs/reference.md`, and `docs/ios.md`, `assets/`, `styles/`, `.vale.ini`, `typos.toml`, `scripts/check-values.nix`, existing `scripts/check.sh` history, existing `.github/workflows/` (`cache.yml`, `check.yml`, `e2e.yml`), `.githooks/`, `.editorconfig`, `.gitattributes`, `.ignore`, `.shellcheckrc`, `.vscode/`, and existing `.gitignore` | `anix-config` |
 | Root `LICENSE`, `README.md`, and `AGENTS.md` | `anix`; `anix-config` adds fresh root license, README, and agent notes for its own gate |
+| Fresh app `.gitignore` for Cargo, Swift, Xcode, `apps/ios/RustLib/`, generated `.xcodeproj`, and build output | `anix` |
 | `local/` overrides and uncommitted files; app device-local storage | untracked or app-local, recreated per checkout or device |
 
 `anix` owns the rewritten app gate. It covers Rust fmt, clippy, and workspace
 tests; Swift format and Swift tests where supported; FFI regeneration diff;
-docs budgets, Vale, and typos; actionlint and workflow checks; app shell and
-PowerShell checks; and the bootstrapper image pin check against the moved
-`crates/anix` WSL code. It does not evaluate host configurations.
+app docs budgets, Vale, and typos; actionlint and workflow checks; app shell
+and PowerShell checks; installer syntax, PowerShell AST, and installer-to-CLI
+pin checks; CLI reference drift; the `apw` self-test; `brew-shim` stays in
+`anix-config`, so its tests remain there; and app e2e tests for CLI, terminal,
+scenes, and installers using `templates/config/` fixture repos. It does not
+evaluate personal host configurations.
 
 `anix-config` owns the host gate. It covers inventory schema and merge rules,
 Nix evaluation of every declared host using the class mapping defined under
-host inventory, shell and PowerShell host checks, config e2e tests, docs budgets
-and Vale, typos, sops recipient consistency against `.sops.yaml` and inventory,
-and the parity matrix. Its template pins the `anix` flake input URL and revision
-and checks the inventory schema version with the app validator. Both
+host inventory with the pinned `anix` flake input, host config shell and
+PowerShell checks, `brew-shim` Rust tests, config Node tests, config e2e tests,
+config docs budgets and Vale, typos, sops recipient consistency against
+`.sops.yaml` and inventory, and the parity matrix. It does not run the CLI
+workspace tests, `apw` self-test, CLI reference drift, installer syntax checks,
+or installer pin checks; those belong to the `anix` gate. Config e2e scripts
+and workflows that invoke the CLI, installers, or `.github/actions/ubuntu-wsl`
+check out the `anix` repository at the pinned `anix` input revision into a
+sibling checkout named `anix/` and call `anix/install.sh`,
+`anix/install.ps1`, `anix/.github/actions/ubuntu-wsl`, and the CLI from that
+checkout. No config script refers to a local app path. The config
+`check.yml`, `cache.yml`, and `e2e.yml` workflows are rewritten in Phase 0 for
+config outputs and that pinned app checkout, while the app `ci.yml` builds and
+caches app packages. The config flake re-exports the pinned app CLI package and
+app under `packages.<system>.anix` and `apps.<system>.anix` so `nix run .#anix`
+works from a config checkout. Each template pins the `anix` flake input URL and
+revision and checks the inventory schema version with the app validator. Both
 repositories are gated before merge.
 
 ### Host inventory
@@ -198,7 +250,7 @@ parser and includes it in materialized files for host builds.
 | `tags` | array of strings | Optional labels for display and filtering. |
 | `modules` | array of strings | Optional, default empty. Each name must key an entry in the `modules` table in `hosts/registry.toml`, which maps the name to a relative module path. |
 | `secrets` | array of strings | Optional, default empty. Each value is a relative tracked path `secrets/<name>.yaml` with no `..`; the file must exist and declare matching recipients in `.sops.yaml` and sops metadata. |
-| `deploy` | table | Allowed for `nixos`, `nixos-wsl`, and `darwin`; rejected for `ios` and `windows`. Fields: `transport = "ssh"` required; `user` and `port` optional with default port 22; `host_key` optional until the first verified connection, then pinned as a SHA-256 host key fingerprint. |
+| `deploy` | table | Allowed for `nixos`, `nixos-wsl`, and `darwin`; rejected for `ios` and `windows`. Fields: `transport = "ssh"` required; `user`, `port` (default 22), and `host_key` optional until the first verified connection, then pinned as a SHA-256 host key fingerprint; `public_host_key` optional full base64 host public key for Nix `buildMachines.publicHostKey`. `public_host_key` does not replace the fingerprint pin. |
 
 Example shape:
 
@@ -216,6 +268,7 @@ secrets = ["secrets/awsl.yaml"]
 
 [hosts.deploy]
 transport = "ssh"
+port = 4597
 
 [[hosts]]
 name = "apc"
@@ -313,6 +366,9 @@ Host-derived values and legacy local settings rename as follows:
 | Time zone | optional `local/anix.toml` key `timeZone` | `defaults.time_zone` with per-host `hosts.<name>.time_zone` overrides |
 | Windows host and Tailscale node | `apc` | `awin` |
 | Shared Mac config | `hosts/amac` used by `amac` and `amac-intel` | Unchanged and still shared |
+| WSL SSH port | Hard-coded `4597` in `sshd`, CLI, docs, and tests | `sshd` stays on port `4597`, inventory sets `deploy.port = 4597` for `awsl`, and the CLI, docs, and tests read the inventory port |
+| Mac host public key | `local/mac-host-key.b64` | `deploy.public_host_key` base64 public host key for Nix `buildMachines.publicHostKey`, plus its SHA-256 fingerprint in `deploy.host_key` |
+| Builder authorization public key | `local/mac-builder.pub` | Tracked public `hosts/awsl/mac-builder.pub` authorized key, never a sops secret |
 | App and project identifiers | `anix` CLI, repo paths, `ANIX_*` environment names, `anix-rex-*` launchd labels | Unchanged |
 
 `anix` and `amac` in the old file are login names, never host names. Local
@@ -332,33 +388,44 @@ Migration runs in this order:
 3. Create `hosts/apc` for the NixOS PC host and `hosts/awin` metadata for the
    Windows host. Add inventory entries for `awsl`, `apc`, `awin`, `amac`, and
    `amac-intel`; add local iOS entries for `aphone` and `apad` through
-   device-local storage or optional committed entries.
+   device-local storage or optional committed entries. Keep WSL `sshd` on port
+   `4597`, set `hosts.deploy.port = 4597` for `awsl`, and make the CLI, docs,
+   and tests read the inventory port instead of hard-coding it.
 4. Keep `amac` and `amac-intel` and their shared host directory. Collect and
    verify the existing SSH host key fingerprints for `awsl`, `amac`, and
    `amac-intel` from `known_hosts` or out of band, and pin them in each host's
-   `hosts.deploy.host_key`.
+   `hosts.deploy.host_key`. Move `local/mac-host-key.b64` to
+   `hosts.deploy.public_host_key` for both Mac hosts as the full base64 public
+   host key that Nix `buildMachines.publicHostKey` requires. The host private
+   key stays on the Mac.
 5. Migrate existing Mac key material without copying private keys into the
-   repository. `local/mac-host-key.b64` becomes the pinned fingerprint for the
-   Mac hosts while the host private key stays on the Mac. `local/mac-builder.pub`
-   and `mac-builder-key` move to `secrets/awsl.yaml` (or a Keychain deploy key)
-   for the WSL remote builder, and `mac-login-password` moves to
-   `secrets/awsl.yaml`. Enroll new per-host and per-device public keys in each
-   host's `authorized_keys`, verify access, then remove the old shared key and
-   password entries after cutover.
+   repository. `local/mac-builder.pub` is a public authorization key: move it
+   to tracked `hosts/awsl/mac-builder.pub` and reference it from the `awsl`
+   authorized keys and Mac home configuration, never from sops. `mac-builder-key`
+   is its private half and goes into `secrets/awsl.yaml`,
+   `secrets/amac.yaml`, and `secrets/amac-intel.yaml`; `mac-login-password` goes
+   into `secrets/amac.yaml` and `secrets/amac-intel.yaml`. Update the shared
+   `hosts/amac` module to select the per-host secret file for each Darwin
+   configuration. Enroll new per-host and per-device public keys in each host's
+   `authorized_keys`, verify access, then remove the old shared key and password
+   entries after cutover.
 6. Create fresh per-host sops files under tracked `secrets/<host>.yaml`, not by
    copying old ciphertext. Decrypt the existing gitignored
    `local/secrets/secrets.yaml` with the old profile, then encrypt each secret
-   for its host recipients: `hcli-api-key`, `apify-api-key`, `cachix-token`,
-   and `tailscale-authkey` go to each host that reads them (starting with
-   `secrets/awsl.yaml`, `secrets/amac.yaml`, and later `secrets/apc.yaml`);
-   `mac-builder-key` and `mac-login-password` go to `secrets/awsl.yaml`. Update
+   for its host recipients: `hcli-api-key`, `apify-api-key`, `tailscale-authkey`,
+   and `cachix-token` go to each host that reads them; create
+   `secrets/awsl.yaml`, `secrets/amac.yaml`, `secrets/amac-intel.yaml`, and
+   later `secrets/apc.yaml`. Put `mac-builder-key` in the `awsl` and both Mac
+   files, and put `mac-login-password` in both Mac files only. The same secret
+   is encrypted separately in each host file for that host's recipients. Update
    module `sops.secrets` references to per-host files, import the old personal
    age key into device Keychain, verify decryption on every host, then remove
    the old shared recipient after all targets have individual keys.
-7. Update CLI code, tests, bats e2e cases, docs, stubs, and `scripts/check.sh`
-   references for the renamed host values. Rotate or revoke old shared keys as
-   described under secrets migration. Preserve git history during the split
-   into `anix-config`; private keys never enter git.
+7. Update CLI code, tests, bats e2e cases, docs, stubs, and gate scripts for
+   the renamed host values and inventory port, then move the extracted config
+   content from the old checkout to the `anix-config` checkout. Rotate or revoke
+   old shared keys as described under secrets migration. Preserve git history
+   during the split into `anix-config`; private keys never enter git.
 
 ## Product architecture
 
@@ -435,12 +502,13 @@ CI run, or remote step; 2 usage, schema, inventory, or host-resolution error;
 3 platform, entitlement, or dependency unavailable; 4 authentication, network,
 or SSH transport error.
 
-The old `anix ios` simulator subcommands (`doctor`, `devices`, `boot`, `build`,
-`test`, `run`, and `shot`) are removed from the CLI, `docs/ios.md`, generated
-`docs/reference.md`, CLI unit tests, and bats e2e tests. The c-41 reference name
-`anix ios build` is not carried over; its optional Linux compile check is
-`anix dev build`. Acceptance tests cover command parsing, `--json` envelope
-shape, every exit code, host resolution precedence, platform guards, unknown-host
+The old `anix ios` simulator subcommands (`doctor`, `devices`, `boot`,
+`build`, `test`, `run`, `shot`, and `stop`) are removed from the CLI,
+`docs/ios.md`, generated `docs/reference.md`, CLI unit tests, and bats e2e
+tests. The c-41 reference name `anix ios build` is not carried over; its
+optional Linux compile check is `anix dev build`. Acceptance tests cover
+removed old subcommand rejection, command parsing, `--json` envelope shape,
+every exit code, host resolution precedence, platform guards, unknown-host
 failures, and regenerated reference output.
 
 ### Secret and SSH broker
@@ -817,8 +885,8 @@ The app provisions every host class:
 - Windows and WSL for the `awin` Windows host and `awsl` NixOS-WSL host. The
   app records `awin` and `awsl` inventory entries and creates a per-host
   parameter bundle delivered by QR or link. The parameter bundle carries only
-  the host name, public enrollment keys, and a one-time join token, never
-  private keys or secrets. The static PowerShell installer is a generic release
+  the host name, active config repo URL and ref, public enrollment keys, and a
+  one-time join token, never private keys or secrets. The static PowerShell installer is a generic release
   artifact from pinned app CI, not generated per host. The user verifies its
   SHA-256 and provenance, downloads it from the pinned `anix` release, and runs
   it locally as administrator with the parameter bundle. It installs WSL and
@@ -848,8 +916,9 @@ for other hosts. Those functions remain host, cache, or CI responsibilities.
 - Windows installer: the generic PowerShell installer is built from app repo
   source and published from a pinned release with a SHA-256 digest and GitHub
   build provenance attestation; the user verifies them before running. The
-  per-host parameter bundle contains only public SSH and age enrollment keys
-  plus a one-time join token, never private keys or plaintext secrets. The app
+  per-host parameter bundle contains only the host name, active config repo URL
+  and ref, public SSH and age enrollment keys, and a one-time join token, never
+  private keys or plaintext secrets. The app
   stores a hash of the token bound to the host name, public keys, and enrollment
   session, with a 15-minute expiry and single use. The installer refuses an
   expired token and writes a receipt containing the token hash. The app
@@ -896,12 +965,15 @@ keys are pinned separately by fingerprint and may use Ed25519 or ECDSA.
   recipients; it does not copy old ciphertext. Inventory secret references use
   `secrets/<host>.yaml` paths. `hcli-api-key`, `apify-api-key`, `cachix-token`,
   and `tailscale-authkey` go to each host file whose modules read them,
-  starting with `secrets/awsl.yaml` and `secrets/amac.yaml` and later
-  `secrets/apc.yaml`. `mac-builder-key` and `mac-login-password` go to
-  `secrets/awsl.yaml`. Shared modules receive the host secret-file path as an
-  argument, or use `sops.secrets.<name>.sopsFile = ../../secrets/<host>.yaml`.
-  The config gate verifies that inventory paths exist, `.sops.yaml` creation
-  rules match, and sops metadata recipients match declared keys.
+  creating `secrets/awsl.yaml`, `secrets/amac.yaml`, `secrets/amac-intel.yaml`,
+  and later `secrets/apc.yaml`. `mac-builder-key` appears in `secrets/awsl.yaml`
+  and both Mac host files; `mac-login-password` appears in both Mac host files
+  only. Shared modules receive the host secret-file path as an argument, or
+  use `sops.secrets.<name>.sopsFile = ../../secrets/<host>.yaml`. The config
+  gate verifies that inventory paths exist, `.sops.yaml` creation rules match,
+  and sops metadata recipients match declared keys. Public keys such as
+  `local/mac-builder.pub` move to tracked public files in `anix-config`, never
+  into sops files.
 - Provisioning generates a host age X25519 key on the host with mode `0400`
   outside the repository and enrolls its public key in `.sops.yaml` and sops
   metadata. The host SSH server key is pinned, and device P-256 SSH public keys
@@ -1165,19 +1237,29 @@ authorization failures, activation cleanup, and mount permission boundaries.
 ## Implementation phases
 
 Implementation commits go on `rewrite/ios-first` in `anix` and in `anix-config`.
-The `anix` branch starts from `plan/ios-rescope`. Each phase leaves a runnable
-product state and closes with automated checks and documented physical-device
-checkpoints.
+In `anix`, create `rewrite/ios-first` from current `main` and merge
+`plan/ios-rescope` into it; let that integration commit be `R0`. Extract
+`anix-config` from `anix` at `R0` with `git filter-repo` history preservation,
+then create `anix-config/rewrite/ios-first` from `anix-config/main`. Each phase
+leaves a runnable product state and closes with automated checks and documented
+physical-device checkpoints.
 
 ### Phase 0: foundations
 
-- Create `rewrite/ios-first` from `plan/ios-rescope` in `anix`, and extract
-  `anix-config` with `git filter-repo` history preservation into its own
-  `rewrite/ios-first` branch.
+- Create `anix` `rewrite/ios-first` from current `main`, merge
+  `plan/ios-rescope` into it as `R0`, and extract `anix-config` from `anix` at
+  `R0` with its `rewrite/ios-first` branch created from `anix-config/main`.
 - Establish the Rust workspace crate layout. Remove the old macOS simulator
   subcommands from `anix ios`, add `anix dev` CI helpers and `anix dev build`,
   and update `docs/ios.md`, the generated `docs/reference.md` CLI block, CLI
   tests, and bats e2e cases.
+- Implement the host checkout and bootstrap contract: config flake input
+  re-export of `anix`, `install.sh` and `install.ps1` config repo and ref
+  flags, default checkout path, host entry validation, and removal of the
+  personal `ANIX_FLAKE` default. Rewrite config `check.yml`, `cache.yml`,
+  `e2e.yml`, config e2e scripts, and config `scripts/check.sh` to consume the
+  pinned app checkout or flake input, and add app gate checks plus template
+  fixture e2e tests.
 - Define the TOML inventory schema, validators, merged local layers, and
   template with non-colliding example entries. Scaffold the `anix-config` gate
   and flake input pin to `anix`.
