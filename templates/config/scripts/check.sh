@@ -15,9 +15,10 @@ nix flake check --no-build "$@"
 # The inventory schema and registry rules come from the pinned app.
 nix run .#anix "$@" -- ios config validate --config-dir .
 
-# Every non-windows host must have a NixOS or Darwin configuration.
+# Every host must have its class output: NixOS and Darwin configurations,
+# or an iOS userland package named <host>-ios-userland.
 wanted=$(nix eval --raw .#inventory "$@" --apply \
-  'i: builtins.concatStringsSep " " (map (h: h.name) (builtins.filter (h: h.class != "windows") i.hosts))')
+  'i: builtins.concatStringsSep " " (map (h: h.name) (builtins.filter (h: h.class != "windows" && h.class != "ios") i.hosts))')
 have=$(
   nix eval --raw .#nixosConfigurations "$@" --apply 'c: builtins.concatStringsSep " " (builtins.attrNames c)'
   printf ' '
@@ -26,6 +27,18 @@ have=$(
 for host in $wanted; do
   if [[ " $have " != *" $host "* ]]; then
     echo "check: host $host has no flake output" >&2
+    exit 1
+  fi
+done
+
+wanted_ios=$(nix eval --raw .#inventory "$@" --apply \
+  'i: builtins.concatStringsSep " " (map (h: "${h.system}:${h.name}") (builtins.filter (h: h.class == "ios") i.hosts))')
+for pair in $wanted_ios; do
+  system=${pair%%:*}
+  host=${pair#*:}
+  have_ios=$(nix eval --raw ".#packages.${system}" "$@" --apply 'c: builtins.concatStringsSep " " (builtins.attrNames c)')
+  if [[ " $have_ios " != *" $host-ios-userland "* ]]; then
+    echo "check: ios host $host has no $system package $host-ios-userland" >&2
     exit 1
   fi
 done

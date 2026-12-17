@@ -39,7 +39,7 @@
               }
             ];
           };
-        }) (byClass [ "nixos" "nixos-wsl" "ios" ])
+        }) (byClass [ "nixos" "nixos-wsl" ])
       );
 
       # nix-darwin ships as an input of the anix app, against its own nixpkgs
@@ -63,9 +63,17 @@
 
       systems = [
         "x86_64-linux"
+        "aarch64-linux"
         "aarch64-darwin"
         "x86_64-darwin"
       ];
+
+      # An iOS host is a userland package, not a bootable configuration.
+      iosUserland = system: host:
+        nixpkgs.legacyPackages.${system}.runCommandLocal "${host.name}-ios-userland" { } ''
+          mkdir -p $out
+          echo ${host.name} >$out/host
+        '';
     in
     {
       inherit inventory nixosConfigurations darwinConfigurations;
@@ -78,6 +86,12 @@
         lib.optionalAttrs (builtins.hasAttr "anix" (anix.packages.${system} or { })) {
           anix = anix.packages.${system}.anix;
         }
+        // builtins.listToAttrs (
+          map (host: {
+            name = "${host.name}-ios-userland";
+            value = iosUserland system host;
+          }) (builtins.filter (host: host.class == "ios" && host.system == system) inventory.hosts)
+        )
       );
       apps = lib.genAttrs systems (
         system:

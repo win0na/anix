@@ -104,12 +104,15 @@ TOML
   app=$(app_checkout)
   run nix_eval '#nixosConfigurations' builtins.attrNames
   [ "$status" -eq 0 ]
-  for host in atemplate-nixos atemplate-wsl atemplate-ios; do
+  for host in atemplate-nixos atemplate-wsl; do
     assert_contains "$output" "\"$host\""
   done
   run nix_eval '#darwinConfigurations' builtins.attrNames
   [ "$status" -eq 0 ]
   assert_contains "$output" '"atemplate-darwin"'
+  run nix_eval '#packages.aarch64-linux' builtins.attrNames
+  [ "$status" -eq 0 ]
+  assert_contains "$output" '"atemplate-ios-ios-userland"'
 }
 
 @test "the template check script passes" {
