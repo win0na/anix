@@ -167,6 +167,8 @@ fn run(cli: Cli) -> Result<u8> {
                         &mac::ScreenSharingOptions {
                             enable: options.enable,
                             disable: options.disable,
+                            // The subcommand's own flag is more specific.
+                            host: options.host.or(args.host),
                         },
                     )
                 }
@@ -176,6 +178,7 @@ fn run(cli: Cli) -> Result<u8> {
                         no_first_switch: args.no_first_switch,
                         disable_filevault: !args.keep_filevault,
                         minimal: args.minimal,
+                        host: args.host,
                     },
                 ),
             }
@@ -188,7 +191,7 @@ fn run(cli: Cli) -> Result<u8> {
             commands::rebuild(
                 &ui,
                 &root,
-                args.host.as_deref(),
+                args.host_name.as_deref().or(args.host.as_deref()),
                 args.update,
                 &config,
             )

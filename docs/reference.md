@@ -78,6 +78,7 @@ Prepare the Mac over SSH and start its first switch (run on anix)
 
 | Argument | Default | What it does |
 | --- | --- | --- |
+| `--host <NAME>` |  | Mac host name, overriding ANIX_HOST and macHost |
 | `--no-first-switch` |  | Prepare the Mac and add its host key, then stop before the first switch |
 | `--keep-filevault` |  | Keep FileVault on. The default disables it so auto-login can work |
 | `--minimal` |  | Set Tailscale and Rex off; enable them after the host boots |
@@ -94,6 +95,7 @@ Inspect or toggle Screen Sharing on the Mac (run on anix)
 | --- | --- | --- |
 | `--enable` |  | Enable Screen Sharing |
 | `--disable` |  | Stop and disable Screen Sharing |
+| `--host <NAME>` |  | Mac host name, overriding ANIX_HOST and macHost |
 
 ### `anix apw`
 
@@ -278,6 +280,7 @@ Check this machine and report what is missing
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `[host]` |  | Machine to inspect. Defaults to the detected machine [possible values: anix, amac] |
+| `--host <NAME>` |  | Host name to inspect, overriding the positional host and ANIX_HOST |
 
 ### `anix tailscale`
 
@@ -471,6 +474,7 @@ Rebuild a host
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `[host]` |  | Host to rebuild: anix or amac. Defaults to this machine |
+| `--host <NAME>` |  | Host to rebuild, overriding the positional host and ANIX_HOST |
 | `--update` |  | Update every flake input, then rebuild the host |
 
 ### `anix mount-src`

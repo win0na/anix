@@ -182,32 +182,17 @@ pub fn run(ui: &Ui, args: IosArgs) -> anyhow::Result<u8> {
     Ok(json::finish(ui, command, result))
 }
 
-/// The inventory host-name shape, borrowed from the shared schema:
-/// `a` followed by a lowercase letter or digit, then optional lowercase
-/// letters, digits, and inner hyphens. At most 32 characters, no trailing
-/// hyphen. The reserved name `anix` is rejected by the inventory itself.
-pub fn validate_host_name(name: &str) -> Result<(), String> {
-    inventory::check_host_name_shape(name).map_err(|error| error.to_string())
-}
-
 /// `--host` wins, then `ANIX_HOST`. Without either the command names the local
 /// device, so nothing is resolved here.
-fn resolve_host(explicit: Option<&str>, environment: Option<&str>) -> Result<Option<String>, Failure> {
-    let value = explicit
-        .map(str::to_string)
-        .or_else(|| environment.filter(|value| !value.is_empty()).map(str::to_string));
-    match value {
+fn host_argument(host: Option<&str>) -> Result<Option<String>, Failure> {
+    let environment = env::var("ANIX_HOST").ok();
+    match crate::host::select_host(host, environment.as_deref()) {
         Some(name) => {
-            validate_host_name(&name).map_err(Failure::usage)?;
+            crate::host::validate_name(&name)?;
             Ok(Some(name))
         }
         None => Ok(None),
     }
-}
-
-fn host_argument(host: Option<&str>) -> Result<Option<String>, Failure> {
-    let environment = env::var("ANIX_HOST").ok();
-    resolve_host(host, environment.as_deref())
 }
 
 fn target(host: &Option<String>) -> &str {
@@ -641,7 +626,10 @@ mod tests {
             "anix",
             &format!("a{}", "x".repeat(31)),
         ] {
-            assert!(validate_host_name(name).is_ok(), "{name} should be valid");
+            assert!(
+                crate::host::validate_name(name).is_ok(),
+                "{name} should be valid"
+            );
         }
         for name in [
             "",
@@ -655,24 +643,11 @@ mod tests {
             "a phone",
             &format!("a{}", "x".repeat(32)),
         ] {
-            assert!(validate_host_name(name).is_err(), "{name} should be invalid");
+            assert!(
+                crate::host::validate_name(name).is_err(),
+                "{name} should be invalid"
+            );
         }
-    }
-
-    #[test]
-    fn explicit_host_wins_over_the_environment() {
-        assert_eq!(
-            resolve_host(Some("aphone"), Some("apad")).unwrap().as_deref(),
-            Some("aphone")
-        );
-        assert_eq!(
-            resolve_host(None, Some("apad")).unwrap().as_deref(),
-            Some("apad")
-        );
-        assert_eq!(resolve_host(None, None).unwrap(), None);
-        assert_eq!(resolve_host(None, Some("")).unwrap(), None);
-        let error = resolve_host(Some("1phone"), None).unwrap_err();
-        assert_eq!(error.code, json::USAGE);
     }
 
     #[test]

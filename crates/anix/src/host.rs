@@ -1,10 +1,14 @@
+use std::env;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use anix_host::inventory::{Class, Inventory};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+
+use crate::json::Failure;
 
 /// Host-local feature flags, relative to the repository root. The flake reads
 /// the same file; keep the key list equal.
@@ -237,6 +241,171 @@ pub fn path(root: &Path) -> PathBuf {
     root.join(HOST_RELATIVE)
 }
 
+/// The host one command was told to act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostTarget {
+    /// The inventory host name.
+    pub name: String,
+    /// Whether this is the machine the command runs on, not a remote host.
+    pub local: bool,
+}
+
+impl HostTarget {
+    /// Validate the name and compare it with this machine.
+    pub fn new(name: &str) -> Result<Self, Failure> {
+        validate_name(name)?;
+        Ok(Self {
+            name: name.to_string(),
+            local: name == local_host(),
+        })
+    }
+}
+
+/// The inventory name rule without the reserved-name check. The WSL machine
+/// still calls itself `anix` while the inventory migration is in progress, so
+/// that legacy name is accepted here; the inventory schema rejects it only
+/// when it is declared as an entry.
+pub fn validate_name(name: &str) -> Result<(), Failure> {
+    anix_host::inventory::check_host_name_shape(name)
+        .map_err(|error| Failure::usage(error.to_string()))
+}
+
+/// The host named by the arguments: `--host` wins, then `ANIX_HOST`. An empty
+/// environment value is unset, not a host named "".
+pub fn select_host(explicit: Option<&str>, environment: Option<&str>) -> Option<String> {
+    explicit
+        .map(str::to_string)
+        .or_else(|| environment.filter(|value| !value.is_empty()).map(str::to_string))
+}
+
+/// Resolve one host with the shared precedence: the explicit argument, then a
+/// non-empty `ANIX_HOST`, then `default`, then this machine.
+pub fn resolve_host(
+    explicit: Option<&str>,
+    environment: Option<&str>,
+    default: Option<&str>,
+) -> Result<HostTarget, Failure> {
+    let name = select_host(explicit, environment)
+        .or_else(|| default.map(str::to_string))
+        .unwrap_or_else(local_host);
+    HostTarget::new(&name)
+}
+
+/// The host of a command that acts on this machine by default: `--host`, then
+/// `ANIX_HOST`, then the active default, checked against the merged inventory.
+pub fn resolve(explicit: Option<&str>) -> Result<HostTarget, Failure> {
+    let default = default_host()?;
+    resolve_with_default(explicit, &default)
+}
+
+/// `resolve` with a command-specific default, such as the Mac host for
+/// `anix mac` rather than this machine. Only a host the caller named is checked
+/// against the inventory; the configured default keeps its existing behavior.
+pub fn resolve_with_default(explicit: Option<&str>, default: &str) -> Result<HostTarget, Failure> {
+    let environment = env::var("ANIX_HOST").ok();
+    let selected = select_host(explicit, environment.as_deref());
+    let target = resolve_host(selected.as_deref(), None, Some(default))?;
+    if selected.is_some() {
+        check_declared(&target.name)?;
+    }
+    Ok(target)
+}
+
+/// The active default: this machine's merged-inventory entry when the config
+/// checkout declares one, else the existing local default (`anix`/`amac`).
+pub fn default_host() -> Result<String, Failure> {
+    Ok(read_inventory()?
+        .as_ref()
+        .and_then(local_entry)
+        .unwrap_or_else(legacy_local_host))
+}
+
+/// The name this machine has in the merged inventory, or the legacy name.
+pub fn local_host() -> String {
+    read_inventory()
+        .ok()
+        .flatten()
+        .and_then(|inventory| local_entry(&inventory))
+        .unwrap_or_else(legacy_local_host)
+}
+
+/// The existing local default from the platform alone.
+fn legacy_local_host() -> String {
+    crate::probe::host(env::consts::OS).to_string()
+}
+
+/// The class an inventory entry for this machine would use.
+fn local_class() -> Option<Class> {
+    match env::consts::OS {
+        "macos" => Some(Class::Darwin),
+        "ios" => Some(Class::Ios),
+        "windows" => Some(Class::Windows),
+        "linux" if crate::probe::is_wsl() => Some(Class::NixosWsl),
+        "linux" => Some(Class::Nixos),
+        _ => None,
+    }
+}
+
+/// This machine's entry: an exact legacy-name match, else the only entry of
+/// the platform's class. Several entries of one class are ambiguous and fall
+/// back to the legacy default.
+fn local_entry(inventory: &Inventory) -> Option<String> {
+    local_entry_in(inventory, &legacy_local_host(), local_class())
+}
+
+fn local_entry_in(inventory: &Inventory, legacy: &str, class: Option<Class>) -> Option<String> {
+    if inventory.host(legacy).is_some() {
+        return Some(legacy.to_string());
+    }
+    let class = class?;
+    let mut matches = inventory
+        .hosts
+        .iter()
+        .filter(|host| host.class == class);
+    let first = matches.next()?;
+    matches.next().is_none().then(|| first.name.clone())
+}
+
+/// The merged inventory of the config checkout, when one is readable.
+fn read_inventory() -> Result<Option<Inventory>, Failure> {
+    let cwd = env::current_dir().map_err(|error| {
+        Failure::usage(format!("could not read the working directory: {error}"))
+    })?;
+    let Some(root) = crate::config::checkout_root(&cwd) else {
+        return Ok(None);
+    };
+    crate::ios::merged_inventory(&root)
+}
+
+/// The inventory class of `name`, when the config checkout declares it.
+pub fn class(name: &str) -> Option<Class> {
+    read_inventory()
+        .ok()
+        .flatten()?
+        .host(name)
+        .map(|host| host.class)
+}
+
+/// An unknown host is a usage error once an inventory can answer. The legacy
+/// local name stays valid while this machine still uses it.
+fn check_declared(name: &str) -> Result<(), Failure> {
+    let Some(inventory) = read_inventory()? else {
+        return Ok(());
+    };
+    let hosts: Vec<String> = inventory
+        .hosts
+        .iter()
+        .map(|host| host.name.clone())
+        .collect();
+    if hosts.iter().any(|host| host == name) || name == legacy_local_host() {
+        return Ok(());
+    }
+    Err(Failure::usage(format!(
+        "unknown host {name}; valid hosts: {}",
+        crate::ios::listed(&hosts)
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +635,94 @@ mod tests {
                 rex: true
             }
         );
+    }
+
+    fn inventory(entries: &str) -> Inventory {
+        anix_host::inventory::parse(&format!("version = 1\n{entries}")).unwrap()
+    }
+
+    const AWSL: &str = "[[hosts]]\nname = \"awsl\"\nclass = \"nixos-wsl\"\n\
+        system = \"x86_64-linux\"\nroles = []\n";
+    const AMAC: &str = "[[hosts]]\nname = \"amac\"\nclass = \"darwin\"\n\
+        system = \"aarch64-darwin\"\nroles = []\n";
+
+    #[test]
+    fn the_explicit_host_wins_over_the_environment() {
+        assert_eq!(
+            resolve_host(Some("amac"), Some("anix"), Some("anix"))
+                .unwrap()
+                .name,
+            "amac"
+        );
+        assert_eq!(
+            resolve_host(None, Some("amac"), Some("anix")).unwrap().name,
+            "amac"
+        );
+        assert_eq!(resolve_host(None, None, Some("amac")).unwrap().name, "amac");
+    }
+
+    #[test]
+    fn an_empty_environment_value_is_ignored() {
+        assert_eq!(select_host(None, Some("")), None);
+        assert_eq!(
+            resolve_host(None, Some(""), Some("anix")).unwrap().name,
+            "anix"
+        );
+        assert_eq!(
+            resolve_host(Some("amac"), Some(""), None).unwrap().name,
+            "amac"
+        );
+    }
+
+    #[test]
+    fn an_invalid_host_name_is_a_usage_error() {
+        for name in ["", "a", "1phone", "Aphone", "aphone-", "a phone"] {
+            let failure = resolve_host(Some(name), None, None).unwrap_err();
+            assert_eq!(failure.code, crate::json::USAGE, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_legacy_anix_name_is_accepted() {
+        let target = resolve_host(Some("anix"), None, None).unwrap();
+        assert_eq!(target.name, "anix");
+        assert_eq!(target.local, "anix" == local_host());
+    }
+
+    #[test]
+    fn a_target_is_local_only_for_this_machine() {
+        let local = local_host();
+        assert!(resolve_host(Some(&local), None, None).unwrap().local);
+        let remote = if local == "anix" { "amac" } else { "anix" };
+        assert!(!resolve_host(Some(remote), None, None).unwrap().local);
+    }
+
+    #[test]
+    fn the_inventory_entry_for_this_machine_is_the_default() {
+        // An exact legacy-name match wins over the class.
+        assert_eq!(
+            local_entry_in(&inventory(AMAC), "amac", Some(Class::Nixos)),
+            Some("amac".to_string())
+        );
+        // Otherwise the single entry of this platform's class.
+        assert_eq!(
+            local_entry_in(&inventory(AWSL), "anix", Some(Class::NixosWsl)),
+            Some("awsl".to_string())
+        );
+        // No entry of the class, no class, or several candidates: no default.
+        assert_eq!(
+            local_entry_in(&inventory(AWSL), "anix", Some(Class::Darwin)),
+            None
+        );
+        assert_eq!(local_entry_in(&inventory(AWSL), "anix", None), None);
+        assert_eq!(
+            local_entry_in(
+                &inventory(&format!("{AWSL}{AWSL}")),
+                "anix",
+                Some(Class::NixosWsl)
+            ),
+            None
+        );
+        assert_eq!(local_entry_in(&Inventory::default(), "anix", None), None);
     }
 }

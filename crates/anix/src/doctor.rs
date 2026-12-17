@@ -7,6 +7,7 @@ use serde::Serialize;
 use crate::cli::{DoctorArgs, Host};
 use crate::config::{self, Loaded};
 use crate::host::HostFlags;
+use crate::json::Failure;
 use crate::nix::Nix;
 use crate::probe::{self, Facts};
 use crate::rex;
@@ -90,7 +91,15 @@ struct Report<'a> {
 pub fn run(ui: &Ui, args: DoctorArgs) -> Result<u8> {
     let loaded = config::load();
     let facts = probe::facts(&loaded);
-    let checks = inspect(&facts, &loaded, args.host);
+    // The flag wins over the positional form, and both are explicit: they
+    // outrank ANIX_HOST and the active default.
+    let positional = args.host.map(Host::name);
+    let requested = args.host_name.as_deref().or(positional);
+    let target = match crate::host::resolve(requested) {
+        Ok(target) => target,
+        Err(failure) => return report_failure(ui, &facts, failure),
+    };
+    let checks = inspect(&facts, &loaded, Some(&target.name));
     let code = exit_code(&checks);
 
     let report = Report {
@@ -110,6 +119,31 @@ pub fn run(ui: &Ui, args: DoctorArgs) -> Result<u8> {
     Ok(code)
 }
 
+/// Report a host-resolution failure in doctor's own shape: the JSON report
+/// keeps its fields with one failed `host` check, and the exit code is the
+/// failure's (`2` for a usage or unknown-host error).
+fn report_failure(ui: &Ui, facts: &Facts, failure: Failure) -> Result<u8> {
+    let check = Check::fail("host", failure.message.clone())
+        .fix("pass --host <name>, or declare the host in hosts/inventory.toml");
+    let code = failure.code;
+    let report = Report {
+        version: env!("CARGO_PKG_VERSION"),
+        ok: false,
+        exit_code: code,
+        facts,
+        checks: std::slice::from_ref(&check),
+    };
+    if ui.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        ui.fail(&failure.message);
+        if let Some(fix) = &check.fix {
+            ui.hint(fix);
+        }
+    }
+    Ok(code)
+}
+
 fn exit_code(checks: &[Check]) -> u8 {
     if checks.iter().any(|c| c.status == Status::Fail) {
         1
@@ -125,7 +159,7 @@ fn nixos() -> bool {
     std::path::Path::new("/etc/NIXOS").exists()
 }
 
-fn inspect(facts: &Facts, loaded: &Loaded, requested: Option<Host>) -> Vec<Check> {
+fn inspect(facts: &Facts, loaded: &Loaded, requested: Option<&str>) -> Vec<Check> {
     let mut checks = Vec::new();
 
     if probe::supported_os(facts.os) {
@@ -176,15 +210,14 @@ fn inspect(facts: &Facts, loaded: &Loaded, requested: Option<Host>) -> Vec<Check
         }
     }
 
+    // The inventory may name this machine differently from the legacy
+    // platform name; both count as "this machine".
+    let local = crate::host::local_host();
     match requested {
-        Some(wanted) if wanted.name() != facts.host => checks.push(
+        Some(wanted) if wanted != facts.host && wanted != local => checks.push(
             Check::warn(
                 "host",
-                format!(
-                    "requested {}, but this machine looks like {}",
-                    wanted.name(),
-                    facts.host
-                ),
+                format!("requested {wanted}, but this machine looks like {}", facts.host),
             )
             .detail(format!("hostname: {}", facts.hostname)),
         ),

@@ -168,6 +168,10 @@ pub struct MacArgs {
     #[command(subcommand)]
     pub command: Option<MacCommand>,
 
+    /// Mac host name, overriding ANIX_HOST and macHost.
+    #[arg(long, value_name = "NAME")]
+    pub host: Option<String>,
+
     /// Prepare the Mac and add its host key, then stop before the first switch.
     #[arg(long)]
     pub no_first_switch: bool,
@@ -196,6 +200,10 @@ pub struct ScreenSharingArgs {
     /// Stop and disable Screen Sharing.
     #[arg(long)]
     pub disable: bool,
+
+    /// Mac host name, overriding ANIX_HOST and macHost.
+    #[arg(long, value_name = "NAME")]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -209,6 +217,10 @@ pub struct HelpArgs {
 pub struct RebuildArgs {
     /// Host to rebuild: anix or amac. Defaults to this machine.
     pub host: Option<String>,
+
+    /// Host to rebuild, overriding the positional host and ANIX_HOST.
+    #[arg(long = "host", value_name = "NAME")]
+    pub host_name: Option<String>,
 
     /// Update every flake input, then rebuild the host.
     #[arg(long)]
@@ -226,6 +238,10 @@ pub struct DoctorArgs {
     /// Machine to inspect. Defaults to the detected machine.
     #[arg(value_enum)]
     pub host: Option<Host>,
+
+    /// Host name to inspect, overriding the positional host and ANIX_HOST.
+    #[arg(long = "host", value_name = "NAME")]
+    pub host_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

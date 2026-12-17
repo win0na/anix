@@ -653,6 +653,7 @@ fn anix(
             no_first_switch: false,
             disable_filevault: !keep_filevault,
             minimal,
+            host: None,
         };
         match crate::mac::run(ui, &options) {
             Ok(0) => {}

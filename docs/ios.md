@@ -26,10 +26,9 @@ SHA. Add `--watch` to follow the run.
 anix dev ci --watch
 ```
 
-`anix dev logs <run-id>` streams a run's logs, `--job NAME` narrows them to
-one job, and `--follow` waits for the run first.
-`anix dev artifacts <run-id> --out DIR` downloads the run's artifacts,
-such as screenshots, logs, and `.xcresult` files.
+`anix dev logs <run-id>` streams a run's logs (`--job NAME` narrows them,
+`--follow` waits for the run first). `anix dev artifacts <run-id> --out DIR`
+downloads its artifacts, such as screenshots, logs, and `.xcresult` files.
 
 ## Compile check
 
@@ -39,7 +38,7 @@ The command exits 3 when `xtool` or the SDK is missing.
 
 ## Manage devices and apps
 
-Device commands take `--host NAME`, and `ANIX_HOST` names the default.
+Device commands take `--host NAME`; see [Choose a host](#choose-a-host).
 
 ```sh
 anix ios pair --host aphone
@@ -54,17 +53,20 @@ exit 3 with `requires the anix iOS app` instead of faking success.
 ## Work with the config repository
 
 `anix ios config show` prints the resolved repository and whether
-`hosts/inventory.toml` exists. `anix ios config validate` parses the
-inventory as TOML and exits 2 on a parse error; `--host NAME` also resolves
-that host. `anix ios config sync` sends the repository to the app, and
-outside iOS it exits 3 too.
+`hosts/inventory.toml` exists. `anix ios config validate --host aphone`
+parses the inventory as TOML and exits 2 on a parse error or an unknown
+host. `anix ios config sync` sends the repository to the app, and outside
+iOS it exits 3 too.
 
-```sh
-anix ios config validate --host aphone
-```
+## Choose a host
 
-Host names match `^a[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$` and are at most 32
-characters. An invalid name exits 2.
+`--host NAME` wins, then `ANIX_HOST` (empty is unset), then this machine's
+inventory entry or local name (`anix` on Linux, `amac` on macOS). `rebuild`,
+`doctor`, and `mac` all accept `--host`.
+
+Names match `^a[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$` and are at most 32
+characters. An invalid or undeclared name exits 2, the latter listing the
+valid hosts; `anix` stays accepted while this machine uses it.
 
 ## JSON output
 

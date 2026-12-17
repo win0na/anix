@@ -460,6 +460,55 @@ SH
   [[ ! -e "$XDG_STATE_HOME/anix" ]] || { echo "dry run created a state directory"; return 1; }
 }
 
+@test "rebuild --host wins over ANIX_HOST" {
+  export XDG_STATE_HOME=$BATS_TEST_TMPDIR/state
+  e2e_run_split env ANIX_HOST=anix "$ANIX_CLI" rebuild --host amac --dry-run
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "would rebuild amac"
+  # The Linux local plan must not run when the Mac was selected.
+  [[ $stderr != *"nixos-rebuild switch"* ]] || { echo "$stderr" >&2; return 1; }
+}
+
+@test "an empty ANIX_HOST is ignored by rebuild" {
+  export XDG_STATE_HOME=$BATS_TEST_TMPDIR/state
+  e2e_run_split env ANIX_HOST= "$ANIX_CLI" rebuild --dry-run
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "nixos-rebuild switch"
+}
+
+@test "an invalid host name is rejected before a rebuild" {
+  export XDG_STATE_HOME=$BATS_TEST_TMPDIR/state
+  e2e_run_json env ANIX_HOST=1phone "$ANIX_CLI" rebuild --json
+  [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and .exit_code == 2
+    and (.message | contains("invalid host name"))' <<<"$output" >/dev/null
+
+  e2e_run_json "$ANIX_CLI" rebuild --host 1phone --json
+  [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and .exit_code == 2' <<<"$output" >/dev/null
+}
+
+@test "doctor --host reports a mismatch and rejects an invalid name" {
+  e2e_run_json "$ANIX_CLI" doctor --host amac --json
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  jq -e 'any(.checks[]; .id == "host" and .status == "warn"
+    and (.summary | contains("requested amac")))' <<<"$output" >/dev/null
+
+  e2e_run_json env ANIX_HOST=1phone "$ANIX_CLI" doctor --json
+  [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and .exit_code == 2' <<<"$output" >/dev/null
+}
+
+@test "mac --host selects the Mac in a dry run" {
+  e2e_run_split "$ANIX_CLI" mac --host amac --dry-run
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "Mac host amac, user $E2E_USER"
+
+  e2e_run_split "$ANIX_CLI" mac --host 1phone --dry-run
+  [ "$status" -eq 2 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "invalid host name"
+}
+
 @test "mount-src --dry-run plans without creating the mount point" {
   export ANIX_MOUNT_POINT=$BATS_TEST_TMPDIR/mnt
   e2e_run_split "$ANIX_CLI" mount-src --dry-run

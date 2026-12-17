@@ -5,6 +5,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use anix_host::inventory::Class;
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 
@@ -40,11 +41,32 @@ pub fn rebuild(
     update: bool,
     cfg: &Config,
 ) -> Result<u8> {
-    let host = host.unwrap_or(if env::consts::OS == "macos" {
-        "amac"
-    } else {
-        "anix"
-    });
+    let target = match crate::host::resolve(host) {
+        Ok(target) => target,
+        Err(failure) => {
+            if ui.json {
+                rebuild_error_json(ui, failure.code, &failure.message);
+            }
+            ui.fail(&failure.message);
+            return Ok(failure.code);
+        }
+    };
+    // The inventory class decides which machine a remote target is; without
+    // one, the legacy names and this platform keep the old behavior.
+    let mac = match crate::host::class(&target.name) {
+        Some(Class::Darwin) => true,
+        Some(_) => false,
+        None => (target.local && cfg!(target_os = "macos")) || target.name.starts_with("amac"),
+    };
+    // A selected Mac is addressed by its resolved name everywhere below.
+    let mut cfg = cfg.clone();
+    if mac {
+        cfg.mac_host = target.name.clone();
+    }
+    // The nixpkgs input and the secrets recipient follow the platform, not the
+    // name a command selected.
+    let local = crate::probe::host(env::consts::OS);
+    let name = target.name.as_str();
     // The flake imports the sops module only when the file exists, so a
     // missing file switches the host without secrets and without an error.
     // `anix install` lets the user decline secret creation, so this warns
@@ -58,328 +80,329 @@ pub fn rebuild(
             secrets.display()
         ));
     }
-    let nix = nix::Nix::new(ui, root, if host == "amac" { "amac" } else { "anix" });
+    let nix = nix::Nix::new(ui, root, local);
 
-    match host {
-        "anix" => {
-            // A Mac can drive the Linux host remotely. The Mac checkout is
-            // synced first (minus host-local state), then the switch runs on
-            // anix itself; no Linux builder is needed.
-            if env::consts::OS == "macos" {
-                if update {
-                    update_lock(ui, root)?;
-                }
-                if ui.dry_run {
-                    ui.would(&format!("sync the checkout to {}", ANIX_HOST));
-                    ui.would("run sudo nixos-rebuild switch on anix");
-                    rebuild_json(ui, "anix", true, true, "would rebuild anix");
-                    ui.summary("would rebuild anix");
-                    return Ok(0);
-                }
-                if !std::io::stdin().is_terminal() {
-                    ui.hint(
-                        "stdin is not a terminal: remote sudo needs cached credentials or NOPASSWD; run the switch once interactively",
-                    );
-                }
-                let target = format!("{}@{}", cfg.anix, ANIX_HOST);
-                ui.step(&format!("syncing the checkout to {}", ANIX_HOST));
-                let tar = format!(
-                    "tar -C {} --exclude=.git --exclude=node_modules --exclude=target --exclude='result*' --exclude=local -cf - .",
-                    quote(&root.display().to_string())
-                );
-                let config_dir = checkout::remote_config_dir();
-                let unpack = format!(
-                    "set -e; mkdir -p \"{config_dir}\"; tar -xf - -C \"{config_dir}\""
-                );
-                let ssh = ui.command(
-                    "ssh",
-                    &[
-                        "-o",
-                        "BatchMode=yes",
-                        "-o",
-                        "StrictHostKeyChecking=accept-new",
-                        "-o",
-                        "ConnectTimeout=5",
-                        "-p",
-                        "4597",
-                        target.as_str(),
-                        unpack.as_str(),
-                    ],
-                );
-                let ran = ui.run(
-                    "bash",
-                    &["-c", &format!("set -o pipefail; {tar} | {ssh}")],
-                )?;
-                if !ran.ok() {
-                    bail!("could not sync the checkout to anix");
-                }
-                let script = remote_linux_rebuild_script(ui.json);
-                ui.step(&format!("switching {}", ANIX_HOST));
-                let ran = ui.run_narration(
-                    "ssh",
-                    &[
-                        "-t",
-                        "-o",
-                        "BatchMode=yes",
-                        "-o",
-                        "StrictHostKeyChecking=accept-new",
-                        "-o",
-                        "ConnectTimeout=5",
-                        "-p",
-                        "4597",
-                        target.as_str(),
-                        script.as_str(),
-                    ],
-                    &[],
-                )?;
-                if !ran.ok() {
-                    ui.fail("rebuild of anix failed");
-                    if ui.json {
-                        ui.hint(&format!(
-                            "full log on {}: {}",
-                            ANIX_HOST, REMOTE_REBUILD_LOG_HINT
-                        ));
-                    }
-                    rebuild_json(ui, "anix", false, false, "rebuild of anix failed");
-                    return Ok(1);
-                }
-                rebuild_json(ui, "anix", true, false, "rebuilt anix");
-                ui.summary("rebuilt anix");
-                return Ok(0);
-            }
-            if env::consts::OS != "linux" {
-                bail!("anix is the NixOS-WSL host; rebuild it on Linux or from a Mac");
-            }
-            if !nix::on_path("nixos-rebuild") {
-                bail!("nixos-rebuild is not on PATH (is this NixOS?)");
-            }
-            // Move every input to its latest revision before anything
-            // switches. A failure aborts here, so a stale or broken lock
-            // never reaches a switch.
-            if update {
-                update_lock(ui, root)?;
-            }
-            // `anix rebuild` is a switch too. Keep the host sops recipient
-            // current before sops-nix activation, after every check that can
-            // still abort and immediately before the switch.
-            if !ui.dry_run {
-                let secrets = crate::secrets::Secrets::new(&nix);
-                crate::install::ensure_host_recipient(ui, &secrets)?;
-            }
-            // A rebuild is also a switch: rename Windows first, then repair
-            // the Linux node's DNS label afterwards.
-            let windows_named = crate::tailscale::prepare_host_switch(ui, root)?;
-            let staged = if ui.dry_run {
-                None
-            } else {
-                Some(stage_checkout(root)?)
-            };
-            let flake = match &staged {
-                Some(staged) => staged.flake("anix"),
-                None => format!("{}#anix", nix.flake()),
-            };
-            // `/tmp` is a tmpfs and a from-source build fills it, which
-            // shows up as SIGBUS or EIO. `/var/lib/anix-build` and
-            // `/var/lib/anix-tmp` are on the root disk, and their parent
-            // `/var/lib` is 0755, not world-writable: Nix refuses a build
-            // directory whose parent is world-writable, which is why this
-            // lives under /var/lib and not `/var/tmp`.
-            let tmp = ui.run("sudo", &["install", "-d", "-m", "700", "/var/lib/anix-tmp"])?;
-            if !tmp.ok() {
-                bail!("could not create /var/lib/anix-tmp for the Nix build TMPDIR");
-            }
-            let made =
-                ui.run("sudo", &["install", "-d", "-m", "755", "/var/lib/anix-build"])?;
-            if !made.ok() {
-                bail!("could not create /var/lib/anix-build for the Nix build directory");
-            }
-            let log = rebuild_log();
-            // Cache sudo before rom takes over the terminal, or a password
-            // prompt would be drawn into the tree.
-            if !ui.dry_run {
-                let sudo = ui.run("sudo", &["-v"])?;
-                if !sudo.ok() {
-                    bail!("sudo authentication failed");
-                }
-            }
-            let args = vec![
-                "env".to_string(),
-                "TMPDIR=/var/lib/anix-tmp".to_string(),
-                "nixos-rebuild".to_string(),
-                "switch".to_string(),
-                "--flake".to_string(),
-                flake,
-                "--option".to_string(),
-                "build-dir".to_string(),
-                "/var/lib/anix-build".to_string(),
-            ];
-            let ran = run_interactive_nix(
-                ui,
-                "sudo",
-                &args,
-                &log,
-                supports_log_format("nixos-rebuild"),
-            )?;
-            drop(staged);
-            if !ran.ok() {
-                ui.fail("rebuild failed");
-                tail_failed(ui, &log);
-                rebuild_json(ui, "anix", false, ui.dry_run, "rebuild failed");
-                return Ok(1);
-            }
-            // The switch already applied, so the post-switch steps only
-            // warn. Retry a failed pre-switch Windows pass before the Linux
-            // rename so it can release `anix`; a successful pass needs no
-            // second elevated action.
-            if !windows_named
-                && crate::host::HostFlags::load(root)
-                    .unwrap_or_default()
-                    .tailscale
-            {
-                let _ = crate::tailscale::ensure_windows_node(ui, root);
-            }
-            crate::tailscale::repair_host_name(ui, root);
-            let message = if ui.dry_run {
-                "would rebuild anix"
-            } else {
-                "rebuilt anix"
-            };
-            rebuild_json(ui, "anix", true, ui.dry_run, message);
-            ui.summary(message);
-            Ok(0)
+    if target.local && !mac {
+        if env::consts::OS != "linux" {
+            bail!("anix is the NixOS-WSL host; rebuild it on Linux or from a Mac");
         }
-        "amac" => {
-            if env::consts::OS == "macos" {
-                if !nix::on_path("darwin-rebuild") {
-                    bail!("darwin-rebuild is not on PATH (is nix-darwin installed?)");
-                }
-                if update {
-                    update_lock(ui, root)?;
-                }
-                return rebuild_mac_local(ui, &nix);
+        if !nix::on_path("nixos-rebuild") {
+            bail!("nixos-rebuild is not on PATH (is this NixOS?)");
+        }
+        // Move every input to its latest revision before anything
+        // switches. A failure aborts here, so a stale or broken lock
+        // never reaches a switch.
+        if update {
+            update_lock(ui, root)?;
+        }
+        // `anix rebuild` is a switch too. Keep the host sops recipient
+        // current before sops-nix activation, after every check that can
+        // still abort and immediately before the switch.
+        if !ui.dry_run {
+            let secrets = crate::secrets::Secrets::new(&nix);
+            crate::install::ensure_host_recipient(ui, &secrets)?;
+        }
+        // A rebuild is also a switch: rename Windows first, then repair
+        // the Linux node's DNS label afterwards.
+        let windows_named = crate::tailscale::prepare_host_switch(ui, root)?;
+        let staged = if ui.dry_run {
+            None
+        } else {
+            Some(stage_checkout(root)?)
+        };
+        let flake = match &staged {
+            Some(staged) => staged.flake(name),
+            None => format!("{}#{name}", nix.flake()),
+        };
+        // `/tmp` is a tmpfs and a from-source build fills it, which
+        // shows up as SIGBUS or EIO. `/var/lib/anix-build` and
+        // `/var/lib/anix-tmp` are on the root disk, and their parent
+        // `/var/lib` is 0755, not world-writable: Nix refuses a build
+        // directory whose parent is world-writable, which is why this
+        // lives under /var/lib and not `/var/tmp`.
+        let tmp = ui.run("sudo", &["install", "-d", "-m", "700", "/var/lib/anix-tmp"])?;
+        if !tmp.ok() {
+            bail!("could not create /var/lib/anix-tmp for the Nix build TMPDIR");
+        }
+        let made =
+            ui.run("sudo", &["install", "-d", "-m", "755", "/var/lib/anix-build"])?;
+        if !made.ok() {
+            bail!("could not create /var/lib/anix-build for the Nix build directory");
+        }
+        let log = rebuild_log();
+        // Cache sudo before rom takes over the terminal, or a password
+        // prompt would be drawn into the tree.
+        if !ui.dry_run {
+            let sudo = ui.run("sudo", &["-v"])?;
+            if !sudo.ok() {
+                bail!("sudo authentication failed");
             }
-            if ui.dry_run {
-                if update {
-                    update_lock(ui, root)?;
-                }
-                ui.would(&format!(
-                    "check the architecture of {} and sync the checkout",
-                    cfg.mac_host
-                ));
-                ui.would("run sudo darwin-rebuild switch on the Mac");
-                rebuild_json(ui, "amac", true, true, "would rebuild amac");
-                ui.summary("would rebuild amac");
-                return Ok(0);
-            }
-            // `ssh -t` cannot allocate a terminal from a pipe or CI, and the
-            // remote `sudo -v` then has no one to answer a password prompt.
-            // A dry run returns above and never reaches this hint.
-            if !std::io::stdin().is_terminal() {
-                ui.hint(
-                    "stdin is not a terminal: remote sudo needs cached credentials or NOPASSWD; run the switch once interactively",
-                );
-            }
-            let arch = remote(
-                ui,
-                &[
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=5",
-                    cfg.mac_host.as_str(),
-                    "uname -m",
-                ],
-            )?;
-            let attr = match arch.trim() {
-                "arm64" => "amac",
-                "x86_64" => {
-                    ui.warn("amac is Intel; nixpkgs 26.05 is the last release for x86_64-darwin");
-                    "amac-intel"
-                }
-                other => bail!("unsupported Mac architecture: {other}"),
-            };
+        }
+        let args = vec![
+            "env".to_string(),
+            "TMPDIR=/var/lib/anix-tmp".to_string(),
+            "nixos-rebuild".to_string(),
+            "switch".to_string(),
+            "--flake".to_string(),
+            flake,
+            "--option".to_string(),
+            "build-dir".to_string(),
+            "/var/lib/anix-build".to_string(),
+        ];
+        let ran = run_interactive_nix(
+            ui,
+            "sudo",
+            &args,
+            &log,
+            supports_log_format("nixos-rebuild"),
+        )?;
+        drop(staged);
+        if !ran.ok() {
+            ui.fail("rebuild failed");
+            tail_failed(ui, &log);
+            rebuild_json(ui, name, false, ui.dry_run, "rebuild failed");
+            return Ok(1);
+        }
+        // The switch already applied, so the post-switch steps only
+        // warn. Retry a failed pre-switch Windows pass before the Linux
+        // rename so it can release `anix`; a successful pass needs no
+        // second elevated action.
+        if !windows_named
+            && crate::host::HostFlags::load(root)
+                .unwrap_or_default()
+                .tailscale
+        {
+            let _ = crate::tailscale::ensure_windows_node(ui, root);
+        }
+        crate::tailscale::repair_host_name(ui, root);
+        let message = if ui.dry_run {
+            format!("would rebuild {name}")
+        } else {
+            format!("rebuilt {name}")
+        };
+        rebuild_json(ui, name, true, ui.dry_run, &message);
+        ui.summary(&message);
+        return Ok(0);
+    }
+
+    if target.local && mac {
+        if !nix::on_path("darwin-rebuild") {
+            bail!("darwin-rebuild is not on PATH (is nix-darwin installed?)");
+        }
+        if update {
+            update_lock(ui, root)?;
+        }
+        return rebuild_mac_local(ui, &nix, name);
+    }
+
+    if mac {
+        if ui.dry_run {
             if update {
                 update_lock(ui, root)?;
             }
-            // `anix rebuild amac` is a switch too; keep the Mac's host-local
-            // flags and enrolment record, and make sure its host key is a
-            // recipient before the synced checkout activates sops.
-            add_remote_mac_recipient(ui, root, cfg)?;
-            ui.step(&format!("syncing the checkout to {}", cfg.mac_host));
-            let tar = format!(
-                "tar -C {} --exclude=.git --exclude='./pkgs/*/target' --exclude='./result*' --exclude=./local/host.toml --exclude=./local/rex-enrol.json --exclude=./local/rex-enrol.lock -cf - .",
-                quote(&root.display().to_string())
-            );
-            let config_dir = checkout::remote_config_dir();
-            let unpack = format!(
-                "set -e; mkdir -p \"{config_dir}\"; tar -xf - -C \"{config_dir}\""
-            );
-            let ssh = ui.command(
-                "ssh",
-                &[cfg.mac_host.as_str(), unpack.as_str()],
-            );
-            let ran = ui.run(
-                "bash",
-                &["-c", &format!("set -o pipefail; {tar} | {ssh}")],
-            )?;
-            if !ran.ok() {
-                bail!("could not sync the checkout to amac");
-            }
-            let use_rom = ui.progress_enabled()
-                && std::io::stdout().is_terminal()
-                && nix::on_path("rom");
-            let script = remote_rebuild_script(&attr, use_rom, ui.json);
-            // The fallback streams the remote switch through `tee` onto the
-            // remote pty. `run_narration` points that pty at stderr, so a
-            // `--json` run keeps stdout for its one document and a quiet run
-            // still shows the build. Without rom nothing may own the screen
-            // while the log streams, so skip the spinner and print one
-            // waiting line; off a terminal the streamed log is the progress.
-            ui.step(&format!("switching {}", cfg.mac_host));
-            if !use_rom && ui.progress_enabled() {
-                ui.detail(&format!(
-                    "streaming the rebuild from {}; the log stays on the Mac",
-                    cfg.mac_host
-                ));
-            }
-            let ran = ui.run_narration(
-                "ssh",
-                &["-t", cfg.mac_host.as_str(), script.as_str()],
-                &[],
-            )?;
-            if !ran.ok() {
-                ui.fail(&format!("rebuild of {} failed", cfg.mac_host));
-                // The remote script skips its tail under `--json` so only the
-                // JSON document can reach stdout; name the remote log here on
-                // stderr instead.
-                if ui.json {
-                    ui.hint(&format!(
-                        "full log on {}: {}",
-                        cfg.mac_host,
-                        REMOTE_REBUILD_LOG_HINT
-                    ));
-                }
-                rebuild_json(
-                    ui,
-                    &cfg.mac_host,
-                    false,
-                    false,
-                    &format!("rebuild of {} failed", cfg.mac_host),
-                );
-                return Ok(1);
-            }
+            ui.would(&format!(
+                "check the architecture of {} and sync the checkout",
+                cfg.mac_host
+            ));
+            ui.would("run sudo darwin-rebuild switch on the Mac");
             rebuild_json(
                 ui,
                 &cfg.mac_host,
                 true,
-                false,
-                &format!("rebuilt {}", cfg.mac_host),
+                true,
+                &format!("would rebuild {}", cfg.mac_host),
             );
-            ui.summary(&format!("rebuilt {}", cfg.mac_host));
-            Ok(0)
+            ui.summary(&format!("would rebuild {}", cfg.mac_host));
+            return Ok(0);
         }
-        other => bail!("unknown host: {other}"),
+        // `ssh -t` cannot allocate a terminal from a pipe or CI, and the
+        // remote `sudo -v` then has no one to answer a password prompt.
+        // A dry run returns above and never reaches this hint.
+        if !std::io::stdin().is_terminal() {
+            ui.hint(
+                "stdin is not a terminal: remote sudo needs cached credentials or NOPASSWD; run the switch once interactively",
+            );
+        }
+        let arch = remote(
+            ui,
+            &[
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                cfg.mac_host.as_str(),
+                "uname -m",
+            ],
+        )?;
+        let attr = match arch.trim() {
+            "arm64" => "amac",
+            "x86_64" => {
+                ui.warn("amac is Intel; nixpkgs 26.05 is the last release for x86_64-darwin");
+                "amac-intel"
+            }
+            other => bail!("unsupported Mac architecture: {other}"),
+        };
+        if update {
+            update_lock(ui, root)?;
+        }
+        // `anix rebuild amac` is a switch too; keep the Mac's host-local
+        // flags and enrolment record, and make sure its host key is a
+        // recipient before the synced checkout activates sops.
+        add_remote_mac_recipient(ui, root, &cfg)?;
+        ui.step(&format!("syncing the checkout to {}", cfg.mac_host));
+        let tar = format!(
+            "tar -C {} --exclude=.git --exclude='./pkgs/*/target' --exclude='./result*' --exclude=./local/host.toml --exclude=./local/rex-enrol.json --exclude=./local/rex-enrol.lock -cf - .",
+            quote(&root.display().to_string())
+        );
+        let config_dir = checkout::remote_config_dir();
+        let unpack = format!(
+            "set -e; mkdir -p \"{config_dir}\"; tar -xf - -C \"{config_dir}\""
+        );
+        let ssh = ui.command(
+            "ssh",
+            &[cfg.mac_host.as_str(), unpack.as_str()],
+        );
+        let ran = ui.run(
+            "bash",
+            &["-c", &format!("set -o pipefail; {tar} | {ssh}")],
+        )?;
+        if !ran.ok() {
+            bail!("could not sync the checkout to amac");
+        }
+        let use_rom = ui.progress_enabled()
+            && std::io::stdout().is_terminal()
+            && nix::on_path("rom");
+        let script = remote_rebuild_script(&attr, use_rom, ui.json);
+        // The fallback streams the remote switch through `tee` onto the
+        // remote pty. `run_narration` points that pty at stderr, so a
+        // `--json` run keeps stdout for its one document and a quiet run
+        // still shows the build. Without rom nothing may own the screen
+        // while the log streams, so skip the spinner and print one
+        // waiting line; off a terminal the streamed log is the progress.
+        ui.step(&format!("switching {}", cfg.mac_host));
+        if !use_rom && ui.progress_enabled() {
+            ui.detail(&format!(
+                "streaming the rebuild from {}; the log stays on the Mac",
+                cfg.mac_host
+            ));
+        }
+        let ran = ui.run_narration(
+            "ssh",
+            &["-t", cfg.mac_host.as_str(), script.as_str()],
+            &[],
+        )?;
+        if !ran.ok() {
+            ui.fail(&format!("rebuild of {} failed", cfg.mac_host));
+            // The remote script skips its tail under `--json` so only the
+            // JSON document can reach stdout; name the remote log here on
+            // stderr instead.
+            if ui.json {
+                ui.hint(&format!(
+                    "full log on {}: {}",
+                    cfg.mac_host,
+                    REMOTE_REBUILD_LOG_HINT
+                ));
+            }
+            rebuild_json(
+                ui,
+                &cfg.mac_host,
+                false,
+                false,
+                &format!("rebuild of {} failed", cfg.mac_host),
+            );
+            return Ok(1);
+        }
+        rebuild_json(
+            ui,
+            &cfg.mac_host,
+            true,
+            false,
+            &format!("rebuilt {}", cfg.mac_host),
+        );
+        ui.summary(&format!("rebuilt {}", cfg.mac_host));
+        return Ok(0);
     }
+
+    // A Mac can drive the Linux host remotely. The Mac checkout is synced
+    // first (minus host-local state), then the switch runs on the target
+    // itself; no Linux builder is needed.
+    if update {
+        update_lock(ui, root)?;
+    }
+    if ui.dry_run {
+        ui.would(&format!("sync the checkout to {name}"));
+        ui.would(&format!("run sudo nixos-rebuild switch on {name}"));
+        rebuild_json(ui, name, true, true, &format!("would rebuild {name}"));
+        ui.summary(&format!("would rebuild {name}"));
+        return Ok(0);
+    }
+    if !std::io::stdin().is_terminal() {
+        ui.hint(
+            "stdin is not a terminal: remote sudo needs cached credentials or NOPASSWD; run the switch once interactively",
+        );
+    }
+    let destination = format!("{}@{}", cfg.anix, name);
+    ui.step(&format!("syncing the checkout to {name}"));
+    let tar = format!(
+        "tar -C {} --exclude=.git --exclude=node_modules --exclude=target --exclude='result*' --exclude=local -cf - .",
+        quote(&root.display().to_string())
+    );
+    let config_dir = checkout::remote_config_dir();
+    let unpack = format!(
+        "set -e; mkdir -p \"{config_dir}\"; tar -xf - -C \"{config_dir}\""
+    );
+    let ssh = ui.command(
+        "ssh",
+        &[
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ConnectTimeout=5",
+            "-p",
+            "4597",
+            destination.as_str(),
+            unpack.as_str(),
+        ],
+    );
+    let ran = ui.run(
+        "bash",
+        &["-c", &format!("set -o pipefail; {tar} | {ssh}")],
+    )?;
+    if !ran.ok() {
+        bail!("could not sync the checkout to {name}");
+    }
+    let script = remote_linux_rebuild_script(ui.json, name);
+    ui.step(&format!("switching {name}"));
+    let ran = ui.run_narration(
+        "ssh",
+        &[
+            "-t",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ConnectTimeout=5",
+            "-p",
+            "4597",
+            destination.as_str(),
+            script.as_str(),
+        ],
+        &[],
+    )?;
+    if !ran.ok() {
+        ui.fail(&format!("rebuild of {name} failed"));
+        if ui.json {
+            ui.hint(&format!("full log on {name}: {REMOTE_REBUILD_LOG_HINT}"));
+        }
+        rebuild_json(ui, name, false, false, &format!("rebuild of {name} failed"));
+        return Ok(1);
+    }
+    rebuild_json(ui, name, true, false, &format!("rebuilt {name}"));
+    ui.summary(&format!("rebuilt {name}"));
+    Ok(0)
 }
 
 /// The remote Mac's rebuild log for a local hint. The remote script computes
@@ -388,15 +411,11 @@ pub fn rebuild(
 const REMOTE_REBUILD_LOG_HINT: &str =
     "$HOME/.local/state/anix/rebuild.log (or $XDG_STATE_HOME/anix/rebuild.log)";
 
-/// The Linux host a Mac drives for `anix rebuild anix`. MagicDNS gives this
-/// name a tailnet address; the builder key and SSH alias come from the host
-/// configuration.
-const ANIX_HOST: &str = "anix";
-
-/// The script `ssh -t` runs on anix when a Mac drives the rebuild. The Mac's
-/// checkout has just been unpacked, minus `local/`, so the remote host keeps
-/// its own config, secrets, and host flags.
-fn remote_linux_rebuild_script(json: bool) -> String {
+/// The script `ssh -t` runs on the Linux host when a Mac drives the rebuild.
+/// The Mac's checkout has just been unpacked, minus `local/`, so the remote
+/// host keeps its own config, secrets, and host flags. `attr` is the resolved
+/// host name, which is also the flake output.
+fn remote_linux_rebuild_script(json: bool, attr: &str) -> String {
     let failure_tail = if json {
         ""
     } else {
@@ -416,7 +435,7 @@ fn remote_linux_rebuild_script(json: bool) -> String {
            --option build-dir /var/lib/anix-build 2>&1 | tee \"$log\"\n\
          rc=$?\n\
          {failure_tail}exit $rc",
-        flake = checkout::remote_config_flake("anix"),
+        flake = checkout::remote_config_flake(attr),
     )
 }
 
@@ -479,6 +498,22 @@ fn rebuild_json(ui: &Ui, host: &str, ok: bool, dry_run: bool, message: &str) {
     println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
 }
 
+/// A host-resolution failure in the rebuild document's own shape, with the
+/// failure's exit code (`2` for an invalid or unknown host).
+fn rebuild_error_json(ui: &Ui, code: u8, message: &str) {
+    if !ui.json {
+        return;
+    }
+    let payload = json!({
+        "host": serde_json::Value::Null,
+        "ok": false,
+        "dry_run": ui.dry_run,
+        "exit_code": code,
+        "message": message,
+    });
+    println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+}
+
 /// Move the flake inputs to their latest revisions. The lock is written in the
 /// checkout, so the switch (and, for amac, the synced copy) uses it.
 fn update_lock(ui: &Ui, root: &Path) -> Result<()> {
@@ -495,7 +530,7 @@ fn update_lock(ui: &Ui, root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn rebuild_mac_local(ui: &Ui, nix: &nix::Nix) -> Result<u8> {
+fn rebuild_mac_local(ui: &Ui, nix: &nix::Nix, host: &str) -> Result<u8> {
     if !nix::on_path("darwin-rebuild") {
         bail!("darwin-rebuild is not on PATH (is nix-darwin installed?)");
     }
@@ -541,16 +576,16 @@ fn rebuild_mac_local(ui: &Ui, nix: &nix::Nix) -> Result<u8> {
     if !ran.ok() {
         ui.fail("rebuild failed");
         tail_failed(ui, &log);
-        rebuild_json(ui, "amac", false, ui.dry_run, "rebuild failed");
+        rebuild_json(ui, host, false, ui.dry_run, "rebuild failed");
         return Ok(1);
     }
     let message = if ui.dry_run {
-        "would rebuild amac"
+        format!("would rebuild {host}")
     } else {
-        "rebuilt amac"
+        format!("rebuilt {host}")
     };
-    rebuild_json(ui, "amac", true, ui.dry_run, message);
-    ui.summary(message);
+    rebuild_json(ui, host, true, ui.dry_run, &message);
+    ui.summary(&message);
     Ok(0)
 }
 
@@ -1016,8 +1051,8 @@ mod tests {
     #[test]
     fn the_generated_rebuild_scripts_do_not_assign_read_only_status() {
         for script in [
-            remote_linux_rebuild_script(false),
-            remote_linux_rebuild_script(true),
+            remote_linux_rebuild_script(false, "anix"),
+            remote_linux_rebuild_script(true, "anix"),
             remote_rebuild_script("amac", false, false),
             remote_rebuild_script("amac", true, true),
         ] {
@@ -1073,7 +1108,7 @@ mod tests {
             std::env::var("PATH").unwrap_or_default()
         );
         for script in [
-            remote_linux_rebuild_script(false),
+            remote_linux_rebuild_script(false, "anix"),
             remote_rebuild_script("amac", true, false),
         ] {
             let output = std::process::Command::new("zsh")
@@ -1098,7 +1133,7 @@ mod tests {
     #[test]
     fn the_remote_rebuild_scripts_use_the_config_checkout() {
         for script in [
-            remote_linux_rebuild_script(false),
+            remote_linux_rebuild_script(false, "anix"),
             remote_rebuild_script("amac", false, false),
         ] {
             assert!(

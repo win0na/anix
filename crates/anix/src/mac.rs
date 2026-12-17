@@ -20,6 +20,7 @@ pub struct Options {
     pub no_first_switch: bool,
     pub disable_filevault: bool,
     pub minimal: bool,
+    pub host: Option<String>,
 }
 
 /// Re-load the old Rex agents if `anix mac` stops after booting them out but
@@ -290,7 +291,16 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     if let Some(error) = &loaded.error {
         bail!("local/anix.toml: {error}");
     }
-    let config = loaded.config.clone();
+    let mut config = loaded.config.clone();
+    let target = match crate::host::resolve_with_default(options.host.as_deref(), &config.mac_host)
+    {
+        Ok(target) => target,
+        Err(failure) => {
+            ui.fail(&failure.message);
+            return Ok(failure.code);
+        }
+    };
+    config.mac_host = target.name;
     validate(&config.mac_host, "mac host")?;
     validate(&config.amac, "mac user")?;
 
@@ -1288,6 +1298,7 @@ fn write_host_key(path: &Path, line: &str) -> Result<()> {
 pub struct ScreenSharingOptions {
     pub enable: bool,
     pub disable: bool,
+    pub host: Option<String>,
 }
 
 const REMOTE_STATE: &str = r#"printf 'system   macOS %s (%s)\n' "$(sw_vers -productVersion)" "$(sysctl -n hw.model)"
@@ -1315,7 +1326,16 @@ pub fn screen_sharing(ui: &Ui, options: &ScreenSharingOptions) -> Result<u8> {
     if let Some(error) = &loaded.error {
         bail!("local/anix.toml: {error}");
     }
-    let config = loaded.config.clone();
+    let mut config = loaded.config.clone();
+    let target = match crate::host::resolve_with_default(options.host.as_deref(), &config.mac_host)
+    {
+        Ok(target) => target,
+        Err(failure) => {
+            ui.fail(&failure.message);
+            return Ok(failure.code);
+        }
+    };
+    config.mac_host = target.name;
     validate(&config.mac_host, "mac host")?;
     validate(&config.amac, "mac user")?;
 
