@@ -8,9 +8,17 @@ if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
 fi
 usage() {
   cat <<'EOF'
-Usage: install.sh [options]
+Usage: install.sh [options] [anix install options]
 
-Installs Nix when missing, then runs `anix install`; options pass through.
+Installs Nix when missing, clones the config repository, then runs
+`anix install` from it.
+
+  --config-repo <url>  config repository (ANIX_CONFIG_REPO)
+  --config-ref <ref>   branch, tag, or commit (ANIX_CONFIG_REF)
+  --config-dir <dir>   checkout directory (ANIX_CONFIG_DIR)
+  --host <name>        host declared in the config inventory
+
+ANIX_ROOT and ANIX_FLAKE still select an existing checkout (deprecated).
 EOF
 }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -28,15 +36,30 @@ install_clt() {
   sudo rm -f "$marker"
   trap - EXIT
 }
-case "${1:-}" in
-  -h|--help) usage; exit 0 ;;
-esac
+config_repo=${ANIX_CONFIG_REPO:-}
+config_ref=${ANIX_CONFIG_REF:-}
+config_dir=${ANIX_CONFIG_DIR:-}
+host=
+passthrough=()
+while (($#)); do
+  case $1 in
+    -h|--help) usage; exit 0 ;;
+    --config-repo) config_repo=${2:?--config-repo needs a value}; shift 2 ;;
+    --config-repo=*) config_repo=${1#*=}; shift ;;
+    --config-ref) config_ref=${2:?--config-ref needs a value}; shift 2 ;;
+    --config-ref=*) config_ref=${1#*=}; shift ;;
+    --config-dir) config_dir=${2:?--config-dir needs a value}; shift 2 ;;
+    --config-dir=*) config_dir=${1#*=}; shift ;;
+    --host) host=${2:?--host needs a value}; shift 2 ;;
+    --host=*) host=${1#*=}; shift ;;
+    *) passthrough+=("$1"); shift ;;
+  esac
+done
 os=$(uname -s)
 dry_run=0
-for arg in "$@"; do
+for arg in ${passthrough[@]+"${passthrough[@]}"}; do
   case $arg in
     --dry-run) dry_run=1 ;;
-    --yes) ;;
   esac
 done
 is_wsl() {
@@ -93,6 +116,59 @@ if [[ $os == Linux && ! -e /etc/NIXOS ]] && is_wsl && is_wsl2 &&
   fi
 fi
 
+# The config repository names the checkout. A github: flake ref is accepted
+# and cloned as its https URL; the embedded ref still applies.
+if [[ $config_repo == github:* ]]; then
+  rest=${config_repo#github:}
+  owner=${rest%%/*}
+  rest=${rest#*/}
+  name=${rest%%/*}
+  [[ -n $owner && -n $name && $name != */* ]] ||
+    die "cannot read github repository from $config_repo"
+  if [[ $rest == */* && -z $config_ref ]]; then
+    config_ref=${rest#*/}
+  fi
+  config_repo="https://github.com/$owner/$name.git"
+fi
+
+flake=
+if [[ -n ${ANIX_ROOT:-} ]]; then
+  config_dir=$ANIX_ROOT
+  flake="path:$config_dir"
+elif [[ -n $config_repo ]]; then
+  [[ -n $config_dir ]] || config_dir=$HOME/.config/anix-config
+  flake="path:$config_dir"
+elif [[ -n ${ANIX_FLAKE:-} ]]; then
+  flake=${ANIX_FLAKE%%#*}
+else
+  if [[ -n $config_ref ]]; then
+    die "ANIX_CONFIG_REF=$config_ref needs ANIX_CONFIG_REPO"
+  fi
+  die "no config repository: pass --config-repo <url> or set ANIX_CONFIG_REPO (or use ANIX_ROOT/--config-dir for a local checkout)"
+fi
+if [[ -n $config_dir ]]; then
+  export ANIX_CONFIG_DIR=$config_dir
+fi
+if [[ -n $config_repo ]]; then
+  export ANIX_CONFIG_REPO=$config_repo
+fi
+if [[ -n $config_ref ]]; then
+  export ANIX_CONFIG_REF=$config_ref
+fi
+if [[ -n $host ]]; then
+  passthrough+=(--host "$host")
+fi
+
+if [[ -n $config_repo && -z ${ANIX_ROOT:-} ]]; then
+  if [[ -n $config_ref ]]; then
+    say "config: $config_repo at $config_ref into $config_dir"
+  else
+    say "config: $config_repo into $config_dir"
+  fi
+else
+  say "config: use $flake"
+fi
+
 if [[ $os == Darwin ]] && ! xcode-select -p >/dev/null 2>&1; then
   if [[ $dry_run -eq 1 ]]; then
     say "would install the Xcode command line tools"
@@ -132,12 +208,10 @@ extra-trusted-public-keys = $key"
 else
   if [[ $dry_run -eq 1 ]]; then
     say "would install Nix, then run anix install --dry-run"
-    if [[ -n ${ANIX_FLAKE:-} ]]; then
-      say "would use the flake $ANIX_FLAKE"
-    elif [[ -n ${ANIX_ROOT:-} ]]; then
-      say "would use the checkout at $ANIX_ROOT"
+    if [[ -n $config_repo && -z ${ANIX_ROOT:-} ]]; then
+      say "would clone $config_repo${config_ref:+ at $config_ref} to $config_dir"
     else
-      say "would clone ${ANIX_REPO_URL:-https://github.com/win0na/anix.git} to $HOME/.config/anix"
+      say "would use the flake $flake"
     fi
     say "anix install would detect the time zone and the host"
     exit 0
@@ -168,7 +242,46 @@ else
   find_nix || die "Nix is installed but not on PATH; open a new shell and rerun"
 fi
 
-flake=${ANIX_FLAKE:-github:win0na/anix}; flake=${flake%%#*}
-export ANIX_FLAKE="$flake"
+# Clone or fetch the config repository before running the CLI from it. The
+# requested ref is resolved to a commit and the checkout is verified at it.
+prepare_config() {
+  local repo=$1 ref=$2 dir=$3 commit want got
+  local git=(git)
+  command -v git >/dev/null 2>&1 ||
+    git=(nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#git -c git)
+  if [[ -d $dir/.git ]]; then
+    "${git[@]}" -C "$dir" fetch --tags --prune origin
+  else
+    mkdir -p "$(dirname "$dir")"
+    "${git[@]}" clone "$repo" "$dir"
+  fi
+  if [[ -n $ref ]]; then
+    "${git[@]}" -C "$dir" fetch --tags origin "$ref" >/dev/null 2>&1 || true
+    want=$("${git[@]}" -C "$dir" rev-parse --verify "$ref^{commit}") ||
+      die "cannot resolve $ref in $repo"
+    "${git[@]}" -C "$dir" checkout --detach "$want" ||
+      die "cannot check out $ref in $dir; commit or move local changes aside"
+    got=$("${git[@]}" -C "$dir" rev-parse HEAD)
+    [[ $got == "$want" ]] ||
+      die "config checkout is at $got, not the requested $want"
+    say "checked out $repo at $ref ($got)"
+  else
+    "${git[@]}" -C "$dir" pull --ff-only ||
+      die "cannot update $dir; commit or move local changes aside"
+    commit=$("${git[@]}" -C "$dir" rev-parse --short HEAD)
+    say "using $repo at $commit in $dir"
+  fi
+}
+
+if [[ $dry_run -eq 1 && -n $config_repo && -z ${ANIX_ROOT:-} && ! -d $config_dir ]]; then
+  say "would clone $config_repo${config_ref:+ at $config_ref} to $config_dir"
+  plan_args=
+  ((${#passthrough[@]})) && plan_args=" ${passthrough[*]}"
+  say "would run nix run $flake#anix -- install$plan_args"
+  exit 0
+fi
+if [[ -n $config_repo && -z ${ANIX_ROOT:-} ]]; then
+  prepare_config "$config_repo" "$config_ref" "$config_dir"
+fi
 exec nix --extra-experimental-features 'nix-command flakes' \
-  run "$flake#anix" -- install "$@"
+  run "$flake#anix" -- install ${passthrough[@]+"${passthrough[@]}"}

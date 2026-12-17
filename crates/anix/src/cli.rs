@@ -1,9 +1,20 @@
+use std::path::PathBuf;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Install and operate the anix hosts.
 #[derive(Debug, Parser)]
 #[command(name = "anix", version, about, long_about = None, disable_help_subcommand = true)]
 pub struct Cli {
+    /// Config checkout to read or update.
+    #[arg(
+        long,
+        global = true,
+        value_name = "DIR",
+        long_help = "Config checkout to read or update.\n\nANIX_CONFIG_DIR sets the same value when the flag is absent; the flag wins. The default is ~/.config/anix-config."
+    )]
+    pub config_dir: Option<PathBuf>,
+
     /// Accept defaults and never prompt.
     #[arg(long, global = true)]
     pub yes: bool,
@@ -134,6 +145,10 @@ pub struct InstallArgs {
     /// Provision the first non-root user in a fresh NixOS-WSL image (root only).
     #[arg(long, value_name = "NAME")]
     pub provision_user: Option<String>,
+
+    /// Host to install, declared in the config repository's inventory.
+    #[arg(long, value_name = "NAME")]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Args)]

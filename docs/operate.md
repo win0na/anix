@@ -1,7 +1,8 @@
 # Operate
 
-Run these from the checkout at `~/.config/anix`. [Reference](reference.md) has
-flags and exit codes, and [How it works](how-it-works.md) has the behavior
+Run these from the config checkout, `~/.config/anix-config` unless
+`--config-dir` or `ANIX_CONFIG_DIR` says otherwise. [Reference](reference.md)
+has flags and exit codes, and [How it works](how-it-works.md) has the behavior
 behind each command.
 
 ## Rebuild

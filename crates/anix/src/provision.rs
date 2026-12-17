@@ -43,14 +43,22 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
 
     let _ = nix::find();
 
-    let Some(root) = crate::checkout::ensure(ui)? else {
-        let cfg = config_for(&name);
-        ui.note(&describe(&cfg));
-        ui.would(&format!("write {}", config::CONFIG_RELATIVE));
-        ui.would(
-            "run install -d -m 700 /var/lib/anix-tmp && install -d -m 755 /var/lib/anix-build && TMPDIR=/var/lib/anix-tmp nixos-rebuild boot --flake path:<checkout>#anix --option build-dir /var/lib/anix-build",
-        );
-        return Ok(0);
+    let root = match crate::checkout::ensure(ui) {
+        Ok(Some(root)) => root,
+        Ok(None) => {
+            let cfg = config_for(&name);
+            ui.note(&describe(&cfg));
+            ui.would(&format!("write {}", config::CONFIG_RELATIVE));
+            ui.would(
+                "run install -d -m 700 /var/lib/anix-tmp && install -d -m 755 /var/lib/anix-build && TMPDIR=/var/lib/anix-tmp nixos-rebuild boot --flake path:<checkout>#anix --option build-dir /var/lib/anix-build",
+            );
+            return Ok(0);
+        }
+        Err(error) if error.is::<crate::checkout::MissingConfigRepo>() => {
+            ui.fail(&error.to_string());
+            return Ok(2);
+        }
+        Err(error) => return Err(error),
     };
 
     // A checkout reached through ANIX_ROOT may already hold the real config;

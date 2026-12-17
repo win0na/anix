@@ -343,5 +343,20 @@
           x86_64-darwin.herdr-sidebar = (pkgsFor nixpkgs-2605 "x86_64-darwin").herdr-sidebar;
           x86_64-darwin.ttt = (pkgsFor nixpkgs-2605 "x86_64-darwin").ttt;
         };
+
+      # `nix run <config>#anix -- <command>` needs an app, not just a package.
+      # Every system that exposes the CLI gets the same wrapper.
+      apps =
+        let
+          app = system: {
+            type = "app";
+            program = "${self.packages.${system}.anix}/bin/anix";
+          };
+        in
+        {
+          x86_64-linux.anix = app "x86_64-linux";
+          aarch64-darwin.anix = app "aarch64-darwin";
+          x86_64-darwin.anix = app "x86_64-darwin";
+        };
     };
 }

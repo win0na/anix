@@ -712,12 +712,27 @@ fn requires_config(dry_run: bool, has_config: bool) -> bool {
 /// (or accepted the values), and the tmux pane gives the inner script a pty,
 /// so without it `configure` and `confirm_time_zone` would block on a prompt
 /// in a session nobody is watching.
-fn install_command(options: Options, flake: Option<&str>) -> String {
+fn install_command(
+    options: Options,
+    flake: Option<&str>,
+    repo: &crate::checkout::RepoEnv,
+) -> String {
     let mut command = String::from(
         "cd \"$HOME/.config/anix\" && if [ ! -f install.sh ]; then echo 'install.sh is missing from the transferred checkout; rerun anix install' >&2; exit 1; fi && ",
     );
     if let Some(flake) = flake {
         command.push_str(&format!("ANIX_FLAKE={} ", quote(flake)));
+    }
+    // ANIX_FLAKE is the compatibility override. The config repository
+    // settings decide the checkout install.sh clones on the inner host.
+    for (name, value) in [
+        ("ANIX_CONFIG_REPO", repo.config_repo.as_deref()),
+        ("ANIX_CONFIG_REF", repo.config_ref.as_deref()),
+        ("ANIX_CONFIG_DIR", repo.config_dir.as_deref()),
+    ] {
+        if let Some(value) = value {
+            command.push_str(&format!("{name}={} ", quote(value)));
+        }
     }
     command.push_str("bash install.sh --yes");
     if options.no_mac {
@@ -763,7 +778,8 @@ fn start_install(ui: &Ui, cfg: &Config, options: Options) -> Result<()> {
     let flake = env::var("ANIX_FLAKE")
         .ok()
         .filter(|value| !value.trim().is_empty());
-    let command = status_script(&install_command(options, flake.as_deref()));
+    let repo = crate::checkout::RepoEnv::from_process();
+    let command = status_script(&install_command(options, flake.as_deref(), &repo));
     let script = install_session_script(&command);
     let ran = run_in(ui, &cfg.anix, &script)?;
     if !ran.ok() {
@@ -911,7 +927,7 @@ mod tests {
 
     #[test]
     fn the_inner_install_gets_the_flags() {
-        let plain = install_command(Options::default(), None);
+        let plain = install_command(Options::default(), None, &crate::checkout::RepoEnv::default());
         assert!(plain.starts_with("cd \"$HOME/.config/anix\""), "{plain}");
         assert!(plain.contains("install.sh"), "{plain}");
         assert!(plain.contains("[ ! -f install.sh ]"), "{plain}");
@@ -923,7 +939,7 @@ mod tests {
         assert!(plain.contains("bash install.sh --yes"), "{plain}");
         assert!(!plain.contains("--no-mac"), "{plain}");
 
-        let no_mac = install_command(Options { no_mac: true, ..Default::default() }, None);
+        let no_mac = install_command(Options { no_mac: true, ..Default::default() }, None, &crate::checkout::RepoEnv::default());
         assert!(
             no_mac.contains("bash install.sh --yes --no-mac"),
             "{no_mac}"
@@ -937,6 +953,7 @@ mod tests {
                 ..Default::default()
             },
             None,
+            &crate::checkout::RepoEnv::default(),
         );
         assert!(flags.contains("--keep-filevault"), "{flags}");
         assert!(flags.contains("--minimal"), "{flags}");
@@ -947,6 +964,7 @@ mod tests {
                 ..Default::default()
             },
             None,
+            &crate::checkout::RepoEnv::default(),
         );
         assert!(tailscale.contains("--tailscale"), "{tailscale}");
     }
@@ -954,19 +972,19 @@ mod tests {
     #[test]
     fn the_inner_install_forwards_the_outer_flake() {
         let flake = "github:win0na/anix?rev=abc123#anix";
-        let command = install_command(Options::default(), Some(flake));
+        let command = install_command(Options::default(), Some(flake), &crate::checkout::RepoEnv::default());
         assert!(
             command.contains(&format!("ANIX_FLAKE={} bash install.sh", quote(flake))),
             "{command}"
         );
         assert!(command.contains("ANIX_FLAKE='github:win0na/anix?rev=abc123#anix'"));
         // No flake in the outer process, no variable in the inner one.
-        assert!(!install_command(Options::default(), None).contains("ANIX_FLAKE"));
+        assert!(!install_command(Options::default(), None, &crate::checkout::RepoEnv::default()).contains("ANIX_FLAKE"));
     }
 
     #[test]
     fn the_status_file_is_written_even_when_the_install_fails() {
-        let command = install_command(Options::default(), None);
+        let command = install_command(Options::default(), None, &crate::checkout::RepoEnv::default());
         let wrapped = status_script(&command);
         assert!(wrapped.contains("[ ! -f install.sh ]"), "{wrapped}");
         assert!(wrapped.contains("if ( cd "), "{wrapped}");

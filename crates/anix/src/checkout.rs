@@ -9,11 +9,28 @@ use crate::nix;
 use crate::proc;
 use crate::ui::Ui;
 
-/// Where `anix install` clones when there is no local checkout.
-const DEFAULT_URL: &str = "https://github.com/win0na/anix.git";
+/// Relative to `$HOME`: the managed config checkout, overridden by
+/// ANIX_CONFIG_DIR (or the global `--config-dir`).
+const MANAGED_RELATIVE: &str = ".config/anix-config";
 
-/// Relative to `$HOME`; the same path `install.sh` uses.
-const MANAGED_RELATIVE: &str = ".config/anix";
+/// What a checkout must contain beyond `flake.nix`: the monorepo's CLI crate
+/// or a config repository's host inventory.
+const CHECKOUT_MARKERS: &str = "needs flake.nix and crates/anix or hosts/inventory.toml";
+
+/// No config repository is configured, and a checkout has to be cloned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingConfigRepo;
+
+impl std::fmt::Display for MissingConfigRepo {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "no config repository is configured; pass --config-repo to the installer or set ANIX_CONFIG_REPO (or use ANIX_ROOT/--config-dir for a local checkout)"
+        )
+    }
+}
+
+impl std::error::Error for MissingConfigRepo {}
 
 /// What `ensure` should do with the managed checkout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,12 +102,13 @@ fn plan(
     }
 }
 
-/// What a flake ref names for this install: a repository to clone, or a
+/// What a repo setting names for this install: a repository to clone, or a
 /// checkout already on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
-    /// `github:owner/repo[/ref]`: clone `url`, then detach at `git_ref`.
-    Github {
+    /// A git URL or `github:owner/repo[/ref]`: clone `url`, then detach at
+    /// `git_ref`.
+    Git {
         url: String,
         git_ref: Option<String>,
     },
@@ -101,68 +119,79 @@ pub enum Source {
 /// Resolve a checkout for `anix install`, cloning or updating the managed one.
 ///
 /// Returns `None` only when a dry run would clone: there is no checkout to
-/// describe. `ANIX_ROOT` must name an anix checkout; a foreign flake above the
-/// cwd is ignored. The managed checkout is `$HOME/.config/anix`.
+/// describe. `ANIX_ROOT` must name a config checkout; a foreign flake above
+/// the cwd is ignored. The managed checkout is `$HOME/.config/anix-config`,
+/// or ANIX_CONFIG_DIR when that is set.
 ///
-/// A pinned `ANIX_FLAKE` (`github:owner/repo/ref#anix`, `...?rev=<sha>`, or
-/// `path:<dir>`) or `ANIX_REPO_REF` decides what is installed, so a test run
-/// installs the revision it tested rather than whatever `main` holds.
+/// ANIX_CONFIG_REPO and ANIX_CONFIG_REF name the repository to clone.
+/// ANIX_FLAKE, ANIX_REPO_URL, and ANIX_REPO_REF remain deprecated overrides.
+/// A requested ref decides what is installed, so a test run installs the
+/// revision it tested rather than whatever a branch holds.
 pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
     let cwd = env::current_dir()?;
-    let target = repo_target()?;
+    // A checkout already on disk needs no clone source. Resolve the
+    // repository lazily so a missing one is only fatal where a clone happens.
+    let target = match repo_target() {
+        Ok(target) => Some(target),
+        Err(error) if error.is::<MissingConfigRepo>() => None,
+        Err(error) => return Err(error),
+    };
 
-    // An explicit `ANIX_ROOT` wins over a `path:` flake. The pin from a
-    // `github:` flake still applies; a `path:` flake names a checkout the same
-    // way, and following it instead would silently ignore the variable.
+    // An explicit `ANIX_ROOT` wins over a `path:` source. The pin from a
+    // repository source still applies; a path names a checkout the same way,
+    // and following it instead would silently ignore the variable.
     if let Some(root) = env::var_os("ANIX_ROOT") {
         let path = PathBuf::from(root);
         if !looks_like_checkout(&path) {
             bail!(
-                "ANIX_ROOT={} not anix checkout (needs flake.nix and crates/anix)",
+                "ANIX_ROOT={} is not a config checkout ({CHECKOUT_MARKERS})",
                 path.display()
             );
         }
         if windows_mount(crate::probe::is_wsl(), &path) {
             ui.warn("ANIX_ROOT is on a Windows mount; Nix builds may fail");
         }
-        let git_ref = match &target {
-            Source::Github { git_ref, .. } => git_ref.clone(),
-            Source::Path(_) => {
+        let git_ref = match target.as_ref() {
+            Some(Source::Git { git_ref, .. }) => git_ref.clone(),
+            Some(Source::Path(_)) => {
                 ui.detail("ANIX_ROOT takes precedence over the path in ANIX_FLAKE");
                 None
             }
+            None => None,
         };
         // The user pointed at this checkout: apply the pin, but do not follow
-        // `main` there.
+        // the branch there.
         adopt(ui, &path, git_ref.as_deref(), false)?;
         return Ok(Some(path));
     }
 
-    let (url, git_ref) = match target {
-        Source::Github { url, git_ref } => (url, git_ref),
-        Source::Path(dir) => {
-            // A relative flake ref is relative to where the user ran the
-            // command; resolve it once so later steps do not depend on the cwd.
-            let dir = fs::canonicalize(&dir).unwrap_or(dir);
-            if !looks_like_checkout(&dir) {
-                bail!(
-                    "ANIX_FLAKE={} is not an anix checkout (needs flake.nix and crates/anix)",
-                    dir.display()
-                );
-            }
-            if windows_mount(crate::probe::is_wsl(), &dir) {
-                ui.warn("the ANIX_FLAKE checkout is on a Windows mount; Nix builds may fail");
-            }
-            // The path is the result of a real run; on a dry run it is part of
-            // the plan, so it goes to stderr with the rest of the narration.
-            let message = format!("using the checkout at {}", dir.display());
-            if ui.dry_run {
-                ui.detail(&message);
-            } else {
-                ui.info(&message);
-            }
-            return Ok(Some(dir));
+    // A local path source names the checkout itself.
+    if let Some(Source::Path(dir)) = &target {
+        // A relative flake ref is relative to where the user ran the command;
+        // resolve it once so later steps do not depend on the cwd.
+        let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        if !looks_like_checkout(&dir) {
+            bail!(
+                "the configured checkout {} is not a config checkout ({CHECKOUT_MARKERS})",
+                dir.display()
+            );
         }
+        if windows_mount(crate::probe::is_wsl(), &dir) {
+            ui.warn("the configured checkout is on a Windows mount; Nix builds may fail");
+        }
+        // The path is the result of a real run; on a dry run it is part of the
+        // plan, so it goes to stderr with the rest of the narration.
+        let message = format!("using the checkout at {}", dir.display());
+        if ui.dry_run {
+            ui.detail(&message);
+        } else {
+            ui.info(&message);
+        }
+        return Ok(Some(dir));
+    }
+    let git_ref = match &target {
+        Some(Source::Git { git_ref, .. }) => git_ref.clone(),
+        _ => None,
     };
 
     let managed = managed_target();
@@ -174,7 +203,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
             if windows_mount(crate::probe::is_wsl(), &root) {
                 ignored = Some(root);
             } else {
-                // Running from inside `$HOME/.config/anix` must still update it,
+                // Running from inside the managed checkout must still update it,
                 // so a checkout found via the cwd follows `main` when it is the
                 // managed one. Any other checkout is used as it stands.
                 let is_managed = managed
@@ -188,8 +217,12 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
         // place to write `local/anix.toml` or git hooks.
     }
 
+    let clone_url = match &target {
+        Some(Source::Git { url, .. }) => Some(url.clone()),
+        _ => None,
+    };
     let Some(target) = managed else {
-        bail!("HOME is not set; cannot find or clone the anix checkout");
+        bail!("HOME is not set and --config-dir is not given; cannot find or clone the config checkout");
     };
     if let Some(root) = ignored {
         ui.detail(&format!(
@@ -229,7 +262,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
         || (partial && !broken)
     {
         bail!(
-            "{} exists but not anix checkout; move it aside, then rerun",
+            "{} exists but is not a config checkout; move it aside, then rerun",
             target.display()
         );
     }
@@ -246,17 +279,20 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
         ui.dry_run,
     ) {
         Plan::WouldReclone => {
+            clone_url.as_deref().ok_or(MissingConfigRepo)?;
             ui.would("remove partial clone and re-clone");
             Ok(None)
         }
         Plan::Reclone => {
+            let url = clone_url.as_deref().ok_or(MissingConfigRepo)?;
             ui.warn("partial clone found; removing and re-cloning");
             fs::remove_dir_all(&target)?;
-            clone(ui, &url, git_ref.as_deref(), &target)?;
+            clone(ui, url, git_ref.as_deref(), &target)?;
             Ok(Some(target))
         }
         Plan::WouldClone => {
-            let note = clone_note(&url, &target, git_ref.as_deref());
+            let url = clone_url.as_deref().ok_or(MissingConfigRepo)?;
+            let note = clone_note(url, &target, git_ref.as_deref());
             if local_only {
                 ui.would(&format!("{note}, keeping local/"));
             } else {
@@ -265,10 +301,11 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
             Ok(None)
         }
         Plan::Clone => {
+            let url = clone_url.as_deref().ok_or(MissingConfigRepo)?;
             if local_only {
-                clone_keeping_local(ui, &url, git_ref.as_deref(), &target)?;
+                clone_keeping_local(ui, url, git_ref.as_deref(), &target)?;
             } else {
-                clone(ui, &url, git_ref.as_deref(), &target)?;
+                clone(ui, url, git_ref.as_deref(), &target)?;
             }
             Ok(Some(target))
         }
@@ -314,7 +351,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
 /// Apply the pin to a checkout that already exists. A pinned ref detaches it at
 /// that ref when the tree is clean, and warns instead when it is not. Without a
 /// pin the checkout is updated only when `update_when_unpinned` says so: the
-/// managed `$HOME/.config/anix` follows `main`, a checkout the user pointed at
+/// managed checkout follows `main`, a checkout the user pointed at
 /// is left alone.
 fn adopt(ui: &Ui, root: &Path, git_ref: Option<&str>, update_when_unpinned: bool) -> Result<()> {
     let is_git = root.join(".git").exists();
@@ -406,7 +443,7 @@ fn pin_error(is_git: bool, git_available: bool, dirty: bool, git_ref: &str) -> a
     }
     if is_git && !git_available {
         return anyhow::anyhow!(
-            "a pinned ANIX_FLAKE needs git on PATH; run nix shell nixpkgs#git -c anix install (cannot switch to {git_ref})"
+            "a pinned checkout ref needs git on PATH; run nix shell nixpkgs#git -c anix install (cannot switch to {git_ref})"
         );
     }
     anyhow::anyhow!("checkout is not a git checkout; cannot switch to {git_ref}")
@@ -424,9 +461,22 @@ fn skip_no_git(ui: &Ui, root: &Path, is_git: bool, git_available: bool) {
     }
 }
 
-/// `$HOME/.config/anix`, the checkout this tool clones and follows.
-fn managed_target() -> Option<PathBuf> {
-    env::var_os("HOME").map(|home| PathBuf::from(home).join(MANAGED_RELATIVE))
+/// The config checkout this tool clones and follows: `$HOME/.config/anix-config`,
+/// or ANIX_CONFIG_DIR when it is set (the global `--config-dir` sets it).
+pub(crate) fn managed_target() -> Option<PathBuf> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let explicit = env::var_os("ANIX_CONFIG_DIR").map(PathBuf::from);
+    managed_path(home.as_deref(), explicit.as_deref())
+}
+
+/// The managed path decision. An explicit directory wins over the home
+/// default, and an empty value is unset. Pure, for tests.
+fn managed_path(home: Option<&Path>, explicit: Option<&Path>) -> Option<PathBuf> {
+    let explicit = explicit.filter(|dir| !dir.as_os_str().is_empty());
+    match explicit {
+        Some(dir) => Some(dir.to_path_buf()),
+        None => home.map(|home| home.join(MANAGED_RELATIVE)),
+    }
 }
 
 /// Two paths name the same directory when their canonical forms match. A
@@ -576,7 +626,7 @@ pub fn flake_source(flake: &str) -> Option<Source> {
             return None;
         }
     }
-    Some(Source::Github {
+    Some(Source::Git {
         url: format!("https://github.com/{owner}/{repo}.git"),
         git_ref,
     })
@@ -628,41 +678,128 @@ fn local_path(source: &str) -> Option<PathBuf> {
     Some(PathBuf::from(source))
 }
 
-/// The checkout to install from: the `path:` checkout or the github repo and
-/// ref that `ANIX_FLAKE` names. A set `ANIX_FLAKE` that names neither is an
-/// error, because installing `main` instead would run a revision the pin did
-/// not test. `ANIX_REPO_URL` and `ANIX_REPO_REF` override the URL and the ref
-/// of a github source.
+/// The repository settings the install reads. Kept apart from the process
+/// environment so each precedence rule is testable without mutating it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct RepoEnv {
+    pub(crate) flake: Option<String>,
+    pub(crate) config_repo: Option<String>,
+    pub(crate) config_ref: Option<String>,
+    pub(crate) config_dir: Option<String>,
+    pub(crate) repo_url: Option<String>,
+    pub(crate) repo_ref: Option<String>,
+}
+
+impl RepoEnv {
+    pub(crate) fn from_process() -> Self {
+        RepoEnv {
+            flake: env_value("ANIX_FLAKE"),
+            config_repo: env_value("ANIX_CONFIG_REPO"),
+            config_ref: env_value("ANIX_CONFIG_REF"),
+            config_dir: env_value("ANIX_CONFIG_DIR"),
+            repo_url: env_value("ANIX_REPO_URL"),
+            repo_ref: env_value("ANIX_REPO_REF"),
+        }
+    }
+}
+
+/// A trimmed, non-empty environment value, or None.
+fn env_value(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// The checkout to install from. ANIX_CONFIG_REPO and ANIX_CONFIG_REF are the
+/// primary settings; ANIX_FLAKE is a deprecated override and ANIX_REPO_URL and
+/// ANIX_REPO_REF keep overriding its URL and ref. Nothing supplies a default
+/// repository: a command that must clone without one fails with
+/// MissingConfigRepo.
 fn repo_target() -> Result<Source> {
-    let flake = env::var("ANIX_FLAKE")
-        .ok()
-        .map(|flake| flake.trim().to_string())
-        .filter(|flake| !flake.is_empty());
-    let url_override = env::var("ANIX_REPO_URL")
-        .ok()
-        .map(|url| url.trim().to_string())
-        .filter(|url| !url.is_empty());
-    let ref_override = env::var("ANIX_REPO_REF")
-        .ok()
-        .map(|git_ref| git_ref.trim().to_string())
-        .filter(|git_ref| !git_ref.is_empty());
-    let Some(flake) = flake else {
-        return Ok(Source::Github {
-            url: url_override.unwrap_or_else(|| DEFAULT_URL.to_string()),
-            git_ref: ref_override,
+    repo_target_from(RepoEnv::from_process())
+}
+
+fn repo_target_from(settings: RepoEnv) -> Result<Source> {
+    if let Some(repo) = settings.config_repo.as_deref() {
+        let source = config_source(repo, settings.config_ref.as_deref()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "ANIX_CONFIG_REPO={repo} is neither a git URL, a github: flake ref, \
+                 nor a local checkout (., ./dir, /abs/dir, path:<checkout>)"
+            )
+        })?;
+        return Ok(apply_repo_overrides(
+            source,
+            settings.repo_url.as_deref(),
+            settings.repo_ref.as_deref(),
+        ));
+    }
+    if let Some(config_ref) = settings.config_ref.as_deref() {
+        bail!(
+            "ANIX_CONFIG_REF={config_ref} needs ANIX_CONFIG_REPO; the ref names a commit \
+             in that repository"
+        );
+    }
+    if let Some(flake) = settings.flake.as_deref() {
+        return match flake_source(flake) {
+            Some(source) => Ok(apply_repo_overrides(
+                source,
+                settings.repo_url.as_deref(),
+                settings.repo_ref.as_deref(),
+            )),
+            None => bail!(
+                "ANIX_FLAKE={flake} is neither github:owner/repo[/ref], a local checkout \
+                 (., ./dir, /abs/dir), nor path:<checkout>; \
+                 pin with ANIX_FLAKE=github:owner/repo/<ref> or ANIX_REPO_REF=<ref>"
+            ),
+        };
+    }
+    // ANIX_REPO_URL alone is an explicit repository, not a default.
+    if let Some(url) = settings.repo_url {
+        return Ok(Source::Git {
+            url,
+            git_ref: settings.repo_ref,
         });
+    }
+    Err(MissingConfigRepo.into())
+}
+
+/// A config repository setting as a clone source. A flake ref keeps its own
+/// parsing; a git URL is cloned as it stands; `git_ref` overrides either.
+fn config_source(repo: &str, git_ref: Option<&str>) -> Option<Source> {
+    let is_flake = repo.starts_with("github:")
+        || repo.starts_with("path:")
+        || local_path(repo).is_some();
+    let source = if is_flake {
+        flake_source(repo)?
+    } else if repo.contains("://") || repo.starts_with("git@") || repo.ends_with(".git") {
+        Source::Git {
+            url: repo.to_string(),
+            git_ref: None,
+        }
+    } else {
+        return None;
     };
-    match flake_source(&flake) {
-        Some(Source::Github { url, git_ref }) => Ok(Source::Github {
-            url: url_override.unwrap_or(url),
-            git_ref: ref_override.or(git_ref),
-        }),
-        Some(source @ Source::Path(_)) => Ok(source),
-        None => bail!(
-            "ANIX_FLAKE={flake} is neither github:owner/repo[/ref], a local checkout \
-             (., ./dir, /abs/dir), nor path:<checkout>; \
-             pin with ANIX_FLAKE=github:owner/repo/<ref> or ANIX_REPO_REF=<ref>"
-        ),
+    Some(match source {
+        Source::Git { url, git_ref: embedded } => Source::Git {
+            url,
+            git_ref: git_ref.map(str::to_string).or(embedded),
+        },
+        source @ Source::Path(_) => source,
+    })
+}
+
+/// Apply the legacy ANIX_REPO_URL and ANIX_REPO_REF overrides to a source.
+fn apply_repo_overrides(source: Source, url: Option<&str>, git_ref: Option<&str>) -> Source {
+    match source {
+        Source::Git {
+            url: source_url,
+            git_ref: source_ref,
+        } => Source::Git {
+            url: url.map(str::to_string).unwrap_or(source_url),
+            git_ref: git_ref.map(str::to_string).or(source_ref),
+        },
+        source @ Source::Path(_) => source,
     }
 }
 
@@ -968,7 +1105,7 @@ mod tests {
 
     /// The github source every case below resolves to.
     fn github(url: &str, git_ref: Option<&str>) -> Source {
-        Source::Github {
+        Source::Git {
             url: url.to_string(),
             git_ref: git_ref.map(str::to_string),
         }
@@ -1090,14 +1227,14 @@ mod tests {
 
     #[test]
     fn a_clone_note_names_the_revision_to_check_out() {
-        let target = Path::new("/home/x/.config/anix");
+        let target = Path::new("/home/x/.config/anix-config");
         assert_eq!(
             clone_note("https://github.com/win0na/anix.git", target, Some("3d1e749")),
-            "clone https://github.com/win0na/anix.git to /home/x/.config/anix and check out 3d1e749"
+            "clone https://github.com/win0na/anix.git to /home/x/.config/anix-config and check out 3d1e749"
         );
         assert_eq!(
             clone_note("https://github.com/win0na/anix.git", target, None),
-            "clone https://github.com/win0na/anix.git to /home/x/.config/anix"
+            "clone https://github.com/win0na/anix.git to /home/x/.config/anix-config"
         );
     }
 
@@ -1153,7 +1290,7 @@ mod tests {
     }
 
     #[test]
-    fn a_checkout_needs_the_flake_and_the_cli() {
+    fn a_checkout_needs_the_flake_and_one_marker() {
         let dir = std::env::temp_dir().join(format!("anix-checkout-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("crates/anix")).unwrap();
@@ -1161,6 +1298,17 @@ mod tests {
         fs::write(dir.join("flake.nix"), "").unwrap();
         assert!(looks_like_checkout(&dir));
         fs::remove_dir_all(&dir).unwrap();
+
+        // The config repository marker is transitional: a checkout without the
+        // CLI crate is still a checkout when it holds the host inventory.
+        let config = std::env::temp_dir().join(format!("anix-config-checkout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&config);
+        fs::create_dir_all(config.join("hosts")).unwrap();
+        fs::write(config.join("hosts/inventory.toml"), "").unwrap();
+        assert!(!looks_like_checkout(&config));
+        fs::write(config.join("flake.nix"), "").unwrap();
+        assert!(looks_like_checkout(&config));
+        fs::remove_dir_all(&config).unwrap();
     }
 
     #[test]
@@ -1191,10 +1339,10 @@ mod tests {
 
     #[test]
     fn the_clone_temp_path_is_process_unique() {
-        let target = Path::new("/Users/w/.config/anix");
+        let target = Path::new("/Users/w/.config/anix-config");
         assert_eq!(
             clone_temp_path(target),
-            PathBuf::from(format!("/Users/w/.config/anix.clone.{}", std::process::id()))
+            PathBuf::from(format!("/Users/w/.config/anix-config.clone.{}", std::process::id()))
         );
     }
 
@@ -1325,5 +1473,137 @@ mod tests {
             "HEAD"
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_managed_path_prefers_an_explicit_config_dir() {
+        let home = Path::new("/home/x");
+        assert_eq!(
+            managed_path(Some(home), None),
+            Some(PathBuf::from("/home/x/.config/anix-config"))
+        );
+        // --config-dir and ANIX_CONFIG_DIR set the same explicit value, which
+        // wins over the home default.
+        assert_eq!(
+            managed_path(Some(home), Some(Path::new("/srv/config"))),
+            Some(PathBuf::from("/srv/config"))
+        );
+        // An empty value is unset, not a directory.
+        assert_eq!(
+            managed_path(Some(home), Some(Path::new(""))),
+            Some(PathBuf::from("/home/x/.config/anix-config"))
+        );
+        assert_eq!(managed_path(None, None), None);
+    }
+
+    #[test]
+    fn the_config_dir_flag_is_global() {
+        use clap::Parser as _;
+        let cli = crate::cli::Cli::try_parse_from(["anix", "--config-dir", "/srv/config", "doctor"])
+            .expect("the flag parses before the subcommand");
+        assert_eq!(cli.config_dir, Some(PathBuf::from("/srv/config")));
+        // Global means it is accepted after the subcommand too.
+        let cli = crate::cli::Cli::try_parse_from(["anix", "doctor", "--config-dir", "/srv/config"])
+            .expect("the flag parses after the subcommand");
+        assert_eq!(cli.config_dir, Some(PathBuf::from("/srv/config")));
+    }
+
+    #[test]
+    fn the_config_repo_names_the_clone_and_the_ref() {
+        let settings = RepoEnv {
+            config_repo: Some("github:win0na/anix-config".to_string()),
+            config_ref: Some("rewrite/ios-first".to_string()),
+            ..RepoEnv::default()
+        };
+        assert_eq!(
+            repo_target_from(settings).unwrap(),
+            github(
+                "https://github.com/win0na/anix-config.git",
+                Some("rewrite/ios-first")
+            )
+        );
+
+        // A plain git URL is cloned as it stands.
+        let settings = RepoEnv {
+            config_repo: Some("https://git.example/anix-config.git".to_string()),
+            config_ref: Some("v1".to_string()),
+            ..RepoEnv::default()
+        };
+        assert_eq!(
+            repo_target_from(settings).unwrap(),
+            Source::Git {
+                url: "https://git.example/anix-config.git".to_string(),
+                git_ref: Some("v1".to_string()),
+            }
+        );
+
+        // A local checkout needs no clone.
+        let settings = RepoEnv {
+            config_repo: Some("/srv/anix-config".to_string()),
+            ..RepoEnv::default()
+        };
+        assert_eq!(
+            repo_target_from(settings).unwrap(),
+            Source::Path(PathBuf::from("/srv/anix-config"))
+        );
+    }
+
+    #[test]
+    fn no_config_repo_has_no_default_url() {
+        let error = repo_target_from(RepoEnv::default()).unwrap_err();
+        assert!(error.is::<MissingConfigRepo>(), "{error:#}");
+        let message = error.to_string();
+        for needle in ["--config-repo", "ANIX_CONFIG_REPO", "ANIX_ROOT", "--config-dir"] {
+            assert!(message.contains(needle), "{message}");
+        }
+
+        // A ref alone names no repository.
+        let error = repo_target_from(RepoEnv {
+            config_ref: Some("main".to_string()),
+            ..RepoEnv::default()
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("ANIX_CONFIG_REF"), "{error:#}");
+
+        // The legacy ref alone is not a repository either.
+        let error = repo_target_from(RepoEnv {
+            repo_ref: Some("main".to_string()),
+            ..RepoEnv::default()
+        })
+        .unwrap_err();
+        assert!(error.is::<MissingConfigRepo>(), "{error:#}");
+    }
+
+    #[test]
+    fn the_config_repo_wins_over_the_deprecated_flake() {
+        let settings = RepoEnv {
+            flake: Some("github:old/anix".to_string()),
+            config_repo: Some("github:new/anix-config".to_string()),
+            ..RepoEnv::default()
+        };
+        assert_eq!(
+            repo_target_from(settings).unwrap(),
+            github("https://github.com/new/anix-config.git", None)
+        );
+    }
+
+    #[test]
+    fn the_deprecated_flake_is_still_honored() {
+        let settings = RepoEnv {
+            flake: Some("github:win0na/anix/main".to_string()),
+            ..RepoEnv::default()
+        };
+        assert_eq!(
+            repo_target_from(settings).unwrap(),
+            github("https://github.com/win0na/anix.git", Some("main"))
+        );
+
+        // A flake that names no repository is still an error: installing the
+        // branch instead would run a revision the pin did not test.
+        let settings = RepoEnv {
+            flake: Some("gitlab:owner/repo".to_string()),
+            ..RepoEnv::default()
+        };
+        assert!(repo_target_from(settings).is_err());
     }
 }

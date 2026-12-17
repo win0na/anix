@@ -291,6 +291,22 @@ impl InventoryLayers {
     }
 }
 
+/// The merged inventory of a config repository, or `None` when the committed
+/// manifest is missing. `anix install --host` resolves its host through the
+/// same layers as `anix ios config validate`.
+pub(crate) fn merged_inventory(repo: &Path) -> Result<Option<Inventory>, Failure> {
+    if !repo.join(INVENTORY_REL).is_file() {
+        return Ok(None);
+    }
+    let layers = InventoryLayers::load(repo)?;
+    layers.merged().map(Some).map_err(|errors| {
+        Failure::usage(format!(
+            "the host inventory is invalid: {}",
+            join_errors(&errors)
+        ))
+    })
+}
+
 fn read(path: &Path) -> Result<String, Failure> {
     fs::read_to_string(path)
         .map_err(|error| Failure::usage(format!("could not read {}: {error}", path.display())))
@@ -454,7 +470,7 @@ fn validate_at(ui: &Ui, repo: &Path, host: Option<&str>) -> Result<Value, Failur
     }))
 }
 
-fn listed(hosts: &[String]) -> String {
+pub(crate) fn listed(hosts: &[String]) -> String {
     if hosts.is_empty() {
         "none".to_string()
     } else {

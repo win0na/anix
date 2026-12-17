@@ -466,10 +466,14 @@ pub struct Loaded {
     pub time_zone_set: bool,
 }
 
-/// A checkout holds the flake and the CLI crate. A copied tree, a foreign
-/// flake, or a directory that does not exist is not one.
+/// A checkout holds the flake and one repository marker: the CLI crate in the
+/// current monorepo, or the host inventory in a config repository. The second
+/// marker is transitional until the repository split migration completes. A
+/// copied tree, a foreign flake, or a directory that does not exist is not a
+/// checkout.
 pub fn is_checkout(path: &Path) -> bool {
-    path.join("flake.nix").is_file() && path.join("crates/anix").is_dir()
+    path.join("flake.nix").is_file()
+        && (path.join("crates/anix").is_dir() || path.join("hosts/inventory.toml").is_file())
 }
 
 /// `ANIX_ROOT` is trusted only when it names a checkout: a stale or mistyped
@@ -500,7 +504,8 @@ pub fn find_root(start: &Path) -> Option<PathBuf> {
     find_root_above(start)
 }
 
-/// The checkout to read: the flake above `start`, else `$HOME/.config/anix`.
+/// The checkout to read: the flake above `start`, else the managed checkout
+/// (`$HOME/.config/anix-config`, or ANIX_CONFIG_DIR when set).
 ///
 /// `anix install` and `anix doctor` both resolve this way, so a run from `$HOME`
 /// finds the same config as the install that wrote it.
@@ -508,8 +513,7 @@ pub fn checkout_root(start: &Path) -> Option<PathBuf> {
     if let Some(root) = find_root(start) {
         return Some(root);
     }
-    let home = env::var_os("HOME")?;
-    let target = PathBuf::from(home).join(".config/anix");
+    let target = crate::checkout::managed_target()?;
     is_checkout(&target).then_some(target)
 }
 
@@ -943,14 +947,21 @@ mod tests {
     }
 
     #[test]
-    fn a_checkout_needs_the_flake_and_the_cli() {
+    fn a_checkout_needs_the_flake_and_one_marker() {
         let dir = tempdir();
         assert!(!is_checkout(&dir));
         fs::write(dir.join("flake.nix"), "").unwrap();
-        // A foreign flake has the file but not the crate.
+        // A foreign flake has the file but no repository marker.
         assert!(!is_checkout(&dir));
         fs::create_dir_all(dir.join("crates/anix")).unwrap();
         assert!(is_checkout(&dir));
+        // A config repository marks itself with the host inventory instead;
+        // this is transitional until the repository split migration.
+        let config = tempdir();
+        fs::write(config.join("flake.nix"), "").unwrap();
+        fs::create_dir_all(config.join("hosts")).unwrap();
+        fs::write(config.join("hosts/inventory.toml"), "").unwrap();
+        assert!(is_checkout(&config));
         // A path that does not exist is not a checkout either.
         assert!(!is_checkout(&dir.join("missing")));
     }

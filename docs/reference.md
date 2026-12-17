@@ -22,6 +22,7 @@ anix [OPTIONS] <COMMAND>
 
 | Argument | Default | What it does |
 | --- | --- | --- |
+| `--config-dir <DIR>` |  | Config checkout to read or update. ANIX_CONFIG_DIR sets the same value when the flag is absent; the flag wins. The default is ~/.config/anix-config. |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
 | `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too. ANIX_QUIET sets the same count when the flag is absent. Quiet wins when both quiet and verbose are set. |
@@ -69,6 +70,7 @@ Install or update this host
 | `--tailscale` |  | Enable host Tailscale. A fresh install also enables Rex |
 | `--no-tailscale` |  | Leave host Tailscale and Rex off (CI/scratch only; implies --no-mac) |
 | `--provision-user <NAME>` |  | Provision the first non-root user in a fresh NixOS-WSL image (root only) |
+| `--host <NAME>` |  | Host to install, declared in the config repository's inventory |
 
 ### `anix mac`
 
@@ -633,8 +635,6 @@ Report the device and app status
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `--host <NAME>` |  | Host name, such as aphone |
-
-
 <!-- cli:end -->
 
 ## Configuration

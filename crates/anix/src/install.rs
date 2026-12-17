@@ -82,13 +82,28 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
 
     nix::require(ui)?;
 
-    let Some(root) = crate::checkout::ensure(ui)? else {
+    let root = match crate::checkout::ensure(ui) {
+        Ok(Some(root)) => root,
         // A dry run with no checkout: describe the rest of the plan, change
         // nothing, and leave the clone to the real run.
-        ui.note(&describe(&Config::default()));
-        ui.note("configuration, time zone, and host phases run after the clone");
-        return Ok(0);
+        Ok(None) => {
+            ui.note(&describe(&Config::default()));
+            ui.note("configuration, time zone, and host phases run after the clone");
+            return Ok(0);
+        }
+        // A usage error: there is no repository to clone and no checkout.
+        Err(error) if error.is::<crate::checkout::MissingConfigRepo>() => {
+            ui.fail(&error.to_string());
+            return Ok(2);
+        }
+        Err(error) => return Err(error),
     };
+
+    if let Some(name) = &args.host {
+        if let Some(code) = check_declared_host(ui, &root, name) {
+            return Ok(code);
+        }
+    }
 
     let loaded = config::load_from(&root);
     if let Some(error) = &loaded.error {
@@ -210,6 +225,37 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
             &root,
         )
     }
+}
+
+/// A `--host` must be declared in the merged inventory before anything is
+/// written. Exit 2 is the usage status, and the message lists the valid hosts.
+/// This only reads the config repository; it never adds an entry.
+fn check_declared_host(ui: &Ui, root: &Path, host: &str) -> Option<u8> {
+    let merged = match crate::ios::merged_inventory(root) {
+        Ok(Some(inventory)) => inventory,
+        Ok(None) => {
+            ui.fail(&format!(
+                "cannot resolve host {host}: {} is missing",
+                crate::ios::INVENTORY_REL
+            ));
+            ui.hint("declare the host in the config repository, or omit --host");
+            return Some(2);
+        }
+        Err(failure) => {
+            ui.fail(&failure.message);
+            return Some(2);
+        }
+    };
+    let hosts: Vec<String> = merged.hosts.iter().map(|entry| entry.name.clone()).collect();
+    if !hosts.iter().any(|name| name == host) {
+        ui.fail(&format!(
+            "unknown host {host}; valid hosts: {}",
+            crate::ios::listed(&hosts)
+        ));
+        return Some(2);
+    }
+    ui.detail(&format!("host: {host} (declared in the inventory)"));
+    None
 }
 
 fn fresh_checkout(root: &Path) -> bool {

@@ -126,6 +126,11 @@ pub(crate) fn print_json_error(message: &str) {
 }
 
 fn run(cli: Cli) -> Result<u8> {
+    // One resolution path for every command: the flag sets the same variable
+    // ANIX_CONFIG_DIR names, and checkout::managed_target reads it.
+    if let Some(dir) = &cli.config_dir {
+        std::env::set_var("ANIX_CONFIG_DIR", dir);
+    }
     let ui = Ui::with_settings(cli.dry_run, cli.yes, Settings::from_cli(&cli));
 
     match cli.command {
@@ -205,8 +210,9 @@ fn run(cli: Cli) -> Result<u8> {
 fn context() -> Result<(PathBuf, Config)> {
     let cwd = std::env::current_dir()?;
     // The same resolution `anix install` and `anix doctor` use: the flake
-    // above the cwd, else `$HOME/.config/anix`. A run from `$HOME` (the Launch
-    // Daemon's `mount-src`) still finds the checkout.
+    // above the cwd, else `$HOME/.config/anix-config` (or ANIX_CONFIG_DIR). A
+    // run from `$HOME` (the Launch Daemon's `mount-src`) still finds the
+    // checkout.
     let root = config::checkout_root(&cwd).context("no anix checkout; run anix install first")?;
     let loaded = config::load_from(&root);
     if let Some(error) = loaded.error {
