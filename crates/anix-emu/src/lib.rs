@@ -14,10 +14,12 @@
 //! - [`process`]: processes, threads, and the instruction-budget run loop.
 //! - [`syscall`]: Linux ABI translation for the implemented subset.
 //! - [`vfs`]: the guest-rooted virtual filesystem and mount table.
+//! - [`jit`]: the JIT launch probe and executable code cache.
 //! - [`pty`], [`net`], [`host`]: host bridges.
 
 pub mod cpu;
 pub mod host;
+pub mod jit;
 pub mod loader;
 pub mod memory;
 pub mod net;
