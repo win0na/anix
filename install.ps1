@@ -58,9 +58,6 @@ if ($ConfigRepo) {
     if ($ConfigRef -and $Flake -match '^github:[^/]+/[^/]+$') { $Flake = "$Flake/$ConfigRef" }
   }
 }
-if (-not $Flake) {
-  Fail 'no config repository: pass -ConfigRepo or set ANIX_CONFIG_REPO (or -Flake/ANIX_FLAKE for an existing checkout)'
-}
 $Flake = $Flake -replace '#.*$', ''
 # Elevation re-downloads install.ps1 when there is no script path, so a pinned
 # -Flake with the default -SelfUrl must fetch that ref, not main. A custom
@@ -98,6 +95,11 @@ $ProgressPreference = 'SilentlyContinue'
 $env:WSL_UTF8 = '1'
 function Say([string]$Message) { Write-Host "==> $Message" }
 function Fail([string]$Message) { Write-Host "error: $Message" -ForegroundColor Red; exit 1 }
+# Tailscale, Firewall, and KeepAlive only touch the Windows side; the other
+# actions run the config flake's CLI.
+if (-not $Flake -and $Action -notin @('Tailscale', 'Firewall', 'KeepAlive')) {
+  Fail 'no config repository: pass -ConfigRepo or set ANIX_CONFIG_REPO (or -Flake/ANIX_FLAKE for an existing checkout)'
+}
 if ($NoTailscale -and $Action -eq 'Tailscale') {
   Fail '-NoTailscale cannot be combined with -Action Tailscale'
 }
@@ -371,8 +373,9 @@ or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH.
   }
   $forward = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath,
     '-Action', $Action, '-Distro', $Distro, '-Destination', $Destination,
-    '-ImageUrl', $ImageUrl, '-ImageSha256', $ImageSha256, '-User', $User, '-Flake', $Flake,
+    '-ImageUrl', $ImageUrl, '-ImageSha256', $ImageSha256, '-User', $User,
     '-SelfUrl', $SelfUrl, '-ExpectedSid', $sid)
+  if ($Flake) { $forward += @('-Flake', $Flake) }
   if ($ConfigRepo) { $forward += @('-ConfigRepo', $ConfigRepo) }
   if ($ConfigRef) { $forward += @('-ConfigRef', $ConfigRef) }
   if ($ConfigDir) { $forward += @('-ConfigDir', $ConfigDir) }
