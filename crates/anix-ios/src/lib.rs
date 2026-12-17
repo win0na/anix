@@ -1,12 +1,41 @@
-//! iOS FFI and Swift bindings.
+//! iOS FFI over the anix user-mode runtime.
+//!
+//! This crate exposes a small C ABI to Swift. A caller creates an
+//! [`AnixSession`] from a guest root directory and an ELF path inside it, then
+//! drives it: run instruction slices, feed terminal input, drain captured
+//! output, read the exit status, request an exit, and finally destroy the
+//! session.
+//!
+//! The ABI constants live in [`abi`]. Every exported function validates its
+//! pointers and is wrapped in `catch_unwind`, so a Rust panic becomes
+//! [`abi::AnixStatus::Panic`] instead of unwinding into C. Note that the
+//! workspace release profile sets `panic = "abort"`; under that profile a
+//! panic aborts the process rather than being caught.
+
+pub mod abi;
+mod ffi;
+mod host;
+mod session;
+
+#[cfg(test)]
+mod test_image;
+
+pub use abi::{AnixRunOutcome, AnixStatus};
+pub use ffi::{
+    anix_session_create, anix_session_destroy, anix_session_exit_status,
+    anix_session_read_output, anix_session_request_exit, anix_session_run,
+    anix_session_write_input,
+};
+pub use session::AnixSession;
 
 /// Returns the ABI version of the anix iOS core.
 ///
-/// This placeholder export keeps the static library real until the
-/// UniFFI-generated interface replaces it.
+/// The value is [`abi::ABI_VERSION`]; see that constant for the version
+/// history. A caller should compare it with the version it was built against
+/// before using any other export.
 #[no_mangle]
 pub extern "C" fn anix_ios_abi_version() -> u32 {
-    1
+    std::panic::catch_unwind(|| abi::ABI_VERSION).unwrap_or(0)
 }
 
 #[cfg(test)]
