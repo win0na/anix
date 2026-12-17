@@ -1,8 +1,11 @@
 //! Memory-mapping syscalls: `mmap`, `munmap`, `mprotect`, `msync`, `madvise`.
 //!
-//! Anonymous private mappings and read-only file-backed private mappings are
-//! supported. `MAP_SHARED`, writable file mappings and `mremap` are not: the
-//! VFS does not provide shared page cache semantics, so those requests fail
+//! Anonymous mappings and file-backed mappings with `MAP_PRIVATE` or
+//! `MAP_SHARED` are supported. A private file mapping copies the file
+//! contents and never writes back; a shared file mapping writes changed pages
+//! back to the file on `msync` and unmap. There is no shared page cache, so a
+//! mapping does not observe later writes to the file and separate mappings of
+//! one file do not share pages. Shared anonymous mappings and `mremap` fail
 //! with a typed errno instead of pretending.
 //!
 //! Every mapping is page aligned, bounded by
@@ -10,16 +13,21 @@
 //! the same time: the runtime's W^X policy (see [`crate::jit`]) rejects
 //! `PROT_WRITE | PROT_EXEC` for both `mmap` and `mprotect` with `EACCES`.
 //!
-//! `msync` is a documented no-op: guest writes already go straight to the
-//! host file through the VFS, and there is no shared mapping to flush.
-//! `madvise` supports the advisory hints as no-ops and `MADV_DONTNEED` by
-//! discarding (zeroing) anonymous pages.
+//! `msync` writes dirty shared pages back through the VFS; `MS_SYNC`,
+//! `MS_ASYNC` and `MS_INVALIDATE` behave the same because there is no page
+//! cache to keep the write asynchronous or to invalidate. `madvise` supports
+//! the advisory hints as no-ops and `MADV_DONTNEED` by discarding pages
+//! (anonymous pages are zeroed, file pages reload from their file).
+
+use std::io;
+use std::sync::{Arc, MutexGuard};
 
 use crate::host::Host;
-use crate::memory::{MemoryError, Permissions, MAX_MAPPED_PAGES, PAGE_SIZE};
-use crate::process::{FileDescriptor, Process};
+use crate::memory::{FileBacking, MemoryError, Permissions, MAX_MAPPED_PAGES, PAGE_SIZE};
+use crate::process::{FileDescriptor, Process, SharedFile};
+use crate::vfs::OpenFile;
 
-use super::{errno, io_errno, lock_file, Kernel};
+use super::{errno, lock_file, Kernel};
 
 /// `PROT_NONE`.
 pub const PROT_NONE: i32 = 0;
@@ -94,6 +102,9 @@ impl<H: Host> Kernel<H> {
     }
 
     /// `munmap(addr, len)`: unmapping already-unmapped pages succeeds.
+    ///
+    /// Dirty shared file pages are written back before they are dropped, so a
+    /// write-back failure is reported as `EIO` after the range is unmapped.
     pub(super) fn sys_munmap(&mut self, process: &mut Process, addr: u64, len: u64) -> i64 {
         if addr % PAGE_SIZE != 0 || len == 0 {
             return -(errno::EINVAL) as i64;
@@ -103,6 +114,7 @@ impl<H: Host> Kernel<H> {
         };
         match process.memory.unmap_loose(addr, len) {
             Ok(()) => 0,
+            Err(MemoryError::BackingFailed { .. }) => -(errno::EIO) as i64,
             Err(_) => -(errno::EINVAL) as i64,
         }
     }
@@ -133,14 +145,17 @@ impl<H: Host> Kernel<H> {
             Err(MemoryError::Unmapped { .. } | MemoryError::OutOfRange { .. }) => {
                 -(errno::ENOMEM) as i64
             }
+            Err(MemoryError::BackingNotWritable { .. }) => -(errno::EACCES) as i64,
             Err(_) => -(errno::EINVAL) as i64,
         }
     }
 
-    /// `msync(addr, len, flags)`: validates the range, then does nothing.
+    /// `msync(addr, len, flags)`.
     ///
-    /// The runtime has no shared file mappings and guest writes reach the host
-    /// file synchronously through the VFS, so there is nothing to flush.
+    /// Writes dirty pages of shared file mappings back to their files. The
+    /// whole range must be mapped; anonymous and private pages are ignored.
+    /// `MS_SYNC`, `MS_ASYNC` and `MS_INVALIDATE` behave the same because the
+    /// runtime has no page cache.
     pub(super) fn sys_msync(
         &mut self,
         process: &mut Process,
@@ -161,9 +176,13 @@ impl<H: Host> Kernel<H> {
         let Some(len) = round_up(len) else {
             return -(errno::ENOMEM) as i64;
         };
-        match process.memory.check_access(addr, len, Permissions::NONE) {
+        match process.memory.msync(addr, len) {
             Ok(()) => 0,
-            Err(_) => -(errno::ENOMEM) as i64,
+            Err(MemoryError::BackingFailed { .. }) => -(errno::EIO) as i64,
+            Err(MemoryError::OutOfRange { .. } | MemoryError::Unmapped { .. }) => {
+                -(errno::ENOMEM) as i64
+            }
+            Err(_) => -(errno::EINVAL) as i64,
         }
     }
 
@@ -229,8 +248,14 @@ fn map_region<H: Host>(
     if flags & !known != 0 {
         return Err(errno::EINVAL);
     }
-    if flags & MAP_SHARED != 0 {
-        // Shared mappings need page-cache semantics the VFS does not have.
+    // `MAP_SHARED_VALIDATE` is both bits; one of the two must be set.
+    let shared = flags & MAP_SHARED != 0;
+    if !shared && flags & MAP_PRIVATE == 0 {
+        return Err(errno::EINVAL);
+    }
+    if shared && flags & MAP_ANONYMOUS != 0 {
+        // Sharing anonymous memory needs a shared page cache or fork, which
+        // the runtime does not have.
         return Err(errno::ENOTSUP);
     }
     let fixed = flags & MAP_FIXED != 0;
@@ -259,12 +284,8 @@ fn map_region<H: Host>(
     let file = if flags & MAP_ANONYMOUS != 0 {
         None
     } else {
-        if offset % PAGE_SIZE != 0 {
+        if offset % PAGE_SIZE != 0 || offset.checked_add(len).is_none() {
             return Err(errno::EINVAL);
-        }
-        if permissions.write {
-            // File-backed mappings are read-only in this runtime.
-            return Err(errno::EACCES);
         }
         match process.fds.get(fd) {
             Some(FileDescriptor::File(file)) => Some(file.clone()),
@@ -308,9 +329,10 @@ fn map_region<H: Host>(
             .map(target, len, permissions)
             .map_err(|err| memory_errno(&err))?,
         Some(file) => {
-            let mut data = vec![0u8; len as usize];
+            // Validate the descriptor before touching the address space, and
+            // release the lock: reading the file goes through the backing.
             {
-                let mut guard = lock_file(&file);
+                let guard = lock_file(&file);
                 if guard.is_directory().unwrap_or(false) {
                     return Err(errno::EISDIR);
                 }
@@ -320,36 +342,48 @@ fn map_region<H: Host>(
                         return Err(errno::EACCES);
                     }
                 }
-                let mut done = 0;
-                while done < data.len() {
-                    let Some(position) = offset.checked_add(done as u64) else {
-                        return Err(errno::EINVAL);
-                    };
-                    match guard.read_at(position, &mut data[done..]) {
-                        Ok(0) => break,
-                        Ok(count) => done += count,
-                        Err(err) => return Err(io_errno(&err)),
-                    }
-                }
             }
-            // The copy needs write access even though the guest does not get
-            // it; the final protect installs the requested permissions.
-            let temporary = permissions.union(Permissions::WRITE);
+            let backing: Arc<dyn FileBacking> = Arc::new(DescriptorBacking { file });
             process
                 .memory
-                .map(target, len, temporary)
-                .map_err(|err| memory_errno(&err))?;
-            process
-                .memory
-                .write(target, &data)
-                .map_err(|err| memory_errno(&err))?;
-            process
-                .memory
-                .protect(target, len, permissions)
+                .map_file(target, len, permissions, backing, offset, shared)
                 .map_err(|err| memory_errno(&err))?;
         }
     }
     Ok(target)
+}
+
+/// A [`FileBacking`] over a guest open file description.
+///
+/// Holding the shared descriptor keeps the file open after the guest closes
+/// it, like a mapping does on Linux.
+#[derive(Debug)]
+struct DescriptorBacking {
+    file: SharedFile,
+}
+
+impl DescriptorBacking {
+    fn lock(&self) -> MutexGuard<'_, OpenFile> {
+        lock_file(&self.file)
+    }
+}
+
+impl FileBacking for DescriptorBacking {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.lock().read_at(offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<usize> {
+        self.lock().write_at(offset, data)
+    }
+
+    fn file_len(&self) -> io::Result<u64> {
+        self.lock().size()
+    }
+
+    fn writable(&self) -> bool {
+        self.lock().writable()
+    }
 }
 
 fn permissions(prot: i32) -> Result<Permissions, i32> {
@@ -375,8 +409,11 @@ fn round_up(len: u64) -> Option<u64> {
 fn memory_errno(err: &MemoryError) -> i32 {
     match err {
         MemoryError::AlreadyMapped { .. } => errno::EEXIST,
-        MemoryError::PermissionDenied { .. } => errno::EACCES,
+        MemoryError::PermissionDenied { .. } | MemoryError::BackingNotWritable { .. } => {
+            errno::EACCES
+        }
         MemoryError::Misaligned { .. } | MemoryError::InvalidRange { .. } => errno::EINVAL,
+        MemoryError::BackingFailed { .. } => errno::EIO,
         MemoryError::OutOfRange { .. }
         | MemoryError::Unmapped { .. }
         | MemoryError::AddressSpaceFull { .. } => errno::ENOMEM,
@@ -390,7 +427,10 @@ mod tests {
     use crate::memory::MAX_GUEST_ADDR;
 
     const O_RDONLY: i32 = 0;
+    const O_RDWR: i32 = 2;
     const AT_FDCWD: i32 = -100;
+    /// Scratch address for guest paths (inside the test scratch pages).
+    const PATH: u64 = 0x1000;
 
     fn mmap(
         kernel: &mut Kernel<crate::host::HeadlessHost>,
@@ -408,6 +448,68 @@ mod tests {
             super::super::nr::MMAP,
             [addr, len, prot as u64, flags as u64, fd as u64, offset],
         )
+    }
+
+    fn munmap(
+        kernel: &mut Kernel<crate::host::HeadlessHost>,
+        process: &mut Process,
+        addr: u64,
+        len: u64,
+    ) -> i64 {
+        call(
+            kernel,
+            process,
+            super::super::nr::MUNMAP,
+            [addr, len, 0, 0, 0, 0],
+        )
+    }
+
+    fn mprotect(
+        kernel: &mut Kernel<crate::host::HeadlessHost>,
+        process: &mut Process,
+        addr: u64,
+        len: u64,
+        prot: i32,
+    ) -> i64 {
+        call(
+            kernel,
+            process,
+            super::super::nr::MPROTECT,
+            [addr, len, prot as u64, 0, 0, 0],
+        )
+    }
+
+    fn msync(
+        kernel: &mut Kernel<crate::host::HeadlessHost>,
+        process: &mut Process,
+        addr: u64,
+        len: u64,
+        flags: i32,
+    ) -> i64 {
+        call(
+            kernel,
+            process,
+            super::super::nr::MSYNC,
+            [addr, len, flags as u64, 0, 0, 0],
+        )
+    }
+
+    /// Opens `path` in the guest VFS and returns its descriptor.
+    fn open(
+        kernel: &mut Kernel<crate::host::HeadlessHost>,
+        process: &mut Process,
+        path: &str,
+        flags: i32,
+    ) -> i32 {
+        write_path(process, PATH, path);
+        let fd = call(
+            kernel,
+            process,
+            super::super::nr::OPENAT,
+            [AT_FDCWD as u64, PATH, flags as u64, 0, 0, 0],
+        );
+        assert!(fd >= 3, "open failed: {fd}");
+        fd as i32
     }
 
     #[test]
@@ -599,17 +701,10 @@ mod tests {
     }
 
     #[test]
-    fn file_backed_mapping_is_read_only() {
+    fn file_backed_mapping_reads_the_file() {
         let (temp, mut kernel, mut process) = setup("mmap-file");
         std::fs::write(temp.path().join("root").join("data"), b"file contents").unwrap();
-        write_path(&mut process, 0x1000, "/data");
-        let fd = call(
-            &mut kernel,
-            &mut process,
-            super::super::nr::OPENAT,
-            [AT_FDCWD as u64, 0x1000, O_RDONLY as u64, 0, 0, 0],
-        );
-        assert!(fd >= 3);
+        let fd = open(&mut kernel, &mut process, "/data", O_RDONLY);
 
         let addr = mmap(
             &mut kernel,
@@ -618,7 +713,7 @@ mod tests {
             PAGE_SIZE,
             PROT_READ,
             MAP_PRIVATE,
-            fd as i32,
+            fd,
             0,
         );
         assert!(addr > 0, "mmap failed: {addr}");
@@ -629,20 +724,6 @@ mod tests {
         // The guest cannot write through a read-only mapping.
         assert!(process.memory.write(addr, b"x").is_err());
 
-        // Writable file mappings are refused.
-        assert_eq!(
-            mmap(
-                &mut kernel,
-                &mut process,
-                0,
-                PAGE_SIZE,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE,
-                fd as i32,
-                0
-            ),
-            -(errno::EACCES) as i64
-        );
         // A misaligned file offset is invalid.
         assert_eq!(
             mmap(
@@ -652,7 +733,7 @@ mod tests {
                 PAGE_SIZE,
                 PROT_READ,
                 MAP_PRIVATE,
-                fd as i32,
+                fd,
                 1
             ),
             -(errno::EINVAL) as i64
@@ -671,6 +752,337 @@ mod tests {
             ),
             -(errno::EBADF) as i64
         );
+        // Neither MAP_SHARED nor MAP_PRIVATE is invalid.
+        assert_eq!(
+            mmap(
+                &mut kernel,
+                &mut process,
+                0,
+                PAGE_SIZE,
+                PROT_READ,
+                MAP_ANONYMOUS,
+                -1,
+                0
+            ),
+            -(errno::EINVAL) as i64
+        );
+    }
+
+    #[test]
+    fn private_writable_mapping_never_writes_the_file() {
+        let (temp, mut kernel, mut process) = setup("mmap-private-write");
+        let path = temp.path().join("root").join("data");
+        std::fs::write(&path, b"file contents").unwrap();
+        // A private writable mapping only needs read access to the file.
+        let fd = open(&mut kernel, &mut process, "/data", O_RDONLY);
+        let addr = mmap(
+            &mut kernel,
+            &mut process,
+            0,
+            PAGE_SIZE,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE,
+            fd,
+            0,
+        );
+        assert!(addr > 0, "mmap failed: {addr}");
+        let addr = addr as u64;
+        process.memory.write(addr, b"HELLO").unwrap();
+        let mut buf = [0u8; 5];
+        process.memory.read(addr, &mut buf).unwrap();
+        assert_eq!(&buf, b"HELLO");
+        // Neither msync nor unmap leaks the private change into the file.
+        assert_eq!(
+            msync(&mut kernel, &mut process, addr, PAGE_SIZE, MS_SYNC),
+            0
+        );
+        assert_eq!(munmap(&mut kernel, &mut process, addr, PAGE_SIZE), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"file contents");
+    }
+
+    #[test]
+    fn shared_mapping_writes_back_on_msync_and_unmap() {
+        let (temp, mut kernel, mut process) = setup("mmap-shared-write");
+        let path = temp.path().join("root").join("data");
+        std::fs::write(&path, b"file contents").unwrap();
+        let fd = open(&mut kernel, &mut process, "/data", O_RDWR);
+        let addr = mmap(
+            &mut kernel,
+            &mut process,
+            0,
+            PAGE_SIZE,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            fd,
+            0,
+        );
+        assert!(addr > 0, "mmap failed: {addr}");
+        let addr = addr as u64;
+        process.memory.write(addr, b"HELLO").unwrap();
+        // Dirty data is not in the file until msync.
+        assert_eq!(std::fs::read(&path).unwrap(), b"file contents");
+        assert_eq!(
+            msync(&mut kernel, &mut process, addr, PAGE_SIZE, MS_SYNC),
+            0
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"HELLOcontents");
+        // MS_ASYNC and MS_INVALIDATE flush the same way.
+        process.memory.write(addr, b"ASYNC").unwrap();
+        assert_eq!(
+            msync(&mut kernel, &mut process, addr, PAGE_SIZE, MS_ASYNC),
+            0
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"ASYNCcontents");
+        assert_eq!(
+            msync(&mut kernel, &mut process, addr, PAGE_SIZE, MS_INVALIDATE),
+            0
+        );
+        // A later write is flushed by munmap.
+        process.memory.write(addr + 5, b"WORLD").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"ASYNCcontents");
+        assert_eq!(munmap(&mut kernel, &mut process, addr, PAGE_SIZE), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"ASYNCWORLDnts");
+    }
+
+    #[test]
+    fn mprotect_adds_and_removes_write_on_file_mappings() {
+        let (temp, mut kernel, mut process) = setup("mmap-mprotect-file");
+        let path = temp.path().join("root").join("data");
+        std::fs::write(&path, b"file contents").unwrap();
+        let fd = open(&mut kernel, &mut process, "/data", O_RDWR);
+        let addr = mmap(
+            &mut kernel,
+            &mut process,
+            0,
+            PAGE_SIZE,
+            PROT_READ,
+            MAP_SHARED,
+            fd,
+            0,
+        ) as u64;
+        assert!(addr > 0, "mmap failed");
+        // Read-only: the guest cannot write.
+        assert!(process.memory.write(addr, b"x").is_err());
+        // Adding write allows the store and keeps shared write-back.
+        assert_eq!(
+            mprotect(
+                &mut kernel,
+                &mut process,
+                addr,
+                PAGE_SIZE,
+                PROT_READ | PROT_WRITE
+            ),
+            0
+        );
+        process.memory.write(addr, b"HELLO").unwrap();
+        assert_eq!(
+            msync(&mut kernel, &mut process, addr, PAGE_SIZE, MS_SYNC),
+            0
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"HELLOcontents");
+        // Removing write blocks stores again, but a dirty page made before
+        // still flushes on unmap.
+        assert_eq!(
+            mprotect(&mut kernel, &mut process, addr, PAGE_SIZE, PROT_READ),
+            0
+        );
+        assert!(process.memory.write(addr, b"x").is_err());
+        assert_eq!(
+            mprotect(
+                &mut kernel,
+                &mut process,
+                addr,
+                PAGE_SIZE,
+                PROT_READ | PROT_WRITE
+            ),
+            0
+        );
+        process.memory.write(addr + 5, b"WORLD").unwrap();
+        assert_eq!(
+            mprotect(&mut kernel, &mut process, addr, PAGE_SIZE, PROT_READ),
+            0
+        );
+        assert_eq!(munmap(&mut kernel, &mut process, addr, PAGE_SIZE), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"HELLOWORLDnts");
+
+        // A private page stays private when write is added.
+        let addr = mmap(
+            &mut kernel,
+            &mut process,
+            0,
+            PAGE_SIZE,
+            PROT_READ,
+            MAP_PRIVATE,
+            fd,
+            0,
+        ) as u64;
+        assert_eq!(
+            mprotect(
+                &mut kernel,
+                &mut process,
+                addr,
+                PAGE_SIZE,
+                PROT_READ | PROT_WRITE
+            ),
+            0
+        );
+        process.memory.write(addr, b"PRIVATE").unwrap();
+        assert_eq!(munmap(&mut kernel, &mut process, addr, PAGE_SIZE), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"HELLOWORLDnts");
+    }
+
+    #[test]
+    fn shared_write_needs_a_writable_descriptor() {
+        let (temp, mut kernel, mut process) = setup("mmap-shared-access");
+        std::fs::write(temp.path().join("root").join("data"), b"file contents").unwrap();
+        let fd = open(&mut kernel, &mut process, "/data", O_RDONLY);
+        // A shared writable mapping needs the file open for writing.
+        assert_eq!(
+            mmap(
+                &mut kernel,
+                &mut process,
+                0,
+                PAGE_SIZE,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd,
+                0
+            ),
+            -(errno::EACCES) as i64
+        );
+        // A private writable mapping does not.
+        let private = mmap(
+            &mut kernel,
+            &mut process,
+            0,
+            PAGE_SIZE,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE,
+            fd,
+            0,
+        );
+        assert!(private > 0, "mmap failed: {private}");
+        // Adding write to a shared mapping needs the same access.
+        let shared = mmap(
+            &mut kernel,
+            &mut process,
+            0,
+            PAGE_SIZE,
+            PROT_READ,
+            MAP_SHARED,
+            fd,
+            0,
+        ) as u64;
+        assert!(shared > 0, "mmap failed");
+        assert_eq!(
+            mprotect(&mut kernel, &mut process, shared, PAGE_SIZE, PROT_WRITE),
+            -(errno::EACCES) as i64
+        );
+        // The failed mprotect changed nothing.
+        assert!(process.memory.write(shared, b"x").is_err());
+    }
+
+    #[test]
+    fn only_dirty_pages_reach_the_file() {
+        let (temp, mut kernel, mut process) = setup("mmap-dirty");
+        let path = temp.path().join("root").join("data");
+        std::fs::write(&path, vec![0xAAu8; PAGE_SIZE as usize * 2]).unwrap();
+        let fd = open(&mut kernel, &mut process, "/data", O_RDWR);
+        let addr = mmap(
+            &mut kernel,
+            &mut process,
+            0,
+            PAGE_SIZE * 2,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            fd,
+            0,
+        ) as u64;
+        assert!(addr > 0, "mmap failed");
+        process.memory.write(addr, b"changed").unwrap();
+        // Change the second page behind the mapping's back: it is clean in the
+        // mapping, so msync must not write the stale copy over it.
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.seek(SeekFrom::Start(PAGE_SIZE)).unwrap();
+            file.write_all(&[0xBB; 16]).unwrap();
+        }
+        assert_eq!(
+            msync(&mut kernel, &mut process, addr, PAGE_SIZE * 2, MS_SYNC),
+            0
+        );
+        let contents = std::fs::read(&path).unwrap();
+        assert_eq!(&contents[..7], b"changed");
+        let second = PAGE_SIZE as usize;
+        assert_eq!(&contents[second..second + 16], &[0xBB; 16]);
+        assert_eq!(contents[second + 16], 0xAA);
+    }
+
+    #[test]
+    fn writes_do_not_leak_between_mappings() {
+        let (temp, mut kernel, mut process) = setup("mmap-isolation");
+        let path = temp.path().join("root").join("data");
+        std::fs::write(&path, b"original").unwrap();
+        let fd = open(&mut kernel, &mut process, "/data", O_RDWR);
+        let first = mmap(
+            &mut kernel,
+            &mut process,
+            0,
+            PAGE_SIZE,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE,
+            fd,
+            0,
+        ) as u64;
+        let second = mmap(
+            &mut kernel,
+            &mut process,
+            0,
+            PAGE_SIZE,
+            PROT_READ,
+            MAP_PRIVATE,
+            fd,
+            0,
+        ) as u64;
+        assert!(first > 0 && second > 0 && first != second);
+        process.memory.write(first, b"CHANGED").unwrap();
+        assert_eq!(munmap(&mut kernel, &mut process, first, PAGE_SIZE), 0);
+        // The private change reached neither the file nor the other mapping.
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        let mut buf = [0u8; 8];
+        process.memory.read(second, &mut buf).unwrap();
+        assert_eq!(&buf, b"original");
+
+        // A shared mapping reaches the file, so a later mapping sees it.
+        let shared = mmap(
+            &mut kernel,
+            &mut process,
+            0,
+            PAGE_SIZE,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            fd,
+            0,
+        ) as u64;
+        process.memory.write(shared, b"SHARED").unwrap();
+        assert_eq!(
+            msync(&mut kernel, &mut process, shared, PAGE_SIZE, MS_SYNC),
+            0
+        );
+        let after = mmap(
+            &mut kernel,
+            &mut process,
+            0,
+            PAGE_SIZE,
+            PROT_READ,
+            MAP_PRIVATE,
+            fd,
+            0,
+        ) as u64;
+        let mut buf = [0u8; 8];
+        process.memory.read(after, &mut buf).unwrap();
+        assert_eq!(&buf, b"SHAREDal");
     }
 
     #[test]
@@ -718,33 +1130,40 @@ mod tests {
             ),
             -(errno::ENOMEM) as i64
         );
-        // msync on a mapped range is a successful no-op.
+        // msync on a mapped range is a successful no-op for anonymous pages.
         assert_eq!(
-            call(
-                &mut kernel,
-                &mut process,
-                super::super::nr::MSYNC,
-                [addr, PAGE_SIZE, MS_SYNC as u64, 0, 0, 0]
-            ),
+            msync(&mut kernel, &mut process, addr, PAGE_SIZE, MS_SYNC),
             0
         );
         assert_eq!(
-            call(
-                &mut kernel,
-                &mut process,
-                super::super::nr::MSYNC,
-                [0x3000_0000, PAGE_SIZE, MS_SYNC as u64, 0, 0, 0]
-            ),
+            msync(&mut kernel, &mut process, addr, PAGE_SIZE, MS_INVALIDATE),
+            0
+        );
+        // Zero length only validates the address.
+        assert_eq!(msync(&mut kernel, &mut process, addr, 0, MS_SYNC), 0);
+        // A misaligned address is invalid.
+        assert_eq!(
+            msync(&mut kernel, &mut process, addr + 1, PAGE_SIZE, MS_SYNC),
+            -(errno::EINVAL) as i64
+        );
+        // An unmapped range is ENOMEM.
+        assert_eq!(
+            msync(&mut kernel, &mut process, 0x3000_0000, PAGE_SIZE, MS_SYNC),
             -(errno::ENOMEM) as i64
         );
         // Undefined flag combinations are invalid.
         assert_eq!(
-            call(
+            msync(
                 &mut kernel,
                 &mut process,
-                super::super::nr::MSYNC,
-                [addr, PAGE_SIZE, (MS_SYNC | MS_ASYNC) as u64, 0, 0, 0]
+                addr,
+                PAGE_SIZE,
+                MS_SYNC | MS_ASYNC
             ),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            msync(&mut kernel, &mut process, addr, PAGE_SIZE, 8),
             -(errno::EINVAL) as i64
         );
     }

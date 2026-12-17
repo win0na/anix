@@ -9,6 +9,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io;
+use std::sync::Arc;
 
 /// Guest page size in bytes.
 pub const PAGE_SIZE: u64 = 4096;
@@ -143,6 +145,16 @@ pub enum MemoryError {
         /// Maximum number of mapped pages ([`MAX_MAPPED_PAGES`]).
         limit: usize,
     },
+    /// A file-backed page could not be read or written.
+    BackingFailed {
+        /// Address of the page.
+        addr: u64,
+    },
+    /// The backing file is not open for writing.
+    BackingNotWritable {
+        /// Address of the page.
+        addr: u64,
+    },
 }
 
 impl fmt::Display for MemoryError {
@@ -172,15 +184,58 @@ impl fmt::Display for MemoryError {
             Self::AddressSpaceFull { limit } => {
                 write!(f, "guest address space already maps {limit} pages")
             }
+            Self::BackingFailed { addr } => {
+                write!(f, "file backing of the page at {addr:#x} failed")
+            }
+            Self::BackingNotWritable { addr } => {
+                write!(f, "file backing of the page at {addr:#x} is not writable")
+            }
         }
     }
 }
 
 impl std::error::Error for MemoryError {}
 
+/// A file that backs mapped guest pages.
+///
+/// One backing is shared by every page mapped from the same open file, so a
+/// mapping keeps the file alive after the guest closes its descriptor. The
+/// runtime copies file contents into guest pages eagerly: there is no shared
+/// page cache, and a `MAP_SHARED` mapping writes changed pages back through
+/// this trait instead.
+pub trait FileBacking: fmt::Debug {
+    /// Reads at `offset` into `buf`, returning the byte count (0 at EOF).
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
+    /// Writes `data` at `offset`, returning the byte count.
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<usize>;
+    /// Current length of the backing file in bytes.
+    fn file_len(&self) -> io::Result<u64>;
+    /// Whether writes may reach the backing file.
+    ///
+    /// A shared writable mapping is refused when this is false. Backings that
+    /// are always writable keep the default.
+    fn writable(&self) -> bool {
+        true
+    }
+}
+
+/// File backing of one mapped page.
+struct FilePage {
+    /// The backing file, shared with every page mapped from it.
+    file: Arc<dyn FileBacking>,
+    /// File offset of the first byte of this page.
+    offset: u64,
+    /// `MAP_SHARED`: dirty bytes belong in the file.
+    shared: bool,
+    /// The page changed since it was mapped or last written back.
+    dirty: bool,
+}
+
 struct Page {
     data: Box<[u8; PAGE_SIZE as usize]>,
     perms: Permissions,
+    /// File backing, when the page came from a file mapping.
+    backing: Option<FilePage>,
 }
 
 impl Page {
@@ -188,7 +243,88 @@ impl Page {
         Self {
             data: Box::new([0u8; PAGE_SIZE as usize]),
             perms,
+            backing: None,
         }
+    }
+
+    /// Marks a shared file page dirty after it was written.
+    fn mark_dirty(&mut self) {
+        if let Some(backing) = &mut self.backing {
+            if backing.shared {
+                backing.dirty = true;
+            }
+        }
+    }
+
+    /// Writes a dirty shared page back to its file.
+    ///
+    /// Only bytes inside the file's current length are written, like kernel
+    /// page writeback: bytes past EOF never extend the file. `addr` is only
+    /// used to report failures.
+    fn write_back(&mut self, addr: u64) -> Result<(), MemoryError> {
+        let Some(backing) = &self.backing else {
+            return Ok(());
+        };
+        if !backing.shared || !backing.dirty {
+            return Ok(());
+        }
+        let file = Arc::clone(&backing.file);
+        let offset = backing.offset;
+        let size = file
+            .file_len()
+            .map_err(|_| MemoryError::BackingFailed { addr })?;
+        let end = offset.saturating_add(PAGE_SIZE).min(size);
+        let mut position = offset;
+        while position < end {
+            let index = (position - offset) as usize;
+            let want = (end - position) as usize;
+            match file.write_at(position, &self.data[index..index + want]) {
+                Ok(0) => return Err(MemoryError::BackingFailed { addr }),
+                Ok(count) => position += count as u64,
+                Err(_) => return Err(MemoryError::BackingFailed { addr }),
+            }
+        }
+        if let Some(backing) = &mut self.backing {
+            backing.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Reloads a file page from its file, dropping its in-memory changes.
+    fn reload(&mut self, addr: u64) -> Result<(), MemoryError> {
+        let Some(backing) = &self.backing else {
+            return Ok(());
+        };
+        let file = Arc::clone(&backing.file);
+        let offset = backing.offset;
+        let size = file
+            .file_len()
+            .map_err(|_| MemoryError::BackingFailed { addr })?;
+        self.data.fill(0);
+        let end = offset.saturating_add(PAGE_SIZE).min(size);
+        let mut position = offset;
+        while position < end {
+            let index = (position - offset) as usize;
+            let want = (end - position) as usize;
+            match file.read_at(position, &mut self.data[index..index + want]) {
+                Ok(0) => break,
+                Ok(count) => position += count as u64,
+                Err(_) => return Err(MemoryError::BackingFailed { addr }),
+            }
+        }
+        if let Some(backing) = &mut self.backing {
+            backing.dirty = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        // Process exit and AddressSpace::clear drop mappings without an
+        // explicit unmap; flush shared pages there too. There is no caller to
+        // report a failure to.
+        let _ = self.write_back(0);
     }
 }
 
@@ -242,6 +378,86 @@ impl AddressSpace {
         self.write(addr, data)
     }
 
+    /// Maps `len` bytes backed by `file`, starting at file offset `offset`.
+    ///
+    /// With `shared` set this is `MAP_SHARED`: dirty pages are written back to
+    /// the file by [`AddressSpace::msync`] and unmap. Without it this is
+    /// `MAP_PRIVATE`: the file is only read and changes stay in memory. File
+    /// contents are copied in eagerly, so a mapping does not observe later
+    /// writes to the file and separate mappings of one file do not share
+    /// pages. `addr` must be page aligned and no page in the range may be
+    /// mapped.
+    pub fn map_file(
+        &mut self,
+        addr: u64,
+        len: u64,
+        perms: Permissions,
+        file: Arc<dyn FileBacking>,
+        offset: u64,
+        shared: bool,
+    ) -> Result<(), MemoryError> {
+        let (first, last) = checked_page_range(addr, len)?;
+        let count = ((last - first) / PAGE_SIZE + 1) as usize;
+        if self.pages.len().saturating_add(count) > MAX_MAPPED_PAGES {
+            return Err(MemoryError::AddressSpaceFull {
+                limit: MAX_MAPPED_PAGES,
+            });
+        }
+        for page in pages(first, last) {
+            if self.pages.contains_key(&page) {
+                return Err(MemoryError::AlreadyMapped { addr: page });
+            }
+        }
+        if shared && perms.write && !file.writable() {
+            return Err(MemoryError::BackingNotWritable { addr: first });
+        }
+        let mut built = Vec::with_capacity(count);
+        for page in pages(first, last) {
+            let page_offset = offset
+                .checked_add(page - first)
+                .ok_or(MemoryError::InvalidRange { addr: offset, len })?;
+            let mut entry = Page::new(perms);
+            entry.backing = Some(FilePage {
+                file: Arc::clone(&file),
+                offset: page_offset,
+                shared,
+                dirty: false,
+            });
+            entry.reload(page)?;
+            built.push((page, entry));
+        }
+        for (page, entry) in built {
+            self.pages.insert(page, entry);
+        }
+        Ok(())
+    }
+
+    /// Writes dirty shared file pages in the range back to their files.
+    ///
+    /// Every page in the range must be mapped. Anonymous pages, private pages
+    /// and clean pages are left alone. Every page is attempted and the first
+    /// failure is returned.
+    pub fn msync(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+        let (first, last) = checked_page_range(addr, len)?;
+        for page in pages(first, last) {
+            if !self.pages.contains_key(&page) {
+                return Err(MemoryError::Unmapped { addr: page });
+            }
+        }
+        let mut failure = None;
+        for page in pages(first, last) {
+            if let Some(entry) = self.pages.get_mut(&page) {
+                if let Err(err) = entry.write_back(page) {
+                    failure.get_or_insert(err);
+                }
+            }
+        }
+        match failure {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     /// Unmaps `len` bytes starting at `addr`. Every page must be mapped.
     pub fn unmap(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
         let (first, last) = checked_page_range(addr, len)?;
@@ -250,15 +466,29 @@ impl AddressSpace {
                 return Err(MemoryError::Unmapped { addr: page });
             }
         }
-        for page in pages(first, last) {
-            self.pages.remove(&page);
-        }
-        Ok(())
+        self.unmap_loose(addr, len)
     }
 
     /// Changes the permissions of `len` bytes starting at `addr`.
+    ///
+    /// File backing is unchanged: a private page stays private and a shared
+    /// page stays shared. Adding write permission to a shared page needs its
+    /// file open for writing. A failed call changes no page.
     pub fn protect(&mut self, addr: u64, len: u64, perms: Permissions) -> Result<(), MemoryError> {
         let (first, last) = checked_page_range(addr, len)?;
+        for page in pages(first, last) {
+            let entry = self
+                .pages
+                .get(&page)
+                .ok_or(MemoryError::Unmapped { addr: page })?;
+            if perms.write {
+                if let Some(backing) = &entry.backing {
+                    if backing.shared && !backing.file.writable() {
+                        return Err(MemoryError::BackingNotWritable { addr: page });
+                    }
+                }
+            }
+        }
         for page in pages(first, last) {
             let entry = self
                 .pages
@@ -272,19 +502,38 @@ impl AddressSpace {
     /// Unmaps `len` bytes starting at `addr`, ignoring already-unmapped pages.
     ///
     /// This matches `munmap`: unlike [`AddressSpace::unmap`], holes in the
-    /// range are not an error. The work is proportional to the number of
+    /// range are not an error. Dirty shared file pages are written back before
+    /// they are dropped; the first write-back failure is returned after the
+    /// whole range is unmapped. The work is proportional to the number of
     /// mapped pages, not to the length.
     pub fn unmap_loose(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
         let (first, last) = checked_page_range(addr, len)?;
-        self.pages.retain(|&page, _| page < first || page > last);
-        Ok(())
+        let targets: Vec<u64> = self
+            .pages
+            .range(first..=last)
+            .map(|(&page, _)| page)
+            .collect();
+        let mut failure = None;
+        for page in targets {
+            if let Some(entry) = self.pages.get_mut(&page) {
+                if let Err(err) = entry.write_back(page) {
+                    failure.get_or_insert(err);
+                }
+            }
+            self.pages.remove(&page);
+        }
+        match failure {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
-    /// Zeroes mapped pages in the range without changing their permissions.
+    /// Drops mapped pages in the range without changing their permissions.
     ///
-    /// This backs `madvise(MADV_DONTNEED)` for anonymous memory: every page in
-    /// the range must be mapped, and its contents are dropped. File-backed
-    /// contents are not reloaded from the file.
+    /// This backs `madvise(MADV_DONTNEED)`: an anonymous page is zeroed, and a
+    /// file-backed page reloads from its file. Shared pages are written back
+    /// first so unflushed changes are not lost. Every page in the range must
+    /// be mapped.
     pub fn discard(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
         let (first, last) = checked_page_range(addr, len)?;
         for page in pages(first, last) {
@@ -292,7 +541,12 @@ impl AddressSpace {
                 .pages
                 .get_mut(&page)
                 .ok_or(MemoryError::Unmapped { addr: page })?;
-            entry.data.fill(0);
+            if entry.backing.is_some() {
+                entry.write_back(page)?;
+                entry.reload(page)?;
+            } else {
+                entry.data.fill(0);
+            }
         }
         Ok(())
     }
@@ -400,6 +654,7 @@ impl AddressSpace {
             let offset = (current - page_addr) as usize;
             let count = (PAGE_SIZE as usize - offset).min(data.len() - done);
             page.data[offset..offset + count].copy_from_slice(&data[done..done + count]);
+            page.mark_dirty();
             done += count;
         }
         Ok(())
@@ -462,6 +717,11 @@ impl AddressSpace {
     }
 
     /// Drops every mapping.
+    ///
+    /// Dirty shared file pages are written back as they are dropped, on a
+    /// best-effort basis: there is no caller to report a failure to. Use
+    /// [`AddressSpace::msync`] or [`AddressSpace::unmap_loose`] to observe
+    /// write-back errors.
     pub fn clear(&mut self) {
         self.pages.clear();
     }
@@ -677,5 +937,281 @@ mod tests {
             space.discard(0x2000, PAGE_SIZE),
             Err(MemoryError::Unmapped { addr: 0x2000 })
         );
+    }
+
+    /// In-memory [`FileBacking`] for mapping tests.
+    #[derive(Debug)]
+    struct MemoryFile {
+        data: std::sync::Mutex<Vec<u8>>,
+        writable: bool,
+    }
+
+    impl MemoryFile {
+        fn new(data: &[u8]) -> Arc<Self> {
+            Arc::new(Self {
+                data: std::sync::Mutex::new(data.to_vec()),
+                writable: true,
+            })
+        }
+
+        fn read_only(data: &[u8]) -> Arc<Self> {
+            Arc::new(Self {
+                data: std::sync::Mutex::new(data.to_vec()),
+                writable: false,
+            })
+        }
+
+        fn contents(&self) -> Vec<u8> {
+            self.data.lock().unwrap().clone()
+        }
+
+        fn write_contents(&self, offset: usize, data: &[u8]) {
+            let mut contents = self.data.lock().unwrap();
+            if contents.len() < offset + data.len() {
+                contents.resize(offset + data.len(), 0);
+            }
+            contents[offset..offset + data.len()].copy_from_slice(data);
+        }
+    }
+
+    impl FileBacking for MemoryFile {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            let contents = self.data.lock().unwrap();
+            let start = (offset as usize).min(contents.len());
+            let count = buf.len().min(contents.len() - start);
+            buf[..count].copy_from_slice(&contents[start..start + count]);
+            Ok(count)
+        }
+
+        fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<usize> {
+            self.write_contents(offset as usize, data);
+            Ok(data.len())
+        }
+
+        fn file_len(&self) -> io::Result<u64> {
+            Ok(self.data.lock().unwrap().len() as u64)
+        }
+
+        fn writable(&self) -> bool {
+            self.writable
+        }
+    }
+
+    fn map_memory_file(
+        space: &mut AddressSpace,
+        file: &Arc<MemoryFile>,
+        addr: u64,
+        len: u64,
+        perms: Permissions,
+        offset: u64,
+        shared: bool,
+    ) {
+        let backing: Arc<dyn FileBacking> = file.clone();
+        space
+            .map_file(addr, len, perms, backing, offset, shared)
+            .unwrap();
+    }
+
+    #[test]
+    fn shared_file_pages_write_back_on_msync() {
+        let mut space = AddressSpace::new();
+        let file = MemoryFile::new(b"file contents");
+        map_memory_file(
+            &mut space,
+            &file,
+            0x1000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            0,
+            true,
+        );
+        space.write(0x1000, b"HELLO").unwrap();
+        // Nothing reaches the file until msync.
+        assert_eq!(file.contents(), b"file contents".to_vec());
+        space.msync(0x1000, PAGE_SIZE).unwrap();
+        assert_eq!(file.contents(), b"HELLOcontents".to_vec());
+    }
+
+    #[test]
+    fn private_file_pages_never_write_back() {
+        let mut space = AddressSpace::new();
+        let file = MemoryFile::new(b"file contents");
+        map_memory_file(
+            &mut space,
+            &file,
+            0x1000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            0,
+            false,
+        );
+        space.write(0x1000, b"HELLO").unwrap();
+        space.msync(0x1000, PAGE_SIZE).unwrap();
+        space.unmap_loose(0x1000, PAGE_SIZE).unwrap();
+        assert_eq!(file.contents(), b"file contents".to_vec());
+    }
+
+    #[test]
+    fn unmap_writes_back_shared_pages() {
+        let mut space = AddressSpace::new();
+        let file = MemoryFile::new(b"file contents");
+        map_memory_file(
+            &mut space,
+            &file,
+            0x1000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            0,
+            true,
+        );
+        space.write(0x1000, b"HELLO").unwrap();
+        space.unmap_loose(0x1000, PAGE_SIZE).unwrap();
+        assert!(!space.is_mapped(0x1000));
+        assert_eq!(file.contents(), b"HELLOcontents".to_vec());
+    }
+
+    #[test]
+    fn only_dirty_pages_write_back() {
+        let mut space = AddressSpace::new();
+        let file = MemoryFile::new(&[0xAA; PAGE_SIZE as usize * 2]);
+        map_memory_file(
+            &mut space,
+            &file,
+            0x1000,
+            PAGE_SIZE * 2,
+            Permissions::READ_WRITE,
+            0,
+            true,
+        );
+        space.write(0x1000, b"changed").unwrap();
+        // Change the second page behind the mapping's back: a clean page must
+        // not be written back over it.
+        file.write_contents(PAGE_SIZE as usize, &[0xBB; 16]);
+        space.msync(0x1000, PAGE_SIZE * 2).unwrap();
+        let contents = file.contents();
+        assert_eq!(&contents[..7], b"changed".as_slice());
+        let second = PAGE_SIZE as usize;
+        assert_eq!(&contents[second..second + 16], [0xBB; 16].as_slice());
+        assert_eq!(contents[second + 16], 0xAA);
+    }
+
+    #[test]
+    fn msync_requires_mapped_pages() {
+        let mut space = AddressSpace::new();
+        let file = MemoryFile::new(b"data");
+        map_memory_file(
+            &mut space,
+            &file,
+            0x1000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            0,
+            true,
+        );
+        assert_eq!(
+            space.msync(0x1000, PAGE_SIZE * 2),
+            Err(MemoryError::Unmapped { addr: 0x2000 })
+        );
+        assert_eq!(
+            space.msync(0x1001, PAGE_SIZE),
+            Err(MemoryError::Misaligned { addr: 0x1001 })
+        );
+    }
+
+    #[test]
+    fn shared_writable_mapping_needs_a_writable_file() {
+        let mut space = AddressSpace::new();
+        let file = MemoryFile::read_only(b"data");
+        let backing: Arc<dyn FileBacking> = file.clone();
+        assert_eq!(
+            space.map_file(0x1000, PAGE_SIZE, Permissions::READ_WRITE, backing, 0, true),
+            Err(MemoryError::BackingNotWritable { addr: 0x1000 })
+        );
+        // A private writable mapping only reads the file.
+        let backing: Arc<dyn FileBacking> = file.clone();
+        space
+            .map_file(
+                0x1000,
+                PAGE_SIZE,
+                Permissions::READ_WRITE,
+                backing,
+                0,
+                false,
+            )
+            .unwrap();
+        // Adding write to a shared page needs the same access.
+        let backing: Arc<dyn FileBacking> = file.clone();
+        space
+            .map_file(0x2000, PAGE_SIZE, Permissions::READ, backing, 0, true)
+            .unwrap();
+        assert_eq!(
+            space.protect(0x2000, PAGE_SIZE, Permissions::READ_WRITE),
+            Err(MemoryError::BackingNotWritable { addr: 0x2000 })
+        );
+        // The failed protect changed nothing.
+        assert_eq!(space.permissions(0x2000), Some(Permissions::READ));
+    }
+
+    #[test]
+    fn protect_keeps_backing_semantics() {
+        let mut space = AddressSpace::new();
+        let file = MemoryFile::new(b"file contents");
+        map_memory_file(
+            &mut space,
+            &file,
+            0x1000,
+            PAGE_SIZE,
+            Permissions::READ,
+            0,
+            true,
+        );
+        assert!(space.write(0x1000, b"x").is_err());
+        space
+            .protect(0x1000, PAGE_SIZE, Permissions::READ_WRITE)
+            .unwrap();
+        space.write(0x1000, b"HELLO").unwrap();
+        space.unmap_loose(0x1000, PAGE_SIZE).unwrap();
+        assert_eq!(file.contents(), b"HELLOcontents".to_vec());
+
+        // A private page stays private when write is added.
+        let file = MemoryFile::new(b"file contents");
+        map_memory_file(
+            &mut space,
+            &file,
+            0x2000,
+            PAGE_SIZE,
+            Permissions::READ,
+            0,
+            false,
+        );
+        space
+            .protect(0x2000, PAGE_SIZE, Permissions::READ_WRITE)
+            .unwrap();
+        space.write(0x2000, b"HELLO").unwrap();
+        space.unmap_loose(0x2000, PAGE_SIZE).unwrap();
+        assert_eq!(file.contents(), b"file contents".to_vec());
+    }
+
+    #[test]
+    fn discard_reloads_file_pages() {
+        let mut space = AddressSpace::new();
+        let file = MemoryFile::new(b"file contents");
+        map_memory_file(
+            &mut space,
+            &file,
+            0x1000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            0,
+            true,
+        );
+        space.write(0x1000, b"HELLO").unwrap();
+        space.discard(0x1000, PAGE_SIZE).unwrap();
+        let mut buf = [0u8; 13];
+        space.read(0x1000, &mut buf).unwrap();
+        assert_eq!(&buf, b"HELLOcontents");
+        // The page is clean after the reload, so unmapping writes nothing new.
+        space.unmap_loose(0x1000, PAGE_SIZE).unwrap();
+        assert_eq!(file.contents(), b"HELLOcontents".to_vec());
     }
 }

@@ -307,6 +307,7 @@ impl Vfs {
             guest_path: resolved.guest,
             host_path: resolved.host,
             read_only: resolved.read_only,
+            writable: options.write,
             description,
             shared: Arc::clone(&self.shared),
             dir_cache: None,
@@ -855,6 +856,7 @@ pub struct OpenFile {
     guest_path: PathBuf,
     host_path: PathBuf,
     read_only: bool,
+    writable: bool,
     description: u64,
     shared: Arc<Mutex<Metadata>>,
     /// Cached directory listing for `getdents64`.
@@ -882,6 +884,16 @@ impl OpenFile {
     /// Whether this descriptor names a directory.
     pub fn is_directory(&self) -> io::Result<bool> {
         self.file.metadata().map(|meta| meta.is_dir())
+    }
+
+    /// Whether the file was opened with write access (`O_WRONLY`/`O_RDWR`).
+    pub fn writable(&self) -> bool {
+        self.writable
+    }
+
+    /// Current length of the open file in bytes.
+    pub fn size(&self) -> io::Result<u64> {
+        self.file.metadata().map(|meta| meta.len())
     }
 
     /// Metadata of the open file.
