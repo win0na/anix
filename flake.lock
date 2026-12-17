@@ -51,6 +51,23 @@
         "type": "github"
       }
     },
+    "emil-skills-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797444814,
+        "narHash": "sha256-4/Dx93Ra/QI/ntPN9dzo5maPeXyOk+AmYia4NUAm9+0=",
+        "owner": "emilkowalski",
+        "repo": "skills",
+        "rev": "2f93ed7588b98677c9c7906ff60f9691dc4dd50a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "emilkowalski",
+        "ref": "main",
+        "repo": "skills",
+        "type": "github"
+      }
+    },
     "flake-compat": {
       "flake": false,
       "locked": {
@@ -316,6 +333,7 @@
       "inputs": {
         "agent-skills-src": "agent-skills-src",
         "avoid-ai-writing-src": "avoid-ai-writing-src",
+        "emil-skills-src": "emil-skills-src",
         "frex-src": "frex-src",
         "herdr-bar-src": "herdr-bar-src",
         "herdr-src": "herdr-src",
