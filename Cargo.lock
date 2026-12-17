@@ -23,6 +23,9 @@ dependencies = [
 [[package]]
 name = "anix-emu"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "anix-host"
