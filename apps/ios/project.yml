@@ -1,0 +1,91 @@
+name: anix
+options:
+  bundleIdPrefix: moe.winona.anix
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    COMPILER_INDEX_STORE_ENABLE: NO
+targets:
+  AnixCore:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Sources/AnixCore
+        excludes:
+          - Generated/README.md
+    dependencies:
+      # CI stages the Cargo static library in RustLib before generating the
+      # project. XcodeGen does not validate dependency paths, so generation
+      # still works before the first Rust build.
+      - framework: RustLib/libanix_ios.a
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: moe.winona.anix.core
+        GENERATE_INFOPLIST_FILE: YES
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/RustLib
+        SWIFT_INCLUDE_PATHS: $(SRCROOT)/Sources/AnixCore/Generated
+  anix:
+    type: application
+    platform: iOS
+    sources:
+      - Sources/anix
+    dependencies:
+      - target: AnixCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: moe.winona.anix
+        GENERATE_INFOPLIST_FILE: YES
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_KEY_CFBundleDisplayName: anix
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_APPROACHABLE_CONCURRENCY: YES
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+  AnixTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests/AnixTests
+    dependencies:
+      - target: AnixCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: moe.winona.anix.tests
+        GENERATE_INFOPLIST_FILE: YES
+  AnixUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - UITests/AnixUITests
+    dependencies:
+      - target: anix
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: moe.winona.anix.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: anix
+schemes:
+  anix:
+    build:
+      targets:
+        anix: all
+        AnixTests: [test]
+        AnixUITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - AnixTests
+        - AnixUITests
