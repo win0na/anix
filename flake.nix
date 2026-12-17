@@ -298,7 +298,10 @@
             });
           # Nix 2.35 uses SYS_close_range without including <sys/syscall.h>,
           # which breaks the musl static build. Force-include the header in
-          # every Nix component so the static binary compiles.
+          # every Nix component so the static binary compiles. The bootstrap
+          # only carries the nix executable, so take the nix-cli component and
+          # skip the test, manual, and documentation components in
+          # nix-everything.
           nixStatic = staticPkgs.nixVersions.nix_2_35.overrideAllMesonComponents (
             finalAttrs: prevAttrs: {
               env = (prevAttrs.env or { }) // {
@@ -307,7 +310,7 @@
               };
             }
           );
-          nixPackage = if isLinux then nixStatic else pkgs.nix;
+          nixPackage = if isLinux then nixStatic.nix-cli else pkgs.nix;
           busyboxPackage = if isLinux then staticPkgs.busybox else pkgs.busybox;
           emuVersion =
             (builtins.fromTOML (builtins.readFile ./crates/anix-emu/Cargo.toml)).package.version;
