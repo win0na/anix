@@ -78,6 +78,12 @@
       flake = false;
     };
 
+    # Design and interaction skills pinned from main; flake.lock pins the commit.
+    emil-skills-src = {
+      url = "github:emilkowalski/skills/main";
+      flake = false;
+    };
+
     # Build output prettifier for nixos-rebuild and darwin-rebuild. rom pins
     # its own nixpkgs because it needs an unstable channel even on amac.
     rom = {
