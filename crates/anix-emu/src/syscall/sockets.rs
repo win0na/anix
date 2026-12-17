@@ -21,10 +21,12 @@
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4};
 
 use crate::host::Host;
+use crate::memory::Permissions;
 use crate::net::GuestSocket;
 use crate::process::{FileDescriptor, Process, FD_CLOEXEC};
-use crate::unix::UnixSocket;
+use crate::unix::{UnixKind, UnixName, UnixSocket};
 
+use super::system::next_socketpair_id;
 use super::{errno, io_errno, Kernel, MAX_IO_LEN};
 
 /// `AF_UNIX`.
@@ -417,6 +419,110 @@ impl<H: Host> Kernel<H> {
             | (IPPROTO_TCP, TCP_KEEPCNT) => 0,
             _ => -(errno::ENOPROTOOPT) as i64,
         }
+    }
+
+    /// `socketpair(domain, type, protocol, sv)`.
+    pub(super) fn sys_socketpair(
+        &mut self,
+        process: &mut Process,
+        domain: i32,
+        kind: i32,
+        protocol: i32,
+        sv: u64,
+    ) -> i64 {
+        if domain != AF_UNIX {
+            return -(errno::EAFNOSUPPORT) as i64;
+        }
+        if protocol != 0 {
+            return -(errno::EPROTONOSUPPORT) as i64;
+        }
+        let flags = kind & !0xF;
+        if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+            return -(errno::EINVAL) as i64;
+        }
+        let unix_kind = match kind & 0xF {
+            SOCK_STREAM => UnixKind::Stream,
+            SOCK_DGRAM => UnixKind::Datagram,
+            _ => return -(errno::ESOCKTNOSUPPORT) as i64,
+        };
+        if process
+            .memory
+            .check_access(sv, 8, Permissions::WRITE)
+            .is_err()
+        {
+            return -(errno::EFAULT) as i64;
+        }
+        let id = next_socketpair_id();
+        let (left, right) = match unix_kind {
+            UnixKind::Stream => {
+                let name = UnixName::Abstract(
+                    format!("anix.socketpair.{id}.left").into_bytes(),
+                );
+                let listener = UnixSocket::new(UnixKind::Stream);
+                if let Err(err) = listener.bind(name.clone(), &self.unix) {
+                    return -(io_errno(&err)) as i64;
+                }
+                if let Err(err) = listener.listen(1) {
+                    return -(io_errno(&err)) as i64;
+                }
+                let client = UnixSocket::new(UnixKind::Stream);
+                if let Err(err) = client.connect(name, &self.unix) {
+                    return -(io_errno(&err)) as i64;
+                }
+                let server = match listener.accept() {
+                    Ok(server) => server,
+                    Err(err) => return -(io_errno(&err)) as i64,
+                };
+                (server, client)
+            }
+            UnixKind::Datagram => {
+                let left_name = UnixName::Abstract(
+                    format!("anix.socketpair.{id}.left").into_bytes(),
+                );
+                let right_name = UnixName::Abstract(
+                    format!("anix.socketpair.{id}.right").into_bytes(),
+                );
+                let left = UnixSocket::new(UnixKind::Datagram);
+                let right = UnixSocket::new(UnixKind::Datagram);
+                if let Err(err) = left.bind(left_name.clone(), &self.unix) {
+                    return -(io_errno(&err)) as i64;
+                }
+                if let Err(err) = right.bind(right_name.clone(), &self.unix) {
+                    return -(io_errno(&err)) as i64;
+                }
+                if let Err(err) = left.connect(right_name, &self.unix) {
+                    return -(io_errno(&err)) as i64;
+                }
+                if let Err(err) = right.connect(left_name, &self.unix) {
+                    return -(io_errno(&err)) as i64;
+                }
+                (left, right)
+            }
+        };
+        let first = match process.fds.insert(FileDescriptor::Unix(left)) {
+            Ok(fd) => fd,
+            Err(err) => return -(err.errno()) as i64,
+        };
+        let second = match process.fds.insert(FileDescriptor::Unix(right)) {
+            Ok(fd) => fd,
+            Err(err) => {
+                let _ = process.fds.close(first);
+                return -(err.errno()) as i64;
+            }
+        };
+        if flags & SOCK_CLOEXEC != 0 {
+            let _ = process.fds.set_flags(first, FD_CLOEXEC);
+            let _ = process.fds.set_flags(second, FD_CLOEXEC);
+        }
+        let mut pair = [0u8; 8];
+        pair[..4].copy_from_slice(&(first as i32).to_le_bytes());
+        pair[4..].copy_from_slice(&(second as i32).to_le_bytes());
+        if process.memory.write(sv, &pair).is_err() {
+            let _ = process.fds.close(first);
+            let _ = process.fds.close(second);
+            return -(errno::EFAULT) as i64;
+        }
+        0
     }
 
     /// `shutdown(fd, how)`.
@@ -917,5 +1023,183 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(bad, -(errno::EFAULT) as i64);
+    }
+
+    fn read_pair(process: &Process, sv: u64) -> (i32, i32) {
+        let mut bytes = [0u8; 8];
+        process.memory.read(sv, &mut bytes).unwrap();
+        (
+            i32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            i32::from_le_bytes(bytes[4..].try_into().unwrap()),
+        )
+    }
+
+    #[test]
+    fn socketpair_stream_roundtrips_and_honors_cloexec() {
+        let (_temp, mut kernel, mut process) = setup("socketpair-stream");
+        let result = call(
+            &mut kernel,
+            &mut process,
+            nr::SOCKETPAIR,
+            [AF_UNIX as u64, (SOCK_STREAM | SOCK_CLOEXEC) as u64, 0, 0x1000, 0, 0],
+        );
+        assert_eq!(result, 0);
+        let (left, right) = read_pair(&process, 0x1000);
+        assert!(left >= 3 && right >= 3 && left != right);
+        for fd in [left, right] {
+            assert_eq!(
+                call(&mut kernel, &mut process, nr::FCNTL, [fd as u64, 1, 0, 0, 0, 0]),
+                FD_CLOEXEC as i64
+            );
+        }
+        process.memory.write(0x1100, b"hello").unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::WRITE,
+                [left as u64, 0x1100, 5, 0, 0, 0]
+            ),
+            5
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::READ,
+                [right as u64, 0x1120, 5, 0, 0, 0]
+            ),
+            5
+        );
+        let mut received = [0u8; 5];
+        process.memory.read(0x1120, &mut received).unwrap();
+        assert_eq!(&received, b"hello");
+        // Shutting down one end is observable through the socket layer.
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SHUTDOWN,
+                [right as u64, SHUT_WR as u64, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::WRITE,
+                [right as u64, 0x1100, 1, 0, 0, 0]
+            ),
+            -(errno::EPIPE) as i64
+        );
+    }
+
+    #[test]
+    fn socketpair_datagram_exchanges_messages() {
+        let (_temp, mut kernel, mut process) = setup("socketpair-dgram");
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SOCKETPAIR,
+                [AF_UNIX as u64, SOCK_DGRAM as u64, 0, 0x1000, 0, 0]
+            ),
+            0
+        );
+        let (left, right) = read_pair(&process, 0x1000);
+        process.memory.write(0x1100, b"ping").unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::WRITE,
+                [left as u64, 0x1100, 4, 0, 0, 0]
+            ),
+            4
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::READ,
+                [right as u64, 0x1120, 16, 0, 0, 0]
+            ),
+            4
+        );
+        let mut received = [0u8; 4];
+        process.memory.read(0x1120, &mut received).unwrap();
+        assert_eq!(&received, b"ping");
+        process.memory.write(0x1140, b"pong").unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::WRITE,
+                [right as u64, 0x1140, 4, 0, 0, 0]
+            ),
+            4
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::READ,
+                [left as u64, 0x1160, 16, 0, 0, 0]
+            ),
+            4
+        );
+    }
+
+    #[test]
+    fn socketpair_rejects_bad_arguments_and_pointers() {
+        let (_temp, mut kernel, mut process) = setup("socketpair-errors");
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SOCKETPAIR,
+                [AF_INET as u64, SOCK_STREAM as u64, 0, 0x1000, 0, 0]
+            ),
+            -(errno::EAFNOSUPPORT) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SOCKETPAIR,
+                [AF_UNIX as u64, SOCK_STREAM as u64, 1, 0x1000, 0, 0]
+            ),
+            -(errno::EPROTONOSUPPORT) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SOCKETPAIR,
+                [AF_UNIX as u64, 3, 0, 0x1000, 0, 0]
+            ),
+            -(errno::ESOCKTNOSUPPORT) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SOCKETPAIR,
+                [AF_UNIX as u64, (SOCK_STREAM | 0x10000) as u64, 0, 0x1000, 0, 0]
+            ),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SOCKETPAIR,
+                [AF_UNIX as u64, SOCK_STREAM as u64, 0, 0xDEAD_0000, 0, 0]
+            ),
+            -(errno::EFAULT) as i64
+        );
+        // Only the three standard streams remain: no descriptors leaked.
+        assert_eq!(process.fds.open_count(), 3);
     }
 }

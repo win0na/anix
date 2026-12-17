@@ -308,6 +308,7 @@ impl Vfs {
             host_path: resolved.host,
             read_only: resolved.read_only,
             writable: options.write,
+            status_flags: flags & OPEN_FILE_STATUS_MASK,
             description,
             shared: Arc::clone(&self.shared),
             dir_cache: None,
@@ -801,6 +802,15 @@ fn open_with_options(path: &Path, options: OpenFlags) -> Result<File, VfsError> 
     open.open(path).map_err(io_to_vfs)
 }
 
+/// Access mode plus status bits returned by `fcntl(F_GETFL)`.
+const OPEN_FILE_STATUS_MASK: i32 = 0o1066003;
+/// `O_APPEND` bit in [`OpenFile::status_flags`].
+const OPEN_FILE_APPEND: i32 = 0o2000;
+/// `O_NONBLOCK` bit in [`OpenFile::status_flags`].
+const OPEN_FILE_NONBLOCK: i32 = 0o4000;
+/// Status bits that `fcntl(F_SETFL)` may change.
+const STATUS_FLAGS_SETTABLE: i32 = 0o1066000;
+
 /// Linux `open` flags understood by [`Vfs::open`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenFlags {
@@ -857,6 +867,8 @@ pub struct OpenFile {
     host_path: PathBuf,
     read_only: bool,
     writable: bool,
+    /// Linux status flags reported by `fcntl(F_GETFL)`.
+    status_flags: i32,
     description: u64,
     shared: Arc<Mutex<Metadata>>,
     /// Cached directory listing for `getdents64`.
@@ -889,6 +901,52 @@ impl OpenFile {
     /// Whether the file was opened with write access (`O_WRONLY`/`O_RDWR`).
     pub fn writable(&self) -> bool {
         self.writable
+    }
+
+    /// Linux file status flags (`fcntl` `F_GETFL`).
+    pub fn status_flags(&self) -> i32 {
+        self.status_flags
+    }
+
+    /// Replaces the mutable status flags while preserving the access mode.
+    pub fn set_status_flags(&mut self, flags: i32) -> io::Result<()> {
+        let updated = (self.status_flags & !STATUS_FLAGS_SETTABLE) | (flags & STATUS_FLAGS_SETTABLE);
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = self.file.as_raw_fd();
+            let current = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if current < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut host_flags = current & !(libc::O_APPEND | libc::O_NONBLOCK);
+            if updated & OPEN_FILE_APPEND != 0 {
+                host_flags |= libc::O_APPEND;
+            }
+            if updated & OPEN_FILE_NONBLOCK != 0 {
+                host_flags |= libc::O_NONBLOCK;
+            }
+            if unsafe { libc::fcntl(fd, libc::F_SETFL, host_flags) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        self.status_flags = updated;
+        Ok(())
+    }
+
+    /// Extends the file for `fallocate` without shrinking it.
+    pub fn allocate(&mut self, offset: u64, len: u64) -> Result<(), VfsError> {
+        if self.read_only {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or(VfsError::InvalidArgument)?;
+        let current = self.file.metadata().map_err(io_to_vfs)?.len();
+        if end > current {
+            self.file.set_len(end).map_err(io_to_vfs)?;
+        }
+        Ok(())
     }
 
     /// Current length of the open file in bytes.

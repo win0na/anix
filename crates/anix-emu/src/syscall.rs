@@ -31,6 +31,7 @@ pub mod mman;
 mod polling;
 mod signals;
 mod sockets;
+mod system;
 mod tasks;
 mod unix;
 #[cfg(test)]
@@ -82,6 +83,8 @@ pub mod errno {
     pub const EEXIST: i32 = 17;
     /// Invalid cross-device link.
     pub const EXDEV: i32 = 18;
+    /// No such device.
+    pub const ENODEV: i32 = 19;
     /// Not a directory.
     pub const ENOTDIR: i32 = 20;
     /// Is a directory.
@@ -322,6 +325,64 @@ pub mod nr {
     pub const STATX: u64 = 291;
     /// `faccessat2`.
     pub const FACESSAT2: u64 = 439;
+    /// `getcwd`.
+    pub const GETCWD: u64 = 17;
+    /// `ioctl`.
+    pub const IOCTL: u64 = 29;
+    /// `statfs`.
+    pub const STATFS: u64 = 43;
+    /// `fstatfs`.
+    pub const FSTATFS: u64 = 44;
+    /// `fallocate`.
+    pub const FALLOCATE: u64 = 47;
+    /// `chdir`.
+    pub const CHDIR: u64 = 49;
+    /// `fchdir`.
+    pub const FCHDIR: u64 = 50;
+    /// `set_tid_address`.
+    pub const SET_TID_ADDRESS: u64 = 96;
+    /// `set_robust_list`.
+    pub const SET_ROBUST_LIST: u64 = 99;
+    /// `clock_getres`.
+    pub const CLOCK_GETRES: u64 = 114;
+    /// `sched_getaffinity`.
+    pub const SCHED_GETAFFINITY: u64 = 123;
+    /// `setgid`.
+    pub const SETGID: u64 = 144;
+    /// `setuid`.
+    pub const SETUID: u64 = 146;
+    /// `setresuid`.
+    pub const SETRESUID: u64 = 147;
+    /// `setresgid`.
+    pub const SETRESGID: u64 = 149;
+    /// `setpgid`.
+    pub const SETPGID: u64 = 154;
+    /// `getpgid`.
+    pub const GETPGID: u64 = 155;
+    /// `setsid`.
+    pub const SETSID: u64 = 157;
+    /// `uname`.
+    pub const UNAME: u64 = 160;
+    /// `umask`.
+    pub const UMASK: u64 = 166;
+    /// `prctl`.
+    pub const PRCTL: u64 = 167;
+    /// `getppid`.
+    pub const GETPPID: u64 = 173;
+    /// `getuid`.
+    pub const GETUID: u64 = 174;
+    /// `geteuid`.
+    pub const GETEUID: u64 = 175;
+    /// `getgid`.
+    pub const GETGID: u64 = 176;
+    /// `getegid`.
+    pub const GETEGID: u64 = 177;
+    /// `socketpair`.
+    pub const SOCKETPAIR: u64 = 199;
+    /// `prlimit64`.
+    pub const PRLIMIT64: u64 = 261;
+    /// `rseq`.
+    pub const RSEQ: u64 = 293;
 }
 
 /// `AT_FDCWD`, the `openat` dirfd meaning the current directory.
@@ -334,6 +395,12 @@ pub const F_DUPFD: i32 = 0;
 pub const F_GETFD: i32 = 1;
 /// `F_SETFD`: set per-descriptor flags.
 pub const F_SETFD: i32 = 2;
+/// `F_GETFL`: read file status flags.
+pub const F_GETFL: i32 = 3;
+/// `F_SETFL`: set file status flags.
+pub const F_SETFL: i32 = 4;
+/// `F_DUPFD_CLOEXEC`: duplicate a descriptor above the argument with close-on-exec.
+pub const F_DUPFD_CLOEXEC: i32 = 1030;
 
 /// `AT_SYMLINK_NOFOLLOW`: do not follow a final symlink.
 pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
@@ -681,6 +748,69 @@ impl<H: Host> Kernel<H> {
                 self.sys_fremovexattr(process, args[0] as i32, args[1])
             }
 
+            nr::GETUID => self.sys_getuid(),
+            nr::GETEUID => self.sys_geteuid(),
+            nr::GETGID => self.sys_getgid(),
+            nr::GETEGID => self.sys_getegid(),
+            nr::GETPPID => self.sys_getppid(),
+            nr::GETPGID => self.sys_getpgid(process, args[0] as i32),
+            nr::SETPGID => self.sys_setpgid(process, args[0] as i32, args[1] as i32),
+            nr::SETSID => self.sys_setsid(process),
+            nr::SETUID => self.sys_setuid(args[0] as u32),
+            nr::SETGID => self.sys_setgid(args[0] as u32),
+            nr::SETRESUID => self.sys_setresuid(
+                process,
+                args[0] as u32,
+                args[1] as u32,
+                args[2] as u32,
+            ),
+            nr::SETRESGID => self.sys_setresgid(
+                process,
+                args[0] as u32,
+                args[1] as u32,
+                args[2] as u32,
+            ),
+            nr::UMASK => self.sys_umask(process, args[0] as u32),
+            nr::UNAME => self.sys_uname(process, args[0]),
+            nr::PRCTL => self.sys_prctl(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2],
+                args[3],
+                args[4],
+            ),
+            nr::SET_TID_ADDRESS => self.sys_set_tid_address(process, args[0]),
+            nr::SET_ROBUST_LIST => self.sys_set_robust_list(args[0], args[1]),
+            nr::RSEQ => self.sys_rseq(args[0], args[1], args[2], args[3]),
+            nr::SCHED_GETAFFINITY => {
+                self.sys_sched_getaffinity(process, args[0] as i32, args[1], args[2])
+            }
+            nr::PRLIMIT64 => self.sys_prlimit64(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2],
+                args[3],
+            ),
+            nr::GETCWD => self.sys_getcwd(process, args[0], args[1]),
+            nr::CHDIR => self.sys_chdir(process, args[0]),
+            nr::FCHDIR => self.sys_fchdir(process, args[0] as i32),
+            nr::STATFS => self.sys_statfs(process, args[0], args[1]),
+            nr::FSTATFS => self.sys_fstatfs(process, args[0] as i32, args[1]),
+            nr::IOCTL => self.sys_ioctl(process, args[0] as i32, args[1], args[2]),
+            nr::FALLOCATE => self.sys_fallocate(
+                process,
+                args[0] as i32,
+                args[1] as i32,
+                args[2] as i64,
+                args[3] as i64,
+            ),
+            nr::CLOCK_GETRES => self.sys_clock_getres(process, args[0] as i32, args[1]),
+            nr::SOCKETPAIR => {
+                self.sys_socketpair(process, args[0] as i32, args[1] as i32, args[2] as i32, args[3])
+            }
+
             _ => -(errno::ENOSYS) as i64,
         };
 
@@ -750,19 +880,31 @@ impl<H: Host> Kernel<H> {
         dirfd: i32,
         path_addr: u64,
         flags: i32,
-        _mode: u32,
+        mode: u32,
     ) -> i64 {
         let (base, path) = match resolve_at(process, dirfd, path_addr) {
             Ok(target) => target,
             Err(errno) => return -(errno) as i64,
         };
-        match self.vfs.open(&base, &path, flags) {
-            Ok(file) => match process.fds.insert(FileDescriptor::File(std::sync::Arc::new(
-                std::sync::Mutex::new(file),
-            ))) {
-                Ok(fd) => fd as i64,
-                Err(err) => -(err.errno()) as i64,
-            },
+        let created = flags & 0o100 != 0
+            && !self
+                .vfs
+                .resolve(&base, &path)
+                .map(|resolved| resolved.host.exists())
+                .unwrap_or(false);
+        let file = match self.vfs.open(&base, &path, flags) {
+            Ok(file) => file,
+            Err(err) => return -(err.errno()) as i64,
+        };
+        if created {
+            if let Err(err) = file.set_mode((mode & 0o7777) & !process.umask()) {
+                return -(err.errno()) as i64;
+            }
+        }
+        match process.fds.insert(FileDescriptor::File(std::sync::Arc::new(
+            std::sync::Mutex::new(file),
+        ))) {
+            Ok(fd) => fd as i64,
             Err(err) => -(err.errno()) as i64,
         }
     }
@@ -795,7 +937,7 @@ impl<H: Host> Kernel<H> {
             Ok(target) => target,
             Err(errno) => return -(errno) as i64,
         };
-        match self.vfs.mkdirat(&base, &path, mode) {
+        match self.vfs.mkdirat(&base, &path, mode & !process.umask()) {
             Ok(()) => 0,
             Err(err) => -(err.errno()) as i64,
         }
@@ -1144,6 +1286,33 @@ impl<H: Host> Kernel<H> {
                 Ok(()) => 0,
                 Err(err) => -(err.errno()) as i64,
             },
+            F_DUPFD_CLOEXEC => match process.fds.dup_to(fd, arg as i32) {
+                Ok(new) => match process.fds.set_flags(new, crate::process::FD_CLOEXEC) {
+                    Ok(()) => new as i64,
+                    Err(err) => {
+                        let _ = process.fds.close(new);
+                        -(err.errno()) as i64
+                    }
+                },
+                Err(err) => -(err.errno()) as i64,
+            },
+            F_GETFL => match process.fds.get(fd) {
+                Some(FileDescriptor::File(file)) => lock_file(file).status_flags() as i64,
+                Some(FileDescriptor::Stdin) | Some(FileDescriptor::PipeRead(_)) => 0,
+                Some(FileDescriptor::Stdout)
+                | Some(FileDescriptor::Stderr)
+                | Some(FileDescriptor::PipeWrite(_)) => 1,
+                Some(FileDescriptor::Socket(_)) | Some(FileDescriptor::Unix(_)) => 2,
+                None => -(errno::EBADF) as i64,
+            },
+            F_SETFL => match process.fds.get(fd) {
+                Some(FileDescriptor::File(file)) => match lock_file(file).set_status_flags(arg as i32) {
+                    Ok(()) => 0,
+                    Err(err) => -(io_errno(&err)) as i64,
+                },
+                Some(_) => 0,
+                None => -(errno::EBADF) as i64,
+            },
             vfs::F_GETLK | vfs::F_SETLK | vfs::F_SETLKW => {
                 self.sys_fcntl_lock(process, fd, command, arg)
             }
@@ -1471,12 +1640,15 @@ fn read_path(process: &Process, addr: u64) -> Result<PathBuf, i32> {
 
 /// Guest directory an `*at` call resolves relative paths against.
 ///
-/// `AT_FDCWD` is the guest root (the runtime does not model a per-process
-/// working directory yet). A descriptor must be an open directory; a regular
-/// file is `ENOTDIR`, like Linux.
+/// An absolute path is anchored at the guest root. `AT_FDCWD` uses the
+/// process working directory. Any other descriptor must be an open directory;
+/// a regular file is `ENOTDIR`, like Linux.
 fn base_for(process: &Process, dirfd: i32, path: &Path) -> Result<PathBuf, i32> {
-    if path.is_absolute() || dirfd == AT_FDCWD {
+    if path.is_absolute() {
         return Ok(PathBuf::from("/"));
+    }
+    if dirfd == AT_FDCWD {
+        return Ok(process.cwd().to_path_buf());
     }
     match process.fds.get(dirfd) {
         Some(FileDescriptor::File(file)) => {

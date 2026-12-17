@@ -16,6 +16,7 @@
 //! reference-counted so every duplicate refers to the same open file
 //! description, exactly like Linux.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -35,6 +36,35 @@ pub type Tid = u32;
 
 /// Largest number of descriptors one guest process may hold open.
 pub const MAX_OPEN_FILES: usize = 1024;
+
+/// Default file creation mask for a new guest process.
+pub const DEFAULT_UMASK: u32 = 0o022;
+
+/// Number of resource limits modeled by `prlimit64`.
+pub const RLIMIT_COUNT: usize = 16;
+
+/// Linux `RLIM_INFINITY`.
+const RLIM_INFINITY: u64 = u64::MAX;
+
+fn default_comm() -> [u8; 16] {
+    let mut comm = [0u8; 16];
+    comm[..4].copy_from_slice(b"anix");
+    comm
+}
+
+fn default_rlimits() -> [(u64, u64); RLIMIT_COUNT] {
+    let mut limits = [(RLIM_INFINITY, RLIM_INFINITY); RLIMIT_COUNT];
+    // RLIMIT_STACK: 8 MiB soft, unlimited hard.
+    limits[3] = (8 * 1024 * 1024, RLIM_INFINITY);
+    // RLIMIT_CORE: no core dumps by default.
+    limits[4] = (0, RLIM_INFINITY);
+    // RLIMIT_NOFILE: the runtime's descriptor table limit, with room to raise.
+    limits[7] = (MAX_OPEN_FILES as u64, 1_048_576);
+    // RLIMIT_NICE and RLIMIT_RTPRIO cannot be raised by the guest identity.
+    limits[13] = (0, 0);
+    limits[14] = (0, 0);
+    limits
+}
 
 /// `FD_CLOEXEC`, the only per-descriptor flag the runtime tracks.
 pub const FD_CLOEXEC: i32 = 1;
@@ -512,6 +542,15 @@ pub struct Process {
     signals: SignalState,
     futex_waiters: Vec<FutexWaiter>,
     trampoline: Option<u64>,
+    cwd: PathBuf,
+    pgid: Pid,
+    sid: Pid,
+    umask: u32,
+    comm: [u8; 16],
+    dumpable: u32,
+    pdeathsig: i32,
+    no_new_privs: bool,
+    rlimits: [(u64, u64); RLIMIT_COUNT],
 }
 
 impl Process {
@@ -537,6 +576,15 @@ impl Process {
             signals: SignalState::new(),
             futex_waiters: Vec::new(),
             trampoline: None,
+            cwd: PathBuf::from("/"),
+            pgid: pid,
+            sid: pid,
+            umask: DEFAULT_UMASK,
+            comm: default_comm(),
+            dumpable: 1,
+            pdeathsig: 0,
+            no_new_privs: false,
+            rlimits: default_rlimits(),
         }
     }
 
@@ -563,6 +611,104 @@ impl Process {
     /// Identifier of the thread that most recently ran.
     pub fn current_tid(&self) -> Tid {
         self.threads[self.current].tid
+    }
+
+    /// Guest working directory for relative path resolution.
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// Replaces the guest working directory with a normalized absolute path.
+    pub fn set_cwd(&mut self, cwd: PathBuf) {
+        self.cwd = cwd;
+    }
+
+    /// Process group identifier.
+    pub fn pgid(&self) -> Pid {
+        self.pgid
+    }
+
+    /// Sets the process group identifier.
+    pub fn set_pgid(&mut self, pgid: Pid) {
+        self.pgid = pgid;
+    }
+
+    /// Session identifier.
+    pub fn sid(&self) -> Pid {
+        self.sid
+    }
+
+    /// Sets the session identifier.
+    pub fn set_sid(&mut self, sid: Pid) {
+        self.sid = sid;
+    }
+
+    /// Current file creation mask.
+    pub fn umask(&self) -> u32 {
+        self.umask
+    }
+
+    /// Replaces the file creation mask and returns the previous one.
+    pub fn set_umask(&mut self, mask: u32) -> u32 {
+        let previous = self.umask;
+        self.umask = mask & 0o777;
+        previous
+    }
+
+    /// NUL-padded task command name (`PR_GET_NAME`).
+    pub fn comm(&self) -> &[u8; 16] {
+        &self.comm
+    }
+
+    /// Replaces the task command name.
+    pub fn set_comm(&mut self, comm: [u8; 16]) {
+        self.comm = comm;
+    }
+
+    /// Dumpable state reported by `PR_GET_DUMPABLE`.
+    pub fn dumpable(&self) -> u32 {
+        self.dumpable
+    }
+
+    /// Sets the dumpable state (`0`, `1` or `2`).
+    pub fn set_dumpable(&mut self, dumpable: u32) {
+        self.dumpable = dumpable;
+    }
+
+    /// Parent-death signal (`PR_GET_PDEATHSIG`).
+    pub fn pdeathsig(&self) -> i32 {
+        self.pdeathsig
+    }
+
+    /// Sets the parent-death signal.
+    pub fn set_pdeathsig(&mut self, signal: i32) {
+        self.pdeathsig = signal;
+    }
+
+    /// Whether `no_new_privs` is set.
+    pub fn no_new_privs(&self) -> bool {
+        self.no_new_privs
+    }
+
+    /// Sets `no_new_privs`.
+    pub fn set_no_new_privs(&mut self) {
+        self.no_new_privs = true;
+    }
+
+    /// Reads resource limit `resource`, if the index is in range.
+    pub fn rlimit(&self, resource: usize) -> Option<(u64, u64)> {
+        self.rlimits.get(resource).copied()
+    }
+
+    /// Replaces resource limit `resource`, if the index is in range.
+    pub fn set_rlimit(&mut self, resource: usize, limit: (u64, u64)) -> bool {
+        match self.rlimits.get_mut(resource) {
+            Some(slot) => {
+                *slot = limit;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Adds a thread sharing this process's address space, descriptors and
