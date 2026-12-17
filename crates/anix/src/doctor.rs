@@ -198,7 +198,7 @@ fn inspect(facts: &Facts, loaded: &Loaded, requested: Option<Host>) -> Vec<Check
         Some(root) => checks.push(Check::ok("checkout", root.clone())),
         None => checks.push(
             Check::warn("checkout", "no flake.nix in this directory or above it")
-                .fix("run anix from the checkout, or clone it to ~/.config/anix"),
+                .fix("run anix from the checkout, or clone it to ~/.config/anix-config"),
         ),
     }
 
@@ -803,7 +803,7 @@ fn secrets_check(loaded: &Loaded, host: &'static str) -> Check {
             "secrets",
             format!("no checkout, so {} cannot be checked", secrets::SECRETS_REL),
         )
-        .fix("run anix from the checkout, or clone it to ~/.config/anix");
+        .fix("run anix from the checkout, or clone it to ~/.config/anix-config");
     };
 
     let file = secrets::secrets_file(root);

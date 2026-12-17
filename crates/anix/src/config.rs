@@ -985,6 +985,25 @@ mod tests {
         assert_eq!(checked_root(None), None);
     }
 
+    #[test]
+    fn the_checkout_root_honors_anix_config_dir() {
+        // `anix mac` and `anix rebuild` resolve their checkout through
+        // checkout_root, so --config-dir (ANIX_CONFIG_DIR) must reach them.
+        let config = tempdir();
+        fs::write(config.join("flake.nix"), "").unwrap();
+        fs::create_dir_all(config.join("hosts")).unwrap();
+        fs::write(config.join("hosts/inventory.toml"), "").unwrap();
+        let elsewhere = tempdir();
+        let previous = env::var_os("ANIX_CONFIG_DIR");
+        env::set_var("ANIX_CONFIG_DIR", &config);
+        let root = checkout_root(&elsewhere);
+        match previous {
+            Some(value) => env::set_var("ANIX_CONFIG_DIR", value),
+            None => env::remove_var("ANIX_CONFIG_DIR"),
+        }
+        assert_eq!(root, Some(config));
+    }
+
     fn tempdir() -> PathBuf {
         use std::sync::atomic::{AtomicU32, Ordering};
         static COUNTER: AtomicU32 = AtomicU32::new(0);

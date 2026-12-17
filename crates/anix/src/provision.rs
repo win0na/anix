@@ -346,7 +346,7 @@ mod tests {
         cfg.time_zone = time_zone.to_string();
         config::Loaded {
             config: cfg,
-            path: Some(Path::new("/root/.config/anix/local/anix.toml").to_path_buf()),
+            path: Some(Path::new("/root/.config/anix-config/local/anix.toml").to_path_buf()),
             root: None,
             error: None,
             time_zone_set: true,

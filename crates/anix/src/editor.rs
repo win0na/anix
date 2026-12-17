@@ -472,7 +472,8 @@ fn path_token(value: &str) -> String {
 }
 
 /// The cache directory a Rex window's ttt pane uses for its forward socket.
-/// Mirrors `M.runtime_dir` in `hosts/anix/rex-ttt-lib.lua`.
+/// Mirrors `M.runtime_dir` in `hosts/anix/rex-ttt-lib.lua`. This is app-owned
+/// cache, not the config checkout.
 fn runtime_dir_for(cache: &Path, session: &str, window: &str) -> PathBuf {
     cache
         .join("anix")

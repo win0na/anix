@@ -16,6 +16,8 @@ pub const BOOTSTRAP_ACCOUNT: &str = "anix-sops-bootstrap";
 pub const BOOTSTRAP_FILE_ENV: &str = "ANIX_SOPS_BOOTSTRAP_FILE";
 
 /// Where `apw export --out` can put the payload for the default file branch.
+/// This is app-owned bootstrap state, so it stays in the app checkout at
+/// `~/.config/anix`; the config checkout is `~/.config/anix-config`.
 fn default_bootstrap_file() -> Option<PathBuf> {
     let home = env::var_os("HOME")?;
     Some(PathBuf::from(home).join(".config/anix/sops-bootstrap.json"))
@@ -39,7 +41,7 @@ pub(crate) struct Payload {
 ///
 /// `ANIX_SOPS_BOOTSTRAP` carries the same JSON for tests and as an explicit
 /// unattended fallback. `ANIX_SOPS_BOOTSTRAP_FILE`, or
-/// `~/.config/anix/sops-bootstrap.json`, carries a file produced by
+/// `~/.config/anix/sops-bootstrap.json` in the app checkout, carries a file produced by
 /// `apw export --out` on a host that can read Apple Passwords. On macOS the
 /// installed `apw` is asked first; the keychain is the next fallback. An
 /// unsigned Nix build cannot join the item's `com.apple.cfnetwork` access

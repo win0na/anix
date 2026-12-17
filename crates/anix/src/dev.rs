@@ -107,7 +107,7 @@ fn platform(command: &str) -> Result<(), Failure> {
     }
 }
 
-/// The anix checkout above the working directory, else `$HOME/.config/anix`.
+/// The anix checkout above the working directory, else `$HOME/.config/anix-config`.
 fn checkout_root() -> Option<PathBuf> {
     let cwd = env::current_dir().ok()?;
     crate::config::checkout_root(&cwd)

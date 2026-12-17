@@ -440,23 +440,30 @@ fn checkout_tar(root: &Path) -> String {
 /// `.git/HEAD` is kept whole, so its `local/` state and secrets survive and
 /// `anix install` fast-forwards it from git. A git-less checkout that still has
 /// a `local/` directory is kept too: NixOS-side config and secrets must not be
-/// thrown away. Only a tree with neither is replaced.
+/// thrown away. Only a tree with neither is replaced. This manages the config
+/// checkout; the app checkout and its `install.sh` are separate.
 const KEEP_CHECKOUT: &str = r#"set -euo pipefail
-stage="$HOME/.config/anix.stage.$$"
+stage="@CONFIG@.stage.$$"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage"
 tar -xf - -C "$stage"
-if [ -s "$HOME/.config/anix/.git/HEAD" ] || [ -d "$HOME/.config/anix/local" ]; then
+if [ -s "@CONFIG@/.git/HEAD" ] || [ -d "@CONFIG@/local" ]; then
   rm -rf "$stage"
   echo 'keeping the existing checkout; its local state and secrets are preserved'
 else
-  rm -rf "$HOME/.config/anix"
-  mv "$stage" "$HOME/.config/anix"
+  rm -rf "@CONFIG@"
+  mv "$stage" "@CONFIG@"
 fi"#;
+
+/// The transfer script with the remote config checkout filled in.
+fn keep_checkout_script() -> String {
+    KEEP_CHECKOUT.replace("@CONFIG@", crate::checkout::remote_config_dir())
+}
 
 fn transfer_checkout(ui: &Ui, root: &Path, user: &str) -> Result<()> {
     ui.step("transferring the checkout");
     let tar = checkout_tar(root);
+    let keep = keep_checkout_script();
     let remote = ui.command(
         "wsl.exe",
         &[
@@ -467,7 +474,7 @@ fn transfer_checkout(ui: &Ui, root: &Path, user: &str) -> Result<()> {
             "--exec",
             "bash",
             "-lc",
-            KEEP_CHECKOUT,
+            &keep,
         ],
     );
     let ran = ui.run("sh", &["-c", &format!("{tar} | {remote}")])?;
@@ -717,6 +724,8 @@ fn install_command(
     flake: Option<&str>,
     repo: &crate::checkout::RepoEnv,
 ) -> String {
+    // install.sh is app bootstrap, so it lives in the app checkout at
+    // ~/.config/anix; the config checkout is ~/.config/anix-config.
     let mut command = String::from(
         "cd \"$HOME/.config/anix\" && if [ ! -f install.sh ]; then echo 'install.sh is missing from the transferred checkout; rerun anix install' >&2; exit 1; fi && ",
     );
@@ -754,7 +763,8 @@ fn install_command(
 }
 
 /// Wrap the install so its exit status lands in `install.status` even when it
-/// fails; the tmux session stays up and CI waits on the file.
+/// fails; the tmux session stays up and CI waits on the file. The status file
+/// is app-owned, so it stays in the app checkout at ~/.config/anix.
 fn status_script(command: &str) -> String {
     format!(
         "if ( {command} ); then rc=0; else rc=$?; fi; echo \"$rc\" > \"$HOME/.config/anix/install.status\""
@@ -765,7 +775,8 @@ fn status_script(command: &str) -> String {
 /// to a non-numeric `started` marker before tmux starts, so a session that dies
 /// before the inner script writes leaves a marker that no waiter mistakes for a
 /// finished status; the already-running branch returns above the reset and
-/// keeps its status.
+/// keeps its status. tmux starts in the app checkout because `install.sh` is
+/// there.
 fn install_session_script(command: &str) -> String {
     format!(
         "set -euo pipefail\nif tmux has-session -t anix-install 2>/dev/null; then\necho 'anix-install already exists; attach with: tmux attach -t anix-install'\nexit 0\nfi\nrm -f \"$HOME/.config/anix/install.status\"\necho started > \"$HOME/.config/anix/install.status\"\ntmux new-session -d -s anix-install -c \"$HOME/.config/anix\" '{}'\necho 'started tmux session anix-install'",
@@ -1105,11 +1116,11 @@ mod tests {
 
     #[test]
     fn the_checkout_tar_keeps_git_but_the_first_switch_does_not() {
-        let root = Path::new("/home/winona/.config/anix");
+        let root = Path::new("/home/winona/.config/anix-config");
         let transfer = checkout_tar(root);
         assert!(!transfer.contains("--exclude=./.git"), "{transfer}");
         assert!(
-            transfer.contains("tar -C /home/winona/.config/anix"),
+            transfer.contains("tar -C /home/winona/.config/anix-config"),
             "{transfer}"
         );
 
@@ -1119,11 +1130,15 @@ mod tests {
 
     #[test]
     fn an_existing_checkout_is_kept_whole() {
-        assert!(KEEP_CHECKOUT.contains("[ -s \"$HOME/.config/anix/.git/HEAD\" ]"));
+        let script = keep_checkout_script();
+        assert!(script.contains("[ -s \"$HOME/.config/anix-config/.git/HEAD\" ]"));
         // A git-less checkout with NixOS-side local/ edits is kept too.
-        assert!(KEEP_CHECKOUT.contains("[ -d \"$HOME/.config/anix/local\" ]"));
-        let keep = KEEP_CHECKOUT.split("else").next().unwrap();
-        assert!(!keep.contains("rm -rf \"$HOME/.config/anix\""), "{keep}");
+        assert!(script.contains("[ -d \"$HOME/.config/anix-config/local\" ]"));
+        let keep = script.split("else").next().unwrap();
+        assert!(
+            !keep.contains("rm -rf \"$HOME/.config/anix-config\""),
+            "{keep}"
+        );
         assert!(keep.contains("keeping the existing checkout"), "{keep}");
         assert!(keep.contains("secrets are preserved"), "{keep}");
     }
@@ -1138,7 +1153,7 @@ mod tests {
 
     #[test]
     fn a_decrypt_failure_names_the_personal_age_key() {
-        let file = Path::new("/home/winona/.config/anix/secrets.yaml");
+        let file = Path::new("/home/winona/.config/anix-config/secrets.yaml");
         let failed = anyhow::anyhow!(
             "cannot decrypt {}: sops: no identity matched any of the recipients",
             file.display()
@@ -1146,7 +1161,7 @@ mod tests {
         assert_eq!(
             decryption_message(&failed, file).as_deref(),
             Some(
-                "cannot decrypt /home/winona/.config/anix/secrets.yaml with the personal age key: \
+                "cannot decrypt /home/winona/.config/anix-config/secrets.yaml with the personal age key: \
                  sops: no identity matched any of the recipients"
             )
         );
@@ -1154,13 +1169,13 @@ mod tests {
         let bare = anyhow::anyhow!("cannot decrypt {}", file.display());
         assert_eq!(
             decryption_message(&bare, file).as_deref(),
-            Some("cannot decrypt /home/winona/.config/anix/secrets.yaml with the personal age key")
+            Some("cannot decrypt /home/winona/.config/anix-config/secrets.yaml with the personal age key")
         );
     }
 
     #[test]
     fn other_key_errors_are_left_alone() {
-        let file = Path::new("/home/winona/.config/anix/secrets.yaml");
+        let file = Path::new("/home/winona/.config/anix-config/secrets.yaml");
         let spawn = anyhow::anyhow!("failed to run nix shell; is nix installed?");
         assert_eq!(decryption_message(&spawn, file), None);
 

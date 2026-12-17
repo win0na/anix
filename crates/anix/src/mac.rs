@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
+use crate::checkout;
 use crate::config;
 use crate::nix::{self, Nix};
 use crate::proc::{self, Mode};
@@ -273,9 +274,14 @@ sudo mkdir -p /etc/nix
 sudo env PATH="/nix/var/nix/profiles/default/bin:$PATH" \
   NIX_CONFIG='experimental-features = nix-command flakes' \
   nix run github:LnL7/nix-darwin/nix-darwin-26.05#darwin-rebuild -- \
-  switch --flake "path:$HOME/.config/anix#$flake_attr"
+  switch --flake "path:@CONFIG@#$flake_attr"
 date > "$dir/post.ok"
 "#;
+
+/// The first-switch script with the remote config checkout filled in.
+fn first_switch_script() -> String {
+    FIRST_SWITCH.replace("@CONFIG@", checkout::remote_config_dir())
+}
 
 pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     let cwd = env::current_dir()?;
@@ -295,7 +301,7 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
             "Mac host {}, user {}",
             config.mac_host, config.amac
         ));
-        ui.hint("check SSH, install Nix if missing, copy ~/.config/anix, add the amac recipient,");
+        ui.hint("check SSH, install Nix if missing, copy ~/.config/anix-config, add the amac recipient,");
         ui.hint("keep the Mac awake, enable Screen Sharing, and verify 5900 locally and remotely");
         if options.disable_filevault {
             ui.hint("disable FileVault and wait for decryption");
@@ -495,10 +501,10 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     }
 
     if remote
-        .key_capture(&["test", "-e", "$HOME/.config/anix/.git"])
+        .key_capture(&["test", "-e", "$HOME/.config/anix-config/.git"])
         .map(|output| output.success())
         .unwrap_or(false)
-        && !ui.ask("Replace the existing ~/.config/anix checkout on the Mac?", true)?
+        && !ui.ask("Replace the existing ~/.config/anix-config checkout on the Mac?", true)?
     {
         return Ok(3);
     }
@@ -507,11 +513,11 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     // the copy so anix's flags never overwrite the Mac's. A fresh Mac gets both
     // features on; an upgrade with no flags stays off rather than silently
     // re-enabling them.
-    // An empty ~/.config/anix left by an interrupted run is not an installed
-    // checkout. A `local/` directory is the durable marker an existing
-    // checkout has, even when it has no host.toml yet.
+    // An empty ~/.config/anix-config left by an interrupted run is not an
+    // installed checkout. A `local/` directory is the durable marker an
+    // existing checkout has, even when it has no host.toml yet.
     let checkout_existed = remote
-        .key_capture(&["test", "-e", "$HOME/.config/anix/local"])
+        .key_capture(&["test", "-e", "$HOME/.config/anix-config/local"])
         .map(|output| output.success())
         .unwrap_or(false);
 
@@ -562,7 +568,7 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         ui.hint("run `anix tailscale key` on anix, then rerun");
     }
 
-    ui.step("Copying the repository to ~/.config/anix");
+    ui.step("Copying the repository to ~/.config/anix-config");
     remote.copy_excluding(
         &root,
         &["."],
@@ -575,7 +581,12 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
             "./pkgs/*/target",
             "./result*",
         ],
-        "set -euo pipefail; rm -rf \"$HOME/.config/anix.new\"; mkdir -p \"$HOME/.config/anix.new\"; tar -xf - -C \"$HOME/.config/anix.new\"",
+        &format!(
+            "set -euo pipefail; rm -rf \"{}\"; mkdir -p \"{}\"; tar -xf - -C \"{}\"",
+            checkout::remote_config_beside(".new"),
+            checkout::remote_config_beside(".new"),
+            checkout::remote_config_beside(".new"),
+        ),
     )?;
 
     let seeded_host = if options.minimal {
@@ -602,12 +613,13 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         host_text.as_deref(),
         host_seeded,
         old_enrol.as_deref(),
-        "$HOME/.config/anix.new",
+        &checkout::remote_config_beside(".new"),
     )?;
 
-    let swap = remote.key_run(&[
-        "set -euo pipefail; if [ -e \"$HOME/.config/anix\" ]; then mv \"$HOME/.config/anix\" \"$HOME/.config/anix.bak.$(date +%Y%m%d%H%M%S).$$\"; fi; mv \"$HOME/.config/anix.new\" \"$HOME/.config/anix\"",
-    ])?;
+    let swap = remote.key_run(&[&format!(
+        "set -euo pipefail; if [ -e \"{dir}\" ]; then mv \"{dir}\" \"{dir}.bak.$(date +%Y%m%d%H%M%S).$$\"; fi; mv \"{dir}.new\" \"{dir}\"",
+        dir = checkout::remote_config_dir()
+    )])?;
     if !swap.ok() {
         bail!("could not move the new checkout into place on the Mac");
     }
@@ -638,7 +650,7 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
             secrets::SOPS_REL,
             secrets::SECRETS_REL,
         ],
-        "tar -xf - -C \"$HOME/.config/anix\"",
+        &format!("tar -xf - -C \"{}\"", checkout::remote_config_dir()),
     )?;
     // sops-nix on Darwin runs as root and reads the key file. Keep the host
     // key as the normal recipient; the personal key is the fallback for a Mac
@@ -843,7 +855,7 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     ])?;
     remote.key_run_stdin(
         "cat > \"$HOME/anix-first-switch/first-switch.command\"",
-        FIRST_SWITCH.as_bytes(),
+        first_switch_script().as_bytes(),
     )?;
     remote.key_run(&["chmod +x \"$HOME/anix-first-switch/first-switch.command\""])?;
 
@@ -1436,8 +1448,9 @@ fn remote_target(host: &str, user: &str) -> String {
 }
 
 fn read_mac_local(ui: &Ui, remote: &Remote, name: &str) -> Result<Option<String>> {
+    let dir = checkout::remote_config_dir();
     let command = format!(
-        "if [ -e \"$HOME/.config/anix/local/{name}\" ]; then printf '1\\n'; cat \"$HOME/.config/anix/local/{name}\"; else printf '0\\n'; fi"
+        "if [ -e \"{dir}/local/{name}\" ]; then printf '1\\n'; cat \"{dir}/local/{name}\"; else printf '0\\n'; fi"
     );
     let output = remote.key_capture(&[command.as_str()])?;
     if !output.success() {
@@ -1498,8 +1511,9 @@ fn remote_anix(user: &str, command: &str) -> String {
 /// then writes the text it already read.
 fn remote_link(remote: &Remote, name: &str) -> Option<(String, bool)> {
     // macOS readlink has no -f; resolve one level with cd/pwd instead.
+    let dir = checkout::remote_config_dir();
     let command = format!(
-        "target=$(readlink \"$HOME/.config/anix/local/{name}\") || exit 1; case \"$target\" in /*) resolved=$target ;; *) resolved=\"$HOME/.config/anix/local/$target\" ;; esac; [ -e \"$resolved\" ] || exit 1; dir=$(CDPATH= cd \"$(dirname \"$resolved\")\" && pwd -P) || exit 1; resolved=$dir/$(basename \"$resolved\"); case \"$resolved\" in \"$HOME/.config/anix\"|\"$HOME/.config/anix/\"*) printf '1\\n' ;; *) printf '0\\n' ;; esac; printf '%s\\n' \"$target\""
+        "target=$(readlink \"{dir}/local/{name}\") || exit 1; case \"$target\" in /*) resolved=$target ;; *) resolved=\"{dir}/local/$target\" ;; esac; [ -e \"$resolved\" ] || exit 1; dir=$(CDPATH= cd \"$(dirname \"$resolved\")\" && pwd -P) || exit 1; resolved=$dir/$(basename \"$resolved\"); case \"$resolved\" in \"{dir}\"|\"{dir}/\"*) printf '1\\n' ;; *) printf '0\\n' ;; esac; printf '%s\\n' \"$target\""
     );
     let output = remote.key_capture(&[command.as_str()]).ok()?;
     if !output.success() {
@@ -1572,8 +1586,8 @@ fn restore_mac_local(
     if !links.is_empty() {
         let mut command = format!("set -e; mkdir -p \"{checkout}/local\"");
         for (name, target) in &links {
-            // `checkout` is the literal `$HOME/.config/anix.new`; quote it
-            // with double quotes so the remote shell expands HOME. A
+            // `checkout` is the staged config checkout (`$HOME/.config/anix-config.new`);
+            // quote it with double quotes so the remote shell expands HOME. A
             // single-quoted path created a literal `$HOME` directory and the
             // link was silently lost.
             let path = format!("\"{checkout}/local/{name}\"");
@@ -1600,4 +1614,19 @@ fn restore_mac_local(
         ui.ok("Mac Rex enrolment state preserved");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_switch_uses_the_config_checkout() {
+        let script = first_switch_script();
+        assert!(
+            script.contains("path:$HOME/.config/anix-config#"),
+            "{script}"
+        );
+        assert!(!script.contains("path:$HOME/.config/anix#"), "{script}");
+    }
 }

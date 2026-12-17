@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 
+use crate::checkout;
 use crate::config::Config;
 use crate::nix;
 use crate::proc::{self, Mode};
@@ -86,6 +87,10 @@ pub fn rebuild(
                     "tar -C {} --exclude=.git --exclude=node_modules --exclude=target --exclude='result*' --exclude=local -cf - .",
                     quote(&root.display().to_string())
                 );
+                let config_dir = checkout::remote_config_dir();
+                let unpack = format!(
+                    "set -e; mkdir -p \"{config_dir}\"; tar -xf - -C \"{config_dir}\""
+                );
                 let ssh = ui.command(
                     "ssh",
                     &[
@@ -98,7 +103,7 @@ pub fn rebuild(
                         "-p",
                         "4597",
                         target.as_str(),
-                        "set -e; mkdir -p \"$HOME/.config/anix\"; tar -xf - -C \"$HOME/.config/anix\"",
+                        unpack.as_str(),
                     ],
                 );
                 let ran = ui.run(
@@ -305,12 +310,13 @@ pub fn rebuild(
                 "tar -C {} --exclude=.git --exclude='./pkgs/*/target' --exclude='./result*' --exclude=./local/host.toml --exclude=./local/rex-enrol.json --exclude=./local/rex-enrol.lock -cf - .",
                 quote(&root.display().to_string())
             );
+            let config_dir = checkout::remote_config_dir();
+            let unpack = format!(
+                "set -e; mkdir -p \"{config_dir}\"; tar -xf - -C \"{config_dir}\""
+            );
             let ssh = ui.command(
                 "ssh",
-                &[
-                    cfg.mac_host.as_str(),
-                    "set -e; mkdir -p \"$HOME/.config/anix\"; tar -xf - -C \"$HOME/.config/anix\"",
-                ],
+                &[cfg.mac_host.as_str(), unpack.as_str()],
             );
             let ran = ui.run(
                 "bash",
@@ -406,10 +412,11 @@ fn remote_linux_rebuild_script(json: bool) -> String {
          sudo install -d -m 700 /var/lib/anix-tmp\n\
          sudo install -d -m 755 /var/lib/anix-build\n\
          sudo env TMPDIR=/var/lib/anix-tmp PATH=/run/current-system/sw/bin:/usr/bin:/bin \\\n\
-           nixos-rebuild switch --flake \"path:$HOME/.config/anix#anix\" \\\n\
+           nixos-rebuild switch --flake \"{flake}\" \\\n\
            --option build-dir /var/lib/anix-build 2>&1 | tee \"$log\"\n\
          rc=$?\n\
-         {failure_tail}exit $rc"
+         {failure_tail}exit $rc",
+        flake = checkout::remote_config_flake("anix"),
     )
 }
 
@@ -435,7 +442,7 @@ fn remote_rebuild_script(attr: &str, use_rom: bool, json: bool) -> String {
          log=\"$state/anix/rebuild.log\"\n\
          mkdir -p \"$(dirname \"$log\")\"\n\
          sudo -v || exit 1\n\
-         flake=\"path:$HOME/.config/anix#{attr}\"\n\
+         flake=\"{flake}\"\n\
          rom_ok=0\n\
          if {use_rom}; then\n\
            if command -v rom >/dev/null 2>&1; then\n\
@@ -451,7 +458,7 @@ fn remote_rebuild_script(attr: &str, use_rom: bool, json: bool) -> String {
            rc=$?\n\
          fi\n\
          {failure_tail}exit $rc",
-        attr = attr,
+        flake = checkout::remote_config_flake(attr),
         use_rom = if use_rom { "true" } else { "false" },
     )
 }
@@ -549,7 +556,8 @@ fn rebuild_mac_local(ui: &Ui, nix: &nix::Nix) -> Result<u8> {
 
 /// A log under `$XDG_STATE_HOME/anix` (or `~/.local/state/anix`). With neither
 /// variable the temporary directory keeps the log out of the checkout and the
-/// current directory.
+/// current directory. The `anix` directory is app-owned state, not the config
+/// checkout.
 pub(crate) fn state_log(name: &str) -> PathBuf {
     let state = env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -1085,6 +1093,20 @@ mod tests {
             assert!(!stderr.contains("read-only variable"), "{stderr}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_remote_rebuild_scripts_use_the_config_checkout() {
+        for script in [
+            remote_linux_rebuild_script(false),
+            remote_rebuild_script("amac", false, false),
+        ] {
+            assert!(
+                script.contains("$HOME/.config/anix-config#"),
+                "{script}"
+            );
+            assert!(!script.contains("$HOME/.config/anix#"), "{script}");
+        }
     }
 
     #[test]

@@ -479,6 +479,24 @@ fn managed_path(home: Option<&Path>, explicit: Option<&Path>) -> Option<PathBuf>
     }
 }
 
+/// The config checkout as a remote shell sees it. `$HOME` is left for the
+/// remote host to expand, so this is a literal, not the local managed path.
+/// Every staging and backup path beside it derives from this base.
+pub(crate) fn remote_config_dir() -> &'static str {
+    "$HOME/.config/anix-config"
+}
+
+/// A path beside the remote config checkout: `.new` for the staged copy,
+/// `.stage.$$` for a transfer, `.bak.<timestamp>.<pid>` for the swap backup.
+pub(crate) fn remote_config_beside(suffix: &str) -> String {
+    format!("{}{suffix}", remote_config_dir())
+}
+
+/// The flake ref for a config checkout on a remote host.
+pub(crate) fn remote_config_flake(attr: &str) -> String {
+    format!("path:{}#{attr}", remote_config_dir())
+}
+
 /// Two paths name the same directory when their canonical forms match. A
 /// canonicalization failure falls back to the literal paths.
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -1494,6 +1512,27 @@ mod tests {
             Some(PathBuf::from("/home/x/.config/anix-config"))
         );
         assert_eq!(managed_path(None, None), None);
+    }
+
+    #[test]
+    fn remote_config_paths_derive_from_one_base() {
+        assert_eq!(remote_config_dir(), "$HOME/.config/anix-config");
+        assert_eq!(
+            remote_config_beside(".new"),
+            "$HOME/.config/anix-config.new"
+        );
+        assert_eq!(
+            remote_config_beside(".stage.$$"),
+            "$HOME/.config/anix-config.stage.$$"
+        );
+        assert_eq!(
+            remote_config_beside(".bak.20260101000000.42"),
+            "$HOME/.config/anix-config.bak.20260101000000.42"
+        );
+        assert_eq!(
+            remote_config_flake("anix"),
+            "path:$HOME/.config/anix-config#anix"
+        );
     }
 
     #[test]
