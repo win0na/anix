@@ -21,6 +21,26 @@ append_host() {
   printf '\n%s\n' "$1" >>hosts/inventory.toml
 }
 
+# A local app checkout for the template's anix input. The archive holds the
+# committed set only, so local/ and untracked files never reach the
+# world-readable store, and no network is needed.
+app_checkout() {
+  app=$BATS_TEST_TMPDIR/anix
+  mkdir -p "$app"
+  if git -C "$ANIX_E2E_SOURCE" rev-parse --git-dir >/dev/null 2>&1; then
+    git -C "$ANIX_E2E_SOURCE" archive HEAD | tar -x -C "$app"
+  else
+    tar -C "$ANIX_E2E_SOURCE" --exclude=.git --exclude=./local --exclude=./target \
+      -cf - . | tar -xf - -C "$app"
+  fi
+  printf '%s\n' "$app"
+}
+
+nix_eval() {
+  nix --extra-experimental-features 'nix-command flakes' eval --json \
+    --override-input anix "path:$app" "path:$repo$1" --apply "$2"
+}
+
 @test "the shipped template validates" {
   run "$ANIX_CLI" --config-dir "$repo" ios config validate
   [ "$status" -eq 0 ]
@@ -78,4 +98,22 @@ TOML
   run "$ANIX_CLI" --config-dir "$repo" ios config show
   [ "$status" -eq 0 ]
   assert_contains "$output" "alocal-phone"
+}
+
+@test "the template flake declares a configuration for every host" {
+  app=$(app_checkout)
+  run nix_eval '#nixosConfigurations' builtins.attrNames
+  [ "$status" -eq 0 ]
+  for host in atemplate-nixos atemplate-wsl atemplate-ios; do
+    assert_contains "$output" "\"$host\""
+  done
+  run nix_eval '#darwinConfigurations' builtins.attrNames
+  [ "$status" -eq 0 ]
+  assert_contains "$output" '"atemplate-darwin"'
+}
+
+@test "the template check script passes" {
+  app=$(app_checkout)
+  run ./scripts/check.sh --override-input anix "path:$app"
+  [ "$status" -eq 0 ]
 }
