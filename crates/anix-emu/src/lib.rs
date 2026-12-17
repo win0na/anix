@@ -15,7 +15,7 @@
 //! - [`syscall`]: Linux ABI translation for the implemented subset.
 //! - [`vfs`]: the guest-rooted virtual filesystem and mount table.
 //! - [`jit`]: the JIT launch probe and executable code cache.
-//! - [`pty`], [`net`], [`host`]: host bridges.
+//! - [`pty`], [`net`], [`host`], [`surface`]: host bridges.
 
 pub mod cpu;
 pub mod host;
@@ -26,6 +26,7 @@ pub mod net;
 pub mod pipe;
 pub mod process;
 pub mod pty;
+pub mod surface;
 pub mod syscall;
 pub mod vfs;
 
