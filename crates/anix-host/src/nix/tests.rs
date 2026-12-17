@@ -446,8 +446,12 @@ fn write_script(root: &Path, name: &str, body: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
     }
-    fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    // Write then rename, so an exec in another test never sees a script that
+    // is still open for writing (the transient ETXTBSY race).
+    let temp = path.with_extension("writing");
+    fs::write(&temp, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+    fs::set_permissions(&temp, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&temp, &path).unwrap();
 }
 
 fn steps(names: &[&str]) -> Vec<ActivationStep> {

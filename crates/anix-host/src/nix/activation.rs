@@ -124,12 +124,29 @@ impl Activation {
                 continue;
             }
             let script = resolve_script(&root, &step.script)?;
-            let output = Command::new(&script)
-                .current_dir(&root)
-                .env_clear()
-                .envs(step_environment(&self.env_allowlist, &root))
-                .output()
-                .map_err(|source| ActivationError::io(&script, "run", source))?;
+            // Linux reports a transient ETXTBSY when another thread holds a
+            // write descriptor to a just-written script at exec time, so
+            // retry briefly instead of failing the activation.
+            let mut attempt = 0;
+            let output = loop {
+                match Command::new(&script)
+                    .current_dir(&root)
+                    .env_clear()
+                    .envs(step_environment(&self.env_allowlist, &root))
+                    .output()
+                {
+                    Ok(output) => break output,
+                    Err(source)
+                        if source.raw_os_error() == Some(26) && attempt < 20 =>
+                    {
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(source) => {
+                        return Err(ActivationError::io(&script, "run", source));
+                    }
+                }
+            };
             let success = output.status.success();
             report.steps.push(StepOutcome {
                 name: step.name.clone(),
