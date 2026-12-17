@@ -646,13 +646,16 @@ The workflow has these jobs:
   find the `.xctestrun` in DerivedData, and run unit and UI tests with
   `xcodebuild test-without-building`. Re-run key UI tests in dark appearance
   with `simctl ui ... appearance dark`, export screenshots with
-  `xcresulttool export attachments`, shut down simulators in an always step,
-  then repeat on an iPhone 18 Pro Max. Simulator tests use fixture data and do
-  not require device capabilities.
+  `xcresulttool export attachments`. Start `xcrun simctl io <device> recordVideo`
+  around selected interaction flows and before-and-after layout-shift captures,
+  and stop each recording when its flow finishes. Shut down simulators in an
+  always step, then repeat on an iPhone 18 Pro Max. Simulator tests use fixture
+  data and do not require device capabilities.
 - Artifacts: upload a `simulator` artifact with iPad and iPhone light and dark
-  screenshots, `xcodebuild.log`, and boot logs on every run. Upload separate
-  `.xcresult` bundles such as `simulator-xcresult` on failure. Always upload
-  available logs and stop simulators, and pin upload actions by commit SHA.
+  screenshots, interaction and layout-shift recordings, `xcodebuild.log`, and
+  boot logs on every run. Upload separate `.xcresult` bundles such as
+  `simulator-xcresult` on failure. Always upload available logs, stop
+  recordings and simulators, and pin upload actions by commit SHA.
 - FFI bindings: generated C headers and Swift bindings from UniFFI are
   committed under `apps/ios/Sources/AnixCore/Generated`. CI regenerates them
   with the pinned UniFFI generator from `nix/toolchains.lock`, runs
@@ -1288,14 +1291,34 @@ inside the `anix` app repository, runtime, or config template.
 | `review-animations` | Review motion purpose, easing, duration, interruption, and reduced-motion behavior on UI changes. |
 | `remove-animations` | Subtract motion from keyboard actions, high-frequency surfaces, functional data, and decoration. |
 | `find-animation-opportunities` | Survey for missing useful motion before a polish pass and reject motion that should not exist. |
-| `animation-vocabulary` | Use consistent motion terms in review notes, design decisions, and UI documentation. |
+| `animation-vocabulary` | Look up exact motion terms when naming findings in review notes and design discussion; glossary only, not a design or build pass. |
 
 The remaining host skills (`animate`, `animate-expo`, `animation-performance`,
 `ask-emil`, `ask-sonner`, `learn-taste`, `mobile-native`, `pick-ui-library`,
 `prototype`) stay installed but are not phase requirements for this native
 SwiftUI plan.
 
+Several adopted skills use web examples and browser tooling. Apply their
+principles through native iOS equivalents; do not copy browser APIs or
+measurement tools literally. `apple-design` maps CSS, Pointer Events, and
+Motion examples to SwiftUI controls, materials, animations, and UIKit
+gestures. `gestures` maps React drag examples to SwiftUI and UIKit gestures,
+sheets, reorder, and drag-and-drop with touch and pointer tracking.
+`review-animations` maps CSS transition and `prefers-reduced-motion` checks to
+SwiftUI animation and transition review and the system Reduce Motion setting.
+`fix-layout-shift` maps browser throttling, layout-instability observers, and
+viewport widths to fixture-driven slow data updates, before-and-after
+screenshots or recordings, and compact and regular size classes on simulator
+and device.
+
 ### Required reviews and evidence
+
+Each UI phase covers five required lanes: design (`apple-design`,
+`emil-design-eng`), Swift (`write-swift`), interaction (`gestures`,
+`choreograph`, `interrupt-ui`), layout stress (`break-ui`,
+`fix-layout-shift`), and motion review (`improve-animations`,
+`find-animation-opportunities`, `review-animations`, `remove-animations`,
+`animation-vocabulary`).
 
 - Design lane applies `apple-design` and `emil-design-eng` to shell, windows,
   panels, sheets, dialogs, and settings surfaces.
@@ -1305,15 +1328,15 @@ SwiftUI plan.
   gesture, sheet, drag, window move, and workspace switching changes.
 - Layout stress lane applies `break-ui` and `fix-layout-shift` to fixture
   screens, status items, lists, forms, and panels at compact and regular widths.
-- Motion review applies `review-animations` to motion-bearing changes and
-  `remove-animations` during polish. `improve-animations` and
-  `find-animation-opportunities` run at the start of Phase 2 and Phase 4 UI
-  passes, with `animation-vocabulary` naming findings.
-- Each UI phase records review notes in its PR or phase checklist: skills
-  applied, findings fixed, intentional motion kept, skipped skills with a
-  reason, and links to GitHub Actions screenshots, recorded interactions, or
-  device checkpoint output. Missing notes block phase exit. CI does not invoke
-  skills automatically.
+- Motion review runs `improve-animations` and `find-animation-opportunities` at
+  the start of Phase 2 and Phase 4 UI passes, uses `animation-vocabulary` to
+  name findings, applies `review-animations` to motion-bearing changes, and
+  subtracts excess with `remove-animations` during polish.
+- Each UI phase records review notes in its PR or phase checklist for all five
+  lanes: skills applied, findings fixed, intentional motion kept, skipped
+  skills with a reason, and links to GitHub Actions screenshots, simulator
+  interaction recordings, or device checkpoint output. Missing lane notes block
+  phase exit. CI does not invoke skills automatically.
 
 ## Implementation phases
 
@@ -1374,9 +1397,13 @@ physical-device checkpoints.
 - Add the JIT launch probe, write-protection and cache-flush paths, fallback
   behavior, and runtime status reporting.
 - Build the minimal SwiftUI shell, scene lifecycle, first-run wizard, and
-  background bootstrap progress. Apply `apple-design`, `emil-design-eng`,
-  `write-swift`, `review-animations`, and `fix-layout-shift`; record review
-  notes with simulator screenshots and reduced-motion behavior.
+  background bootstrap progress. Cover all five required review lanes: design
+  with `apple-design` and `emil-design-eng`, Swift with `write-swift`,
+  interaction with `gestures`, `choreograph`, and `interrupt-ui` as features
+  apply, layout stress with `break-ui` and `fix-layout-shift`, and motion
+  review with `review-animations`, `remove-animations`, and
+  `animation-vocabulary`. Record notes with simulator screenshots and
+  reduced-motion behavior.
 - Add the secret and SSH broker with Keychain and Secure Enclave P-256 keys,
   plus guest broker socket authorization.
 - Add the injectable test protocols and debug fixture launch arguments for
@@ -1385,9 +1412,9 @@ physical-device checkpoints.
 - Run Swift unit and UI tests in the GitHub Actions simulator job on iPad and
   iPhone, and publish screenshot and result artifacts.
 
-Exit criteria: the minimal shell, wizard, and bootstrap progress pass design
-and motion review notes, worst-case fixture checks, reduced-motion checks, and
-the simulator UI suite.
+Exit criteria: the minimal shell, wizard, and bootstrap progress pass recorded
+design, Swift, interaction, layout stress, and motion review notes;
+worst-case fixture checks; reduced-motion checks; and the simulator UI suite.
 
 First physical-device milestone: install the IPA on a real device, complete
 bootstrap from the embedded userland, open the native terminal, run a local
@@ -1407,33 +1434,50 @@ shell and Nix command, and complete a local Nix build.
   notification bridges, and capability probes.
 - Start performance parity work early with interpreter tuning, GPU fast paths,
   and device benchmarks.
+- Apply all five required review lanes to the desktop shell and compact
+  fallback: design (`apple-design`, `emil-design-eng`), Swift (`write-swift`),
+  interaction (`gestures`, `choreograph`, `interrupt-ui`), layout stress
+  (`break-ui`, `fix-layout-shift`), and motion review (`improve-animations`,
+  `find-animation-opportunities`, `review-animations`, `remove-animations`,
+  `animation-vocabulary`).
 - Apply `gestures`, `choreograph`, and `interrupt-ui` to workspace switching,
   scene transitions, window moves, sheets, sidebar, dock, and Files
   drag-and-drop. Verify interruption halfway through each transition.
 - Apply `break-ui` and `fix-layout-shift` to shell chrome, launcher cards,
   workspace cards, dock badges, status items, and compact hub fixtures with
   long labels, non-Latin text, emoji, zero items, and large counts.
-- Run `improve-animations`, `find-animation-opportunities`, `review-animations`,
-  `remove-animations`, and `animation-vocabulary` across the desktop shell and
-  compact fallback. Record kept, removed, and rejected motion.
+- Apply `apple-design` and `emil-design-eng` to shell chrome, launcher, dock,
+  sidebar, sheets, dialogs, and compact hub; apply `write-swift` to all Swift
+  changes.
+- Run `improve-animations` and `find-animation-opportunities` at the start of
+  the phase, use `animation-vocabulary` to name findings, apply
+  `review-animations` to motion-bearing changes, and use `remove-animations` to
+  subtract excess. Record kept, removed, and rejected motion.
 
 Exit criteria: a physical device opens Wayland and XWayland sample apps as
 guest scenes, workspace switching uses scene activation or the single-scene
 fallback without pretending OS-level hide, the GPU probe selects VirGL, Venus,
 or llvmpipe and renders a test frame, an audio route plays and captures, the
 iPhone compact hub fallback passes simulator UI tests with fixture data, and
-light and dark screenshot artifacts cover the shell and compact layout. Design,
-gesture, layout stress, interruption, and motion review notes cover the shell
-with simulator screenshots and reduced-motion checks.
+light and dark screenshot artifacts cover the shell and compact layout. Design
+(`apple-design`, `emil-design-eng`), Swift (`write-swift`), interaction
+(`gestures`, `choreograph`, `interrupt-ui`), layout stress (`break-ui`,
+`fix-layout-shift`), and motion review (`improve-animations`,
+`find-animation-opportunities`, `review-animations`, `remove-animations`,
+`animation-vocabulary`) notes cover the shell with simulator screenshots,
+interaction recordings, and reduced-motion checks.
 
 ### Phase 3: host hub and integrations
 
 - Build the full host hub UI and host onboarding wizards.
-- Apply `write-swift`, `apple-design`, `emil-design-eng`, `break-ui`,
-  `fix-layout-shift`, `review-animations`, and `interrupt-ui` to host hub,
-  provisioning forms, live logs, secret dialogs, settings, and Files surfaces.
-  Test modal and sheet interruption plus worst-case host names, paths, and log
-  values.
+- Apply all five required review lanes to host hub, provisioning forms, live
+  logs, secret dialogs, settings, and Files surfaces: design (`apple-design`,
+  `emil-design-eng`), Swift (`write-swift`), interaction (`gestures`,
+  `choreograph`, `interrupt-ui`), layout stress (`break-ui`,
+  `fix-layout-shift`), and motion review (`improve-animations`,
+  `find-animation-opportunities`, `review-animations`, `remove-animations`,
+  `animation-vocabulary`). Test modal and sheet interruption plus worst-case
+  host names, paths, and log values.
 - Add provisioning for fresh NixOS over SSH, Mac prep, the `awin` Windows and
   `awsl` WSL installer flow, and iOS GitHub Releases bootstrap with preflight,
   host key pinning, typed destructive confirmations, and installer
@@ -1456,9 +1500,12 @@ replay, and host mismatch; broker tests approve and deny sensitive operations
 as specified; repository switching preserves per-repo namespaces and checks
 dirty state; iCloud, background keepalive, and capability fallbacks work or are
 explicitly marked unavailable on the current provisioning profile; and audit
-records redact secrets. Design, layout stress, motion, and interruption review
-notes cover host hub, provisioning, logs, dialogs, settings, and Files
-surfaces.
+records redact secrets. Design (`apple-design`, `emil-design-eng`), Swift
+(`write-swift`), interaction (`gestures`, `choreograph`, `interrupt-ui`),
+layout stress (`break-ui`, `fix-layout-shift`), and motion review
+(`improve-animations`, `find-animation-opportunities`, `review-animations`,
+`remove-animations`, `animation-vocabulary`) notes cover host hub, provisioning,
+logs, dialogs, settings, and Files surfaces.
 
 ### Phase 4: parity, hardening, and release
 
@@ -1468,10 +1515,18 @@ surfaces.
 - Harden Nix builds on device, thermal and memory limits, jetsam handling, and
   suspension behavior.
 - Add performance benchmarks and tune JIT, GPU, and startup paths.
-- Close motion and polish review with `review-animations`,
-  `remove-animations`, and `improve-animations`; confirm every UI phase has
-  recorded skill review notes linked to screenshots, recordings, or device
-  checkpoints.
+- Apply all five required review lanes to the final UI pass: design
+  (`apple-design`, `emil-design-eng`), Swift (`write-swift`), interaction
+  (`gestures`, `choreograph`, `interrupt-ui`), layout stress (`break-ui`,
+  `fix-layout-shift`), and motion review (`improve-animations`,
+  `find-animation-opportunities`, `review-animations`, `remove-animations`,
+  `animation-vocabulary`). At the start of the pass, run
+  `improve-animations` and `find-animation-opportunities` with
+  `animation-vocabulary` naming findings; close with `review-animations` and
+  `remove-animations`.
+- Confirm every UI phase has recorded notes for design, Swift, interaction,
+  layout stress, and motion review linked to screenshots, interaction
+  recordings, or device checkpoints.
 - Complete the GitHub Actions workflow with pinned Swift, Rust, Vale, XcodeGen,
   and action SHAs; Linux checks and actionlint; simulator unit and UI tests on
   iPad Pro 13-inch (M5) and iPhone 18 Pro Max with light and dark screenshot
@@ -1488,9 +1543,10 @@ surfaces.
 Exit criteria: every parity matrix row has a status, both repository gates are
 green, CI release publishes the signed-provenance artifacts and validated
 AltStore `source.json`, migration of `awsl`, `apc`, `awin`, `amac`,
-`amac-intel`, and iOS entries is complete, every UI phase has recorded skill
-review notes with artifact evidence, the manual device checklist is checked
-off, and the merge is approved.
+`amac-intel`, and iOS entries is complete, every UI phase has recorded design,
+Swift, interaction, layout stress, and motion review notes with artifact
+evidence, the manual device checklist is checked off, and the merge is
+approved.
 
 ## Verification
 
@@ -1509,9 +1565,10 @@ has documented manual physical-device checks:
   dark appearance checks, the first-run wizard, shell and workspace switching,
   Files browser, compact hub fallback states, capability fallback states, and
   the single-scene fallback.
-- GitHub Actions uploads screenshots, logs, and separate `.xcresult` failure
-  bundles as simulator artifacts. UI changes cite those artifacts; there is no
-  local simulator or Mac.
+- GitHub Actions uploads screenshots, interaction and layout-shift
+  recordings, logs, and separate `.xcresult` failure bundles as simulator
+  artifacts. UI changes cite those artifacts; there is no local simulator or
+  Mac.
 - GitHub Actions Linux checks cover Rust, Swift where available, Nix
   evaluation, shell, config, docs, and generated CLI blocks. A separate
   actionlint job validates the workflow. The device job validates IPA structure,
