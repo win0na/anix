@@ -7,3 +7,4 @@ pub mod inventory;
 pub mod nix;
 pub mod preferences;
 pub mod provision;
+pub mod secrets;
