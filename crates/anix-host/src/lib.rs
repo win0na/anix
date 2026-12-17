@@ -4,3 +4,4 @@ pub mod bootstrap;
 pub mod broker;
 pub mod inventory;
 pub mod nix;
+pub mod provision;
