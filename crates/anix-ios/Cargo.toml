@@ -10,3 +10,4 @@ name = "anix_ios"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
+anix-emu = { path = "../anix-emu" }

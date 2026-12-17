@@ -42,6 +42,9 @@ dependencies = [
 [[package]]
 name = "anix-ios"
 version = "0.1.0"
+dependencies = [
+ "anix-emu",
+]
 
 [[package]]
 name = "anstream"
