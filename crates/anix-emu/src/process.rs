@@ -124,6 +124,16 @@ impl FileTable {
             _ => false,
         }
     }
+
+    /// Closes every descriptor.
+    ///
+    /// Dropping the open file descriptions releases the advisory locks they
+    /// hold, so this is the cleanup for process exit and crashes.
+    pub fn close_all(&mut self) {
+        for slot in &mut self.entries {
+            *slot = None;
+        }
+    }
 }
 
 impl Default for FileTable {
@@ -273,6 +283,8 @@ impl Process {
                     for thread in &mut self.threads {
                         thread.exited = true;
                     }
+                    // A crashed guest must not keep advisory locks alive.
+                    self.fds.close_all();
                     return RunOutcome::Exited(status);
                 }
             }

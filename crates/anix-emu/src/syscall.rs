@@ -2,8 +2,12 @@
 //!
 //! [`Kernel`] dispatches on the guest's `x8` with arguments in `x0` through
 //! `x5` and writes the result back to `x0` (a negative errno on failure). The
-//! implemented subset is the vertical slice: `write`, `read`, `exit`,
-//! `exit_group`, `getpid`, `brk`, `clock_gettime`, `close` and `openat`.
+//! implemented subset covers the vertical slice (`write`, `read`, `exit`,
+//! `exit_group`, `getpid`, `brk`, `clock_gettime`, `close`, `openat`) plus the
+//! VFS metadata calls from the plan's "Store, VFS, and bootstrap" section:
+//! `mkdirat`, `unlinkat`, `renameat`, `renameat2`, `linkat`, `symlinkat`,
+//! `readlinkat`, `fchmodat`, `fchownat`, `utimensat`, `fstatat`, `fstat`,
+//! `statx`, the `user.` extended attribute calls, and `flock`/`fcntl` locks.
 //! Unknown numbers return `ENOSYS`; nothing here panics on guest input.
 
 use std::io;
@@ -12,7 +16,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::host::Host;
 use crate::process::{FileDescriptor, Process};
-use crate::vfs::Vfs;
+use crate::vfs::{
+    self, GuestMetadata, GuestTimestamp, LockKind, LockSpec, RenameFlags, SetTime, Vfs,
+    XattrFlags, MAX_XATTR_NAME, MAX_XATTR_VALUE,
+};
 
 /// Outcome of translating one syscall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,14 +38,20 @@ pub mod errno {
     pub const ENOENT: i32 = 2;
     /// I/O error.
     pub const EIO: i32 = 5;
+    /// Argument list too long.
+    pub const E2BIG: i32 = 7;
     /// Bad file descriptor.
     pub const EBADF: i32 = 9;
+    /// Resource temporarily unavailable.
+    pub const EAGAIN: i32 = 11;
     /// Permission denied.
     pub const EACCES: i32 = 13;
     /// Bad address.
     pub const EFAULT: i32 = 14;
     /// File exists.
     pub const EEXIST: i32 = 17;
+    /// Invalid cross-device link.
+    pub const EXDEV: i32 = 18;
     /// Not a directory.
     pub const ENOTDIR: i32 = 20;
     /// Is a directory.
@@ -47,14 +60,68 @@ pub mod errno {
     pub const EINVAL: i32 = 22;
     /// Read-only filesystem.
     pub const EROFS: i32 = 30;
+    /// Numerical result out of range.
+    pub const ERANGE: i32 = 34;
     /// Function not implemented.
     pub const ENOSYS: i32 = 38;
+    /// Directory not empty.
+    pub const ENOTEMPTY: i32 = 39;
     /// Too many levels of symbolic links.
     pub const ELOOP: i32 = 40;
+    /// No data available.
+    pub const ENODATA: i32 = 61;
+    /// Operation not supported.
+    pub const ENOTSUP: i32 = 95;
 }
 
 /// aarch64 Linux system call numbers implemented by the runtime.
 pub mod nr {
+    /// `setxattr`.
+    pub const SETXATTR: u64 = 5;
+    /// `lsetxattr`.
+    pub const LSETXATTR: u64 = 6;
+    /// `fsetxattr`.
+    pub const FSETXATTR: u64 = 7;
+    /// `getxattr`.
+    pub const GETXATTR: u64 = 8;
+    /// `lgetxattr`.
+    pub const LGETXATTR: u64 = 9;
+    /// `fgetxattr`.
+    pub const FGETXATTR: u64 = 10;
+    /// `listxattr`.
+    pub const LISTXATTR: u64 = 11;
+    /// `llistxattr`.
+    pub const LLISTXATTR: u64 = 12;
+    /// `flistxattr`.
+    pub const FLISTXATTR: u64 = 13;
+    /// `removexattr`.
+    pub const REMOVEXATTR: u64 = 14;
+    /// `lremovexattr`.
+    pub const LREMOVEXATTR: u64 = 15;
+    /// `fremovexattr`.
+    pub const FREMOVEXATTR: u64 = 16;
+    /// `fcntl`.
+    pub const FCNTL: u64 = 25;
+    /// `flock`.
+    pub const FLOCK: u64 = 32;
+    /// `mkdirat`.
+    pub const MKDIRAT: u64 = 34;
+    /// `unlinkat`.
+    pub const UNLINKAT: u64 = 35;
+    /// `symlinkat`.
+    pub const SYMLINKAT: u64 = 36;
+    /// `linkat`.
+    pub const LINKAT: u64 = 37;
+    /// `renameat`.
+    pub const RENAMEAT: u64 = 38;
+    /// `fchmod`.
+    pub const FCHMOD: u64 = 52;
+    /// `fchmodat`.
+    pub const FCHMODAT: u64 = 53;
+    /// `fchownat`.
+    pub const FCHOWNAT: u64 = 54;
+    /// `fchown`.
+    pub const FCHOWN: u64 = 55;
     /// `openat`.
     pub const OPENAT: u64 = 56;
     /// `close`.
@@ -63,6 +130,14 @@ pub mod nr {
     pub const READ: u64 = 63;
     /// `write`.
     pub const WRITE: u64 = 64;
+    /// `readlinkat`.
+    pub const READLINKAT: u64 = 78;
+    /// `newfstatat`.
+    pub const NEWFSTATAT: u64 = 79;
+    /// `fstat`.
+    pub const FSTAT: u64 = 80;
+    /// `utimensat`.
+    pub const UTIMENSAT: u64 = 88;
     /// `exit`.
     pub const EXIT: u64 = 93;
     /// `exit_group`.
@@ -73,10 +148,33 @@ pub mod nr {
     pub const GETPID: u64 = 172;
     /// `brk`.
     pub const BRK: u64 = 214;
+    /// `renameat2`.
+    pub const RENAMEAT2: u64 = 276;
+    /// `statx`.
+    pub const STATX: u64 = 291;
 }
 
 /// `AT_FDCWD`, the `openat` dirfd meaning the current directory.
 pub const AT_FDCWD: i32 = -100;
+
+/// `AT_SYMLINK_NOFOLLOW`: do not follow a final symlink.
+pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+/// `AT_REMOVEDIR`: `unlinkat` removes a directory.
+pub const AT_REMOVEDIR: i32 = 0x200;
+/// `AT_SYMLINK_FOLLOW`: `linkat` follows a symlink source.
+pub const AT_SYMLINK_FOLLOW: i32 = 0x400;
+/// `AT_NO_AUTOMOUNT`: accepted and ignored for `statx`/`fstatat`.
+pub const AT_NO_AUTOMOUNT: i32 = 0x800;
+/// `AT_EMPTY_PATH`: an empty path names the dirfd itself.
+pub const AT_EMPTY_PATH: i32 = 0x1000;
+
+/// `STATX_BASIC_STATS`, the fields the runtime fills.
+pub const STATX_BASIC_STATS: u32 = 0x7ff;
+
+/// `UTIME_NOW`: set the timestamp to the current time.
+pub const UTIME_NOW: i64 = (1 << 30) - 1;
+/// `UTIME_OMIT`: leave the timestamp unchanged.
+pub const UTIME_OMIT: i64 = (1 << 30) - 2;
 
 /// Largest single guest I/O transfer.
 pub const MAX_IO_LEN: u64 = 1 << 20;
@@ -119,6 +217,9 @@ impl<H: Host> Kernel<H> {
         };
 
         if number == nr::EXIT || number == nr::EXIT_GROUP {
+            // Dropping the descriptors releases every advisory lock their open
+            // file descriptions hold.
+            process.fds.close_all();
             process.request_exit(args[0] as i32);
             return DispatchOutcome::Exit(process.exit_status().unwrap_or(0));
         }
@@ -137,6 +238,117 @@ impl<H: Host> Kernel<H> {
             nr::GETPID => process.pid() as i64,
             nr::BRK => sys_brk(process, args[0]),
             nr::CLOCK_GETTIME => self.sys_clock_gettime(process, args[0] as i32, args[1]),
+
+            nr::MKDIRAT => self.sys_mkdirat(process, args[0] as i32, args[1], args[2] as u32),
+            nr::UNLINKAT => {
+                self.sys_unlinkat(process, args[0] as i32, args[1], args[2] as i32)
+            }
+            nr::SYMLINKAT => {
+                self.sys_symlinkat(process, args[0], args[1] as i32, args[2])
+            }
+            nr::LINKAT => self.sys_linkat(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2] as i32,
+                args[3],
+                args[4] as i32,
+            ),
+            nr::RENAMEAT => self.sys_renameat(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2] as i32,
+                args[3],
+                0,
+            ),
+            nr::RENAMEAT2 => self.sys_renameat(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2] as i32,
+                args[3],
+                args[4] as i32,
+            ),
+            nr::FCHMOD => self.sys_fchmod(process, args[0] as i32, args[1] as u32),
+            nr::FCHMODAT => {
+                self.sys_fchmodat(process, args[0] as i32, args[1], args[2] as u32)
+            }
+            nr::FCHOWN => {
+                self.sys_fchown(process, args[0] as i32, args[1] as u32, args[2] as u32)
+            }
+            nr::FCHOWNAT => self.sys_fchownat(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2] as u32,
+                args[3] as u32,
+                args[4] as i32,
+            ),
+            nr::READLINKAT => {
+                self.sys_readlinkat(process, args[0] as i32, args[1], args[2], args[3])
+            }
+            nr::NEWFSTATAT => self.sys_fstatat(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2],
+                args[3] as i32,
+            ),
+            nr::FSTAT => self.sys_fstat(process, args[0] as i32, args[1]),
+            nr::STATX => self.sys_statx(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2] as i32,
+                args[3] as u32,
+                args[4],
+            ),
+            nr::UTIMENSAT => {
+                self.sys_utimensat(process, args[0] as i32, args[1], args[2], args[3] as i32)
+            }
+
+            nr::FCNTL => self.sys_fcntl(process, args[0] as i32, args[1] as i32, args[2]),
+            nr::FLOCK => self.sys_flock(process, args[0] as i32, args[1] as i32),
+
+            nr::SETXATTR => self.sys_setxattr(
+                process, args[0], args[1], args[2], args[3], args[4] as i32, true,
+            ),
+            nr::LSETXATTR => self.sys_setxattr(
+                process, args[0], args[1], args[2], args[3], args[4] as i32, false,
+            ),
+            nr::FSETXATTR => self.sys_fsetxattr(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2],
+                args[3],
+                args[4] as i32,
+            ),
+            nr::GETXATTR => {
+                self.sys_getxattr(process, args[0], args[1], args[2], args[3], true)
+            }
+            nr::LGETXATTR => {
+                self.sys_getxattr(process, args[0], args[1], args[2], args[3], false)
+            }
+            nr::FGETXATTR => self.sys_fgetxattr(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2],
+                args[3],
+            ),
+            nr::LISTXATTR => self.sys_listxattr(process, args[0], args[1], args[2], true),
+            nr::LLISTXATTR => self.sys_listxattr(process, args[0], args[1], args[2], false),
+            nr::FLISTXATTR => {
+                self.sys_flistxattr(process, args[0] as i32, args[1], args[2])
+            }
+            nr::REMOVEXATTR => self.sys_removexattr(process, args[0], args[1], true),
+            nr::LREMOVEXATTR => self.sys_removexattr(process, args[0], args[1], false),
+            nr::FREMOVEXATTR => {
+                self.sys_fremovexattr(process, args[0] as i32, args[1])
+            }
+
             _ => -(errno::ENOSYS) as i64,
         };
 
@@ -196,22 +408,9 @@ impl<H: Host> Kernel<H> {
         flags: i32,
         _mode: u32,
     ) -> i64 {
-        let path_bytes = match process.memory.read_c_string(path_addr, MAX_PATH_LEN) {
-            Ok(bytes) => bytes,
-            Err(_) => return -(errno::EFAULT) as i64,
-        };
-        let path = bytes_to_path(&path_bytes);
-        let base = if path.is_absolute() || dirfd == AT_FDCWD {
-            PathBuf::from("/")
-        } else {
-            match process.fds.get(dirfd) {
-                Some(FileDescriptor::File(file)) => file
-                    .guest_path()
-                    .parent()
-                    .unwrap_or(Path::new("/"))
-                    .to_path_buf(),
-                _ => return -(errno::EBADF) as i64,
-            }
+        let (base, path) = match resolve_at(process, dirfd, path_addr) {
+            Ok(target) => target,
+            Err(errno) => return -(errno) as i64,
         };
         match self.vfs.open(&base, &path, flags) {
             Ok(file) => process.fds.insert(FileDescriptor::File(file)) as i64,
@@ -238,6 +437,589 @@ impl<H: Host> Kernel<H> {
             return -(errno::EFAULT) as i64;
         }
         0
+    }
+
+    // -- VFS metadata calls ---------------------------------------------------
+
+    fn sys_mkdirat(&mut self, process: &mut Process, dirfd: i32, path_addr: u64, mode: u32) -> i64 {
+        let (base, path) = match resolve_at(process, dirfd, path_addr) {
+            Ok(target) => target,
+            Err(errno) => return -(errno) as i64,
+        };
+        match self.vfs.mkdirat(&base, &path, mode) {
+            Ok(()) => 0,
+            Err(err) => -(err.errno()) as i64,
+        }
+    }
+
+    fn sys_unlinkat(
+        &mut self,
+        process: &mut Process,
+        dirfd: i32,
+        path_addr: u64,
+        flags: i32,
+    ) -> i64 {
+        if flags & !AT_REMOVEDIR != 0 {
+            return -(errno::EINVAL) as i64;
+        }
+        let (base, path) = match resolve_at(process, dirfd, path_addr) {
+            Ok(target) => target,
+            Err(errno) => return -(errno) as i64,
+        };
+        let result = if flags & AT_REMOVEDIR != 0 {
+            self.vfs.rmdirat(&base, &path)
+        } else {
+            self.vfs.unlinkat(&base, &path)
+        };
+        match result {
+            Ok(()) => 0,
+            Err(err) => -(err.errno()) as i64,
+        }
+    }
+
+    fn sys_symlinkat(
+        &mut self,
+        process: &mut Process,
+        target_addr: u64,
+        newdirfd: i32,
+        path_addr: u64,
+    ) -> i64 {
+        let target = match read_path(process, target_addr) {
+            Ok(path) => path,
+            Err(errno) => return -(errno) as i64,
+        };
+        let (base, path) = match resolve_at(process, newdirfd, path_addr) {
+            Ok(target) => target,
+            Err(errno) => return -(errno) as i64,
+        };
+        match self.vfs.symlinkat(&target, &base, &path) {
+            Ok(()) => 0,
+            Err(err) => -(err.errno()) as i64,
+        }
+    }
+
+    fn sys_linkat(
+        &mut self,
+        process: &mut Process,
+        olddirfd: i32,
+        old_addr: u64,
+        newdirfd: i32,
+        new_addr: u64,
+        flags: i32,
+    ) -> i64 {
+        if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+            return -(errno::EINVAL) as i64;
+        }
+        let (old_base, old) = match resolve_at(process, olddirfd, old_addr) {
+            Ok(target) => target,
+            Err(errno) => return -(errno) as i64,
+        };
+        let (new_base, new) = match resolve_at(process, newdirfd, new_addr) {
+            Ok(target) => target,
+            Err(errno) => return -(errno) as i64,
+        };
+        match self.vfs.linkat(
+            &old_base,
+            &old,
+            &new_base,
+            &new,
+            flags & AT_SYMLINK_FOLLOW != 0,
+        ) {
+            Ok(()) => 0,
+            Err(err) => -(err.errno()) as i64,
+        }
+    }
+
+    fn sys_renameat(
+        &mut self,
+        process: &mut Process,
+        olddirfd: i32,
+        old_addr: u64,
+        newdirfd: i32,
+        new_addr: u64,
+        flags: i32,
+    ) -> i64 {
+        let rename_flags = match RenameFlags::from_linux(flags) {
+            Ok(flags) => flags,
+            Err(err) => return -(err.errno()) as i64,
+        };
+        let (old_base, old) = match resolve_at(process, olddirfd, old_addr) {
+            Ok(target) => target,
+            Err(errno) => return -(errno) as i64,
+        };
+        let (new_base, new) = match resolve_at(process, newdirfd, new_addr) {
+            Ok(target) => target,
+            Err(errno) => return -(errno) as i64,
+        };
+        match self
+            .vfs
+            .renameat2(&old_base, &old, &new_base, &new, rename_flags)
+        {
+            Ok(()) => 0,
+            Err(err) => -(err.errno()) as i64,
+        }
+    }
+
+    fn sys_fchmod(&mut self, process: &mut Process, fd: i32, mode: u32) -> i64 {
+        match process.fds.get(fd) {
+            Some(FileDescriptor::File(file)) => match file.set_mode(mode) {
+                Ok(()) => 0,
+                Err(err) => -(err.errno()) as i64,
+            },
+            _ => -(errno::EBADF) as i64,
+        }
+    }
+
+    fn sys_fchmodat(
+        &mut self,
+        process: &mut Process,
+        dirfd: i32,
+        path_addr: u64,
+        mode: u32,
+    ) -> i64 {
+        let (base, path) = match resolve_at(process, dirfd, path_addr) {
+            Ok(target) => target,
+            Err(errno) => return -(errno) as i64,
+        };
+        match self.vfs.chmodat(&base, &path, mode) {
+            Ok(()) => 0,
+            Err(err) => -(err.errno()) as i64,
+        }
+    }
+
+    fn sys_fchown(&mut self, process: &mut Process, fd: i32, uid: u32, gid: u32) -> i64 {
+        let _ = (uid, gid);
+        match process.fds.get(fd) {
+            Some(FileDescriptor::File(file)) => match file.clear_setid() {
+                Ok(()) => 0,
+                Err(err) => -(err.errno()) as i64,
+            },
+            _ => -(errno::EBADF) as i64,
+        }
+    }
+
+    fn sys_fchownat(
+        &mut self,
+        process: &mut Process,
+        dirfd: i32,
+        path_addr: u64,
+        uid: u32,
+        gid: u32,
+        flags: i32,
+    ) -> i64 {
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+            return -(errno::EINVAL) as i64;
+        }
+        let path = match read_path(process, path_addr) {
+            Ok(path) => path,
+            Err(errno) => return -(errno) as i64,
+        };
+        if path.as_os_str().is_empty() && flags & AT_EMPTY_PATH != 0 {
+            return match process.fds.get(dirfd) {
+                Some(FileDescriptor::File(file)) => match file.clear_setid() {
+                    Ok(()) => 0,
+                    Err(err) => -(err.errno()) as i64,
+                },
+                _ => -(errno::EBADF) as i64,
+            };
+        }
+        let base = match base_for(process, dirfd, &path) {
+            Ok(base) => base,
+            Err(errno) => return -(errno) as i64,
+        };
+        match self.vfs.chownat(
+            &base,
+            &path,
+            uid_arg(uid),
+            uid_arg(gid),
+            flags & AT_SYMLINK_NOFOLLOW != 0,
+        ) {
+            Ok(()) => 0,
+            Err(err) => -(err.errno()) as i64,
+        }
+    }
+
+    fn sys_readlinkat(
+        &mut self,
+        process: &mut Process,
+        dirfd: i32,
+        path_addr: u64,
+        buffer: u64,
+        size: u64,
+    ) -> i64 {
+        let (base, path) = match resolve_at(process, dirfd, path_addr) {
+            Ok(target) => target,
+            Err(errno) => return -(errno) as i64,
+        };
+        match self.vfs.readlinkat(&base, &path) {
+            Ok(target) => {
+                let bytes = path_bytes(&target);
+                let count = bytes.len().min(size as usize);
+                if count > 0 && process.memory.write(buffer, &bytes[..count]).is_err() {
+                    return -(errno::EFAULT) as i64;
+                }
+                count as i64
+            }
+            Err(err) => -(err.errno()) as i64,
+        }
+    }
+
+    fn sys_fstatat(
+        &mut self,
+        process: &mut Process,
+        dirfd: i32,
+        path_addr: u64,
+        stat_addr: u64,
+        flags: i32,
+    ) -> i64 {
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT) != 0 {
+            return -(errno::EINVAL) as i64;
+        }
+        let path = match read_path(process, path_addr) {
+            Ok(path) => path,
+            Err(errno) => return -(errno) as i64,
+        };
+        let metadata = if path.as_os_str().is_empty() && flags & AT_EMPTY_PATH != 0 {
+            fd_metadata(process, dirfd)
+        } else {
+            let base = match base_for(process, dirfd, &path) {
+                Ok(base) => base,
+                Err(errno) => return -(errno) as i64,
+            };
+            self.vfs
+                .statat(&base, &path, flags & AT_SYMLINK_NOFOLLOW != 0)
+                .map_err(|err| err.errno())
+        };
+        match metadata {
+            Ok(metadata) => write_stat(process, stat_addr, &metadata),
+            Err(errno) => -(errno) as i64,
+        }
+    }
+
+    fn sys_fstat(&mut self, process: &mut Process, fd: i32, stat_addr: u64) -> i64 {
+        match fd_metadata(process, fd) {
+            Ok(metadata) => write_stat(process, stat_addr, &metadata),
+            Err(errno) => -(errno) as i64,
+        }
+    }
+
+    fn sys_statx(
+        &mut self,
+        process: &mut Process,
+        dirfd: i32,
+        path_addr: u64,
+        flags: i32,
+        mask: u32,
+        buffer: u64,
+    ) -> i64 {
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT) != 0 {
+            return -(errno::EINVAL) as i64;
+        }
+        let _ = mask;
+        let path = match read_path(process, path_addr) {
+            Ok(path) => path,
+            Err(errno) => return -(errno) as i64,
+        };
+        let metadata = if path.as_os_str().is_empty() && flags & AT_EMPTY_PATH != 0 {
+            fd_metadata(process, dirfd)
+        } else {
+            let base = match base_for(process, dirfd, &path) {
+                Ok(base) => base,
+                Err(errno) => return -(errno) as i64,
+            };
+            self.vfs
+                .statat(&base, &path, flags & AT_SYMLINK_NOFOLLOW != 0)
+                .map_err(|err| err.errno())
+        };
+        match metadata {
+            Ok(metadata) => {
+                let bytes = statx_bytes(&metadata);
+                if process.memory.write(buffer, &bytes).is_err() {
+                    -(errno::EFAULT) as i64
+                } else {
+                    0
+                }
+            }
+            Err(errno) => -(errno) as i64,
+        }
+    }
+
+    fn sys_utimensat(
+        &mut self,
+        process: &mut Process,
+        dirfd: i32,
+        path_addr: u64,
+        times_addr: u64,
+        flags: i32,
+    ) -> i64 {
+        if flags & !AT_SYMLINK_NOFOLLOW != 0 {
+            return -(errno::EINVAL) as i64;
+        }
+        let (atime, mtime) = match read_times(process, times_addr) {
+            Ok(times) => times,
+            Err(errno) => return -(errno) as i64,
+        };
+        if path_addr == 0 {
+            return match process.fds.get(dirfd) {
+                Some(FileDescriptor::File(file)) => match file.set_times(atime, mtime) {
+                    Ok(()) => 0,
+                    Err(err) => -(err.errno()) as i64,
+                },
+                _ => -(errno::EBADF) as i64,
+            };
+        }
+        let (base, path) = match resolve_at(process, dirfd, path_addr) {
+            Ok(target) => target,
+            Err(errno) => return -(errno) as i64,
+        };
+        match self
+            .vfs
+            .utimensat(&base, &path, atime, mtime, flags & AT_SYMLINK_NOFOLLOW != 0)
+        {
+            Ok(()) => 0,
+            Err(err) => -(err.errno()) as i64,
+        }
+    }
+
+    fn sys_fcntl(&mut self, process: &mut Process, fd: i32, command: i32, arg: u64) -> i64 {
+        if !matches!(command, vfs::F_GETLK | vfs::F_SETLK | vfs::F_SETLKW) {
+            return -(errno::EINVAL) as i64;
+        }
+        let mut buffer = [0u8; 32];
+        if process.memory.read(arg, &mut buffer).is_err() {
+            return -(errno::EFAULT) as i64;
+        }
+        let spec = match decode_flock(&buffer) {
+            Ok(spec) => spec,
+            Err(errno) => return -(errno) as i64,
+        };
+        let result = match process.fds.get(fd) {
+            Some(FileDescriptor::File(file)) => file.fcntl_lock(process.pid(), command, spec),
+            _ => return -(errno::EBADF) as i64,
+        };
+        match result {
+            Ok(conflict) => {
+                if command == vfs::F_GETLK {
+                    encode_flock(&mut buffer, conflict);
+                    if process.memory.write(arg, &buffer).is_err() {
+                        return -(errno::EFAULT) as i64;
+                    }
+                }
+                0
+            }
+            Err(err) => -(err.errno()) as i64,
+        }
+    }
+
+    fn sys_flock(&mut self, process: &mut Process, fd: i32, operation: i32) -> i64 {
+        match process.fds.get(fd) {
+            Some(FileDescriptor::File(file)) => match file.flock(operation) {
+                Ok(()) => 0,
+                Err(err) => -(err.errno()) as i64,
+            },
+            _ => -(errno::EBADF) as i64,
+        }
+    }
+
+    fn sys_setxattr(
+        &mut self,
+        process: &mut Process,
+        path_addr: u64,
+        name_addr: u64,
+        value_addr: u64,
+        size: u64,
+        flags: i32,
+        follow: bool,
+    ) -> i64 {
+        let flags = match decode_xattr_flags(flags) {
+            Ok(flags) => flags,
+            Err(errno) => return -(errno) as i64,
+        };
+        let path = match read_path(process, path_addr) {
+            Ok(path) => path,
+            Err(errno) => return -(errno) as i64,
+        };
+        let name = match read_name(process, name_addr) {
+            Ok(name) => name,
+            Err(errno) => return -(errno) as i64,
+        };
+        let value = match read_value(process, value_addr, size) {
+            Ok(value) => value,
+            Err(errno) => return -(errno) as i64,
+        };
+        let base = Path::new("/");
+        let result = if follow {
+            self.vfs.setxattr(base, &path, &name, &value, flags)
+        } else {
+            self.vfs.lsetxattr(base, &path, &name, &value, flags)
+        };
+        match result {
+            Ok(()) => 0,
+            Err(err) => -(err.errno()) as i64,
+        }
+    }
+
+    fn sys_fsetxattr(
+        &mut self,
+        process: &mut Process,
+        fd: i32,
+        name_addr: u64,
+        value_addr: u64,
+        size: u64,
+        flags: i32,
+    ) -> i64 {
+        let flags = match decode_xattr_flags(flags) {
+            Ok(flags) => flags,
+            Err(errno) => return -(errno) as i64,
+        };
+        let name = match read_name(process, name_addr) {
+            Ok(name) => name,
+            Err(errno) => return -(errno) as i64,
+        };
+        let value = match read_value(process, value_addr, size) {
+            Ok(value) => value,
+            Err(errno) => return -(errno) as i64,
+        };
+        match process.fds.get(fd) {
+            Some(FileDescriptor::File(file)) => match file.setxattr(&name, &value, flags) {
+                Ok(()) => 0,
+                Err(err) => -(err.errno()) as i64,
+            },
+            _ => -(errno::EBADF) as i64,
+        }
+    }
+
+    fn sys_getxattr(
+        &mut self,
+        process: &mut Process,
+        path_addr: u64,
+        name_addr: u64,
+        value_addr: u64,
+        size: u64,
+        follow: bool,
+    ) -> i64 {
+        let path = match read_path(process, path_addr) {
+            Ok(path) => path,
+            Err(errno) => return -(errno) as i64,
+        };
+        let name = match read_name(process, name_addr) {
+            Ok(name) => name,
+            Err(errno) => return -(errno) as i64,
+        };
+        let base = Path::new("/");
+        let result = if follow {
+            self.vfs.getxattr(base, &path, &name)
+        } else {
+            self.vfs.lgetxattr(base, &path, &name)
+        };
+        match result {
+            Ok(value) => copy_out_xattr(process, value_addr, size, &value),
+            Err(err) => -(err.errno()) as i64,
+        }
+    }
+
+    fn sys_fgetxattr(
+        &mut self,
+        process: &mut Process,
+        fd: i32,
+        name_addr: u64,
+        value_addr: u64,
+        size: u64,
+    ) -> i64 {
+        let name = match read_name(process, name_addr) {
+            Ok(name) => name,
+            Err(errno) => return -(errno) as i64,
+        };
+        let result = match process.fds.get(fd) {
+            Some(FileDescriptor::File(file)) => file.getxattr(&name),
+            _ => return -(errno::EBADF) as i64,
+        };
+        match result {
+            Ok(value) => copy_out_xattr(process, value_addr, size, &value),
+            Err(err) => -(err.errno()) as i64,
+        }
+    }
+
+    fn sys_listxattr(
+        &mut self,
+        process: &mut Process,
+        path_addr: u64,
+        list_addr: u64,
+        size: u64,
+        follow: bool,
+    ) -> i64 {
+        let path = match read_path(process, path_addr) {
+            Ok(path) => path,
+            Err(errno) => return -(errno) as i64,
+        };
+        let base = Path::new("/");
+        let result = if follow {
+            self.vfs.listxattr(base, &path)
+        } else {
+            self.vfs.llistxattr(base, &path)
+        };
+        match result {
+            Ok(names) => copy_out_xattr(process, list_addr, size, &list_bytes(names)),
+            Err(err) => -(err.errno()) as i64,
+        }
+    }
+
+    fn sys_flistxattr(
+        &mut self,
+        process: &mut Process,
+        fd: i32,
+        list_addr: u64,
+        size: u64,
+    ) -> i64 {
+        let result = match process.fds.get(fd) {
+            Some(FileDescriptor::File(file)) => file.listxattr(),
+            _ => return -(errno::EBADF) as i64,
+        };
+        match result {
+            Ok(names) => copy_out_xattr(process, list_addr, size, &list_bytes(names)),
+            Err(err) => -(err.errno()) as i64,
+        }
+    }
+
+    fn sys_removexattr(
+        &mut self,
+        process: &mut Process,
+        path_addr: u64,
+        name_addr: u64,
+        follow: bool,
+    ) -> i64 {
+        let path = match read_path(process, path_addr) {
+            Ok(path) => path,
+            Err(errno) => return -(errno) as i64,
+        };
+        let name = match read_name(process, name_addr) {
+            Ok(name) => name,
+            Err(errno) => return -(errno) as i64,
+        };
+        let base = Path::new("/");
+        let result = if follow {
+            self.vfs.removexattr(base, &path, &name)
+        } else {
+            self.vfs.lremovexattr(base, &path, &name)
+        };
+        match result {
+            Ok(()) => 0,
+            Err(err) => -(err.errno()) as i64,
+        }
+    }
+
+    fn sys_fremovexattr(&mut self, process: &mut Process, fd: i32, name_addr: u64) -> i64 {
+        let name = match read_name(process, name_addr) {
+            Ok(name) => name,
+            Err(errno) => return -(errno) as i64,
+        };
+        match process.fds.get(fd) {
+            Some(FileDescriptor::File(file)) => match file.removexattr(&name) {
+                Ok(()) => 0,
+                Err(err) => -(err.errno()) as i64,
+            },
+            _ => -(errno::EBADF) as i64,
+        }
     }
 }
 
@@ -277,6 +1059,287 @@ pub fn bytes_to_path(bytes: &[u8]) -> PathBuf {
     #[cfg(not(unix))]
     {
         PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+/// Reads a NUL-terminated guest path.
+fn read_path(process: &Process, addr: u64) -> Result<PathBuf, i32> {
+    let bytes = process
+        .memory
+        .read_c_string(addr, MAX_PATH_LEN)
+        .map_err(|_| errno::EFAULT)?;
+    Ok(bytes_to_path(&bytes))
+}
+
+/// Guest directory an `*at` call resolves relative paths against.
+///
+/// `AT_FDCWD` is the guest root (the runtime does not model a per-process
+/// working directory yet). A descriptor must be an open directory; a regular
+/// file is `ENOTDIR`, like Linux.
+fn base_for(process: &Process, dirfd: i32, path: &Path) -> Result<PathBuf, i32> {
+    if path.is_absolute() || dirfd == AT_FDCWD {
+        return Ok(PathBuf::from("/"));
+    }
+    match process.fds.get(dirfd) {
+        Some(FileDescriptor::File(file)) => match file.is_directory() {
+            Ok(true) => Ok(file.guest_path().to_path_buf()),
+            Ok(false) => Err(errno::ENOTDIR),
+            Err(_) => Err(errno::EBADF),
+        },
+        _ => Err(errno::EBADF),
+    }
+}
+
+fn resolve_at(process: &Process, dirfd: i32, path_addr: u64) -> Result<(PathBuf, PathBuf), i32> {
+    let path = read_path(process, path_addr)?;
+    let base = base_for(process, dirfd, &path)?;
+    Ok((base, path))
+}
+
+fn read_name(process: &Process, addr: u64) -> Result<Vec<u8>, i32> {
+    let name = process
+        .memory
+        .read_c_string(addr, MAX_PATH_LEN)
+        .map_err(|_| errno::EFAULT)?;
+    if name.len() > MAX_XATTR_NAME {
+        return Err(errno::ERANGE);
+    }
+    Ok(name)
+}
+
+fn read_value(process: &Process, addr: u64, size: u64) -> Result<Vec<u8>, i32> {
+    if size > MAX_XATTR_VALUE as u64 {
+        return Err(errno::E2BIG);
+    }
+    let mut value = vec![0u8; size as usize];
+    process
+        .memory
+        .read(addr, &mut value)
+        .map_err(|_| errno::EFAULT)?;
+    Ok(value)
+}
+
+fn copy_out_xattr(process: &mut Process, addr: u64, size: u64, value: &[u8]) -> i64 {
+    if size == 0 {
+        return value.len() as i64;
+    }
+    if size < value.len() as u64 {
+        return -(errno::ERANGE) as i64;
+    }
+    if process.memory.write(addr, value).is_err() {
+        return -(errno::EFAULT) as i64;
+    }
+    value.len() as i64
+}
+
+fn list_bytes(names: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for name in names {
+        out.extend_from_slice(&name);
+        out.push(0);
+    }
+    out
+}
+
+fn decode_xattr_flags(flags: i32) -> Result<XattrFlags, i32> {
+    let known = vfs::XATTR_CREATE | vfs::XATTR_REPLACE;
+    if flags & !known != 0 || flags & known == known {
+        return Err(errno::EINVAL);
+    }
+    Ok(XattrFlags {
+        create: flags & vfs::XATTR_CREATE != 0,
+        replace: flags & vfs::XATTR_REPLACE != 0,
+    })
+}
+
+fn uid_arg(value: u32) -> Option<u32> {
+    if value == u32::MAX {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn fd_metadata(process: &Process, fd: i32) -> Result<GuestMetadata, i32> {
+    match process.fds.get(fd) {
+        Some(FileDescriptor::File(file)) => file.metadata().map_err(|err| err.errno()),
+        Some(FileDescriptor::Stdin)
+        | Some(FileDescriptor::Stdout)
+        | Some(FileDescriptor::Stderr) => Ok(standard_stream_metadata()),
+        None => Err(errno::EBADF),
+    }
+}
+
+fn standard_stream_metadata() -> GuestMetadata {
+    GuestMetadata {
+        mode: 0o020666, // character device
+        size: 0,
+        inode: 0,
+        device: 0,
+        nlink: 1,
+        uid: vfs::GUEST_UID,
+        gid: vfs::GUEST_GID,
+        atime: GuestTimestamp::default(),
+        mtime: GuestTimestamp::default(),
+        ctime: GuestTimestamp::default(),
+        blocks: 0,
+        blksize: 4096,
+        rdev: 0,
+    }
+}
+
+fn read_times(process: &Process, addr: u64) -> Result<(SetTime, SetTime), i32> {
+    if addr == 0 {
+        return Ok((SetTime::Now, SetTime::Now));
+    }
+    let mut buffer = [0u8; 32];
+    process
+        .memory
+        .read(addr, &mut buffer)
+        .map_err(|_| errno::EFAULT)?;
+    Ok((decode_time(&buffer[..16])?, decode_time(&buffer[16..])?))
+}
+
+fn decode_time(bytes: &[u8]) -> Result<SetTime, i32> {
+    let seconds = i64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+    let nanoseconds = i64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
+    if nanoseconds == UTIME_NOW {
+        Ok(SetTime::Now)
+    } else if nanoseconds == UTIME_OMIT {
+        Ok(SetTime::Omit)
+    } else if (0..1_000_000_000).contains(&nanoseconds) {
+        Ok(SetTime::At(GuestTimestamp {
+            seconds,
+            nanoseconds: nanoseconds as u32,
+        }))
+    } else {
+        Err(errno::EINVAL)
+    }
+}
+
+fn decode_flock(buffer: &[u8; 32]) -> Result<LockSpec, i32> {
+    let kind = i16::from_le_bytes([buffer[0], buffer[1]]);
+    let whence = i16::from_le_bytes([buffer[2], buffer[3]]);
+    // Only SEEK_SET: the runtime does not track a file offset per descriptor.
+    if whence != 0 {
+        return Err(errno::EINVAL);
+    }
+    let start = i64::from_le_bytes(buffer[8..16].try_into().expect("8 bytes"));
+    let length = i64::from_le_bytes(buffer[16..24].try_into().expect("8 bytes"));
+    let kind = match kind {
+        0 => Some(LockKind::Read),
+        1 => Some(LockKind::Write),
+        2 => None,
+        _ => return Err(errno::EINVAL),
+    };
+    Ok(LockSpec::new(start, length, kind))
+}
+
+fn encode_flock(buffer: &mut [u8; 32], conflict: Option<vfs::LockConflict>) {
+    buffer.fill(0);
+    match conflict {
+        Some(conflict) => {
+            let kind: i16 = match conflict.kind {
+                LockKind::Read => 0,
+                LockKind::Write => 1,
+            };
+            buffer[0..2].copy_from_slice(&kind.to_le_bytes());
+            // l_whence stays SEEK_SET (0).
+            buffer[8..16].copy_from_slice(&conflict.start.to_le_bytes());
+            buffer[16..24].copy_from_slice(&conflict.length.to_le_bytes());
+            buffer[24..28].copy_from_slice(&(conflict.pid as i32).to_le_bytes());
+        }
+        None => {
+            // F_UNLCK: no conflicting lock.
+            buffer[0..2].copy_from_slice(&2i16.to_le_bytes());
+        }
+    }
+}
+
+fn write_stat(process: &mut Process, addr: u64, metadata: &GuestMetadata) -> i64 {
+    if process.memory.write(addr, &stat_bytes(metadata)).is_err() {
+        -(errno::EFAULT) as i64
+    } else {
+        0
+    }
+}
+
+fn stat_bytes(metadata: &GuestMetadata) -> [u8; 128] {
+    let mut buffer = [0u8; 128];
+    put_u64(&mut buffer, 0, metadata.device);
+    put_u64(&mut buffer, 8, metadata.inode);
+    put_u32(&mut buffer, 16, metadata.mode);
+    put_u32(
+        &mut buffer,
+        20,
+        metadata.nlink.min(u64::from(u32::MAX)) as u32,
+    );
+    put_u32(&mut buffer, 24, metadata.uid);
+    put_u32(&mut buffer, 28, metadata.gid);
+    put_u64(&mut buffer, 32, metadata.rdev);
+    put_u64(&mut buffer, 48, metadata.size);
+    put_u32(&mut buffer, 56, metadata.blksize);
+    put_u64(&mut buffer, 64, metadata.blocks);
+    put_i64(&mut buffer, 72, metadata.atime.seconds);
+    put_u64(&mut buffer, 80, u64::from(metadata.atime.nanoseconds));
+    put_i64(&mut buffer, 88, metadata.mtime.seconds);
+    put_u64(&mut buffer, 96, u64::from(metadata.mtime.nanoseconds));
+    put_i64(&mut buffer, 104, metadata.ctime.seconds);
+    put_u64(&mut buffer, 112, u64::from(metadata.ctime.nanoseconds));
+    buffer
+}
+
+fn statx_bytes(metadata: &GuestMetadata) -> [u8; 256] {
+    let mut buffer = [0u8; 256];
+    put_u32(&mut buffer, 0, STATX_BASIC_STATS);
+    put_u32(&mut buffer, 4, metadata.blksize);
+    put_u32(
+        &mut buffer,
+        16,
+        metadata.nlink.min(u64::from(u32::MAX)) as u32,
+    );
+    put_u32(&mut buffer, 20, metadata.uid);
+    put_u32(&mut buffer, 24, metadata.gid);
+    put_u16(&mut buffer, 28, metadata.mode as u16);
+    put_u64(&mut buffer, 32, metadata.inode);
+    put_u64(&mut buffer, 40, metadata.size);
+    put_u64(&mut buffer, 48, metadata.blocks);
+    put_timestamp(&mut buffer, 64, metadata.atime);
+    put_timestamp(&mut buffer, 96, metadata.ctime);
+    put_timestamp(&mut buffer, 112, metadata.mtime);
+    buffer
+}
+
+fn put_timestamp(buffer: &mut [u8], offset: usize, timestamp: GuestTimestamp) {
+    put_i64(buffer, offset, timestamp.seconds);
+    put_u32(buffer, offset + 8, timestamp.nanoseconds);
+}
+
+fn put_u16(buffer: &mut [u8], offset: usize, value: u16) {
+    buffer[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(buffer: &mut [u8], offset: usize, value: u32) {
+    buffer[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(buffer: &mut [u8], offset: usize, value: u64) {
+    buffer[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_i64(buffer: &mut [u8], offset: usize, value: i64) {
+    put_u64(buffer, offset, value as u64);
+}
+
+fn path_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().as_bytes().to_vec()
     }
 }
 
@@ -450,5 +1513,310 @@ mod tests {
             [AT_FDCWD as u64, 0x1000, 0, 0, 0, 0],
         );
         assert_eq!(result, -(errno::EACCES) as i64);
+    }
+
+    fn write_path(process: &mut Process, addr: u64, path: &str) {
+        process.memory.write(addr, path.as_bytes()).unwrap();
+        process.memory.write(addr + path.len() as u64, &[0]).unwrap();
+    }
+
+    #[test]
+    fn mkdir_rename_unlink_roundtrip() {
+        let (_temp, mut kernel, mut process) = setup();
+        write_path(&mut process, 0x1000, "/dir");
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::MKDIRAT, [AT_FDCWD as u64, 0x1000, 0o755, 0, 0, 0]),
+            0
+        );
+        write_path(&mut process, 0x1100, "/dir/file");
+        let fd = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1100, (O_WRONLY | O_CREAT) as u64, 0o644, 0, 0],
+        );
+        assert!(fd >= 3);
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::CLOSE, [fd as u64, 0, 0, 0, 0, 0]),
+            0
+        );
+
+        write_path(&mut process, 0x1200, "/dir/moved");
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RENAMEAT,
+                [AT_FDCWD as u64, 0x1100, AT_FDCWD as u64, 0x1200, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::UNLINKAT, [AT_FDCWD as u64, 0x1200, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::UNLINKAT,
+                [AT_FDCWD as u64, 0x1000, AT_REMOVEDIR as u64, 0, 0, 0]
+            ),
+            0
+        );
+        // Both entries are gone.
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::UNLINKAT, [AT_FDCWD as u64, 0x1200, 0, 0, 0, 0]),
+            -(errno::ENOENT) as i64
+        );
+    }
+
+    #[test]
+    fn renameat2_exchange_swaps_files() {
+        let (temp, mut kernel, mut process) = setup();
+        let root = temp.path().join("root");
+        std::fs::write(root.join("a"), b"a").unwrap();
+        std::fs::write(root.join("b"), b"b").unwrap();
+        write_path(&mut process, 0x1000, "/a");
+        write_path(&mut process, 0x1100, "/b");
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RENAMEAT2,
+                [AT_FDCWD as u64, 0x1000, AT_FDCWD as u64, 0x1100, 2, 0]
+            ),
+            0
+        );
+        assert_eq!(std::fs::read(root.join("a")).unwrap(), b"b");
+        assert_eq!(std::fs::read(root.join("b")).unwrap(), b"a");
+    }
+
+    #[test]
+    fn statx_and_fstat_report_mode_and_size() {
+        let (temp, mut kernel, mut process) = setup();
+        let root = temp.path().join("root");
+        std::fs::write(root.join("data"), b"hello").unwrap();
+        write_path(&mut process, 0x1000, "/data");
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::STATX,
+                [AT_FDCWD as u64, 0x1000, 0, STATX_BASIC_STATS as u64, 0x1400, 0]
+            ),
+            0
+        );
+        let mut bytes = [0u8; 256];
+        process.memory.read(0x1400, &mut bytes).unwrap();
+        let mask = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        assert_eq!(mask, STATX_BASIC_STATS);
+        let mode = u16::from_le_bytes(bytes[28..30].try_into().unwrap());
+        assert_eq!(u32::from(mode) & 0o170000, 0o100000);
+        let size = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+        assert_eq!(size, 5);
+
+        let fd = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1000, 0, 0, 0, 0],
+        );
+        assert!(fd >= 3);
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::FSTAT, [fd as u64, 0x1500, 0, 0, 0, 0]),
+            0
+        );
+        let mut stat = [0u8; 128];
+        process.memory.read(0x1500, &mut stat).unwrap();
+        assert_eq!(u64::from_le_bytes(stat[48..56].try_into().unwrap()), 5);
+        let mode = u32::from_le_bytes(stat[16..20].try_into().unwrap());
+        assert_eq!(mode & 0o170000, 0o100000);
+    }
+
+    #[test]
+    fn xattr_syscalls_roundtrip() {
+        let (temp, mut kernel, mut process) = setup();
+        let root = temp.path().join("root");
+        std::fs::write(root.join("data"), b"hello").unwrap();
+        write_path(&mut process, 0x1000, "/data");
+        write_path(&mut process, 0x1100, "user.test");
+        process.memory.write(0x1200, b"value").unwrap();
+
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::SETXATTR, [0x1000, 0x1100, 0x1200, 5, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::GETXATTR, [0x1000, 0x1100, 0x1300, 16, 0, 0]),
+            5
+        );
+        let mut value = [0u8; 5];
+        process.memory.read(0x1300, &mut value).unwrap();
+        assert_eq!(&value, b"value");
+        // Size probe, then a buffer that is too small.
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::GETXATTR, [0x1000, 0x1100, 0x1300, 0, 0, 0]),
+            5
+        );
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::GETXATTR, [0x1000, 0x1100, 0x1300, 4, 0, 0]),
+            -(errno::ERANGE) as i64
+        );
+        // The list is NUL-separated.
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::LISTXATTR, [0x1000, 0x1400, 64, 0, 0, 0]),
+            10
+        );
+        let mut list = [0u8; 10];
+        process.memory.read(0x1400, &mut list).unwrap();
+        assert_eq!(&list, b"user.test\0");
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::REMOVEXATTR, [0x1000, 0x1100, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::GETXATTR, [0x1000, 0x1100, 0x1300, 16, 0, 0]),
+            -(errno::ENODATA) as i64
+        );
+    }
+
+    #[test]
+    fn flock_is_released_on_close() {
+        let (temp, mut kernel, mut process) = setup();
+        let root = temp.path().join("root");
+        std::fs::write(root.join("data"), b"hello").unwrap();
+        write_path(&mut process, 0x1000, "/data");
+        let first = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1000, 0, 0, 0, 0],
+        );
+        let second = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1000, 0, 0, 0, 0],
+        );
+        assert!(first >= 3 && second > first);
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::FLOCK, [first as u64, vfs::LOCK_EX as u64, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::FLOCK, [second as u64, vfs::LOCK_EX as u64, 0, 0, 0, 0]),
+            -(errno::EAGAIN) as i64
+        );
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::CLOSE, [first as u64, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::FLOCK, [second as u64, vfs::LOCK_EX as u64, 0, 0, 0, 0]),
+            0
+        );
+    }
+
+    #[test]
+    fn fcntl_locks_roundtrip_through_struct_flock() {
+        let (temp, mut kernel, mut process) = setup();
+        let root = temp.path().join("root");
+        std::fs::write(root.join("data"), b"hello").unwrap();
+        write_path(&mut process, 0x1000, "/data");
+        let first = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1000, 0, 0, 0, 0],
+        );
+        let second = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1000, 0, 0, 0, 0],
+        );
+
+        // F_WRLCK, SEEK_SET, start 0, length 10.
+        let mut flock = [0u8; 32];
+        flock[0..2].copy_from_slice(&1i16.to_le_bytes());
+        flock[16..24].copy_from_slice(&10i64.to_le_bytes());
+        process.memory.write(0x1400, &flock).unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::FCNTL, [first as u64, vfs::F_SETLK as u64, 0x1400, 0, 0, 0]),
+            0
+        );
+        flock[0..2].copy_from_slice(&0i16.to_le_bytes()); // F_RDLCK
+        process.memory.write(0x1400, &flock).unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::FCNTL, [second as u64, vfs::F_SETLK as u64, 0x1400, 0, 0, 0]),
+            -(errno::EAGAIN) as i64
+        );
+        // F_GETLK reports the holder and leaves the request untouched on disk.
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::FCNTL, [second as u64, vfs::F_GETLK as u64, 0x1400, 0, 0, 0]),
+            0
+        );
+        let mut reported = [0u8; 32];
+        process.memory.read(0x1400, &mut reported).unwrap();
+        assert_eq!(i16::from_le_bytes([reported[0], reported[1]]), 1); // F_WRLCK
+        assert_eq!(i64::from_le_bytes(reported[8..16].try_into().unwrap()), 0);
+        assert_eq!(i64::from_le_bytes(reported[16..24].try_into().unwrap()), 10);
+        assert_eq!(i32::from_le_bytes(reported[24..28].try_into().unwrap()), 7);
+    }
+
+    #[test]
+    fn symlink_and_readlink_roundtrip() {
+        let (temp, mut kernel, mut process) = setup();
+        let root = temp.path().join("root");
+        std::fs::write(root.join("hello.txt"), b"hello").unwrap();
+        write_path(&mut process, 0x1000, "hello.txt");
+        write_path(&mut process, 0x1100, "/link");
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::SYMLINKAT, [0x1000, AT_FDCWD as u64, 0x1100, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::READLINKAT, [AT_FDCWD as u64, 0x1100, 0x1200, 64, 0, 0]),
+            9
+        );
+        let mut target = [0u8; 9];
+        process.memory.read(0x1200, &mut target).unwrap();
+        assert_eq!(&target, b"hello.txt");
+    }
+
+    #[test]
+    fn chmod_chown_utimensat_update_metadata() {
+        let (temp, mut kernel, mut process) = setup();
+        let root = temp.path().join("root");
+        std::fs::write(root.join("data"), b"hello").unwrap();
+        write_path(&mut process, 0x1000, "/data");
+
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::FCHMODAT, [AT_FDCWD as u64, 0x1000, 0o6755, 0, 0, 0]),
+            0
+        );
+        let stat = kernel.vfs.stat(Path::new("/data")).unwrap();
+        assert_eq!(stat.mode & 0o7777, 0o755);
+
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::FCHOWNAT, [AT_FDCWD as u64, 0x1000, 0, 0, 0, 0]),
+            0
+        );
+
+        // atime = 10s, mtime = 20s.
+        let mut times = [0u8; 32];
+        times[0..8].copy_from_slice(&10i64.to_le_bytes());
+        times[16..24].copy_from_slice(&20i64.to_le_bytes());
+        process.memory.write(0x1200, &times).unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::UTIMENSAT, [AT_FDCWD as u64, 0x1000, 0x1200, 0, 0, 0]),
+            0
+        );
+        let stat = kernel.vfs.stat(Path::new("/data")).unwrap();
+        assert_eq!(stat.atime.seconds, 10);
+        assert_eq!(stat.mtime.seconds, 20);
+        assert_eq!(stat.uid, vfs::GUEST_UID);
+        assert_eq!(stat.gid, vfs::GUEST_GID);
     }
 }

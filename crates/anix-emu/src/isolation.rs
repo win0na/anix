@@ -21,9 +21,11 @@ use crate::host::HeadlessHost;
 use crate::loader::{self, LoadError, DEFAULT_STACK_SIZE, DEFAULT_STACK_TOP, ET_EXEC};
 use crate::memory::{AddressSpace, MemoryError, Permissions, MAX_GUEST_ADDR, PAGE_SIZE};
 use crate::process::{FileDescriptor, FileTable, Process, RunOutcome};
-use crate::syscall::{errno, nr, DispatchOutcome, Kernel, AT_FDCWD, CLOCK_MONOTONIC, MAX_IO_LEN};
+use crate::syscall::{
+    errno, nr, DispatchOutcome, Kernel, AT_FDCWD, AT_SYMLINK_FOLLOW, CLOCK_MONOTONIC, MAX_IO_LEN,
+};
 use crate::test_image::{elf_with_interp, elf_with_loads, loop_elf, TempDir, TestLoad};
-use crate::vfs::{Vfs, VfsError};
+use crate::vfs::{SetTime, Vfs, VfsError, XattrFlags, LOCK_EX};
 
 const O_RDONLY: i32 = 0;
 const O_WRONLY: i32 = 1;
@@ -103,6 +105,19 @@ impl Guest {
             "syscall {number} should continue"
         );
         self.process.current_thread().cpu.x[0] as i64
+    }
+
+    /// Dispatches one syscall that may end in an exit.
+    fn call_exit(&mut self, number: u64, args: [u64; 6]) -> i64 {
+        {
+            let cpu = &mut self.process.current_thread_mut().cpu;
+            cpu.x[8] = number;
+            cpu.x[..6].copy_from_slice(&args);
+        }
+        match self.kernel.dispatch(&mut self.process) {
+            DispatchOutcome::Exit(status) => status as i64,
+            DispatchOutcome::Continue => self.process.current_thread().cpu.x[0] as i64,
+        }
     }
 
     /// Writes a NUL-terminated guest path at `addr`.
@@ -788,5 +803,255 @@ fn branching_outside_the_address_space_faults_the_process() {
             pc: 0xDEAD_0000,
             source: MemoryError::Unmapped { addr: 0xDEAD_0000 },
         })
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Metadata operations
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rename_cannot_leave_the_guest_root() {
+    let mut guest = guest("rename-escape");
+    fs::write(guest.root.join("hello.txt"), b"hello").unwrap();
+    let outside = guest._temp.path().join("outside.txt");
+    fs::write(&outside, b"secret").unwrap();
+
+    // Destination traversal.
+    guest.write_path(0x1000, "/hello.txt");
+    guest.write_path(0x1100, "/../outside.txt");
+    assert_eq!(
+        guest.call(nr::RENAMEAT, [AT_FDCWD as u64, 0x1000, AT_FDCWD as u64, 0x1100, 0, 0]),
+        -(errno::EACCES) as i64
+    );
+
+    // Source traversal.
+    guest.write_path(0x1000, "../outside.txt");
+    guest.write_path(0x1100, "/stolen.txt");
+    assert_eq!(
+        guest.call(nr::RENAMEAT, [AT_FDCWD as u64, 0x1000, AT_FDCWD as u64, 0x1100, 0, 0]),
+        -(errno::EACCES) as i64
+    );
+
+    // An absolute host path is just a guest path and does not exist there.
+    guest.write_path(0x1000, "/hello.txt");
+    guest.write_path(0x1100, outside.to_str().unwrap());
+    assert_eq!(
+        guest.call(nr::RENAMEAT, [AT_FDCWD as u64, 0x1000, AT_FDCWD as u64, 0x1100, 0, 0]),
+        -(errno::ENOENT) as i64
+    );
+
+    // Nothing moved or leaked.
+    assert_eq!(fs::read(&outside).unwrap(), b"secret");
+    assert_eq!(fs::read(guest.root.join("hello.txt")).unwrap(), b"hello");
+    assert!(!guest.root.join("stolen.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn hard_links_cannot_reach_host_files() {
+    use std::os::unix::fs::symlink;
+
+    let mut guest = guest("link-escape");
+    let outside = guest._temp.path().join("outside.txt");
+    fs::write(&outside, b"secret").unwrap();
+    fs::write(guest.root.join("inside.txt"), b"inside").unwrap();
+
+    // Absolute host source: resolved in the guest namespace, so ENOENT.
+    guest.write_path(0x1000, outside.to_str().unwrap());
+    guest.write_path(0x1100, "/stolen.txt");
+    assert_eq!(
+        guest.call(nr::LINKAT, [AT_FDCWD as u64, 0x1000, AT_FDCWD as u64, 0x1100, 0, 0]),
+        -(errno::ENOENT) as i64
+    );
+
+    // An absolute host target restarts at the guest root, so it cannot reach
+    // the host file.
+    symlink(&outside, guest.root.join("escape")).unwrap();
+    guest.write_path(0x1000, "/escape");
+    assert_eq!(
+        guest.call(
+            nr::LINKAT,
+            [
+                AT_FDCWD as u64,
+                0x1000,
+                AT_FDCWD as u64,
+                0x1100,
+                AT_SYMLINK_FOLLOW as u64,
+                0
+            ]
+        ),
+        -(errno::ENOENT) as i64
+    );
+
+    // A relative target that climbs above the root is denied.
+    symlink("../../outside.txt", guest.root.join("up")).unwrap();
+    guest.write_path(0x1000, "/up");
+    assert_eq!(
+        guest.call(
+            nr::LINKAT,
+            [
+                AT_FDCWD as u64,
+                0x1000,
+                AT_FDCWD as u64,
+                0x1100,
+                AT_SYMLINK_FOLLOW as u64,
+                0
+            ]
+        ),
+        -(errno::EACCES) as i64
+    );
+
+    // Without AT_SYMLINK_FOLLOW the link itself is hardlinked. That is safe:
+    // reading through it still resolves in the guest namespace.
+    guest.write_path(0x1000, "/escape");
+    assert_eq!(
+        guest.call(nr::LINKAT, [AT_FDCWD as u64, 0x1000, AT_FDCWD as u64, 0x1100, 0, 0]),
+        0
+    );
+    let fd = guest.open("/stolen.txt", O_RDONLY);
+    assert_eq!(fd, -(errno::ENOENT) as i64);
+
+    // Destination traversal is denied too.
+    guest.write_path(0x1000, "/inside.txt");
+    guest.write_path(0x1100, "/../stolen.txt");
+    assert_eq!(
+        guest.call(nr::LINKAT, [AT_FDCWD as u64, 0x1000, AT_FDCWD as u64, 0x1100, 0, 0]),
+        -(errno::EACCES) as i64
+    );
+    assert!(!guest._temp.path().join("stolen.txt").exists());
+}
+
+#[test]
+fn metadata_calls_are_contained() {
+    let mut guest = guest("metadata-escape");
+    fs::write(guest.root.join("file"), b"x").unwrap();
+    guest.write_path(0x1100, "user.test");
+    guest.process.memory.write(0x1200, b"v").unwrap();
+
+    for path in ["/../outside", "../outside"] {
+        guest.write_path(0x1000, path);
+        for (number, args) in [
+            (nr::MKDIRAT, [AT_FDCWD as u64, 0x1000, 0o755, 0, 0, 0]),
+            (nr::UNLINKAT, [AT_FDCWD as u64, 0x1000, 0, 0, 0, 0]),
+            (nr::FCHMODAT, [AT_FDCWD as u64, 0x1000, 0o755, 0, 0, 0]),
+            (nr::FCHOWNAT, [AT_FDCWD as u64, 0x1000, 0, 0, 0, 0]),
+            (nr::NEWFSTATAT, [AT_FDCWD as u64, 0x1000, 0x1400, 0, 0, 0]),
+            (nr::READLINKAT, [AT_FDCWD as u64, 0x1000, 0x1400, 64, 0, 0]),
+            (nr::UTIMENSAT, [AT_FDCWD as u64, 0x1000, 0, 0, 0, 0]),
+            (nr::SETXATTR, [0x1000, 0x1100, 0x1200, 1, 0, 0]),
+            (nr::REMOVEXATTR, [0x1000, 0x1100, 0, 0, 0, 0]),
+        ] {
+            assert_eq!(
+                guest.call(number, args),
+                -(errno::EACCES) as i64,
+                "syscall {number} on {path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn read_only_mounts_reject_metadata_writes() {
+    let temp = TempDir::new("ro-metadata");
+    let root = temp.path().join("root");
+    let ro = temp.path().join("ro");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&ro).unwrap();
+    fs::write(ro.join("file.txt"), b"keep").unwrap();
+    let mut vfs = Vfs::new(&root).unwrap();
+    vfs.mount("/mnt/ro", &ro, true).unwrap();
+    let base = Path::new("/mnt/ro");
+    let path = Path::new("/mnt/ro/file.txt");
+
+    // Reads are allowed.
+    assert!(vfs.listxattr(base, path).unwrap().is_empty());
+    assert_eq!(
+        vfs.getxattr(base, path, b"user.test").unwrap_err().errno(),
+        errno::ENODATA
+    );
+
+    // Every metadata write is EROFS, even removing an attribute that does not
+    // exist: the mount policy is checked first.
+    assert_eq!(
+        vfs.setxattr(base, path, b"user.test", b"v", XattrFlags::default())
+            .unwrap_err()
+            .errno(),
+        errno::EROFS
+    );
+    assert_eq!(
+        vfs.removexattr(base, path, b"user.test").unwrap_err().errno(),
+        errno::EROFS
+    );
+    assert_eq!(
+        vfs.chmod(path, 0o755).unwrap_err().errno(),
+        errno::EROFS
+    );
+    assert_eq!(
+        vfs.chown(path, Some(0), Some(0)).unwrap_err().errno(),
+        errno::EROFS
+    );
+    assert_eq!(
+        vfs.utimens(path, SetTime::Now, SetTime::Now)
+            .unwrap_err()
+            .errno(),
+        errno::EROFS
+    );
+    assert_eq!(
+        vfs.mkdir(Path::new("/mnt/ro/sub"), 0o755)
+            .unwrap_err()
+            .errno(),
+        errno::EROFS
+    );
+    assert_eq!(
+        vfs.unlink(path).unwrap_err().errno(),
+        errno::EROFS
+    );
+    // Rename is rejected when either side is read-only.
+    assert_eq!(
+        vfs.rename(path, Path::new("/moved.txt"))
+            .unwrap_err()
+            .errno(),
+        errno::EROFS
+    );
+    assert_eq!(
+        vfs.symlink(Path::new("file.txt"), Path::new("/mnt/ro/link"))
+            .unwrap_err()
+            .errno(),
+        errno::EROFS
+    );
+
+    // Nothing changed on the host.
+    assert_eq!(fs::read(ro.join("file.txt")).unwrap(), b"keep");
+    assert!(!ro.join("sub").exists());
+    assert!(!ro.join("link").exists());
+}
+
+#[test]
+fn locks_are_released_when_the_process_exits() {
+    let mut guest = guest("lock-exit");
+    fs::write(guest.root.join("data"), b"x").unwrap();
+    let first = guest.open("/data", O_RDONLY);
+    let second = guest.open("/data", O_RDONLY);
+    assert!(first >= 3 && second > first);
+    assert_eq!(
+        guest.call(nr::FLOCK, [first as u64, LOCK_EX as u64, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        guest.call(nr::FLOCK, [second as u64, LOCK_EX as u64, 0, 0, 0, 0]),
+        -(errno::EAGAIN) as i64
+    );
+
+    // Exit closes every descriptor, releasing the lock they held.
+    assert_eq!(guest.call_exit(nr::EXIT, [0; 6]), 0);
+    assert_eq!(
+        guest.call(nr::FLOCK, [second as u64, LOCK_EX as u64, 0, 0, 0, 0]),
+        -(errno::EBADF) as i64
+    );
+    let third = guest.open("/data", O_RDONLY);
+    assert_eq!(
+        guest.call(nr::FLOCK, [third as u64, LOCK_EX as u64, 0, 0, 0, 0]),
+        0
     );
 }
