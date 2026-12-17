@@ -4,8 +4,44 @@
 //! build users or `nixbld` group, and builds run without a sandbox.
 //! [`NixConfig`] renders the `nix.conf` read by `nix` and `nix-store`, with a
 //! pinned Nix version, validated substituters and pinned trusted keys.
+//!
+//! The build side of the same userland lives here too: [`BuildLimits`] bounds
+//! a build, [`BuildGuard`] keeps one build per root, [`recover_build_root`]
+//! cleans up after an interrupted one, and [`Activation`] runs the userspace
+//! activation scripts without systemd.
 
 use std::fmt;
+
+pub mod activation;
+pub mod guard;
+pub mod limits;
+
+pub use activation::{
+    Activation, ActivationError, ActivationReport, ActivationStep, StepOutcome,
+    DEFAULT_ENV_ALLOWLIST, ROOT_ENV, STATE_FILE,
+};
+pub use guard::{
+    inspect_build_root, recover_build_root, temp_path, BuildError, BuildGuard, Checkpoint,
+    CheckpointState, LockState, RecoveryEntry, RecoveryKind, RecoveryReport, RecoveryState,
+    BUILD_LOCK_FILE, CHECKPOINT_FILE, TEMP_PREFIX,
+};
+pub use limits::{
+    BuildCommand, BuildLimits, LimitsError, BUILD_CORES_ENV, MAX_CORES, MAX_JOBS, MAX_MEMORY_BYTES,
+    MEMORY_ENV, MIN_MEMORY_BYTES,
+};
+
+/// The `nix build` command for `limits`.
+pub fn build_command(limits: &BuildLimits) -> Result<BuildCommand, LimitsError> {
+    limits.build_command()
+}
+
+/// Seconds since the Unix epoch, or 0 when the clock is before it.
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
 
 /// The Nix version the iOS userland pins.
 pub const PINNED_NIX_VERSION: &str = "2.34.9";
