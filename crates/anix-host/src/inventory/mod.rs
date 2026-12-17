@@ -126,7 +126,14 @@ impl Host {
         if let Err(error) = check_host_name(&self.name) {
             errors.push(error);
         }
-        if self.class != Class::Windows {
+        if self.class == Class::Windows {
+            if self.system.is_some() {
+                errors.push(InventoryError::UnexpectedSystem {
+                    name: self.name.clone(),
+                    class: self.class,
+                });
+            }
+        } else {
             match self.system.as_deref() {
                 Some(system) if !system.is_empty() => {}
                 _ => errors.push(InventoryError::MissingSystem {
@@ -161,11 +168,34 @@ impl Host {
                 });
             }
         }
-        if self.deploy.is_some() && !self.class.supports_deploy() {
-            errors.push(InventoryError::DeployUnsupported {
-                host: self.name.clone(),
-                class: self.class,
-            });
+        match &self.deploy {
+            Some(deploy) => {
+                if !self.class.supports_deploy() {
+                    errors.push(InventoryError::DeployUnsupported {
+                        host: self.name.clone(),
+                        class: self.class,
+                    });
+                }
+                match deploy.transport.as_deref() {
+                    Some("ssh") => {}
+                    Some(transport) => errors.push(InventoryError::InvalidTransport {
+                        host: self.name.clone(),
+                        transport: transport.to_string(),
+                    }),
+                    None => errors.push(InventoryError::MissingTransport {
+                        host: self.name.clone(),
+                    }),
+                }
+                if let Some(key) = &deploy.host_key {
+                    if !valid_host_key(key) {
+                        errors.push(InventoryError::InvalidHostKey {
+                            host: self.name.clone(),
+                            key: key.clone(),
+                        });
+                    }
+                }
+            }
+            None => {}
         }
     }
 
@@ -221,8 +251,8 @@ impl fmt::Display for Class {
     }
 }
 
-/// Deployment settings for a host. Every field is optional in Phase 0; the
-/// transport and key pinning tighten once deployment lands.
+/// Deployment settings for a host. `transport` is required and must be
+/// `ssh`; the remaining fields are optional.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Deploy {
@@ -347,6 +377,19 @@ pub fn merge_validated(
     }
 }
 
+/// A pinned host key is a `SHA256:` base64 fingerprint: 32 bytes, so 43
+/// base64 characters, optionally padded to 44 with `=`.
+fn valid_host_key(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("SHA256:") else {
+        return false;
+    };
+    let body = rest.strip_suffix('=').unwrap_or(rest);
+    body.len() == 43
+        && body
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')
+}
+
 /// Check the name shape: `^a[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`, at most 32
 /// characters, no trailing hyphen.
 pub fn check_host_name_shape(name: &str) -> Result<(), InventoryError> {
@@ -417,6 +460,10 @@ pub enum InventoryError {
     ReservedName { name: String },
     DuplicateHost { name: String },
     MissingSystem { name: String, class: Class },
+ UnexpectedSystem { name: String, class: Class },
+ MissingTransport { host: String },
+ InvalidTransport { host: String, transport: String },
+ InvalidHostKey { host: String, key: String },
     UnknownRole { host: String, role: String },
     UnknownModule { host: String, module: String },
     InvalidSecret { host: String, secret: String },
@@ -441,6 +488,20 @@ impl fmt::Display for InventoryError {
             InventoryError::MissingSystem { name, class } => {
                 write!(f, "host {name} of class {class} needs a system")
             }
+            InventoryError::UnexpectedSystem { name, class } => {
+                write!(f, "host {name} of class {class} must not set a system")
+            }
+            InventoryError::MissingTransport { host } => {
+                write!(f, "host {host} deploy table needs transport = \"ssh\"")
+            }
+            InventoryError::InvalidTransport { host, transport } => write!(
+                f,
+                "host {host} has the unsupported deploy transport {transport}: expected ssh"
+            ),
+            InventoryError::InvalidHostKey { host, key } => write!(
+                f,
+                "host {host} has the invalid host_key {key}: expected a SHA256: fingerprint"
+            ),
             InventoryError::UnknownRole { host, role } => {
                 write!(f, "host {host} uses the unknown role {role}")
             }

@@ -106,7 +106,7 @@ if (( fast )); then
   cargo_cli test --quiet --manifest-path "$repo_root/pkgs/brew-shim/Cargo.toml" ||
     fail "brew-shim tests failed"
   echo "==> fast: cargo test anix"
-  cargo_cli test --quiet --manifest-path "$repo_root/Cargo.toml" -p anix ||
+  cargo_cli test --quiet --manifest-path "$repo_root/Cargo.toml" --workspace ||
     fail "anix tests failed"
 
   echo "==> fast: node tests"
@@ -892,7 +892,7 @@ cargo_cli test --quiet --manifest-path "$repo_root/pkgs/brew-shim/Cargo.toml" ||
   fail "brew-shim tests failed"
 
 echo "==> cargo test anix"
-cargo_cli test --quiet --manifest-path "$repo_root/Cargo.toml" -p anix ||
+cargo_cli test --quiet --manifest-path "$repo_root/Cargo.toml" --workspace ||
   fail "anix tests failed"
 
 echo "==> docs/reference.md command block"

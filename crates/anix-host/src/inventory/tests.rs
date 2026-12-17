@@ -148,6 +148,28 @@ fn duplicate_names_in_one_layer_fail() {
     );
 }
 
+fn ssh() -> Deploy {
+    Deploy {
+        transport: Some("ssh".to_string()),
+        ..Deploy::default()
+    }
+}
+
+#[test]
+fn windows_must_not_set_a_system() {
+    assert_eq!(
+        errors(&inventory(vec![host(
+            "awin",
+            Class::Windows,
+            Some("x86_64-linux")
+        )])),
+        [InventoryError::UnexpectedSystem {
+            name: "awin".to_string(),
+            class: Class::Windows,
+        }]
+    );
+}
+
 #[test]
 fn windows_needs_no_system() {
     inventory(vec![host("awin", Class::Windows, None)])
@@ -251,7 +273,7 @@ fn the_version_must_be_one() {
 #[test]
 fn deploy_is_only_for_nixos_and_darwin() {
     let mut ios = host("aphone", Class::Ios, Some("aarch64-linux"));
-    ios.deploy = Some(Deploy::default());
+    ios.deploy = Some(ssh());
     assert_eq!(
         errors(&inventory(vec![ios])),
         [InventoryError::DeployUnsupported {
@@ -261,7 +283,7 @@ fn deploy_is_only_for_nixos_and_darwin() {
     );
 
     let mut windows = host("awin", Class::Windows, None);
-    windows.deploy = Some(Deploy::default());
+    windows.deploy = Some(ssh());
     assert_eq!(
         errors(&inventory(vec![windows])),
         [InventoryError::DeployUnsupported {
@@ -272,7 +294,7 @@ fn deploy_is_only_for_nixos_and_darwin() {
 
     for class in [Class::Nixos, Class::NixosWsl, Class::Darwin] {
         let mut host = host("ahost", class, Some("x86_64-linux"));
-        host.deploy = Some(Deploy::default());
+        host.deploy = Some(ssh());
         inventory(vec![host]).validate(&registry()).unwrap();
     }
 }
@@ -321,7 +343,7 @@ fn merge_prefers_the_higher_layer() {
         transport: None,
         port: Some(2222),
         user: None,
-        host_key: Some("SHA256:pinned".to_string()),
+        host_key: Some("SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU".to_string()),
         public_host_key: Some("AAAAB3Nza".to_string()),
     });
 
@@ -341,7 +363,10 @@ fn merge_prefers_the_higher_layer() {
     assert_eq!(deploy.transport.as_deref(), Some("ssh"));
     assert_eq!(deploy.port, Some(2222));
     assert_eq!(deploy.user.as_deref(), Some("anix"));
-    assert_eq!(deploy.host_key.as_deref(), Some("SHA256:pinned"));
+    assert_eq!(
+        deploy.host_key.as_deref(),
+        Some("SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU")
+    );
     assert_eq!(deploy.public_host_key.as_deref(), Some("AAAAB3Nza"));
 }
 
@@ -383,4 +408,54 @@ fn merge_validated_accepts_the_merged_layers() {
     )
     .unwrap();
     assert_eq!(merged.hosts[0].tags, vec!["local".to_string()]);
+}
+
+#[test]
+fn a_deploy_table_needs_the_ssh_transport() {
+    let mut no_transport = host("ahost", Class::Nixos, Some("x86_64-linux"));
+    no_transport.deploy = Some(Deploy::default());
+    assert_eq!(
+        errors(&inventory(vec![no_transport])),
+        [InventoryError::MissingTransport {
+            host: "ahost".to_string()
+        }]
+    );
+
+    let mut bad_transport = host("ahost", Class::Nixos, Some("x86_64-linux"));
+    bad_transport.deploy = Some(Deploy {
+        transport: Some("telnet".to_string()),
+        ..Deploy::default()
+    });
+    assert_eq!(
+        errors(&inventory(vec![bad_transport])),
+        [InventoryError::InvalidTransport {
+            host: "ahost".to_string(),
+            transport: "telnet".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn a_pinned_host_key_is_a_sha256_fingerprint() {
+    for bad in ["pinned", "MD5:abc", "SHA256:", "SHA256:short"] {
+        let mut entry = host("ahost", Class::Nixos, Some("x86_64-linux"));
+        entry.deploy = Some(Deploy {
+            host_key: Some(bad.to_string()),
+            ..ssh()
+        });
+        assert!(
+            errors(&inventory(vec![entry])).contains(&InventoryError::InvalidHostKey {
+                host: "ahost".to_string(),
+                key: bad.to_string(),
+            }),
+            "{bad} was accepted"
+        );
+    }
+
+    let mut entry = host("ahost", Class::Nixos, Some("x86_64-linux"));
+    entry.deploy = Some(Deploy {
+        host_key: Some("SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU".to_string()),
+        ..ssh()
+    });
+    inventory(vec![entry]).validate(&registry()).unwrap();
 }
