@@ -43,7 +43,7 @@ launcher.
 | Graphics | Wayland-first with a wlroots-based minimal Wayland server, per-toplevel export to SwiftUI scenes, XWayland in v1, and VirGL plus Venus with software fallback. |
 | Desktop scene model | One desktop scene owns the top panel, dock, and workspaces. Each guest window is its own iOS scene with the guest surface and a minimal SwiftUI title bar. |
 | Workspaces | Named virtual desktops that group windows. Apps launch into the active workspace, windows move between workspaces, and switching shows or hides the matching scenes. |
-| Hosts | Existing WSL host `anix` becomes `awsl`. A new NixOS PC host is named `anix`. `amac` and `amac-intel` stay. Windows Tailscale node stays `apc`. iOS device hosts get unique `a*` names, with `aphone` and `apad` as defaults. |
+| Hosts | Existing WSL host `anix` becomes `awsl`. The future NixOS PC host is named `apc`, and the Windows host and Tailscale node is named `awin`. `amac` and `amac-intel` stay. No host is named `anix`; that name is reserved for the app and project. iOS device hosts get unique `a*` names, with `aphone` and `apad` as defaults. |
 | Inventory | Standalone `hosts/inventory.toml` manifest read by Nix, CLI, native core, and app. |
 | Secrets | Per-host and per-device age and SSH keys. sops files list recipients explicitly. Device age keys live in Keychain with biometric access and QR recovery. |
 | Config repo onboarding | Create a new repo from the app template or clone an existing config repo. One active config repo per device at a time, switchable later. |
@@ -124,7 +124,7 @@ tags = ["personal"]
 transport = "ssh"
 
 [[hosts]]
-name = "anix"
+name = "apc"
 class = "nixos"
 system = "x86_64-linux"
 roles = ["desktop"]
@@ -152,14 +152,14 @@ roles = ["ios-userland"]
 tags = ["personal"]
 
 [[hosts]]
-name = "apc"
+name = "awin"
 class = "windows"
 roles = ["tailscale-endpoint"]
 ```
 
 Supported classes are `nixos`, `nixos-wsl`, `darwin`, `ios`, and `windows`.
 The `windows` class records provisioning and Tailscale endpoint metadata for
-`apc`. It is not a NixOS host.
+`awin`. It is not a NixOS host.
 
 Inventory validation runs in the config repo gate and in the CLI. The schema
 rejects duplicate host names, missing classes or systems, and references to
@@ -168,9 +168,10 @@ entry per class.
 
 ### Host naming and migration
 
-The existing WSL host `anix` is renamed to `awsl`. A new NixOS PC host takes the
-name `anix`. The CLI name and project name stay `anix`; host names are
-disambiguated by command argument position, as in `anix rebuild anix`.
+The existing WSL host `anix` is renamed to `awsl`. The future NixOS PC host is
+named `apc`, and the Windows host is named `awin`. No host is named `anix`; the
+app, project, and CLI keep that name. Host names are disambiguated by command
+argument position, as in `anix rebuild apc`.
 
 Migration includes these changes:
 
@@ -178,10 +179,11 @@ Migration includes these changes:
 - Update local config keys, default host references, hostnames, and paths that
   currently assume the WSL host is `anix`.
 - Update Tailscale and Rex node names derived from the old WSL host so they
-  derive from `awsl`, and reserve `anix` names for the new NixOS host.
+  derive from `awsl`. Retire any host-level `anix` names and reserve that name
+  for the app and project.
 - Keep `amac` and `amac-intel` and their existing host directory.
-- Keep the Windows Tailscale node name `apc`.
-- Scaffold the new NixOS PC host `anix`.
+- Rename the Windows host and Tailscale node `apc` to `awin`.
+- Scaffold the future NixOS PC host `apc`.
 - Preserve git history during the split into `anix-config`.
 - Migrate existing `local/` overrides and secrets declarations without exposing
   secrets in git.
@@ -605,8 +607,8 @@ shell and Nix command, and complete a local Nix build.
   screenshot artifacts, and a release job publishing ad-hoc or unsigned IPA,
   AltStore `source.json`, source tarballs, and CLI artifacts. Pin Xcode 27.2,
   XcodeGen 2.49.1, and action commit SHAs.
-- Complete the personal migration to `anix-config` with `awsl`, new `anix`,
-  `amac`, `amac-intel`, and `apc` entries.
+- Complete the personal migration to `anix-config` with `awsl`, `apc`,
+  `amac`, `amac-intel`, and `awin` entries.
 - Run the full gate and device checkpoint set. Merge `rewrite/ios-first` to
   `main` only after the rewrite is accepted.
 
