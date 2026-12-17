@@ -61,9 +61,11 @@ rule.
 
 ## Crates and platforms
 
-`pkgs/<name>/` is a standalone crate with its own `Cargo.toml` and
-`Cargo.lock`; there is no root workspace. Pass `--manifest-path` and commit
-the lockfile with the change that needs it.
+The Rust workspace is at the repository root: `crates/anix` is the CLI and
+`crates/anix-host` holds host-side libraries. Tool crates under `pkgs/<name>/`
+stay standalone projects with their own `Cargo.toml` and `Cargo.lock`; the
+root workspace excludes `pkgs`. Pass `--manifest-path` for those and commit
+their lockfiles with the change that needs them.
 
 `anix` is a NixOS and WSL host; `amac` and `amac-intel` are nix-darwin
 configurations. Platform support and versions are in [README.md](README.md).
