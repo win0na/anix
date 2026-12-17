@@ -334,10 +334,16 @@
           # regular files only.
           cp -rL ${pkgs.nix}/. "$root/nix/"
 
-          # BusyBox is the base userland. The applet symlinks are installed
-          # from the single binary at activation, so the archive carries one
-          # copy.
-          install -Dm755 ${pkgs.busybox}/bin/busybox "$root/bin/busybox"
+          # BusyBox is the base userland on Linux. The applet symlinks are
+          # installed from the single binary at activation, so the archive
+          # carries one copy. Darwin has no BusyBox, so the simulator fixture
+          # carries bash instead.
+          ${lib.optionalString pkgs.stdenv.isDarwin ''
+            install -Dm755 ${pkgs.bash}/bin/bash "$root/bin/bash"
+          ''}
+          ${lib.optionalString (!pkgs.stdenv.isDarwin) ''
+            install -Dm755 ${pkgs.busybox}/bin/busybox "$root/bin/busybox"
+          ''}
 
           # The runtime is linked into the iOS app; the marker records which
           # anix-emu version that runtime came from.
@@ -415,6 +421,10 @@
           aarch64-linux.anix-bootstrap =
             bootstrapFor "aarch64-linux" (pkgsFor nixpkgs "aarch64-linux");
           aarch64-darwin.anix = (pkgsFor nixpkgs-2605 "aarch64-darwin").anix;
+          # The simulator fixture only needs a valid archive and manifest for
+          # the runner system; the device archive is the aarch64-linux one.
+          aarch64-darwin.anix-bootstrap =
+            bootstrapFor "aarch64-darwin" (pkgsFor nixpkgs-2605 "aarch64-darwin");
           aarch64-darwin.brew-shim = (pkgsFor nixpkgs-2605 "aarch64-darwin").brew-shim;
           aarch64-darwin.fff-mcp = (pkgsFor nixpkgs-2605 "aarch64-darwin").fff-mcp;
           aarch64-darwin.jadx-headless-mcp = (pkgsFor nixpkgs-2605 "aarch64-darwin").jadx-headless-mcp;
