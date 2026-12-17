@@ -13,323 +13,6 @@
   },
   "preset": "go-flash",
   "presets": {
-    "deepseek-v4.1-flash-free": {
-      "agents": {
-        "orchestrator": {
-          "model": "opencode/deepseek-v4.1-flash-free",
-          "variant": "high",
-          "skills": [
-            "*"
-          ],
-          "mcps": [
-            "*",
-            "!context7"
-          ]
-        },
-        "oracle": {
-          "model": "opencode/deepseek-v4.1-flash-free",
-          "variant": "high",
-          "skills": [
-            "simplify",
-            "ghostwriter",
-            "avoid-ai-writing"
-          ],
-          "mcps": [
-            "fff"
-          ]
-        },
-        "explorer": {
-          "model": "opencode/deepseek-v4.1-flash-free",
-          "variant": "low",
-          "skills": [],
-          "mcps": [
-            "apify",
-            "context7",
-            "fff",
-            "gh_grep"
-          ]
-        },
-        "designer": {
-          "model": "opencode/deepseek-v4.1-flash-free",
-          "variant": "high",
-          "skills": [],
-          "mcps": [
-            "fff"
-          ]
-        },
-        "fixer": {
-          "model": "opencode/deepseek-v4.1-flash-free",
-          "variant": "high",
-          "skills": [
-            "ghostwriter",
-            "avoid-ai-writing"
-          ],
-          "mcps": [
-            "fff"
-          ]
-        }
-      }
-    },
-    "opencode-go": {
-      "agents": {
-        "orchestrator": {
-          "model": "opencode-go/deepseek-v4.1-flash",
-          "variant": "high",
-          "skills": [
-            "*"
-          ],
-          "mcps": [
-            "*",
-            "!context7"
-          ]
-        },
-        "oracle": {
-          "model": "opencode-go/deepseek-v4.1-flash",
-          "variant": "max",
-          "skills": [
-            "simplify",
-            "ghostwriter",
-            "avoid-ai-writing"
-          ],
-          "mcps": [
-            "fff"
-          ]
-        },
-        "explorer": {
-          "model": "opencode-go/deepseek-v4.1-flash",
-          "variant": "low",
-          "skills": [],
-          "mcps": [
-            "apify",
-            "context7",
-            "fff",
-            "gh_grep"
-          ]
-        },
-        "designer": {
-          "model": "opencode-go/deepseek-v4.1-flash",
-          "variant": "high",
-          "skills": [],
-          "mcps": [
-            "fff"
-          ]
-        },
-        "fixer": {
-          "model": "opencode-go/deepseek-v4.1-flash",
-          "variant": "high",
-          "skills": [
-            "ghostwriter",
-            "avoid-ai-writing"
-          ],
-          "mcps": [
-            "fff"
-          ]
-        },
-        "observer": {
-          "model": "opencode-go/glm-5.3-flash",
-          "variant": "high",
-          "skills": [],
-          "mcps": [
-            "fff"
-          ]
-        }
-      }
-    },
-    "orcarouter": {
-      "agents": {
-        "orchestrator": {
-          "model": "orcarouter/deepseek/deepseek-v4.1-flash-free",
-          "variant": "high",
-          "skills": [
-            "*"
-          ],
-          "mcps": [
-            "*",
-            "!context7"
-          ]
-        },
-        "oracle": {
-          "model": "orcarouter/deepseek/deepseek-v4.1-flash-free",
-          "variant": "max",
-          "skills": [
-            "simplify",
-            "ghostwriter",
-            "avoid-ai-writing"
-          ],
-          "mcps": [
-            "fff"
-          ]
-        },
-        "explorer": {
-          "model": "orcarouter/deepseek/deepseek-v4.1-flash-free",
-          "variant": "low",
-          "skills": [],
-          "mcps": [
-            "apify",
-            "context7",
-            "fff",
-            "gh_grep"
-          ]
-        },
-        "designer": {
-          "model": "orcarouter/deepseek/deepseek-v4.1-flash-free",
-          "variant": "high",
-          "skills": [],
-          "mcps": [
-            "fff"
-          ]
-        },
-        "fixer": {
-          "model": "orcarouter/deepseek/deepseek-v4.1-flash-free",
-          "variant": "high",
-          "skills": [
-            "ghostwriter",
-            "avoid-ai-writing"
-          ],
-          "mcps": [
-            "fff"
-          ]
-        },
-        "observer": {
-          "model": "orcarouter/deepseek/deepseek-v4.1-flash-free",
-          "variant": "high",
-          "skills": [],
-          "mcps": [
-            "fff"
-          ]
-        }
-      }
-    },
-    "opencode-free": {
-      "agents": {
-        "orchestrator": {
-          "model": "opencode/deepseek-v4.1-flash-free",
-          "variant": "high",
-          "skills": [
-            "*"
-          ],
-          "mcps": [
-            "*",
-            "!context7"
-          ]
-        },
-        "oracle": {
-          "model": "opencode/deepseek-v4.1-flash-free",
-          "variant": "max",
-          "skills": [
-            "simplify",
-            "ghostwriter",
-            "avoid-ai-writing"
-          ],
-          "mcps": [
-            "fff"
-          ]
-        },
-        "explorer": {
-          "model": "opencode/deepseek-v4.1-flash-free",
-          "variant": "low",
-          "skills": [],
-          "mcps": [
-            "apify",
-            "context7",
-            "fff",
-            "gh_grep"
-          ]
-        },
-        "designer": {
-          "model": "opencode/deepseek-v4.1-flash-free",
-          "variant": "high",
-          "skills": [],
-          "mcps": [
-            "fff"
-          ]
-        },
-        "fixer": {
-          "model": "opencode/deepseek-v4.1-flash-free",
-          "variant": "high",
-          "skills": [
-            "ghostwriter",
-            "avoid-ai-writing"
-          ],
-          "mcps": [
-            "fff"
-          ]
-        },
-        "observer": {
-          "model": "opencode/deepseek-v4.1-flash-free",
-          "variant": "high",
-          "skills": [],
-          "mcps": [
-            "fff"
-          ]
-        }
-      }
-    },
-    "anthropic": {
-      "agents": {
-        "orchestrator": {
-          "model": "anthropic/claude-sonnet-5-5",
-          "variant": "xhigh",
-          "skills": [
-            "*"
-          ],
-          "mcps": [
-            "*",
-            "!context7"
-          ]
-        },
-        "oracle": {
-          "model": "anthropic/claude-opus-5-5",
-          "variant": "xhigh",
-          "skills": [
-            "simplify",
-            "ghostwriter",
-            "avoid-ai-writing"
-          ],
-          "mcps": [
-            "fff"
-          ]
-        },
-        "explorer": {
-          "model": "anthropic/claude-haiku-5-5",
-          "variant": "low",
-          "skills": [],
-          "mcps": [
-            "apify",
-            "context7",
-            "fff",
-            "gh_grep"
-          ]
-        },
-        "designer": {
-          "model": "anthropic/claude-sonnet-5-5",
-          "variant": "xhigh",
-          "skills": [],
-          "mcps": [
-            "fff"
-          ]
-        },
-        "fixer": {
-          "model": "anthropic/claude-sonnet-5-5",
-          "variant": "high",
-          "skills": [
-            "ghostwriter",
-            "avoid-ai-writing"
-          ],
-          "mcps": [
-            "fff"
-          ]
-        },
-        "observer": {
-          "model": "anthropic/claude-haiku-5-5",
-          "variant": "low",
-          "skills": [],
-          "mcps": [
-            "fff"
-          ]
-        }
-      }
-    },
     "go-flash": {
       "orchestrator": {
         "model": "opencode-go/deepseek-v4.1-flash",
@@ -375,6 +58,195 @@
       },
       "fixer": {
         "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "max",
+        "skills": [
+          "ghostwriter",
+          "avoid-ai-writing"
+        ],
+        "mcps": [
+          "fff"
+        ]
+      },
+      "observer": {
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "high",
+        "skills": [],
+        "mcps": [
+          "fff"
+        ]
+      }
+    },
+    "free-flash": {
+      "orchestrator": {
+        "model": "opencode/deepseek-v4.1-flash-free",
+        "variant": "high",
+        "skills": [
+          "*"
+        ],
+        "mcps": [
+          "*",
+          "!context7"
+        ]
+      },
+      "oracle": {
+        "model": "opencode/deepseek-v4.1-flash-free",
+        "variant": "max",
+        "skills": [
+          "simplify",
+          "ghostwriter",
+          "avoid-ai-writing"
+        ],
+        "mcps": [
+          "fff"
+        ]
+      },
+      "explorer": {
+        "model": "opencode/deepseek-v4.1-flash-free",
+        "variant": "low",
+        "skills": [],
+        "mcps": [
+          "apify",
+          "context7",
+          "fff",
+          "gh_grep"
+        ]
+      },
+      "designer": {
+        "model": "opencode/deepseek-v4.1-flash-free",
+        "variant": "high",
+        "skills": [],
+        "mcps": [
+          "fff"
+        ]
+      },
+      "fixer": {
+        "model": "opencode/deepseek-v4.1-flash-free",
+        "variant": "max",
+        "skills": [
+          "ghostwriter",
+          "avoid-ai-writing"
+        ],
+        "mcps": [
+          "fff"
+        ]
+      },
+      "observer": {
+        "model": "opencode/deepseek-v4.1-flash-free",
+        "variant": "high",
+        "skills": [],
+        "mcps": [
+          "fff"
+        ]
+      }
+    },
+    "subq": {
+      "orchestrator": {
+        "model": "opencode-go/subq-savant-1.4-free",
+        "variant": "high",
+        "skills": [
+          "*"
+        ],
+        "mcps": [
+          "*",
+          "!context7"
+        ]
+      },
+      "oracle": {
+        "model": "opencode-go/subq-savant-1.4-free",
+        "variant": "max",
+        "skills": [
+          "simplify",
+          "ghostwriter",
+          "avoid-ai-writing"
+        ],
+        "mcps": [
+          "fff"
+        ]
+      },
+      "explorer": {
+        "model": "opencode-go/subq-savant-1.4-free",
+        "variant": "low",
+        "skills": [],
+        "mcps": [
+          "apify",
+          "context7",
+          "fff",
+          "gh_grep"
+        ]
+      },
+      "designer": {
+        "model": "opencode-go/subq-savant-1.4-free",
+        "variant": "high",
+        "skills": [],
+        "mcps": [
+          "fff"
+        ]
+      },
+      "fixer": {
+        "model": "opencode-go/subq-savant-1.4-free",
+        "variant": "max",
+        "skills": [
+          "ghostwriter",
+          "avoid-ai-writing"
+        ],
+        "mcps": [
+          "fff"
+        ]
+      },
+      "observer": {
+        "model": "opencode-go/subq-savant-1.4-free",
+        "variant": "high",
+        "skills": [],
+        "mcps": [
+          "fff"
+        ]
+      }
+    },
+    "go-hybrid": {
+      "orchestrator": {
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "high",
+        "skills": [
+          "*"
+        ],
+        "mcps": [
+          "*",
+          "!context7"
+        ]
+      },
+      "oracle": {
+        "model": "opencode-go/subq-savant-1.4-free",
+        "variant": "max",
+        "skills": [
+          "simplify",
+          "ghostwriter",
+          "avoid-ai-writing"
+        ],
+        "mcps": [
+          "fff"
+        ]
+      },
+      "explorer": {
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "low",
+        "skills": [],
+        "mcps": [
+          "apify",
+          "context7",
+          "fff",
+          "gh_grep"
+        ]
+      },
+      "designer": {
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "high",
+        "skills": [],
+        "mcps": [
+          "fff"
+        ]
+      },
+      "fixer": {
+        "model": "opencode-go/subq-savant-1.4-free",
         "variant": "max",
         "skills": [
           "ghostwriter",
