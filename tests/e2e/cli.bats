@@ -563,11 +563,26 @@ SH
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   jq -e --arg repo "$(e2e_repo)" '.ok == true and .command == "ios config show"
     and .data.repo == $repo and .data.inventory.exists == false' <<<"$output" >/dev/null
+
+  mkdir -p "$(e2e_repo)/hosts"
+  printf 'version = 1\n' >"$(e2e_repo)/hosts/inventory.toml"
+  e2e_run_json "$ANIX_CLI" ios config show --repo "$(e2e_repo)" --json
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  jq -e '.ok == true and .data.inventory.exists == true
+    and .data.hosts == [] and .data.error == null' <<<"$output" >/dev/null
 }
 
 @test "ios config validate parses the inventory and rejects a broken one" {
   mkdir -p "$(e2e_repo)/hosts"
-  printf '[[hosts]]\nname = "aphone"\n' >"$(e2e_repo)/hosts/inventory.toml"
+  cat >"$(e2e_repo)/hosts/inventory.toml" <<'TOML'
+version = 1
+
+[[hosts]]
+name = "aphone"
+class = "ios"
+system = "aarch64-linux"
+roles = []
+TOML
 
   e2e_run_json "$ANIX_CLI" ios config validate --host aphone --json
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
@@ -581,6 +596,54 @@ SH
   e2e_run_json "$ANIX_CLI" ios config validate --json
   [ "$status" -eq 2 ] || { echo "$output"; return 1; }
   jq -e '.ok == false and (.error.message | contains("TOML"))' <<<"$output" >/dev/null
+}
+
+@test "ios config validate merges the local layer and rejects the reserved name" {
+  mkdir -p "$(e2e_repo)/hosts" "$(e2e_repo)/local"
+  cat >"$(e2e_repo)/hosts/inventory.toml" <<'TOML'
+version = 1
+
+[[hosts]]
+name = "aphone"
+class = "ios"
+system = "aarch64-linux"
+roles = []
+TOML
+  cat >"$(e2e_repo)/local/inventory.toml" <<'TOML'
+version = 1
+
+[[hosts]]
+name = "aphone"
+class = "ios"
+system = "aarch64-linux"
+roles = []
+tags = ["local"]
+
+[[hosts]]
+name = "apad"
+class = "ios"
+system = "aarch64-linux"
+roles = []
+TOML
+
+  e2e_run_json "$ANIX_CLI" ios config validate --host apad --json
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  jq -e '.ok == true and .data.hosts == ["aphone", "apad"]
+    and (.data.layers | length) == 2' <<<"$output" >/dev/null
+
+  cat >"$(e2e_repo)/hosts/inventory.toml" <<'TOML'
+version = 1
+
+[[hosts]]
+name = "anix"
+class = "nixos"
+system = "x86_64-linux"
+roles = []
+TOML
+  rm "$(e2e_repo)/local/inventory.toml"
+  e2e_run_json "$ANIX_CLI" ios config validate --json
+  [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and (.error.message | contains("reserved"))' <<<"$output" >/dev/null
 }
 
 

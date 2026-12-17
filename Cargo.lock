@@ -6,6 +6,7 @@ version = 4
 name = "anix"
 version = "0.1.0"
 dependencies = [
+ "anix-host",
  "anyhow",
  "clap",
  "comfy-table",
@@ -26,6 +27,11 @@ version = "0.1.0"
 [[package]]
 name = "anix-host"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml",
+]
 
 [[package]]
 name = "anix-ios"

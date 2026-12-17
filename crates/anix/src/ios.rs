@@ -9,11 +9,17 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 
+use anix_host::inventory::{self, Host, Inventory, Registry};
+
 use crate::json::{self, Failure};
 use crate::ui::Ui;
 
 /// The committed host manifest, relative to the config repository.
 pub const INVENTORY_REL: &str = "hosts/inventory.toml";
+/// The optional local override layer.
+const LOCAL_INVENTORY_REL: &str = "local/inventory.toml";
+/// The roles and modules the inventory may reference.
+const REGISTRY_REL: &str = "hosts/registry.toml";
 
 #[derive(Debug, Args)]
 pub struct IosArgs {
@@ -176,29 +182,12 @@ pub fn run(ui: &Ui, args: IosArgs) -> anyhow::Result<u8> {
     Ok(json::finish(ui, command, result))
 }
 
-/// The inventory host-name shape: `a` followed by a lowercase letter or digit,
-/// then optional lowercase letters, digits, and inner hyphens. At most 32
-/// characters and no trailing hyphen.
+/// The inventory host-name shape, borrowed from the shared schema:
+/// `a` followed by a lowercase letter or digit, then optional lowercase
+/// letters, digits, and inner hyphens. At most 32 characters, no trailing
+/// hyphen. The reserved name `anix` is rejected by the inventory itself.
 pub fn validate_host_name(name: &str) -> Result<(), String> {
-    let bytes = name.as_bytes();
-    if bytes.len() > 32 {
-        return Err(format!("the host name is longer than 32 characters: {name}"));
-    }
-    let valid = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    let shape = bytes.len() >= 2
-        && bytes[0] == b'a'
-        && valid(bytes[1])
-        && valid(bytes[bytes.len() - 1])
-        && bytes[1..bytes.len() - 1]
-            .iter()
-            .all(|byte| valid(*byte) || *byte == b'-');
-    if shape {
-        Ok(())
-    } else {
-        Err(format!(
-            "the host name must match ^a[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$: {name}"
-        ))
-    }
+    inventory::check_host_name_shape(name).map_err(|error| error.to_string())
 }
 
 /// `--host` wins, then `ANIX_HOST`. Without either the command names the local
@@ -252,29 +241,148 @@ fn config_repo(explicit: Option<&Path>) -> PathBuf {
     crate::config::checkout_root(&cwd).unwrap_or(cwd)
 }
 
+/// The inventory layers read from a config repository: the committed
+/// manifest, the optional local override, and the optional registry.
+struct InventoryLayers {
+    layers: Vec<(PathBuf, Inventory)>,
+    registry: Option<(PathBuf, Registry)>,
+}
+
+impl InventoryLayers {
+    fn load(repo: &Path) -> Result<Self, Failure> {
+        let mut layers = Vec::new();
+        for relative in [INVENTORY_REL, LOCAL_INVENTORY_REL] {
+            let path = repo.join(relative);
+            if path.is_file() {
+                layers.push((path.clone(), read_layer(&path)?));
+            }
+        }
+        let registry_path = repo.join(REGISTRY_REL);
+        let registry = if registry_path.is_file() {
+            let text = read(&registry_path)?;
+            let registry = Registry::parse(&text)
+                .map_err(|error| Failure::usage(format!("{}: {error}", registry_path.display())))?;
+            Some((registry_path, registry))
+        } else {
+            None
+        };
+        Ok(InventoryLayers { layers, registry })
+    }
+
+    fn inventories(&self) -> Vec<Inventory> {
+        self.layers
+            .iter()
+            .map(|(_, inventory)| inventory.clone())
+            .collect()
+    }
+
+    fn merged(&self) -> Result<Inventory, Vec<inventory::InventoryError>> {
+        inventory::merge_validated(
+            &self.inventories(),
+            self.registry.as_ref().map(|(_, registry)| registry),
+        )
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.layers
+            .iter()
+            .map(|(path, _)| path.display().to_string())
+            .collect()
+    }
+}
+
+fn read(path: &Path) -> Result<String, Failure> {
+    fs::read_to_string(path)
+        .map_err(|error| Failure::usage(format!("could not read {}: {error}", path.display())))
+}
+
+fn read_layer(path: &Path) -> Result<Inventory, Failure> {
+    let text = read(path)?;
+    inventory::parse(&text).map_err(|error| {
+        Failure::usage(format!("{}: {error}", path.display()))
+            .with_data(json!({"errors": [error.to_string()]}))
+    })
+}
+
+fn join_errors(errors: &[inventory::InventoryError]) -> String {
+    errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// One host line for the human lane: `name (class, system)`.
+fn host_line(host: &Host) -> String {
+    match host.system.as_deref() {
+        Some(system) => format!("{} ({}, {system})", host.name, host.class),
+        None => format!("{} ({})", host.name, host.class),
+    }
+}
+
 fn config_show(ui: &Ui, options: &ShowArgs) -> Result<Value, Failure> {
     let repo = config_repo(options.repo.as_deref());
-    let inventory = repo.join(INVENTORY_REL);
-    let exists = inventory.is_file();
+    let inventory_path = repo.join(INVENTORY_REL);
+    let exists = inventory_path.is_file();
+    let local_path = repo.join(LOCAL_INVENTORY_REL);
+    let local_exists = local_path.is_file();
+
+    // A broken inventory is reported in the document, not as a failed show:
+    // the command exists to say what is there.
+    let mut hosts = Vec::new();
+    let mut error = None;
+    match InventoryLayers::load(&repo) {
+        Ok(loaded) => match loaded.merged() {
+            Ok(merged) => hosts = merged.hosts.iter().map(host_line).collect(),
+            Err(errors) => error = Some(join_errors(&errors)),
+        },
+        Err(failure) => error = Some(failure.message),
+    }
+
     if !ui.json {
         ui.key_values(&[
             ("repo", repo.display().to_string()),
             (
                 "inventory",
                 if exists {
-                    inventory.display().to_string()
+                    inventory_path.display().to_string()
                 } else {
                     format!("{INVENTORY_REL} is missing")
                 },
             ),
+            (
+                "local",
+                if local_exists {
+                    local_path.display().to_string()
+                } else {
+                    format!("{LOCAL_INVENTORY_REL} is missing")
+                },
+            ),
+            (
+                "hosts",
+                if hosts.is_empty() {
+                    "none".to_string()
+                } else {
+                    hosts.join(", ")
+                },
+            ),
         ]);
+        if let Some(error) = &error {
+            ui.detail(error);
+        }
     }
     Ok(json!({
         "repo": repo.display().to_string(),
         "inventory": {
-            "path": inventory.display().to_string(),
+            "path": inventory_path.display().to_string(),
             "exists": exists,
         },
+        "local_inventory": {
+            "path": local_path.display().to_string(),
+            "exists": local_exists,
+        },
+        "hosts": hosts,
+        "error": error,
     }))
 }
 
@@ -285,8 +393,8 @@ fn config_validate(ui: &Ui, options: &ValidateArgs) -> Result<Value, Failure> {
 }
 
 fn validate_at(ui: &Ui, repo: &Path, host: Option<&str>) -> Result<Value, Failure> {
-    let inventory = repo.join(INVENTORY_REL);
-    if !inventory.is_file() {
+    let inventory_path = repo.join(INVENTORY_REL);
+    if !inventory_path.is_file() {
         if let Some(host) = host {
             return Err(Failure::usage(format!(
                 "cannot resolve host {host}: {INVENTORY_REL} is missing"
@@ -302,13 +410,16 @@ fn validate_at(ui: &Ui, repo: &Path, host: Option<&str>) -> Result<Value, Failur
         }));
     }
 
-    let text = fs::read_to_string(&inventory).map_err(|error| {
-        Failure::usage(format!("could not read {}: {error}", inventory.display()))
+    let loaded = InventoryLayers::load(repo)?;
+    let merged = loaded.merged().map_err(|errors| {
+        let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        Failure::usage(format!(
+            "the host inventory is invalid: {}",
+            messages.join("; ")
+        ))
+        .with_data(json!({"errors": messages}))
     })?;
-    let document: toml::Value = toml::from_str(&text).map_err(|error| {
-        Failure::usage(format!("{INVENTORY_REL} is not valid TOML: {error}"))
-    })?;
-    let hosts = host_names(&document);
+    let hosts: Vec<String> = merged.hosts.iter().map(|host| host.name.clone()).collect();
     if let Some(host) = host {
         if !hosts.iter().any(|name| name == host) {
             return Err(Failure::usage(format!(
@@ -319,32 +430,28 @@ fn validate_at(ui: &Ui, repo: &Path, host: Option<&str>) -> Result<Value, Failur
     }
     if !ui.json {
         ui.key_values(&[
-            ("inventory", inventory.display().to_string()),
+            ("inventory", inventory_path.display().to_string()),
+            ("layers", loaded.paths().join(", ")),
+            (
+                "registry",
+                loaded
+                    .registry
+                    .as_ref()
+                    .map(|(path, _)| path.display().to_string())
+                    .unwrap_or_else(|| format!("{REGISTRY_REL} is missing")),
+            ),
             ("hosts", listed(&hosts)),
         ]);
-        ui.summary("inventory is valid TOML");
+        ui.summary("the host inventory is valid");
     }
     Ok(json!({
         "repo": repo.display().to_string(),
-        "inventory": inventory.display().to_string(),
+        "inventory": inventory_path.display().to_string(),
+        "layers": loaded.paths(),
+        "registry": loaded.registry.as_ref().map(|(path, _)| path.display().to_string()),
+        "version": merged.version,
         "hosts": hosts,
     }))
-}
-
-/// The `name` of each `[[hosts]]` entry. A document without a hosts array has
-/// no hosts, which is not a schema error in Phase 0.
-fn host_names(document: &toml::Value) -> Vec<String> {
-    document
-        .get("hosts")
-        .and_then(toml::Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| entry.get("name").and_then(toml::Value::as_str))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn listed(hosts: &[String]) -> String {
@@ -403,6 +510,18 @@ mod tests {
 
     fn plain() -> Ui {
         Ui::new(false, true)
+    }
+
+    const VALID: &str = "version = 1\n\
+        [[hosts]]\n\
+        name = \"aphone\"\n\
+        class = \"ios\"\n\
+        system = \"aarch64-linux\"\n\
+        roles = []\n";
+
+    fn write_inventory(repo: &Path, text: &str) {
+        fs::create_dir_all(repo.join("hosts")).unwrap();
+        fs::write(repo.join(INVENTORY_REL), text).unwrap();
     }
 
     #[test]
@@ -564,9 +683,11 @@ mod tests {
         .unwrap();
         assert_eq!(document["repo"], json!(repo.display().to_string()));
         assert_eq!(document["inventory"]["exists"], json!(false));
+        assert_eq!(document["local_inventory"]["exists"], json!(false));
+        assert_eq!(document["hosts"], json!([]));
+        assert_eq!(document["error"], json!(null));
 
-        fs::create_dir_all(repo.join("hosts")).unwrap();
-        fs::write(repo.join(INVENTORY_REL), "[[hosts]]\nname = \"aphone\"\n").unwrap();
+        write_inventory(&repo, VALID);
         let document = config_show(
             &plain(),
             &ShowArgs {
@@ -575,6 +696,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(document["inventory"]["exists"], json!(true));
+        assert_eq!(document["hosts"], json!(["aphone (ios, aarch64-linux)"]));
+        assert_eq!(document["error"], json!(null));
+    }
+
+    #[test]
+    fn config_show_reports_a_broken_inventory_inline() {
+        let repo = fixture("show-broken");
+        write_inventory(&repo, "[[hosts]\n");
+        let document = config_show(&plain(), &ShowArgs { repo: Some(repo) }).unwrap();
+        assert_eq!(document["hosts"], json!([]));
+        assert!(document["error"].as_str().unwrap().contains("TOML"));
     }
 
     #[test]
@@ -585,32 +717,97 @@ mod tests {
         assert_eq!(document["hosts"], json!([]));
         // No inventory but a host: the host cannot resolve.
         assert_eq!(
-            validate_at(&plain(), &repo, Some("aphone")).unwrap_err().code,
+            validate_at(&plain(), &repo, Some("aphone"))
+                .unwrap_err()
+                .code,
             json::USAGE
         );
 
-        fs::create_dir_all(repo.join("hosts")).unwrap();
+        write_inventory(&repo, VALID);
+        let document = validate_at(&plain(), &repo, Some("aphone")).unwrap();
+        assert_eq!(document["hosts"], json!(["aphone"]));
+        assert_eq!(document["version"], json!(1));
+        let unknown = validate_at(&plain(), &repo, Some("amac")).unwrap_err();
+        assert_eq!(unknown.code, json::USAGE);
+        assert!(unknown.message.contains("unknown host amac"));
+        assert!(unknown.message.contains("aphone"));
+    }
+
+    #[test]
+    fn config_validate_merges_the_local_layer() {
+        let repo = fixture("validate-local");
+        write_inventory(&repo, VALID);
+        fs::create_dir_all(repo.join("local")).unwrap();
         fs::write(
-            repo.join(INVENTORY_REL),
-            "[[hosts]]\nname = \"aphone\"\n[[hosts]]\nname = \"apad\"\n",
+            repo.join(LOCAL_INVENTORY_REL),
+            "version = 1\n\
+             [[hosts]]\n\
+             name = \"aphone\"\n\
+             class = \"ios\"\n\
+             system = \"aarch64-linux\"\n\
+             roles = []\n\
+             tags = [\"local\"]\n\
+             [[hosts]]\n\
+             name = \"apad\"\n\
+             class = \"ios\"\n\
+             system = \"aarch64-linux\"\n\
+             roles = []\n",
         )
         .unwrap();
         let document = validate_at(&plain(), &repo, Some("apad")).unwrap();
         assert_eq!(document["hosts"], json!(["aphone", "apad"]));
-        let unknown = validate_at(&plain(), &repo, Some("amac")).unwrap_err();
-        assert_eq!(unknown.code, json::USAGE);
-        assert!(unknown.message.contains("unknown host amac"));
-        assert!(unknown.message.contains("aphone, apad"));
+        assert_eq!(document["layers"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn config_validate_checks_the_registry() {
+        let repo = fixture("validate-registry");
+        write_inventory(
+            &repo,
+            "version = 1\n\
+             [[hosts]]\n\
+             name = \"aphone\"\n\
+             class = \"ios\"\n\
+             system = \"aarch64-linux\"\n\
+             roles = [\"mystery\"]\n",
+        );
+        // Without a registry the role is not checked.
+        validate_at(&plain(), &repo, None).unwrap();
+        fs::write(repo.join(REGISTRY_REL), "roles = [\"ios-userland\"]\n").unwrap();
+        let failure = validate_at(&plain(), &repo, None).unwrap_err();
+        assert_eq!(failure.code, json::USAGE);
+        assert!(
+            failure.message.contains("unknown role mystery"),
+            "{}",
+            failure.message
+        );
+    }
+
+    #[test]
+    fn config_validate_rejects_an_invalid_host() {
+        let repo = fixture("validate-invalid");
+        write_inventory(
+            &repo,
+            "version = 1\n\
+             [[hosts]]\n\
+             name = \"anix\"\n\
+             class = \"nixos\"\n\
+             system = \"x86_64-linux\"\n\
+             roles = []\n",
+        );
+        let failure = validate_at(&plain(), &repo, None).unwrap_err();
+        assert_eq!(failure.code, json::USAGE);
+        assert!(failure.message.contains("reserved"), "{}", failure.message);
+        assert_eq!(failure.data["errors"].as_array().unwrap().len(), 1);
     }
 
     #[test]
     fn config_validate_rejects_broken_toml() {
         let repo = fixture("broken");
-        fs::create_dir_all(repo.join("hosts")).unwrap();
-        fs::write(repo.join(INVENTORY_REL), "[[hosts]\n").unwrap();
+        write_inventory(&repo, "[[hosts]\n");
         let failure = validate_at(&plain(), &repo, None).unwrap_err();
         assert_eq!(failure.code, json::USAGE);
-        assert!(failure.message.contains("not valid TOML"), "{}", failure.message);
+        assert!(failure.message.contains("TOML"), "{}", failure.message);
     }
 
     #[test]

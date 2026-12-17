@@ -1,0 +1,61 @@
+# The committed host manifest. Copy it to hosts/inventory.toml in a config
+# repository and edit the entries. Each [hosts.deploy] table configures the
+# [[hosts]] entry above it.
+version = 1
+
+[[hosts]]
+name = "atemplate-nixos"
+class = "nixos"
+system = "x86_64-linux"
+roles = ["dev", "desktop"]
+tags = ["template"]
+modules = ["base", "desktop"]
+secrets = ["secrets/atemplate-nixos.yaml"]
+
+[hosts.deploy]
+transport = "ssh"
+port = 22
+user = "anix"
+
+[[hosts]]
+name = "atemplate-wsl"
+class = "nixos-wsl"
+system = "x86_64-linux"
+roles = ["dev", "wsl"]
+tags = ["template"]
+modules = ["base", "dev"]
+secrets = ["secrets/atemplate-wsl.yaml"]
+
+[hosts.deploy]
+transport = "ssh"
+port = 4597
+
+[[hosts]]
+name = "atemplate-darwin"
+class = "darwin"
+system = "aarch64-darwin"
+roles = ["desktop"]
+tags = ["template"]
+modules = ["base", "desktop"]
+secrets = ["secrets/atemplate-darwin.yaml"]
+
+[hosts.deploy]
+transport = "ssh"
+user = "anix"
+
+[[hosts]]
+name = "atemplate-ios"
+class = "ios"
+system = "aarch64-linux"
+roles = ["ios-userland"]
+tags = ["template"]
+modules = ["base", "ios-userland"]
+secrets = ["secrets/atemplate-ios.yaml"]
+
+[[hosts]]
+name = "atemplate-windows"
+class = "windows"
+roles = ["tailscale-endpoint"]
+tags = ["template"]
+modules = []
+secrets = []
