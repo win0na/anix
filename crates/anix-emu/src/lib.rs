@@ -28,6 +28,7 @@ pub mod net;
 pub mod pipe;
 pub mod process;
 pub mod pty;
+pub mod runner;
 pub mod surface;
 pub mod syscall;
 pub mod unix;
