@@ -905,6 +905,8 @@ diff -u "$tmp_dir/reference.embedded" "$tmp_dir/reference.generated.trim" ||
   fail "docs/reference.md drifted; replace the cli block with anix help --markdown"
 
 echo "==> docs budgets"
+# docs/ios-rescope-plan.md is an active working plan with no budget entry;
+# the Vale voice gate and typo checks still cover it.
 while read -r doc max_lines max_words; do
   [ -n "$doc" ] || continue
   actual_lines=$(wc -l <"$repo_root/$doc")
