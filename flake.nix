@@ -230,7 +230,7 @@
 
       # Host-local feature flags. `local/` is gitignored, so an absent file is
       # the normal CI and pre-install state and means both features are off.
-      # The key list is shared with pkgs/anix-cli/src/host.rs; keep them equal.
+      # The key list is shared with crates/anix/src/host.rs; keep them equal.
       hostFlags =
         let
           file = ./local/host.toml;
@@ -306,7 +306,7 @@
           pkgsFor = channel: system: import channel { inherit system overlays; };
         in
         {
-          x86_64-linux.anix = (pkgsFor nixpkgs "x86_64-linux").anix-cli;
+          x86_64-linux.anix = (pkgsFor nixpkgs "x86_64-linux").anix;
           x86_64-linux.fff-mcp = (pkgsFor nixpkgs "x86_64-linux").fff-mcp;
           x86_64-linux.jadx-headless-mcp = (pkgsFor nixpkgs "x86_64-linux").jadx-headless-mcp;
           x86_64-linux.kuna = (pkgsFor nixpkgs "x86_64-linux").kuna;
@@ -320,7 +320,7 @@
           x86_64-linux.ttt = (pkgsFor nixpkgs "x86_64-linux").ttt;
           x86_64-linux.ttt-editor = (pkgsFor nixpkgs "x86_64-linux").ttt-editor;
           x86_64-linux.tsshd = (pkgsFor nixpkgs "x86_64-linux").tsshd;
-          aarch64-darwin.anix = (pkgsFor nixpkgs-2605 "aarch64-darwin").anix-cli;
+          aarch64-darwin.anix = (pkgsFor nixpkgs-2605 "aarch64-darwin").anix;
           aarch64-darwin.brew-shim = (pkgsFor nixpkgs-2605 "aarch64-darwin").brew-shim;
           aarch64-darwin.fff-mcp = (pkgsFor nixpkgs-2605 "aarch64-darwin").fff-mcp;
           aarch64-darwin.jadx-headless-mcp = (pkgsFor nixpkgs-2605 "aarch64-darwin").jadx-headless-mcp;
@@ -331,7 +331,7 @@
           aarch64-darwin.herdr = (pkgsFor nixpkgs-2605 "aarch64-darwin").herdr;
           aarch64-darwin.herdr-sidebar = (pkgsFor nixpkgs-2605 "aarch64-darwin").herdr-sidebar;
           aarch64-darwin.ttt = (pkgsFor nixpkgs-2605 "aarch64-darwin").ttt;
-          x86_64-darwin.anix = (pkgsFor nixpkgs-2605 "x86_64-darwin").anix-cli;
+          x86_64-darwin.anix = (pkgsFor nixpkgs-2605 "x86_64-darwin").anix;
           x86_64-darwin.brew-shim = (pkgsFor nixpkgs-2605 "x86_64-darwin").brew-shim;
           x86_64-darwin.fff-mcp = (pkgsFor nixpkgs-2605 "x86_64-darwin").fff-mcp;
           x86_64-darwin.jadx-headless-mcp = (pkgsFor nixpkgs-2605 "x86_64-darwin").jadx-headless-mcp;

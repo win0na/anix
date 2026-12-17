@@ -13,12 +13,12 @@ voice gate, and runs the Rust, node, typo, and `apw` self-test checks. It parses
 every `tests/e2e/*.bats` file with `bats --count`, but does not run them.
 
 `./scripts/check.sh --fast` is the iteration gate: only the brew-shim and
-anix-cli Rust tests and both Node suites. It skips the system evaluations, the
+anix Rust tests and both Node suites. It skips the system evaluations, the
 docs drift, budget and voice checks, shell and PowerShell lint, typos, the `apw`
 self-test, and all e2e tests. Use it while editing; run the full gate before
 the final commit.
 
-- One crate: `cargo test --manifest-path pkgs/anix-cli/Cargo.toml`
+- One crate: `cargo test -p anix`
 - End to end, separately from `check.sh`: the focused pair with
   `./tests/e2e/run.sh tests/e2e/cli.bats tests/e2e/mac.bats`, or the whole
   suite with `./tests/e2e/run.sh tests/e2e/*.bats`

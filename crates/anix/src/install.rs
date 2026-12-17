@@ -794,7 +794,7 @@ fn mac(
     }
     if mac_flags.rex {
         ui.step("repairing Rex after the first switch");
-        // anix-cli is a Home Manager package on macOS, not a system package.
+        // anix is a Home Manager package on macOS, not a system package.
         // Prefer the newly switched profile over this process: an upgrade from
         // a CLI that predates `rex` cannot repair with the old binary.
         match mac_cli_after_switch() {

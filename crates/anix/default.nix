@@ -4,24 +4,24 @@ let
   version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
 in
 rustPlatform.buildRustPackage {
-  pname = "anix-cli";
+  pname = "anix";
   inherit version;
 
   src = lib.fileset.toSource {
-    root = ./.;
+    root = ../..;
     fileset = lib.fileset.unions [
-      ./Cargo.toml
-      ./Cargo.lock
-      ./src
+      ../../Cargo.toml
+      ../../Cargo.lock
+      ../../crates
     ];
   };
 
-  cargoLock.lockFile = ./Cargo.lock;
+  cargoLock.lockFile = ../../Cargo.lock;
 
   meta = with lib; {
     description = "Install and operate the anix hosts";
     homepage = "https://github.com/win0na/anix";
-    license = licenses.mit;
+    license = licenses.gpl3Plus;
     mainProgram = "anix";
     platforms = [
       "x86_64-linux"

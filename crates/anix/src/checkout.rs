@@ -118,7 +118,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
         let path = PathBuf::from(root);
         if !looks_like_checkout(&path) {
             bail!(
-                "ANIX_ROOT={} not anix checkout (needs flake.nix and pkgs/anix-cli)",
+                "ANIX_ROOT={} not anix checkout (needs flake.nix and crates/anix)",
                 path.display()
             );
         }
@@ -146,7 +146,7 @@ pub fn ensure(ui: &Ui) -> Result<Option<PathBuf>> {
             let dir = fs::canonicalize(&dir).unwrap_or(dir);
             if !looks_like_checkout(&dir) {
                 bail!(
-                    "ANIX_FLAKE={} is not an anix checkout (needs flake.nix and pkgs/anix-cli)",
+                    "ANIX_FLAKE={} is not an anix checkout (needs flake.nix and crates/anix)",
                     dir.display()
                 );
             }
@@ -1156,7 +1156,7 @@ mod tests {
     fn a_checkout_needs_the_flake_and_the_cli() {
         let dir = std::env::temp_dir().join(format!("anix-checkout-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("pkgs/anix-cli")).unwrap();
+        fs::create_dir_all(dir.join("crates/anix")).unwrap();
         assert!(!looks_like_checkout(&dir));
         fs::write(dir.join("flake.nix"), "").unwrap();
         assert!(looks_like_checkout(&dir));

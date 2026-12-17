@@ -1219,7 +1219,7 @@ mod tests {
             "local",
             ".git",
             "node_modules/pkg",
-            "pkgs/anix-cli/target/debug",
+            "target/debug",
             "pkgs/brew-shim/target",
             "pkgs/other/src",
         ] {
@@ -1231,7 +1231,7 @@ mod tests {
             ("pkgs/other/src/lib.rs", "pub fn main() {}\n"),
             (".git/HEAD", "ref: refs/heads/main\n"),
             ("node_modules/pkg/index.js", ""),
-            ("pkgs/anix-cli/target/debug/out", "target"),
+            ("target/debug/out", "target"),
             ("pkgs/brew-shim/target/out", "target"),
             ("result", "symlink"),
             ("result-1", "symlink"),
@@ -1259,7 +1259,7 @@ mod tests {
         assert!(staged.root.join("pkgs/other/src/lib.rs").is_file());
         assert!(!staged.root.join(".git").exists());
         assert!(!staged.root.join("node_modules").exists());
-        assert!(!staged.root.join("pkgs/anix-cli/target").exists());
+        assert!(!staged.root.join("target").exists());
         assert!(!staged.root.join("pkgs/brew-shim/target").exists());
         assert!(!staged.root.join("result").exists());
         assert!(!staged.root.join("result-1").exists());

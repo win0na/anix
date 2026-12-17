@@ -469,7 +469,7 @@ pub struct Loaded {
 /// A checkout holds the flake and the CLI crate. A copied tree, a foreign
 /// flake, or a directory that does not exist is not one.
 pub fn is_checkout(path: &Path) -> bool {
-    path.join("flake.nix").is_file() && path.join("pkgs/anix-cli").is_dir()
+    path.join("flake.nix").is_file() && path.join("crates/anix").is_dir()
 }
 
 /// `ANIX_ROOT` is trusted only when it names a checkout: a stale or mistyped
@@ -882,7 +882,7 @@ mod tests {
     fn reads_a_file_next_to_the_flake() {
         let dir = tempdir();
         fs::write(dir.join("flake.nix"), "").unwrap();
-        fs::create_dir_all(dir.join("pkgs/anix-cli")).unwrap();
+        fs::create_dir_all(dir.join("crates/anix")).unwrap();
         fs::create_dir_all(dir.join("local")).unwrap();
         fs::write(
             dir.join(CONFIG_RELATIVE),
@@ -900,7 +900,7 @@ mod tests {
     fn an_old_file_is_not_marked_with_a_time_zone() {
         let dir = tempdir();
         fs::write(dir.join("flake.nix"), "").unwrap();
-        fs::create_dir_all(dir.join("pkgs/anix-cli")).unwrap();
+        fs::create_dir_all(dir.join("crates/anix")).unwrap();
         fs::create_dir_all(dir.join("local")).unwrap();
         fs::write(
             dir.join(CONFIG_RELATIVE),
@@ -917,7 +917,7 @@ mod tests {
     fn a_written_time_zone_is_marked_set() {
         let dir = tempdir();
         fs::write(dir.join("flake.nix"), "").unwrap();
-        fs::create_dir_all(dir.join("pkgs/anix-cli")).unwrap();
+        fs::create_dir_all(dir.join("crates/anix")).unwrap();
         fs::create_dir_all(dir.join("local")).unwrap();
         fs::write(
             dir.join(CONFIG_RELATIVE),
@@ -934,7 +934,7 @@ mod tests {
     fn a_broken_file_is_reported_not_fatal() {
         let dir = tempdir();
         fs::write(dir.join("flake.nix"), "").unwrap();
-        fs::create_dir_all(dir.join("pkgs/anix-cli")).unwrap();
+        fs::create_dir_all(dir.join("crates/anix")).unwrap();
         fs::create_dir_all(dir.join("local")).unwrap();
         fs::write(dir.join(CONFIG_RELATIVE), "anix = 3\n").unwrap();
         let loaded = load_from(&dir);
@@ -949,7 +949,7 @@ mod tests {
         fs::write(dir.join("flake.nix"), "").unwrap();
         // A foreign flake has the file but not the crate.
         assert!(!is_checkout(&dir));
-        fs::create_dir_all(dir.join("pkgs/anix-cli")).unwrap();
+        fs::create_dir_all(dir.join("crates/anix")).unwrap();
         assert!(is_checkout(&dir));
         // A path that does not exist is not a checkout either.
         assert!(!is_checkout(&dir.join("missing")));
@@ -960,7 +960,7 @@ mod tests {
         let dir = tempdir();
         fs::write(dir.join("flake.nix"), "").unwrap();
         assert_eq!(find_root_above(&dir), None);
-        fs::create_dir_all(dir.join("pkgs/anix-cli")).unwrap();
+        fs::create_dir_all(dir.join("crates/anix")).unwrap();
         assert_eq!(find_root_above(&dir), Some(dir.clone()));
     }
 
@@ -969,7 +969,7 @@ mod tests {
         let dir = tempdir();
         assert_eq!(checked_root(Some(dir.clone())), None);
         fs::write(dir.join("flake.nix"), "").unwrap();
-        fs::create_dir_all(dir.join("pkgs/anix-cli")).unwrap();
+        fs::create_dir_all(dir.join("crates/anix")).unwrap();
         assert_eq!(checked_root(Some(dir.clone())), Some(dir));
         assert_eq!(checked_root(None), None);
     }

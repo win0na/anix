@@ -412,7 +412,7 @@ in
     # A root daemon must not run code the login user can edit, so run the CLI
     # from the store. launchd starts daemons in /, so name the checkout it
     # resolves ANIX_ROOT against.
-    command = "${pkgs.anix-cli}/bin/anix mount-src";
+    command = "${pkgs.anix}/bin/anix mount-src";
     serviceConfig = {
       RunAtLoad = true;
       StartInterval = 300;
@@ -435,7 +435,7 @@ in
   # pending failure. Both are user agents so `open -a Rex` reaches the GUI.
   launchd.user.agents = lib.mkIf rexEnabled {
     anix-rex-login = {
-      command = "${pkgs.anix-cli}/bin/anix rex repair --login";
+      command = "${pkgs.anix}/bin/anix rex repair --login";
       serviceConfig = {
         Label = "anix-rex-login";
         RunAtLoad = true;
@@ -453,7 +453,7 @@ in
     };
 
     anix-rex-retry = {
-      command = "${pkgs.anix-cli}/bin/anix rex repair --retry";
+      command = "${pkgs.anix}/bin/anix rex repair --retry";
       serviceConfig = {
         Label = "anix-rex-retry";
         StartInterval = 300;
