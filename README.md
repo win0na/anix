@@ -57,4 +57,4 @@ track nixpkgs 26.05 and stop when that channel does. Allow about 5 GB of disk.
 
 ## License
 
-MIT
+GPL-3.0-or-later. The full text is in [LICENSE](LICENSE).
