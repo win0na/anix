@@ -23,6 +23,14 @@ pub trait TerminalOutput {
 pub trait TerminalInput {
     /// Reads available input, returning the number of bytes read.
     fn read_input(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+
+    /// Number of bytes waiting to be read, when the bridge can tell.
+    ///
+    /// `ppoll` reports standard input readable when this is nonzero. The
+    /// default bridge cannot inspect its buffer and reports zero.
+    fn input_pending(&mut self) -> usize {
+        0
+    }
 }
 
 /// Clipboard access shared with the user.
@@ -101,6 +109,10 @@ impl TerminalInput for HeadlessHost {
             *slot = self.input.pop_front().expect("input length was checked");
         }
         Ok(count)
+    }
+
+    fn input_pending(&mut self) -> usize {
+        self.input.len()
     }
 }
 

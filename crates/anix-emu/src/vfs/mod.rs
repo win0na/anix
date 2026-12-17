@@ -309,6 +309,8 @@ impl Vfs {
             read_only: resolved.read_only,
             description,
             shared: Arc::clone(&self.shared),
+            dir_cache: None,
+            dir_offset: 0,
         })
     }
 
@@ -855,6 +857,10 @@ pub struct OpenFile {
     read_only: bool,
     description: u64,
     shared: Arc<Mutex<Metadata>>,
+    /// Cached directory listing for `getdents64`.
+    dir_cache: Option<Vec<GuestDirEntry>>,
+    /// Current entry index in `dir_cache`, moved by `lseek` on a directory.
+    dir_offset: u64,
 }
 
 impl OpenFile {
@@ -894,6 +900,98 @@ impl OpenFile {
     /// Writes `data`, returning the byte count.
     pub fn write_bytes(&mut self, data: &[u8]) -> io::Result<usize> {
         self.file.write(data)
+    }
+
+    /// Reads at `offset` without moving the file position (`pread64`).
+    pub fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_at(buf, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let position = self.file.stream_position()?;
+            self.file.seek(SeekFrom::Start(offset))?;
+            let result = self.file.read(buf);
+            self.file.seek(SeekFrom::Start(position))?;
+            result
+        }
+    }
+
+    /// Writes at `offset` without moving the file position (`pwrite64`).
+    pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.write_at(data, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let position = self.file.stream_position()?;
+            self.file.seek(SeekFrom::Start(offset))?;
+            let result = self.file.write(data);
+            self.file.seek(SeekFrom::Start(position))?;
+            result
+        }
+    }
+
+    /// Repositions the descriptor (`lseek`), returning the new offset.
+    ///
+    /// On a directory only the `getdents64` entry cursor moves; `SEEK_END` is
+    /// not meaningful there and fails with `EINVAL`.
+    pub fn seek(&mut self, offset: i64, whence: i32) -> io::Result<u64> {
+        let invalid = || io::Error::from_raw_os_error(libc::EINVAL);
+        if self.is_directory().unwrap_or(false) {
+            let next = match whence {
+                0 => offset,
+                1 => (self.dir_offset as i64).checked_add(offset).ok_or_else(invalid)?,
+                _ => return Err(invalid()),
+            };
+            if next < 0 {
+                return Err(invalid());
+            }
+            self.dir_offset = next as u64;
+            return Ok(next as u64);
+        }
+        use std::io::{Seek, SeekFrom};
+        let from = match whence {
+            0 if offset >= 0 => SeekFrom::Start(offset as u64),
+            0 => return Err(invalid()),
+            1 => SeekFrom::Current(offset),
+            2 => SeekFrom::End(offset),
+            _ => return Err(invalid()),
+        };
+        self.file.seek(from)
+    }
+
+    /// Reads the next `getdents64` records, at most `max_bytes` of them.
+    ///
+    /// The listing is cached on first use so repeated calls see a stable
+    /// order; the cursor advances exactly past the records returned and is
+    /// moved by [`OpenFile::seek`]. `.` and `..` are not synthesized.
+    pub fn read_directory(&mut self, max_bytes: usize) -> Result<Vec<u8>, VfsError> {
+        if !self.is_directory().map_err(io_to_vfs)? {
+            return Err(VfsError::NotADirectory);
+        }
+        if self.dir_cache.is_none() {
+            self.dir_cache = Some(read_directory_entries(&self.host_path)?);
+        }
+        let entries = self.dir_cache.as_ref().expect("directory listing cached");
+        let mut out = Vec::new();
+        let mut index = self.dir_offset as usize;
+        while index < entries.len() {
+            let record = entries[index].encode(index as u64 + 1);
+            if out.len() + record.len() > max_bytes {
+                break;
+            }
+            out.extend_from_slice(&record);
+            index += 1;
+        }
+        self.dir_offset = index as u64;
+        Ok(out)
     }
 
     /// Applies `fchmod`: permission bits only, setuid and setgid cleared.
@@ -1076,6 +1174,80 @@ impl Write for OpenFile {
 
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
+    }
+}
+
+/// One directory entry served by `getdents64`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestDirEntry {
+    /// Inode number.
+    pub inode: u64,
+    /// `DT_*` entry type.
+    pub kind: u8,
+    /// Entry name without a trailing NUL.
+    pub name: Vec<u8>,
+}
+
+impl GuestDirEntry {
+    /// Encodes the entry as one `linux_dirent64` record.
+    ///
+    /// `next_offset` is the directory offset of the following entry, as the
+    /// guest passes it back through the file position.
+    pub fn encode(&self, next_offset: u64) -> Vec<u8> {
+        // Header (8 + 8 + 2 + 1) plus the name and its NUL, padded to 8.
+        let len = (19 + self.name.len() + 1 + 7) & !7;
+        let mut out = vec![0u8; len];
+        out[0..8].copy_from_slice(&self.inode.to_le_bytes());
+        out[8..16].copy_from_slice(&next_offset.to_le_bytes());
+        out[16..18].copy_from_slice(&(len as u16).to_le_bytes());
+        out[18] = self.kind;
+        out[19..19 + self.name.len()].copy_from_slice(&self.name);
+        out
+    }
+}
+
+const DT_UNKNOWN: u8 = 0;
+const DT_DIR: u8 = 4;
+const DT_REG: u8 = 8;
+const DT_LNK: u8 = 10;
+
+fn read_directory_entries(path: &Path) -> Result<Vec<GuestDirEntry>, VfsError> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(path).map_err(io_to_vfs)? {
+        let entry = entry.map_err(io_to_vfs)?;
+        let metadata = fs::symlink_metadata(entry.path()).map_err(io_to_vfs)?;
+        entries.push(GuestDirEntry {
+            inode: guest_metadata(&metadata).inode,
+            kind: dir_type(&metadata),
+            name: os_string_bytes(&entry.file_name()),
+        });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
+}
+
+fn dir_type(metadata: &HostMetadata) -> u8 {
+    let file_type = metadata.file_type();
+    if file_type.is_dir() {
+        DT_DIR
+    } else if file_type.is_file() {
+        DT_REG
+    } else if file_type.is_symlink() {
+        DT_LNK
+    } else {
+        DT_UNKNOWN
+    }
+}
+
+fn os_string_bytes(name: &OsString) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        name.clone().into_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_string_lossy().as_bytes().to_vec()
     }
 }
 

@@ -23,6 +23,7 @@ pub mod jit;
 pub mod loader;
 pub mod memory;
 pub mod net;
+pub mod pipe;
 pub mod process;
 pub mod pty;
 pub mod syscall;

@@ -16,6 +16,14 @@ pub const PAGE_SIZE: u64 = 4096;
 pub const PAGE_SHIFT: u32 = 12;
 /// Highest guest address the runtime accepts (48-bit user space).
 pub const MAX_GUEST_ADDR: u64 = 1 << 48;
+/// Most guest pages one address space may map at once.
+///
+/// Pages are backed by host heap allocations, so this is the per-process
+/// memory limit: 32768 pages is 128 MiB. `mmap`, the loader and heap growth
+/// all go through [`AddressSpace::map`], which enforces it.
+pub const MAX_MAPPED_PAGES: usize = 1 << 15;
+/// First address automatic `mmap` placement considers.
+pub const MMAP_BASE: u64 = 0x2000_0000;
 
 /// Access rights of a mapped guest page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -130,6 +138,11 @@ pub enum MemoryError {
         /// The offending address.
         addr: u64,
     },
+    /// The address space already maps its page limit.
+    AddressSpaceFull {
+        /// Maximum number of mapped pages ([`MAX_MAPPED_PAGES`]).
+        limit: usize,
+    },
 }
 
 impl fmt::Display for MemoryError {
@@ -155,6 +168,9 @@ impl fmt::Display for MemoryError {
             }
             Self::Misaligned { addr } => {
                 write!(f, "guest address {addr:#x} is not page aligned")
+            }
+            Self::AddressSpaceFull { limit } => {
+                write!(f, "guest address space already maps {limit} pages")
             }
         }
     }
@@ -191,8 +207,16 @@ impl AddressSpace {
     /// Maps `len` bytes starting at `addr` with `perms`.
     ///
     /// `addr` must be page aligned and no page in the range may be mapped.
+    /// The map fails with [`MemoryError::AddressSpaceFull`] when it would
+    /// exceed [`MAX_MAPPED_PAGES`], before any page is allocated.
     pub fn map(&mut self, addr: u64, len: u64, perms: Permissions) -> Result<(), MemoryError> {
         let (first, last) = checked_page_range(addr, len)?;
+        let count = ((last - first) / PAGE_SIZE + 1) as usize;
+        if self.pages.len().saturating_add(count) > MAX_MAPPED_PAGES {
+            return Err(MemoryError::AddressSpaceFull {
+                limit: MAX_MAPPED_PAGES,
+            });
+        }
         for page in pages(first, last) {
             if self.pages.contains_key(&page) {
                 return Err(MemoryError::AlreadyMapped { addr: page });
@@ -243,6 +267,64 @@ impl AddressSpace {
             entry.perms = perms;
         }
         Ok(())
+    }
+
+    /// Unmaps `len` bytes starting at `addr`, ignoring already-unmapped pages.
+    ///
+    /// This matches `munmap`: unlike [`AddressSpace::unmap`], holes in the
+    /// range are not an error. The work is proportional to the number of
+    /// mapped pages, not to the length.
+    pub fn unmap_loose(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+        let (first, last) = checked_page_range(addr, len)?;
+        self.pages.retain(|&page, _| page < first || page > last);
+        Ok(())
+    }
+
+    /// Zeroes mapped pages in the range without changing their permissions.
+    ///
+    /// This backs `madvise(MADV_DONTNEED)` for anonymous memory: every page in
+    /// the range must be mapped, and its contents are dropped. File-backed
+    /// contents are not reloaded from the file.
+    pub fn discard(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+        let (first, last) = checked_page_range(addr, len)?;
+        for page in pages(first, last) {
+            let entry = self
+                .pages
+                .get_mut(&page)
+                .ok_or(MemoryError::Unmapped { addr: page })?;
+            entry.data.fill(0);
+        }
+        Ok(())
+    }
+
+    /// Finds `len` bytes of unused address space at or after `hint`.
+    ///
+    /// The scan skips mapped pages one page at a time, so it costs at most one
+    /// step per mapped page, and honors [`MAX_GUEST_ADDR`]. The returned
+    /// address is page aligned; mapping it is still the caller's job.
+    pub fn find_free_range(&self, hint: u64, len: u64) -> Result<u64, MemoryError> {
+        if len == 0 {
+            return Err(MemoryError::InvalidRange { addr: hint, len });
+        }
+        let aligned = hint.max(MMAP_BASE);
+        let mut candidate = aligned
+            .checked_add(PAGE_SIZE - 1)
+            .map(|value| value & !(PAGE_SIZE - 1))
+            .unwrap_or(aligned);
+        loop {
+            let end = candidate
+                .checked_add(len)
+                .ok_or(MemoryError::OutOfRange { addr: hint, len })?;
+            if end > MAX_GUEST_ADDR {
+                return Err(MemoryError::OutOfRange { addr: hint, len });
+            }
+            match self.pages.range(candidate..end).next() {
+                Some((&page, _)) => {
+                    candidate = page + PAGE_SIZE;
+                }
+                None => return Ok(candidate),
+            }
+        }
     }
 
     /// Validates that `len` bytes at `addr` are mapped with `required` rights.
@@ -520,5 +602,80 @@ mod tests {
         let mut out = vec![0u8; data.len()];
         space.read(0x1000, &mut out).unwrap();
         assert_eq!(out, data);
+    }
+
+    #[test]
+    fn map_enforces_the_page_limit() {
+        let mut space = AddressSpace::new();
+        let at = MMAP_BASE;
+        space
+            .map(at, PAGE_SIZE * MAX_MAPPED_PAGES as u64, Permissions::READ)
+            .unwrap();
+        assert_eq!(
+            space.map(at + PAGE_SIZE * MAX_MAPPED_PAGES as u64, PAGE_SIZE, Permissions::READ),
+            Err(MemoryError::AddressSpaceFull {
+                limit: MAX_MAPPED_PAGES
+            })
+        );
+        // An oversized request is rejected before any page is allocated.
+        assert_eq!(
+            space.map(MMAP_BASE, MAX_GUEST_ADDR - MMAP_BASE, Permissions::READ),
+            Err(MemoryError::AddressSpaceFull {
+                limit: MAX_MAPPED_PAGES
+            })
+        );
+    }
+
+    #[test]
+    fn loose_unmap_ignores_holes() {
+        let mut space = AddressSpace::new();
+        space
+            .map(0x2000, PAGE_SIZE, Permissions::READ)
+            .unwrap();
+        space
+            .unmap_loose(0x1000, PAGE_SIZE * 3)
+            .expect("holes are not an error");
+        assert_eq!(space.mapped_pages(), 0);
+        assert_eq!(
+            space.unmap_loose(0x1001, PAGE_SIZE),
+            Err(MemoryError::Misaligned { addr: 0x1001 })
+        );
+    }
+
+    #[test]
+    fn find_free_range_skips_mapped_pages() {
+        let mut space = AddressSpace::new();
+        space
+            .map(MMAP_BASE, PAGE_SIZE * 2, Permissions::READ)
+            .unwrap();
+        assert_eq!(
+            space.find_free_range(MMAP_BASE, PAGE_SIZE).unwrap(),
+            MMAP_BASE + PAGE_SIZE * 2
+        );
+        // A hint below the automatic base is raised to it.
+        assert_eq!(space.find_free_range(0x1000, PAGE_SIZE).unwrap(), MMAP_BASE + PAGE_SIZE * 2);
+        // A range that cannot fit below the address limit is out of range.
+        assert!(matches!(
+            space.find_free_range(MAX_GUEST_ADDR - PAGE_SIZE, PAGE_SIZE * 2),
+            Err(MemoryError::OutOfRange { .. })
+        ));
+    }
+
+    #[test]
+    fn discard_zeroes_but_keeps_permissions() {
+        let mut space = AddressSpace::new();
+        space
+            .map(0x1000, PAGE_SIZE, Permissions::READ_WRITE)
+            .unwrap();
+        space.write(0x1000, b"data").unwrap();
+        space.discard(0x1000, PAGE_SIZE).unwrap();
+        let mut buf = [1u8; 4];
+        space.read(0x1000, &mut buf).unwrap();
+        assert_eq!(buf, [0; 4]);
+        assert_eq!(space.permissions(0x1000), Some(Permissions::READ_WRITE));
+        assert_eq!(
+            space.discard(0x2000, PAGE_SIZE),
+            Err(MemoryError::Unmapped { addr: 0x2000 })
+        );
     }
 }

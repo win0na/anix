@@ -20,7 +20,7 @@ use crate::cpu::{self, CpuError, CpuState};
 use crate::host::HeadlessHost;
 use crate::loader::{self, LoadError, DEFAULT_STACK_SIZE, DEFAULT_STACK_TOP, ET_EXEC};
 use crate::memory::{AddressSpace, MemoryError, Permissions, MAX_GUEST_ADDR, PAGE_SIZE};
-use crate::process::{FileDescriptor, FileTable, Process, RunOutcome};
+use crate::process::{FileDescriptor, FileTable, Process, RunOutcome, MAX_OPEN_FILES};
 use crate::syscall::{
     errno, nr, DispatchOutcome, Kernel, AT_FDCWD, AT_SYMLINK_FOLLOW, CLOCK_MONOTONIC, MAX_IO_LEN,
 };
@@ -506,7 +506,7 @@ fn file_table_lookups_are_typed_and_bounded() {
     assert!(table.close(1));
     assert!(table.get(1).is_none());
     // The freed slot is the next one handed out.
-    assert_eq!(table.insert(FileDescriptor::Stdin), 1);
+    assert_eq!(table.insert(FileDescriptor::Stdin), Ok(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -668,7 +668,7 @@ fn a_guest_cannot_touch_memory_outside_its_address_space() {
 #[test]
 fn unknown_syscall_numbers_return_enosys() {
     let mut guest = guest("enosys");
-    for number in [0u64, 1, 39, 40, 220, 9999, u64::MAX] {
+    for number in [0u64, 1, 39, 40, 9999, u64::MAX] {
         assert_eq!(
             guest.call(number, [0; 6]),
             -(errno::ENOSYS) as i64,
@@ -1054,4 +1054,222 @@ fn locks_are_released_when_the_process_exits() {
         guest.call(nr::FLOCK, [third as u64, LOCK_EX as u64, 0, 0, 0, 0]),
         0
     );
+}
+
+// ---------------------------------------------------------------------------
+// Broadened Linux ABI
+// ---------------------------------------------------------------------------
+
+fn write_sockaddr(guest: &mut Guest, at: u64, ip: [u8; 4], port: u16) {
+    let mut bytes = [0u8; 16];
+    bytes[0..2].copy_from_slice(&2u16.to_le_bytes()); // AF_INET
+    bytes[2..4].copy_from_slice(&port.to_be_bytes());
+    bytes[4..8].copy_from_slice(&ip);
+    guest.process.memory.write(at, &bytes).unwrap();
+}
+
+#[test]
+fn mmap_is_bounded_and_never_writable_executable() {
+    let mut guest = guest("mmap-policy");
+    let anonymous = 0x22; // MAP_PRIVATE | MAP_ANONYMOUS
+    // W+X is denied by the host bridge policy.
+    assert_eq!(
+        guest.call(nr::MMAP, [0, PAGE_SIZE, 7, anonymous, (-1i64) as u64, 0]),
+        -(errno::EACCES) as i64
+    );
+    // Oversized requests hit the address-space limit.
+    assert_eq!(
+        guest.call(
+            nr::MMAP,
+            [0, MAX_GUEST_ADDR, 1, anonymous, (-1i64) as u64, 0]
+        ),
+        -(errno::ENOMEM) as i64
+    );
+    // The null page never becomes mappable.
+    assert_eq!(
+        guest.call(nr::MMAP, [0, PAGE_SIZE, 1, anonymous | 0x10, 0, 0]),
+        -(errno::EPERM) as i64
+    );
+
+    let mapped = guest.call(nr::MMAP, [0, PAGE_SIZE, 3, anonymous, (-1i64) as u64, 0]);
+    assert!(mapped > 0, "mmap failed: {mapped}");
+    let mapped = mapped as u64;
+    // mprotect cannot add execute to a writable mapping.
+    assert_eq!(
+        guest.call(nr::MPROTECT, [mapped, PAGE_SIZE, 7, 0, 0, 0]),
+        -(errno::EACCES) as i64
+    );
+    // Operations outside the mapping are typed errors.
+    assert_eq!(
+        guest.call(nr::MPROTECT, [0x3000_0000, PAGE_SIZE, 1, 0, 0, 0]),
+        -(errno::ENOMEM) as i64
+    );
+    assert_eq!(
+        guest.call(nr::MADVISE, [0x3000_0000, PAGE_SIZE, 4, 0, 0, 0]),
+        -(errno::ENOMEM) as i64
+    );
+    assert_eq!(guest.call(nr::MUNMAP, [mapped, 0, 0, 0, 0, 0]), -(errno::EINVAL) as i64);
+    assert_eq!(guest.call(nr::MUNMAP, [mapped, PAGE_SIZE, 0, 0, 0, 0]), 0);
+}
+
+#[test]
+fn futex_rejects_invalid_addresses() {
+    let mut guest = guest("futex-abuse");
+    assert_eq!(
+        guest.call(nr::FUTEX, [0xDEAD_0000, 0, 0, 0, 0, 0]),
+        -(errno::EFAULT) as i64
+    );
+    assert_eq!(
+        guest.call(nr::FUTEX, [0x1001, 0, 0, 0, 0, 0]),
+        -(errno::EINVAL) as i64
+    );
+    guest.process.memory.write_u32(0x1000, 1).unwrap();
+    assert_eq!(
+        guest.call(nr::FUTEX, [0x1000, 0, 1, 0xDEAD_0000, 0, 0]),
+        -(errno::EFAULT) as i64
+    );
+    // A matching wait parks the thread instead of blocking the host.
+    assert_eq!(guest.call(nr::FUTEX, [0x1000, 0, 1, 0, 0, 0]), 0);
+    assert!(guest.process.has_blocked_threads());
+    // Unknown futex operations are not implemented.
+    assert_eq!(
+        guest.call(nr::FUTEX, [0x1000, 3, 1, 0, 0, 0]),
+        -(errno::ENOSYS) as i64
+    );
+}
+
+#[test]
+fn descriptor_exhaustion_is_bounded() {
+    let mut guest = guest("fd-exhaustion");
+    let last = loop {
+        let result = guest.call(nr::DUP, [1, 0, 0, 0, 0, 0]);
+        if result < 0 {
+            break result;
+        }
+    };
+    assert_eq!(last, -(errno::EMFILE) as i64);
+    assert_eq!(guest.process.fds.open_count(), MAX_OPEN_FILES);
+}
+
+#[test]
+fn socket_paths_stay_on_loopback() {
+    let mut guest = guest("socket-abuse");
+    let fd = guest.call(nr::SOCKET, [2, 1, 0, 0, 0, 0]);
+    assert!(fd >= 3);
+
+    // The wildcard and external addresses are refused before any host call.
+    write_sockaddr(&mut guest, 0x1000, [0, 0, 0, 0], 0);
+    assert_eq!(
+        guest.call(nr::BIND, [fd as u64, 0x1000, 16, 0, 0, 0]),
+        -(errno::EACCES) as i64
+    );
+    write_sockaddr(&mut guest, 0x1000, [192, 0, 2, 1], 80);
+    assert_eq!(
+        guest.call(nr::CONNECT, [fd as u64, 0x1000, 16, 0, 0, 0]),
+        -(errno::EACCES) as i64
+    );
+    // Bad sockaddr pointers are typed, and non-sockets are rejected.
+    assert_eq!(
+        guest.call(nr::BIND, [fd as u64, 0xDEAD_0000, 16, 0, 0, 0]),
+        -(errno::EFAULT) as i64
+    );
+    assert_eq!(
+        guest.call(nr::BIND, [1, 0x1000, 16, 0, 0, 0]),
+        -(errno::ENOTSOCK) as i64
+    );
+    // Other address families are not translated.
+    assert_eq!(
+        guest.call(nr::SOCKET, [1, 1, 0, 0, 0, 0]),
+        -(errno::EAFNOSUPPORT) as i64
+    );
+
+    // Loopback is allowed: bind, listen and a non-blocking accept.
+    write_sockaddr(&mut guest, 0x1000, [127, 0, 0, 1], 0);
+    assert_eq!(guest.call(nr::BIND, [fd as u64, 0x1000, 16, 0, 0, 0]), 0);
+    assert_eq!(guest.call(nr::LISTEN, [fd as u64, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        guest.call(nr::ACCEPT, [fd as u64, 0, 0, 0, 0, 0]),
+        -(errno::EAGAIN) as i64
+    );
+}
+
+#[test]
+fn invalid_pointers_are_typed_for_the_new_calls() {
+    let mut guest = guest("new-efault");
+    let bad = 0xDEAD_0000u64;
+    assert_eq!(guest.call(nr::PIPE2, [bad, 0, 0, 0, 0, 0]), -(errno::EFAULT) as i64);
+    assert_eq!(guest.call(nr::GETRANDOM, [bad, 8, 0, 0, 0, 0]), -(errno::EFAULT) as i64);
+    assert_eq!(guest.call(nr::PPOLL, [bad, 1, 0, 0, 0, 0]), -(errno::EFAULT) as i64);
+    assert_eq!(
+        guest.call(nr::RT_SIGACTION, [2, bad, 0, 8, 0, 0]),
+        -(errno::EFAULT) as i64
+    );
+    assert_eq!(guest.call(nr::NANOSLEEP, [bad, 0, 0, 0, 0, 0]), -(errno::EFAULT) as i64);
+    assert_eq!(
+        guest.call(nr::CLONE, [0x11_0900u64, 0, bad, 0, 0, 0]),
+        -(errno::EFAULT) as i64
+    );
+
+    fs::write(guest.root.join("data"), b"x").unwrap();
+    let file = guest.open("/data", O_RDONLY);
+    assert!(file >= 3);
+    assert_eq!(
+        guest.call(nr::PREAD64, [file as u64, bad, 1, 0, 0, 0]),
+        -(errno::EFAULT) as i64
+    );
+    let dir = guest.open("/", O_RDONLY | 0o200000);
+    assert!(dir >= 3);
+    assert_eq!(
+        guest.call(nr::GETDENTS64, [dir as u64, bad, 4096, 0, 0, 0]),
+        -(errno::EFAULT) as i64
+    );
+}
+
+#[test]
+fn thread_and_signal_subsets_are_bounded() {
+    let mut guest = guest("thread-signal");
+    // CLONE_VM | CLONE_SIGHAND | CLONE_THREAD.
+    let tid = guest.call(nr::CLONE, [0x1_0900, 0x8000, 0, 0, 0, 0]);
+    assert!(tid > 0, "clone failed: {tid}");
+    assert_eq!(guest.process.threads().len(), 2);
+    assert_eq!(guest.call(nr::GETTID, [0; 6]), guest.process.current_tid() as i64);
+    // Process creation stays unsupported.
+    assert_eq!(
+        guest.call(nr::CLONE, [0x900, 0, 0, 0, 0, 0]),
+        -(errno::EINVAL) as i64
+    );
+    // No children exist, and threads are not waitable.
+    assert_eq!(
+        guest.call(nr::WAIT4, [(-1i64) as u64, 0, 0, 0, 0, 0]),
+        -(errno::ECHILD) as i64
+    );
+
+    // One thread can exit while the process keeps running. `exit` does not
+    // return, so its result register is not meaningful; the process state is.
+    let _ = guest.call_exit(nr::EXIT, [5, 0, 0, 0, 0, 0]);
+    assert_eq!(guest.process.exit_status(), None);
+    assert!(guest.process.threads().iter().any(|thread| !thread.exited));
+    assert_eq!(guest.call_exit(nr::EXIT_GROUP, [7, 0, 0, 0, 0, 0]), 7);
+    assert_eq!(guest.process.exit_status(), Some(7));
+}
+
+#[test]
+fn signal_syscalls_are_a_documented_subset() {
+    let mut guest = guest("signal-subset");
+    // SIGKILL cannot be caught; there is no signal frame to return from.
+    assert_eq!(
+        guest.call(nr::RT_SIGACTION, [9, 0, 0, 8, 0, 0]),
+        -(errno::EINVAL) as i64
+    );
+    assert_eq!(guest.call(nr::RT_SIGRETURN, [0; 6]), -(errno::EINVAL) as i64);
+    // Only this process can be signalled.
+    assert_eq!(
+        guest.call(nr::KILL, [99_999, 0, 0, 0, 0, 0]),
+        -(errno::ESRCH) as i64
+    );
+    let pid = guest.process.pid();
+    assert_eq!(guest.call(nr::KILL, [pid as u64, 0, 0, 0, 0, 0]), 0);
+    // SIGWINCH has no effect and is dropped.
+    assert_eq!(guest.call(nr::KILL, [pid as u64, 28, 0, 0, 0, 0]), 0);
+    assert_eq!(guest.process.exit_status(), None);
 }

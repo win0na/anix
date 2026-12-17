@@ -9,17 +9,36 @@
 //! `readlinkat`, `fchmodat`, `fchownat`, `utimensat`, `fstatat`, `fstat`,
 //! `statx`, the `user.` extended attribute calls, and `flock`/`fcntl` locks.
 //! Unknown numbers return `ENOSYS`; nothing here panics on guest input.
+//!
+//! aarch64 has no standalone `access`, `poll` or `readlink`: libc routes them
+//! through `faccessat`, `ppoll` and `readlinkat`, which are the calls
+//! implemented here. Likewise `pipe` is `pipe2` with zero flags.
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::host::Host;
-use crate::process::{FileDescriptor, Process};
+use crate::process::{FileDescriptor, Process, SharedFile};
 use crate::vfs::{
-    self, GuestMetadata, GuestTimestamp, LockKind, LockSpec, RenameFlags, SetTime, Vfs,
+    self, GuestMetadata, GuestTimestamp, LockKind, LockSpec, OpenFile, RenameFlags, SetTime, Vfs,
     XattrFlags, MAX_XATTR_NAME, MAX_XATTR_VALUE,
 };
+
+mod files;
+pub mod mman;
+mod polling;
+mod signals;
+mod sockets;
+mod tasks;
+#[cfg(test)]
+mod test_support;
+
+/// Locks a shared open file description, recovering from a poisoned mutex.
+fn lock_file(file: &SharedFile) -> MutexGuard<'_, OpenFile> {
+    file.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Outcome of translating one syscall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,14 +55,24 @@ pub mod errno {
     pub const EPERM: i32 = 1;
     /// No such file or directory.
     pub const ENOENT: i32 = 2;
+    /// No such process.
+    pub const ESRCH: i32 = 3;
+    /// Interrupted system call.
+    pub const EINTR: i32 = 4;
     /// I/O error.
     pub const EIO: i32 = 5;
+    /// No such device or address.
+    pub const ENXIO: i32 = 6;
     /// Argument list too long.
     pub const E2BIG: i32 = 7;
     /// Bad file descriptor.
     pub const EBADF: i32 = 9;
+    /// No child processes.
+    pub const ECHILD: i32 = 10;
     /// Resource temporarily unavailable.
     pub const EAGAIN: i32 = 11;
+    /// Cannot allocate memory.
+    pub const ENOMEM: i32 = 12;
     /// Permission denied.
     pub const EACCES: i32 = 13;
     /// Bad address.
@@ -58,8 +87,20 @@ pub mod errno {
     pub const EISDIR: i32 = 21;
     /// Invalid argument.
     pub const EINVAL: i32 = 22;
+    /// Too many open files in the process.
+    pub const EMFILE: i32 = 24;
+    /// Not a typewriter.
+    pub const ENOTTY: i32 = 25;
+    /// File too large.
+    pub const EFBIG: i32 = 27;
+    /// No space left on device.
+    pub const ENOSPC: i32 = 28;
+    /// Illegal seek.
+    pub const ESPIPE: i32 = 29;
     /// Read-only filesystem.
     pub const EROFS: i32 = 30;
+    /// Broken pipe.
+    pub const EPIPE: i32 = 32;
     /// Numerical result out of range.
     pub const ERANGE: i32 = 34;
     /// Function not implemented.
@@ -70,8 +111,52 @@ pub mod errno {
     pub const ELOOP: i32 = 40;
     /// No data available.
     pub const ENODATA: i32 = 61;
+    /// Socket operation on non-socket.
+    pub const ENOTSOCK: i32 = 88;
+    /// Destination address required.
+    pub const EDESTADDRREQ: i32 = 89;
+    /// Message too long.
+    pub const EMSGSIZE: i32 = 90;
+    /// Protocol wrong type for socket.
+    pub const EPROTOTYPE: i32 = 91;
+    /// Protocol not available.
+    pub const ENOPROTOOPT: i32 = 92;
+    /// Protocol not supported.
+    pub const EPROTONOSUPPORT: i32 = 93;
+    /// Socket type not supported.
+    pub const ESOCKTNOSUPPORT: i32 = 94;
     /// Operation not supported.
     pub const ENOTSUP: i32 = 95;
+    /// Address family not supported.
+    pub const EAFNOSUPPORT: i32 = 97;
+    /// Address already in use.
+    pub const EADDRINUSE: i32 = 98;
+    /// Cannot assign requested address.
+    pub const EADDRNOTAVAIL: i32 = 99;
+    /// Network is down.
+    pub const ENETDOWN: i32 = 100;
+    /// Network is unreachable.
+    pub const ENETUNREACH: i32 = 101;
+    /// Connection aborted.
+    pub const ECONNABORTED: i32 = 103;
+    /// Connection reset.
+    pub const ECONNRESET: i32 = 104;
+    /// No buffer space available.
+    pub const ENOBUFS: i32 = 105;
+    /// Transport endpoint is already connected.
+    pub const EISCONN: i32 = 106;
+    /// Transport endpoint is not connected.
+    pub const ENOTCONN: i32 = 107;
+    /// Connection timed out.
+    pub const ETIMEDOUT: i32 = 110;
+    /// Connection refused.
+    pub const ECONNREFUSED: i32 = 111;
+    /// Host is unreachable.
+    pub const EHOSTUNREACH: i32 = 113;
+    /// Operation already in progress.
+    pub const EALREADY: i32 = 114;
+    /// Operation now in progress.
+    pub const EINPROGRESS: i32 = 115;
 }
 
 /// aarch64 Linux system call numbers implemented by the runtime.
@@ -100,6 +185,10 @@ pub mod nr {
     pub const LREMOVEXATTR: u64 = 15;
     /// `fremovexattr`.
     pub const FREMOVEXATTR: u64 = 16;
+    /// `dup`.
+    pub const DUP: u64 = 23;
+    /// `dup3`.
+    pub const DUP3: u64 = 24;
     /// `fcntl`.
     pub const FCNTL: u64 = 25;
     /// `flock`.
@@ -114,6 +203,8 @@ pub mod nr {
     pub const LINKAT: u64 = 37;
     /// `renameat`.
     pub const RENAMEAT: u64 = 38;
+    /// `faccessat`.
+    pub const FACESSAT: u64 = 48;
     /// `fchmod`.
     pub const FCHMOD: u64 = 52;
     /// `fchmodat`.
@@ -126,36 +217,120 @@ pub mod nr {
     pub const OPENAT: u64 = 56;
     /// `close`.
     pub const CLOSE: u64 = 57;
+    /// `pipe2`.
+    pub const PIPE2: u64 = 59;
+    /// `getdents64`.
+    pub const GETDENTS64: u64 = 61;
+    /// `lseek`.
+    pub const LSEEK: u64 = 62;
     /// `read`.
     pub const READ: u64 = 63;
     /// `write`.
     pub const WRITE: u64 = 64;
+    /// `pread64`.
+    pub const PREAD64: u64 = 67;
+    /// `pwrite64`.
+    pub const PWRITE64: u64 = 68;
+    /// `ppoll`.
+    pub const PPOLL: u64 = 73;
     /// `readlinkat`.
     pub const READLINKAT: u64 = 78;
     /// `newfstatat`.
     pub const NEWFSTATAT: u64 = 79;
     /// `fstat`.
     pub const FSTAT: u64 = 80;
+    /// `fsync`.
+    pub const FSYNC: u64 = 82;
+    /// `fdatasync`.
+    pub const FDATASYNC: u64 = 83;
     /// `utimensat`.
     pub const UTIMENSAT: u64 = 88;
     /// `exit`.
     pub const EXIT: u64 = 93;
     /// `exit_group`.
     pub const EXIT_GROUP: u64 = 94;
+    /// `futex`.
+    pub const FUTEX: u64 = 98;
+    /// `nanosleep`.
+    pub const NANOSLEEP: u64 = 101;
     /// `clock_gettime`.
     pub const CLOCK_GETTIME: u64 = 113;
+    /// `clock_nanosleep`.
+    pub const CLOCK_NANOSLEEP: u64 = 115;
+    /// `sched_yield`.
+    pub const SCHED_YIELD: u64 = 124;
+    /// `kill`.
+    pub const KILL: u64 = 129;
+    /// `rt_sigaction`.
+    pub const RT_SIGACTION: u64 = 134;
+    /// `rt_sigprocmask`.
+    pub const RT_SIGPROCMASK: u64 = 135;
+    /// `rt_sigreturn`.
+    pub const RT_SIGRETURN: u64 = 139;
     /// `getpid`.
     pub const GETPID: u64 = 172;
+    /// `gettid`.
+    pub const GETTID: u64 = 178;
+    /// `socket`.
+    pub const SOCKET: u64 = 198;
+    /// `bind`.
+    pub const BIND: u64 = 200;
+    /// `listen`.
+    pub const LISTEN: u64 = 201;
+    /// `accept`.
+    pub const ACCEPT: u64 = 202;
+    /// `connect`.
+    pub const CONNECT: u64 = 203;
+    /// `getsockname`.
+    pub const GETSOCKNAME: u64 = 204;
+    /// `getpeername`.
+    pub const GETPEERNAME: u64 = 205;
+    /// `sendto`.
+    pub const SENDTO: u64 = 206;
+    /// `recvfrom`.
+    pub const RECVFROM: u64 = 207;
+    /// `setsockopt`.
+    pub const SETSOCKOPT: u64 = 208;
+    /// `shutdown`.
+    pub const SHUTDOWN: u64 = 210;
     /// `brk`.
     pub const BRK: u64 = 214;
+    /// `munmap`.
+    pub const MUNMAP: u64 = 215;
+    /// `clone`.
+    pub const CLONE: u64 = 220;
+    /// `mmap`.
+    pub const MMAP: u64 = 222;
+    /// `mprotect`.
+    pub const MPROTECT: u64 = 226;
+    /// `msync`.
+    pub const MSYNC: u64 = 227;
+    /// `madvise`.
+    pub const MADVISE: u64 = 233;
+    /// `accept4`.
+    pub const ACCEPT4: u64 = 242;
+    /// `wait4`.
+    pub const WAIT4: u64 = 260;
     /// `renameat2`.
     pub const RENAMEAT2: u64 = 276;
+    /// `getrandom`.
+    pub const GETRANDOM: u64 = 278;
     /// `statx`.
     pub const STATX: u64 = 291;
+    /// `faccessat2`.
+    pub const FACESSAT2: u64 = 439;
 }
 
 /// `AT_FDCWD`, the `openat` dirfd meaning the current directory.
 pub const AT_FDCWD: i32 = -100;
+
+/// `F_DUPFD`: duplicate a descriptor to the lowest free slot at or above the
+/// argument.
+pub const F_DUPFD: i32 = 0;
+/// `F_GETFD`: read per-descriptor flags.
+pub const F_GETFD: i32 = 1;
+/// `F_SETFD`: set per-descriptor flags.
+pub const F_SETFD: i32 = 2;
 
 /// `AT_SYMLINK_NOFOLLOW`: do not follow a final symlink.
 pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
@@ -216,7 +391,7 @@ impl<H: Host> Kernel<H> {
             )
         };
 
-        if number == nr::EXIT || number == nr::EXIT_GROUP {
+        if number == nr::EXIT_GROUP {
             // Dropping the descriptors releases every advisory lock their open
             // file descriptions hold.
             process.fds.close_all();
@@ -225,6 +400,143 @@ impl<H: Host> Kernel<H> {
         }
 
         let result = match number {
+            nr::EXIT => return exit_thread(process, args[0] as i32),
+            nr::GETTID => self.sys_gettid(process),
+            nr::SCHED_YIELD => self.sys_sched_yield(process),
+            nr::CLONE => self.sys_clone(
+                process,
+                args[0],
+                args[1],
+                args[2],
+                args[3],
+                args[4],
+            ),
+            nr::FUTEX => self.sys_futex(
+                process,
+                args[0],
+                args[1] as i32,
+                args[2] as u32,
+                args[3],
+                args[4],
+                args[5] as u32,
+            ),
+            nr::WAIT4 => self.sys_wait4(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2] as i32,
+                args[3],
+            ),
+            nr::NANOSLEEP => self.sys_nanosleep(process, args[0], args[1]),
+            nr::CLOCK_NANOSLEEP => self.sys_clock_nanosleep(
+                process,
+                args[0] as i32,
+                args[1] as i32,
+                args[2],
+                args[3],
+            ),
+            nr::KILL => self.sys_kill(process, args[0] as i32, args[1] as i32),
+            nr::RT_SIGACTION => {
+                self.sys_rt_sigaction(process, args[0] as i32, args[1], args[2], args[3])
+            }
+            nr::RT_SIGPROCMASK => {
+                self.sys_rt_sigprocmask(process, args[0] as i32, args[1], args[2], args[3])
+            }
+            nr::RT_SIGRETURN => self.sys_rt_sigreturn(process),
+            nr::MMAP => self.sys_mmap(
+                process,
+                args[0],
+                args[1],
+                args[2] as i32,
+                args[3] as i32,
+                args[4] as i32,
+                args[5],
+            ),
+            nr::MUNMAP => self.sys_munmap(process, args[0], args[1]),
+            nr::MPROTECT => self.sys_mprotect(process, args[0], args[1], args[2] as i32),
+            nr::MSYNC => self.sys_msync(process, args[0], args[1], args[2] as i32),
+            nr::MADVISE => self.sys_madvise(process, args[0], args[1], args[2] as i32),
+            nr::DUP => self.sys_dup(process, args[0] as i32),
+            nr::DUP3 => self.sys_dup3(process, args[0] as i32, args[1] as i32, args[2] as i32),
+            nr::PIPE2 => self.sys_pipe2(process, args[0], args[1] as i32),
+            nr::GETDENTS64 => self.sys_getdents64(process, args[0] as i32, args[1], args[2]),
+            nr::PREAD64 => self.sys_pread64(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2],
+                args[3] as i64,
+            ),
+            nr::PWRITE64 => self.sys_pwrite64(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2],
+                args[3] as i64,
+            ),
+            nr::LSEEK => self.sys_lseek(process, args[0] as i32, args[1] as i64, args[2] as i32),
+            nr::FSYNC | nr::FDATASYNC => self.sys_sync(process, args[0] as i32),
+            nr::FACESSAT | nr::FACESSAT2 => self.sys_faccessat(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2] as i32,
+                args[3] as i32,
+            ),
+            nr::PPOLL => self.sys_ppoll(
+                process,
+                args[0],
+                args[1],
+                args[2],
+                args[3],
+                args[4],
+            ),
+            nr::SOCKET => {
+                self.sys_socket(process, args[0] as i32, args[1] as i32, args[2] as i32)
+            }
+            nr::BIND => self.sys_bind(process, args[0] as i32, args[1], args[2] as i32),
+            nr::LISTEN => self.sys_listen(process, args[0] as i32, args[1] as i32),
+            nr::ACCEPT => self.sys_accept(process, args[0] as i32, args[1], args[2], 0),
+            nr::ACCEPT4 => {
+                self.sys_accept(process, args[0] as i32, args[1], args[2], args[3] as i32)
+            }
+            nr::CONNECT => {
+                self.sys_connect(process, args[0] as i32, args[1], args[2] as i32)
+            }
+            nr::GETSOCKNAME => {
+                self.sys_getsockname(process, args[0] as i32, args[1], args[2])
+            }
+            nr::GETPEERNAME => {
+                self.sys_getpeername(process, args[0] as i32, args[1], args[2])
+            }
+            nr::SENDTO => self.sys_sendto(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2],
+                args[3] as i32,
+                args[4],
+                args[5] as i32,
+            ),
+            nr::RECVFROM => self.sys_recvfrom(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2],
+                args[3] as i32,
+                args[4],
+                args[5],
+            ),
+            nr::SETSOCKOPT => self.sys_setsockopt(
+                process,
+                args[0] as i32,
+                args[1] as i32,
+                args[2] as i32,
+                args[3],
+                args[4] as i32,
+            ),
+            nr::SHUTDOWN => self.sys_shutdown(process, args[0] as i32, args[1] as i32),
+            nr::GETRANDOM => self.sys_getrandom(process, args[0], args[1], args[2] as i32),
             nr::WRITE => self.sys_write(process, args[0] as i32, args[1], args[2]),
             nr::READ => self.sys_read(process, args[0] as i32, args[1], args[2]),
             nr::CLOSE => sys_close(process, args[0] as i32),
@@ -365,15 +677,21 @@ impl<H: Host> Kernel<H> {
             return -(errno::EFAULT) as i64;
         }
         let result = match process.fds.get_mut(fd) {
-            Some(FileDescriptor::Stdout) => self.host.write_stdout(&data).map(|()| count as i64),
-            Some(FileDescriptor::Stderr) => self.host.write_stderr(&data).map(|()| count as i64),
-            Some(FileDescriptor::File(file)) => file.write_bytes(&data).map(|n| n as i64),
-            Some(FileDescriptor::Stdin) | None => {
-                Err(io::Error::from_raw_os_error(errno::EBADF))
+            Some(FileDescriptor::Stdout) => {
+                self.host.write_stdout(&data).map(|()| count as usize)
             }
+            Some(FileDescriptor::Stderr) => {
+                self.host.write_stderr(&data).map(|()| count as usize)
+            }
+            Some(FileDescriptor::File(file)) => lock_file(file).write_bytes(&data),
+            Some(FileDescriptor::PipeWrite(end)) => end.write(&data),
+            Some(FileDescriptor::Socket(socket)) => socket.write(&data),
+            Some(FileDescriptor::Stdin)
+            | Some(FileDescriptor::PipeRead(_))
+            | None => Err(io::Error::from_raw_os_error(errno::EBADF)),
         };
         match result {
-            Ok(written) => written,
+            Ok(written) => written as i64,
             Err(err) => -(io_errno(&err)) as i64,
         }
     }
@@ -385,10 +703,13 @@ impl<H: Host> Kernel<H> {
         let mut data = vec![0u8; count as usize];
         let result = match process.fds.get_mut(fd) {
             Some(FileDescriptor::Stdin) => self.host.read_input(&mut data),
-            Some(FileDescriptor::File(file)) => file.read_bytes(&mut data),
-            Some(FileDescriptor::Stdout) | Some(FileDescriptor::Stderr) | None => {
-                Err(io::Error::from_raw_os_error(errno::EBADF))
-            }
+            Some(FileDescriptor::File(file)) => lock_file(file).read_bytes(&mut data),
+            Some(FileDescriptor::PipeRead(end)) => end.read(&mut data),
+            Some(FileDescriptor::Socket(socket)) => socket.read(&mut data),
+            Some(FileDescriptor::Stdout)
+            | Some(FileDescriptor::Stderr)
+            | Some(FileDescriptor::PipeWrite(_))
+            | None => Err(io::Error::from_raw_os_error(errno::EBADF)),
         };
         let read = match result {
             Ok(read) => read,
@@ -413,7 +734,12 @@ impl<H: Host> Kernel<H> {
             Err(errno) => return -(errno) as i64,
         };
         match self.vfs.open(&base, &path, flags) {
-            Ok(file) => process.fds.insert(FileDescriptor::File(file)) as i64,
+            Ok(file) => match process.fds.insert(FileDescriptor::File(std::sync::Arc::new(
+                std::sync::Mutex::new(file),
+            ))) {
+                Ok(fd) => fd as i64,
+                Err(err) => -(err.errno()) as i64,
+            },
             Err(err) => -(err.errno()) as i64,
         }
     }
@@ -562,7 +888,7 @@ impl<H: Host> Kernel<H> {
 
     fn sys_fchmod(&mut self, process: &mut Process, fd: i32, mode: u32) -> i64 {
         match process.fds.get(fd) {
-            Some(FileDescriptor::File(file)) => match file.set_mode(mode) {
+            Some(FileDescriptor::File(file)) => match lock_file(file).set_mode(mode) {
                 Ok(()) => 0,
                 Err(err) => -(err.errno()) as i64,
             },
@@ -590,7 +916,7 @@ impl<H: Host> Kernel<H> {
     fn sys_fchown(&mut self, process: &mut Process, fd: i32, uid: u32, gid: u32) -> i64 {
         let _ = (uid, gid);
         match process.fds.get(fd) {
-            Some(FileDescriptor::File(file)) => match file.clear_setid() {
+            Some(FileDescriptor::File(file)) => match lock_file(file).clear_setid() {
                 Ok(()) => 0,
                 Err(err) => -(err.errno()) as i64,
             },
@@ -616,7 +942,7 @@ impl<H: Host> Kernel<H> {
         };
         if path.as_os_str().is_empty() && flags & AT_EMPTY_PATH != 0 {
             return match process.fds.get(dirfd) {
-                Some(FileDescriptor::File(file)) => match file.clear_setid() {
+                Some(FileDescriptor::File(file)) => match lock_file(file).clear_setid() {
                     Ok(()) => 0,
                     Err(err) => -(err.errno()) as i64,
                 },
@@ -761,7 +1087,7 @@ impl<H: Host> Kernel<H> {
         };
         if path_addr == 0 {
             return match process.fds.get(dirfd) {
-                Some(FileDescriptor::File(file)) => match file.set_times(atime, mtime) {
+                Some(FileDescriptor::File(file)) => match lock_file(file).set_times(atime, mtime) {
                     Ok(()) => 0,
                     Err(err) => -(err.errno()) as i64,
                 },
@@ -782,9 +1108,27 @@ impl<H: Host> Kernel<H> {
     }
 
     fn sys_fcntl(&mut self, process: &mut Process, fd: i32, command: i32, arg: u64) -> i64 {
-        if !matches!(command, vfs::F_GETLK | vfs::F_SETLK | vfs::F_SETLKW) {
-            return -(errno::EINVAL) as i64;
+        match command {
+            F_DUPFD => match process.fds.dup_to(fd, arg as i32) {
+                Ok(new) => new as i64,
+                Err(err) => -(err.errno()) as i64,
+            },
+            F_GETFD => match process.fds.flags(fd) {
+                Ok(flags) => flags as i64,
+                Err(err) => -(err.errno()) as i64,
+            },
+            F_SETFD => match process.fds.set_flags(fd, arg as i32) {
+                Ok(()) => 0,
+                Err(err) => -(err.errno()) as i64,
+            },
+            vfs::F_GETLK | vfs::F_SETLK | vfs::F_SETLKW => {
+                self.sys_fcntl_lock(process, fd, command, arg)
+            }
+            _ => -(errno::EINVAL) as i64,
         }
+    }
+
+    fn sys_fcntl_lock(&mut self, process: &mut Process, fd: i32, command: i32, arg: u64) -> i64 {
         let mut buffer = [0u8; 32];
         if process.memory.read(arg, &mut buffer).is_err() {
             return -(errno::EFAULT) as i64;
@@ -794,7 +1138,9 @@ impl<H: Host> Kernel<H> {
             Err(errno) => return -(errno) as i64,
         };
         let result = match process.fds.get(fd) {
-            Some(FileDescriptor::File(file)) => file.fcntl_lock(process.pid(), command, spec),
+            Some(FileDescriptor::File(file)) => {
+                lock_file(file).fcntl_lock(process.pid(), command, spec)
+            }
             _ => return -(errno::EBADF) as i64,
         };
         match result {
@@ -813,7 +1159,7 @@ impl<H: Host> Kernel<H> {
 
     fn sys_flock(&mut self, process: &mut Process, fd: i32, operation: i32) -> i64 {
         match process.fds.get(fd) {
-            Some(FileDescriptor::File(file)) => match file.flock(operation) {
+            Some(FileDescriptor::File(file)) => match lock_file(file).flock(operation) {
                 Ok(()) => 0,
                 Err(err) => -(err.errno()) as i64,
             },
@@ -881,7 +1227,8 @@ impl<H: Host> Kernel<H> {
             Err(errno) => return -(errno) as i64,
         };
         match process.fds.get(fd) {
-            Some(FileDescriptor::File(file)) => match file.setxattr(&name, &value, flags) {
+            Some(FileDescriptor::File(file)) => match lock_file(file).setxattr(&name, &value, flags)
+            {
                 Ok(()) => 0,
                 Err(err) => -(err.errno()) as i64,
             },
@@ -931,7 +1278,7 @@ impl<H: Host> Kernel<H> {
             Err(errno) => return -(errno) as i64,
         };
         let result = match process.fds.get(fd) {
-            Some(FileDescriptor::File(file)) => file.getxattr(&name),
+            Some(FileDescriptor::File(file)) => lock_file(file).getxattr(&name),
             _ => return -(errno::EBADF) as i64,
         };
         match result {
@@ -972,7 +1319,7 @@ impl<H: Host> Kernel<H> {
         size: u64,
     ) -> i64 {
         let result = match process.fds.get(fd) {
-            Some(FileDescriptor::File(file)) => file.listxattr(),
+            Some(FileDescriptor::File(file)) => lock_file(file).listxattr(),
             _ => return -(errno::EBADF) as i64,
         };
         match result {
@@ -1014,7 +1361,7 @@ impl<H: Host> Kernel<H> {
             Err(errno) => return -(errno) as i64,
         };
         match process.fds.get(fd) {
-            Some(FileDescriptor::File(file)) => match file.removexattr(&name) {
+            Some(FileDescriptor::File(file)) => match lock_file(file).removexattr(&name) {
                 Ok(()) => 0,
                 Err(err) => -(err.errno()) as i64,
             },
@@ -1028,6 +1375,16 @@ fn sys_close(process: &mut Process, fd: i32) -> i64 {
         0
     } else {
         -(errno::EBADF) as i64
+    }
+}
+
+/// Ends the calling thread, or the process when it was the last thread.
+fn exit_thread(process: &mut Process, code: i32) -> DispatchOutcome {
+    if process.exit_current_thread(code) {
+        process.fds.close_all();
+        DispatchOutcome::Exit(process.exit_status().unwrap_or(0))
+    } else {
+        DispatchOutcome::Continue
     }
 }
 
@@ -1045,7 +1402,25 @@ fn sys_brk(process: &mut Process, requested: u64) -> i64 {
 }
 
 fn io_errno(err: &io::Error) -> i32 {
-    err.raw_os_error().unwrap_or(errno::EIO)
+    if let Some(code) = err.raw_os_error() {
+        return code;
+    }
+    match err.kind() {
+        io::ErrorKind::WouldBlock => errno::EAGAIN,
+        io::ErrorKind::BrokenPipe => errno::EPIPE,
+        io::ErrorKind::PermissionDenied => errno::EACCES,
+        io::ErrorKind::NotFound => errno::ENOENT,
+        io::ErrorKind::InvalidInput => errno::EINVAL,
+        io::ErrorKind::AlreadyExists => errno::EEXIST,
+        io::ErrorKind::ConnectionRefused => errno::ECONNREFUSED,
+        io::ErrorKind::ConnectionReset => errno::ECONNRESET,
+        io::ErrorKind::NotConnected => errno::ENOTCONN,
+        io::ErrorKind::TimedOut => errno::ETIMEDOUT,
+        io::ErrorKind::Interrupted => errno::EINTR,
+        io::ErrorKind::AddrInUse => errno::EADDRINUSE,
+        io::ErrorKind::AddrNotAvailable => errno::EADDRNOTAVAIL,
+        _ => errno::EIO,
+    }
 }
 
 /// Converts guest path bytes to a host path value without assuming UTF-8.
@@ -1081,11 +1456,14 @@ fn base_for(process: &Process, dirfd: i32, path: &Path) -> Result<PathBuf, i32> 
         return Ok(PathBuf::from("/"));
     }
     match process.fds.get(dirfd) {
-        Some(FileDescriptor::File(file)) => match file.is_directory() {
-            Ok(true) => Ok(file.guest_path().to_path_buf()),
-            Ok(false) => Err(errno::ENOTDIR),
-            Err(_) => Err(errno::EBADF),
-        },
+        Some(FileDescriptor::File(file)) => {
+            let guard = lock_file(file);
+            match guard.is_directory() {
+                Ok(true) => Ok(guard.guest_path().to_path_buf()),
+                Ok(false) => Err(errno::ENOTDIR),
+                Err(_) => Err(errno::EBADF),
+            }
+        }
         _ => Err(errno::EBADF),
     }
 }
@@ -1162,11 +1540,29 @@ fn uid_arg(value: u32) -> Option<u32> {
 
 fn fd_metadata(process: &Process, fd: i32) -> Result<GuestMetadata, i32> {
     match process.fds.get(fd) {
-        Some(FileDescriptor::File(file)) => file.metadata().map_err(|err| err.errno()),
+        Some(FileDescriptor::File(file)) => lock_file(file).metadata().map_err(|err| err.errno()),
         Some(FileDescriptor::Stdin)
         | Some(FileDescriptor::Stdout)
         | Some(FileDescriptor::Stderr) => Ok(standard_stream_metadata()),
+        Some(FileDescriptor::PipeRead(_)) | Some(FileDescriptor::PipeWrite(_)) => {
+            Ok(pipe_metadata())
+        }
+        Some(FileDescriptor::Socket(_)) => Ok(socket_metadata()),
         None => Err(errno::EBADF),
+    }
+}
+
+fn pipe_metadata() -> GuestMetadata {
+    GuestMetadata {
+        mode: 0o010666, // FIFO
+        ..standard_stream_metadata()
+    }
+}
+
+fn socket_metadata() -> GuestMetadata {
+    GuestMetadata {
+        mode: 0o140777, // socket
+        ..standard_stream_metadata()
     }
 }
 

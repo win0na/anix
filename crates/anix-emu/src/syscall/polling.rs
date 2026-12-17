@@ -1,0 +1,340 @@
+//! Polling over guest descriptors: `ppoll`.
+//!
+//! aarch64 has no `poll` syscall; libc implements `poll(2)` on top of
+//! `ppoll`, so that is the one translated here.
+//!
+//! The runtime never blocks a host thread, so `ppoll` does not wait: it
+//! validates the timeout and the temporary signal mask, then reports the
+//! readiness it can see. When nothing is ready it returns `0` immediately,
+//! as if the timeout had expired, whatever its value. Callers that need to
+//! wait re-poll. Regular files are always ready; the terminal and pipes
+//! report what is buffered; sockets report whether I/O would make progress.
+
+use crate::host::Host;
+use crate::process::{FileDescriptor, Process};
+
+use super::{errno, Kernel};
+
+/// `POLLIN`.
+pub const POLLIN: i16 = 0x1;
+/// `POLLOUT`.
+pub const POLLOUT: i16 = 0x4;
+/// `POLLERR`.
+pub const POLLERR: i16 = 0x8;
+/// `POLLHUP`.
+pub const POLLHUP: i16 = 0x10;
+/// `POLLNVAL`.
+pub const POLLNVAL: i16 = 0x20;
+
+/// Most descriptors one `ppoll` call may watch.
+pub const MAX_POLL_FDS: u64 = 1024;
+
+/// Size of one guest `struct pollfd`.
+const POLLFD_SIZE: u64 = 8;
+
+impl<H: Host> Kernel<H> {
+    /// `ppoll(fds, nfds, timeout, sigmask, sigsetsize)`.
+    pub(super) fn sys_ppoll(
+        &mut self,
+        process: &mut Process,
+        fds: u64,
+        nfds: u64,
+        timeout: u64,
+        sigmask: u64,
+        sigsetsize: u64,
+    ) -> i64 {
+        if nfds > MAX_POLL_FDS {
+            return -(errno::EINVAL) as i64;
+        }
+        if timeout != 0 {
+            if let Err(errno) = super::tasks::read_timespec(process, timeout) {
+                return -(errno) as i64;
+            }
+        }
+        if sigmask != 0 {
+            if sigsetsize != super::signals::KERNEL_SIGSET_SIZE {
+                return -(errno::EINVAL) as i64;
+            }
+            let mut mask = [0u8; 8];
+            if process.memory.read(sigmask, &mut mask).is_err() {
+                return -(errno::EFAULT) as i64;
+            }
+            // The temporary mask is not applied: the runtime never delivers
+            // signals, so there is nothing for it to affect.
+        }
+        let mut ready = 0;
+        for index in 0..nfds {
+            let Some(at) = index
+                .checked_mul(POLLFD_SIZE)
+                .and_then(|offset| fds.checked_add(offset))
+            else {
+                return -(errno::EFAULT) as i64;
+            };
+            let mut entry = [0u8; POLLFD_SIZE as usize];
+            if process.memory.read(at, &mut entry).is_err() {
+                return -(errno::EFAULT) as i64;
+            }
+            let fd = i32::from_le_bytes(entry[0..4].try_into().expect("4 bytes"));
+            let events = i16::from_le_bytes([entry[4], entry[5]]);
+            let revents = self.poll_events(process, fd, events);
+            if revents != 0 {
+                ready += 1;
+            }
+            if process
+                .memory
+                .write(at + 6, &revents.to_le_bytes())
+                .is_err()
+            {
+                return -(errno::EFAULT) as i64;
+            }
+        }
+        ready
+    }
+
+    /// Readiness of one descriptor, filtered to the requested events.
+    fn poll_events(&mut self, process: &mut Process, fd: i32, events: i16) -> i16 {
+        if fd < 0 {
+            return 0;
+        }
+        let Some(descriptor) = process.fds.get_mut(fd) else {
+            return POLLNVAL;
+        };
+        let mut revents = 0;
+        match descriptor {
+            FileDescriptor::Stdin => {
+                if self.host.input_pending() > 0 {
+                    revents |= POLLIN;
+                }
+            }
+            FileDescriptor::Stdout | FileDescriptor::Stderr => revents |= POLLOUT,
+            // Regular files never block.
+            FileDescriptor::File(_) => revents |= POLLIN | POLLOUT,
+            FileDescriptor::PipeRead(end) => {
+                if end.is_readable() {
+                    revents |= POLLIN;
+                }
+                if end.peer_closed() {
+                    revents |= POLLHUP;
+                }
+            }
+            FileDescriptor::PipeWrite(end) => {
+                if end.is_writable() {
+                    revents |= POLLOUT;
+                }
+                if end.peer_closed() {
+                    revents |= POLLERR;
+                }
+            }
+            FileDescriptor::Socket(socket) => {
+                if socket.poll_readable() {
+                    revents |= POLLIN;
+                }
+                if socket.poll_writable() {
+                    revents |= POLLOUT;
+                }
+            }
+        }
+        (revents & events) | (revents & (POLLERR | POLLHUP | POLLNVAL))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::nr;
+    use super::super::test_support::{call, setup};
+    use super::*;
+
+    fn write_pollfd(process: &mut Process, at: u64, fd: i32, events: i16) {
+        let mut entry = [0u8; 8];
+        entry[0..4].copy_from_slice(&fd.to_le_bytes());
+        entry[4..6].copy_from_slice(&events.to_le_bytes());
+        process.memory.write(at, &entry).unwrap();
+    }
+
+    fn read_revents(process: &Process, at: u64) -> i16 {
+        let mut entry = [0u8; 8];
+        process.memory.read(at, &mut entry).unwrap();
+        i16::from_le_bytes([entry[6], entry[7]])
+    }
+
+    #[test]
+    fn standard_descriptors_report_readiness() {
+        let (_temp, mut kernel, mut process) = setup("ppoll");
+        write_pollfd(&mut process, 0x1000, 1, POLLOUT | POLLIN);
+        write_pollfd(&mut process, 0x1008, 0, POLLIN);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0x1000, 2, 0, 0, 0, 0]
+            ),
+            1
+        );
+        assert_eq!(read_revents(&process, 0x1000), POLLOUT);
+        assert_eq!(read_revents(&process, 0x1008), 0);
+
+        // Input makes stdin readable.
+        kernel.host.push_input(b"x");
+        write_pollfd(&mut process, 0x1008, 0, POLLIN);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0x1008, 1, 0, 0, 0, 0]
+            ),
+            1
+        );
+        assert_eq!(read_revents(&process, 0x1008), POLLIN);
+    }
+
+    #[test]
+    fn invalid_descriptors_and_pointers_are_typed() {
+        let (_temp, mut kernel, mut process) = setup("ppoll-invalid");
+        write_pollfd(&mut process, 0x1000, 99, POLLIN);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0x1000, 1, 0, 0, 0, 0]
+            ),
+            1
+        );
+        assert_eq!(read_revents(&process, 0x1000), POLLNVAL);
+
+        // Negative descriptors are ignored.
+        write_pollfd(&mut process, 0x1000, -1, POLLIN);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0x1000, 1, 0, 0, 0, 0]
+            ),
+            0
+        );
+
+        // Bad fd array, timeout and signal mask pointers.
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0xDEAD_0000, 1, 0, 0, 0, 0]
+            ),
+            -(errno::EFAULT) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0x1000, 1, 0xDEAD_0000, 0, 0, 0]
+            ),
+            -(errno::EFAULT) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0x1000, 1, 0, 0xDEAD_0000, 8, 0]
+            ),
+            -(errno::EFAULT) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0x1000, 1, 0, 0x1000, 16, 0]
+            ),
+            -(errno::EINVAL) as i64
+        );
+        // Too many descriptors.
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0x1000, MAX_POLL_FDS + 1, 0, 0, 0, 0]
+            ),
+            -(errno::EINVAL) as i64
+        );
+    }
+
+    #[test]
+    fn pipe_readiness_is_reported() {
+        let (_temp, mut kernel, mut process) = setup("ppoll-pipe");
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PIPE2,
+                [0x1100, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let read_fd = process.memory.read_u32(0x1100).unwrap() as i32;
+        let write_fd = process.memory.read_u32(0x1104).unwrap() as i32;
+
+        // An empty pipe with an open writer is neither readable nor hung up.
+        write_pollfd(&mut process, 0x1000, read_fd, POLLIN);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0x1000, 1, 0, 0, 0, 0]
+            ),
+            0
+        );
+        // A written byte makes it readable, and the write end writable.
+        process.memory.write(0x1200, b"x").unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::WRITE,
+                [write_fd as u64, 0x1200, 1, 0, 0, 0]
+            ),
+            1
+        );
+        write_pollfd(&mut process, 0x1000, read_fd, POLLIN);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0x1000, 1, 0, 0, 0, 0]
+            ),
+            1
+        );
+        assert_eq!(read_revents(&process, 0x1000), POLLIN);
+        // Closing the writer leaves a hangup once the buffer drains.
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::CLOSE,
+                [write_fd as u64, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        write_pollfd(&mut process, 0x1000, read_fd, POLLIN);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0x1000, 1, 0, 0, 0, 0]
+            ),
+            1
+        );
+        let revents = read_revents(&process, 0x1000);
+        assert!(revents & POLLIN != 0);
+        assert!(revents & POLLHUP != 0);
+    }
+}
