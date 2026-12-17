@@ -220,6 +220,7 @@ pub trait FileBacking: fmt::Debug {
 }
 
 /// File backing of one mapped page.
+#[derive(Clone)]
 struct FilePage {
     /// The backing file, shared with every page mapped from it.
     file: Arc<dyn FileBacking>,
@@ -231,6 +232,7 @@ struct FilePage {
     dirty: bool,
 }
 
+#[derive(Clone)]
 struct Page {
     data: Box<[u8; PAGE_SIZE as usize]>,
     perms: Permissions,
@@ -332,6 +334,19 @@ impl Drop for Page {
 #[derive(Default)]
 pub struct AddressSpace {
     pages: BTreeMap<u64, Page>,
+}
+
+impl Clone for AddressSpace {
+    /// Deep-copies every mapped page, for `fork`-style process creation.
+    ///
+    /// Anonymous and private pages get independent copies. File-backed pages
+    /// keep a reference to the same backing file, with their current contents
+    /// and dirty state copied into the new page.
+    fn clone(&self) -> Self {
+        Self {
+            pages: self.pages.clone(),
+        }
+    }
 }
 
 impl AddressSpace {

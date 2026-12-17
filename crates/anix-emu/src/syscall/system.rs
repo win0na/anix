@@ -94,8 +94,8 @@ impl<H: Host> Kernel<H> {
     }
 
     /// `getppid`.
-    pub(super) fn sys_getppid(&self) -> i64 {
-        0
+    pub(super) fn sys_getppid(&self, process: &Process) -> i64 {
+        process.ppid() as i64
     }
 
     /// `getpgid`.

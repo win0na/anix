@@ -14,13 +14,14 @@
 //! through `faccessat`, `ppoll` and `readlinkat`, which are the calls
 //! implemented here. Likewise `pipe` is `pipe2` with zero flags.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::host::Host;
-use crate::process::{FileDescriptor, Process, SharedFile};
+use crate::process::{FileDescriptor, Pid, Process, ProcessTable, SharedFile};
 use crate::vfs::{
     self, GuestMetadata, GuestTimestamp, LockKind, LockSpec, OpenFile, RenameFlags, SetTime, Vfs,
     XattrFlags, MAX_XATTR_NAME, MAX_XATTR_VALUE,
@@ -67,6 +68,8 @@ pub mod errno {
     pub const ENXIO: i32 = 6;
     /// Argument list too long.
     pub const E2BIG: i32 = 7;
+    /// Exec format error.
+    pub const ENOEXEC: i32 = 8;
     /// Bad file descriptor.
     pub const EBADF: i32 = 9;
     /// No child processes.
@@ -315,6 +318,8 @@ pub mod nr {
     pub const MADVISE: u64 = 233;
     /// `accept4`.
     pub const ACCEPT4: u64 = 242;
+    /// `execve`.
+    pub const EXECVE: u64 = 221;
     /// `wait4`.
     pub const WAIT4: u64 = 260;
     /// `renameat2`.
@@ -440,6 +445,14 @@ pub struct Kernel<H: Host> {
     pub host: H,
     /// In-memory namespace for AF_UNIX sockets.
     unix: crate::unix::UnixNamespace,
+    /// Processes created by clone/fork, including unreaped zombies.
+    processes: ProcessTable,
+    /// Next candidate process identifier; starts above the root pid range.
+    next_pid: Pid,
+    /// Root processes seen by dispatch (the process passed to run_slice).
+    active_externals: BTreeSet<Pid>,
+    /// Round-robin cursor for the process table scheduler.
+    schedule_cursor: Pid,
     boot: Instant,
 }
 
@@ -450,12 +463,29 @@ impl<H: Host> Kernel<H> {
             vfs,
             host,
             unix: crate::unix::UnixNamespace::new(),
+            processes: ProcessTable::new(),
+            next_pid: 1000,
+            active_externals: BTreeSet::new(),
+            schedule_cursor: 0,
             boot: Instant::now(),
         }
     }
 
+    /// Looks up a process created by clone/fork.
+    pub fn process(&self, pid: Pid) -> Option<&Process> {
+        self.processes.get(pid)
+    }
+
+    /// Number of processes created by clone/fork, zombies included.
+    pub fn process_count(&self) -> usize {
+        self.processes.len()
+    }
+
     /// Executes the syscall described by the current thread's registers.
     pub fn dispatch(&mut self, process: &mut Process) -> DispatchOutcome {
+        if !process.in_table() {
+            self.active_externals.insert(process.pid());
+        }
         let (number, args) = {
             let cpu = &process.current_thread().cpu;
             (
@@ -469,11 +499,20 @@ impl<H: Host> Kernel<H> {
             // file descriptions hold.
             process.fds.close_all();
             process.request_exit(args[0] as i32);
+            if process.note_exit_once() {
+                self.process_exited(process.pid());
+            }
             return DispatchOutcome::Exit(process.exit_status().unwrap_or(0));
         }
 
         let result = match number {
-            nr::EXIT => return exit_thread(process, args[0] as i32),
+            nr::EXIT => {
+                let outcome = exit_thread(process, args[0] as i32);
+                if matches!(outcome, DispatchOutcome::Exit(_)) && process.note_exit_once() {
+                    self.process_exited(process.pid());
+                }
+                return outcome;
+            }
             nr::GETTID => self.sys_gettid(process),
             nr::SCHED_YIELD => self.sys_sched_yield(process),
             nr::CLONE => self.sys_clone(
@@ -500,6 +539,15 @@ impl<H: Host> Kernel<H> {
                 args[2] as i32,
                 args[3],
             ),
+            nr::EXECVE => match self.sys_execve(process, args[0], args[1], args[2]) {
+                Ok(()) => {
+                    // The new image's initial registers are already in place;
+                    // execve does not return to the old syscall site.
+                    process.deliver_pending_signals();
+                    return DispatchOutcome::Continue;
+                }
+                Err(errno) => -(errno as i64),
+            },
             nr::NANOSLEEP => self.sys_nanosleep(process, args[0], args[1]),
             nr::CLOCK_NANOSLEEP => self.sys_clock_nanosleep(
                 process,
@@ -752,7 +800,7 @@ impl<H: Host> Kernel<H> {
             nr::GETEUID => self.sys_geteuid(),
             nr::GETGID => self.sys_getgid(),
             nr::GETEGID => self.sys_getegid(),
-            nr::GETPPID => self.sys_getppid(),
+            nr::GETPPID => self.sys_getppid(process),
             nr::GETPGID => self.sys_getpgid(process, args[0] as i32),
             nr::SETPGID => self.sys_setpgid(process, args[0] as i32, args[1] as i32),
             nr::SETSID => self.sys_setsid(process),

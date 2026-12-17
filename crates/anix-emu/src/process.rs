@@ -7,15 +7,18 @@
 //!
 //! Threads are created by the guest `clone` syscall with `CLONE_THREAD`: they
 //! share this process's address space, descriptor table and signal state.
-//! Process creation (`fork`, `vfork`, `clone` without `CLONE_THREAD`) is not
-//! implemented, because iOS provides no `fork`; `wait4` therefore has no
-//! children to report.
+//! Processes are created by `clone` without `CLONE_VM` (the aarch64 way to
+//! implement `fork`): the child gets a deep copy of the address space,
+//! inherited descriptors, working directory, umask and signal dispositions,
+//! and a fresh pid. [`ProcessTable`] holds children created by guest
+//! processes, including zombies until their parent reaps them with `wait4`.
 //!
 //! Descriptors are entries in a [`FileTable`]. A [`FileDescriptor`] can be
 //! duplicated: `dup` clones the entry, and files, pipe ends and sockets are
 //! reference-counted so every duplicate refers to the same open file
 //! description, exactly like Linux.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -131,6 +134,19 @@ pub enum RunOutcome {
     BudgetExhausted,
 }
 
+/// A `wait4` call blocked until a matching child exits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitRequest {
+    /// Child selector (`pid` argument of `wait4`).
+    pub pid: i32,
+    /// `wait4` options, including `WNOHANG`.
+    pub options: i32,
+    /// Guest pointer for the wait status, or zero.
+    pub status_addr: u64,
+    /// Guest pointer for `struct rusage`, or zero.
+    pub rusage_addr: u64,
+}
+
 /// One guest thread.
 #[derive(Debug)]
 pub struct Thread {
@@ -140,7 +156,7 @@ pub struct Thread {
     pub cpu: CpuState,
     /// Whether the thread has exited.
     pub exited: bool,
-    /// Set while the thread is parked on a futex.
+    /// Set while the thread is parked on a futex or blocked in `wait4`.
     pub blocked: bool,
     /// Address cleared and futex-woken when the thread exits
     /// (`CLONE_CHILD_CLEARTID`).
@@ -150,6 +166,8 @@ pub struct Thread {
     /// Process-directed signals (`kill`) are pending in the process-wide
     /// [`SignalState`] instead.
     pub pending: u64,
+    /// Pending blocked `wait4` request, if any.
+    pub wait: Option<WaitRequest>,
 }
 
 /// The guest program break.
@@ -210,7 +228,7 @@ impl DescriptorError {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Slot {
     descriptor: Option<FileDescriptor>,
     cloexec: bool,
@@ -220,7 +238,7 @@ struct Slot {
 ///
 /// Descriptors are limited to [`MAX_OPEN_FILES`]; insertion past the limit
 /// fails with [`DescriptorError::TableFull`] instead of growing without bound.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FileTable {
     entries: Vec<Slot>,
 }
@@ -404,6 +422,16 @@ impl FileTable {
             slot.cloexec = false;
         }
     }
+
+    /// Closes every descriptor marked `FD_CLOEXEC`, for `execve`.
+    pub fn close_cloexec(&mut self) {
+        for slot in &mut self.entries {
+            if slot.cloexec {
+                slot.descriptor = None;
+                slot.cloexec = false;
+            }
+        }
+    }
 }
 
 impl Default for FileTable {
@@ -504,6 +532,27 @@ impl SignalState {
     pub fn is_pending(&self, signal: u64) -> bool {
         (1..=NSIGNALS as u64).contains(&signal) && self.pending & (1 << (signal - 1)) != 0
     }
+
+    /// Copies inherited dispositions and mask for `fork`; pending signals are
+    /// not inherited, as on Linux.
+    fn clone_for_fork(&self) -> Self {
+        Self {
+            actions: self.actions.clone(),
+            mask: self.mask,
+            pending: 0,
+        }
+    }
+
+    /// Resets dispositions for `execve`: caught handlers return to `SIG_DFL`,
+    /// ignored signals stay ignored, and the blocked mask is preserved.
+    fn reset_for_exec(&mut self) {
+        for action in &mut self.actions {
+            if action.handler != SIG_IGN {
+                *action = SignalAction::default();
+            }
+        }
+        self.pending = 0;
+    }
 }
 
 impl Default for SignalState {
@@ -529,6 +578,7 @@ pub struct FutexWaiter {
 #[derive(Debug)]
 pub struct Process {
     pid: Pid,
+    ppid: Pid,
     threads: Vec<Thread>,
     /// The process address space.
     pub memory: AddressSpace,
@@ -536,6 +586,9 @@ pub struct Process {
     pub fds: FileTable,
     brk: Option<BrkRegion>,
     exit_status: Option<i32>,
+    exit_signal: Option<i32>,
+    exit_reported: bool,
+    in_table: bool,
     fault: Option<CpuError>,
     current: usize,
     next_tid: Tid,
@@ -558,6 +611,7 @@ impl Process {
     pub fn new(pid: Pid, memory: AddressSpace, entry: u64, sp: u64) -> Self {
         Self {
             pid,
+            ppid: 0,
             threads: vec![Thread {
                 tid: pid,
                 cpu: CpuState::new(entry, sp),
@@ -565,11 +619,15 @@ impl Process {
                 blocked: false,
                 clear_child_tid: None,
                 pending: 0,
+                wait: None,
             }],
             memory,
             fds: FileTable::new(),
             brk: None,
             exit_status: None,
+            exit_signal: None,
+            exit_reported: false,
+            in_table: false,
             fault: None,
             current: 0,
             next_tid: pid.saturating_add(1),
@@ -593,9 +651,159 @@ impl Process {
         self.pid
     }
 
+    /// Parent process identifier (`0` for the root process or an orphan with
+    /// no init process to reparent to).
+    pub fn ppid(&self) -> Pid {
+        self.ppid
+    }
+
+    /// Sets the parent process identifier.
+    pub fn set_ppid(&mut self, ppid: Pid) {
+        self.ppid = ppid;
+    }
+
+    /// Whether this process was created by the kernel's process table rather
+    /// than by the public [`Process::new`] entry point.
+    pub(crate) fn in_table(&self) -> bool {
+        self.in_table
+    }
+
     /// Threads of this process.
     pub fn threads(&self) -> &[Thread] {
         &self.threads
+    }
+
+    /// Threads of this process, mutably.
+    pub fn threads_mut(&mut self) -> &mut [Thread] {
+        &mut self.threads
+    }
+
+    /// True once the process has exited (including while it is a zombie).
+    pub fn is_exited(&self) -> bool {
+        self.exit_status.is_some()
+    }
+
+    /// True when at least one thread can run now.
+    pub fn has_runnable_thread(&self) -> bool {
+        self.threads
+            .iter()
+            .any(|thread| !thread.exited && !thread.blocked)
+    }
+
+    /// True when a thread is blocked in `wait4`.
+    pub fn has_waiting_threads(&self) -> bool {
+        self.threads.iter().any(|thread| thread.wait.is_some())
+    }
+
+    /// Linux wait status for a zombie process.
+    pub fn wait_status(&self) -> i32 {
+        if let Some(signal) = self.exit_signal {
+            signal & 0x7f
+        } else {
+            (self.exit_status.unwrap_or(0) & 0xff) << 8
+        }
+    }
+
+    /// Marks the exit as reported to the kernel process table once.
+    pub(crate) fn note_exit_once(&mut self) -> bool {
+        if self.exit_status.is_some() && !self.exit_reported {
+            self.exit_reported = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sets the main thread's `CLONE_CHILD_CLEARTID` address.
+    pub fn set_main_thread_clear_child_tid(&mut self, address: u64) {
+        if let Some(thread) = self.threads.first_mut() {
+            thread.clear_child_tid = Some(address);
+        }
+    }
+
+    /// Creates a forked child with a fresh pid and parent pid.
+    ///
+    /// The child has a deep copy of the address space, inherited descriptors
+    /// (sharing their open file descriptions, including `FD_CLOEXEC` flags),
+    /// working directory, umask, resource limits and signal dispositions. Only
+    /// the calling thread survives, resuming after the `svc` with `x0 = 0`.
+    pub fn fork_child(&self, pid: Pid, ppid: Pid) -> Self {
+        let mut cpu = self.threads[self.current].cpu;
+        cpu.x[0] = 0;
+        Self {
+            pid,
+            ppid,
+            threads: vec![Thread {
+                tid: pid,
+                cpu,
+                exited: false,
+                blocked: false,
+                clear_child_tid: None,
+                pending: 0,
+                wait: None,
+            }],
+            memory: self.memory.clone(),
+            fds: self.fds.clone(),
+            brk: self.brk,
+            exit_status: None,
+            exit_signal: None,
+            exit_reported: false,
+            in_table: true,
+            fault: None,
+            current: 0,
+            next_tid: pid.saturating_add(1),
+            signals: self.signals.clone_for_fork(),
+            futex_waiters: Vec::new(),
+            trampoline: self.trampoline,
+            cwd: self.cwd.clone(),
+            pgid: self.pgid,
+            sid: self.sid,
+            umask: self.umask,
+            comm: self.comm,
+            dumpable: self.dumpable,
+            pdeathsig: self.pdeathsig,
+            no_new_privs: self.no_new_privs,
+            rlimits: self.rlimits,
+        }
+    }
+
+    /// Replaces the process image for a successful `execve`.
+    ///
+    /// The new address space, entry point, stack pointer and heap region have
+    /// already been built and validated by the caller, so this cannot fail.
+    /// Every other thread is discarded, caught signal handlers are reset,
+    /// close-on-exec descriptors are closed and the new thread starts at
+    /// `entry` with `sp`.
+    pub fn replace_image(
+        &mut self,
+        memory: AddressSpace,
+        entry: u64,
+        sp: u64,
+        brk: Option<BrkRegion>,
+    ) {
+        self.memory = memory;
+        self.brk = brk;
+        self.exit_status = None;
+        self.exit_signal = None;
+        self.exit_reported = false;
+        self.fault = None;
+        self.current = 0;
+        self.next_tid = self.pid.saturating_add(1);
+        self.threads = vec![Thread {
+            tid: self.pid,
+            cpu: CpuState::new(entry, sp),
+            exited: false,
+            blocked: false,
+            clear_child_tid: None,
+            pending: 0,
+            wait: None,
+        }];
+        self.signals.reset_for_exec();
+        self.futex_waiters.clear();
+        self.trampoline = None;
+        self.fds.close_cloexec();
+        self.dumpable = 1;
+        self.pdeathsig = 0;
     }
 
     /// The thread that most recently ran.
@@ -728,6 +936,7 @@ impl Process {
             blocked: false,
             clear_child_tid,
             pending: 0,
+            wait: None,
         });
         tid
     }
@@ -844,7 +1053,7 @@ impl Process {
                 SIG_IGN => continue,
                 SIG_DFL => {
                     if default_terminates(signal) {
-                        self.request_exit(128 + signal);
+                        self.request_signal_exit(signal);
                         return;
                     }
                     continue;
@@ -987,9 +1196,25 @@ impl Process {
     /// Marks the process exited with `code`, as `exit_group` does.
     pub fn request_exit(&mut self, code: i32) {
         self.exit_status = Some(code & 0xFF);
+        self.exit_signal = None;
         for thread in &mut self.threads {
             thread.exited = true;
             thread.blocked = false;
+            thread.wait = None;
+        }
+        self.futex_waiters.clear();
+    }
+
+    /// Marks the process killed by `signal` with the same `128 + signal`
+    /// status the runtime has always reported for terminating signals and
+    /// faults.
+    pub fn request_signal_exit(&mut self, signal: i32) {
+        self.exit_status = Some(128 + signal);
+        self.exit_signal = Some(signal);
+        for thread in &mut self.threads {
+            thread.exited = true;
+            thread.blocked = false;
+            thread.wait = None;
         }
         self.futex_waiters.clear();
     }
@@ -1005,6 +1230,7 @@ impl Process {
         let clear_child_tid = self.threads[index].clear_child_tid.take();
         self.threads[index].exited = true;
         self.threads[index].blocked = false;
+        self.threads[index].wait = None;
         self.futex_waiters.retain(|waiter| waiter.tid != tid);
         if let Some(address) = clear_child_tid {
             if self.memory.write_u32(address, 0).is_ok() {
@@ -1013,6 +1239,7 @@ impl Process {
         }
         if self.threads.iter().all(|thread| thread.exited) {
             self.exit_status = Some(code & 0xFF);
+            self.exit_signal = None;
             true
         } else {
             false
@@ -1095,57 +1322,93 @@ impl Process {
         self.futex_waiters.len()
     }
 
+    /// Executes one instruction of the current runnable thread.
+    ///
+    /// Returns false when no thread can run. A fault exits the process and
+    /// closes its descriptors. Exits are reported to the kernel process table
+    /// once so orphans can be reparented and reaped.
+    pub(crate) fn step_one<H: Host>(&mut self, kernel: &mut Kernel<H>) -> bool {
+        if self.exit_status.is_some() {
+            return false;
+        }
+        self.expire_futex_timeouts();
+        let Some(index) = self.next_runnable() else {
+            return false;
+        };
+        self.current = index;
+        let step = {
+            let thread = &mut self.threads[index];
+            cpu::step(&mut thread.cpu, &mut self.memory)
+        };
+        match step {
+            Ok(Step::Continue) => {}
+            Ok(Step::Syscall { .. }) => match kernel.dispatch(self) {
+                DispatchOutcome::Continue => {}
+                DispatchOutcome::Exit(_) => {}
+            },
+            Err(err) => {
+                let signal = err.signal();
+                self.fault = Some(err);
+                self.request_signal_exit(signal);
+                // A crashed guest must not keep advisory locks alive.
+                self.fds.close_all();
+            }
+        }
+        if self.exit_status.is_some() && self.note_exit_once() {
+            kernel.process_exited(self.pid());
+        }
+        true
+    }
+
     /// Runs at most `budget` instructions.
     ///
     /// When every thread is parked the slice returns [`RunOutcome::Running`]
     /// immediately instead of spinning: a later slice expires futex timeouts
-    /// or runs a woken thread.
+    /// or runs a woken thread. Processes in the kernel process table (forked
+    /// children) share the instruction budget and run when this process is
+    /// blocked in `wait4` or alongside it.
     pub fn run_slice<H: Host>(&mut self, budget: u64, kernel: &mut Kernel<H>) -> RunOutcome {
         if let Some(status) = self.exit_status {
+            if self.note_exit_once() {
+                kernel.process_exited(self.pid());
+            }
             return RunOutcome::Exited(status);
         }
-        for _ in 0..budget {
-            let Some(index) = self.next_runnable() else {
-                // Nothing can run: expire futex deadlines, then report why.
-                self.expire_futex_timeouts();
-                if self.next_runnable().is_some() {
-                    continue;
+        let mut remaining = budget;
+        while remaining > 0 {
+            kernel.try_complete_wait(self);
+            if self.has_runnable_thread() {
+                let executed = self.step_one(kernel);
+                if executed {
+                    remaining -= 1;
                 }
                 if let Some(status) = self.exit_status {
                     return RunOutcome::Exited(status);
                 }
-                if self.has_blocked_threads() {
-                    return RunOutcome::Running;
+                if executed && remaining > 0 && kernel.has_runnable_table() {
+                    let used = kernel.run_table_slice(1);
+                    remaining = remaining.saturating_sub(used);
                 }
-                return RunOutcome::Exited(self.exit_status.unwrap_or(0));
-            };
-            self.current = index;
-            let step = {
-                let thread = &mut self.threads[index];
-                cpu::step(&mut thread.cpu, &mut self.memory)
-            };
-            match step {
-                Ok(Step::Continue) => {}
-                Ok(Step::Syscall { .. }) => match kernel.dispatch(self) {
-                    DispatchOutcome::Continue => {}
-                    DispatchOutcome::Exit(_) => {}
-                },
-                Err(err) => {
-                    let status = 128 + err.signal();
-                    self.fault = Some(err);
-                    self.exit_status = Some(status);
-                    for thread in &mut self.threads {
-                        thread.exited = true;
-                        thread.blocked = false;
-                    }
-                    // A crashed guest must not keep advisory locks alive.
-                    self.fds.close_all();
-                    return RunOutcome::Exited(status);
-                }
+                continue;
+            }
+            // Nothing in this process can run: expire futex deadlines, then
+            // give the kernel's process table a chance to make progress.
+            self.expire_futex_timeouts();
+            if self.has_runnable_thread() {
+                continue;
+            }
+            let used = kernel.run_table_slice(1);
+            if used > 0 {
+                remaining = remaining.saturating_sub(used);
+                continue;
             }
             if let Some(status) = self.exit_status {
                 return RunOutcome::Exited(status);
             }
+            if self.has_blocked_threads() || self.has_waiting_threads() {
+                return RunOutcome::Running;
+            }
+            return RunOutcome::Exited(self.exit_status.unwrap_or(0));
         }
         RunOutcome::BudgetExhausted
     }
@@ -1155,6 +1418,63 @@ impl Process {
         (0..len)
             .map(|offset| (self.current + offset) % len)
             .find(|index| !self.threads[*index].exited && !self.threads[*index].blocked)
+    }
+}
+
+/// Processes created by the kernel on behalf of guest `clone` calls.
+///
+/// The root process passed to [`Process::run_slice`] lives outside the table.
+/// Children stay here while they run and remain as zombies until `wait4`
+/// reaps them or their parent exits.
+#[derive(Debug, Default)]
+pub struct ProcessTable {
+    entries: BTreeMap<Pid, Process>,
+}
+
+impl ProcessTable {
+    /// Creates an empty process table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Looks up a process by pid.
+    pub fn get(&self, pid: Pid) -> Option<&Process> {
+        self.entries.get(&pid)
+    }
+
+    /// Looks up a process by pid, mutably.
+    pub fn get_mut(&mut self, pid: Pid) -> Option<&mut Process> {
+        self.entries.get_mut(&pid)
+    }
+
+    /// Whether a process with `pid` is in the table.
+    pub fn contains_key(&self, pid: Pid) -> bool {
+        self.entries.contains_key(&pid)
+    }
+
+    /// Inserts a process.
+    pub fn insert(&mut self, pid: Pid, process: Process) {
+        self.entries.insert(pid, process);
+    }
+
+    /// Removes and returns a process.
+    pub fn remove(&mut self, pid: Pid) -> Option<Process> {
+        self.entries.remove(&pid)
+    }
+
+    /// Number of processes in the table, zombies included.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the table is empty.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Iterates over processes in pid order.
+    pub fn iter(&self) -> impl Iterator<Item = (Pid, &Process)> {
+        self.entries.iter().map(|(pid, process)| (*pid, process))
     }
 }
 
@@ -1373,6 +1693,33 @@ mod tests {
         let mut process = empty_process();
         process.block_current(0x3000, u32::MAX, None);
         assert_eq!(process.run_slice(10, &mut kernel), RunOutcome::Running);
+    }
+
+    #[test]
+    fn fork_child_deep_copies_memory_and_inherits_descriptors() {
+        let mut parent = empty_process();
+        parent
+            .memory
+            .map(0x1000, crate::memory::PAGE_SIZE, Permissions::READ_WRITE)
+            .unwrap();
+        parent.memory.write_u32(0x1000, 0x1234_5678).unwrap();
+        let fd = parent.fds.insert(FileDescriptor::Stdin).unwrap();
+        parent.fds.set_flags(fd, FD_CLOEXEC).unwrap();
+
+        let child = parent.fork_child(1000, parent.pid());
+        assert_eq!(child.pid(), 1000);
+        assert_eq!(child.ppid(), parent.pid());
+        assert_eq!(child.threads().len(), 1);
+        assert_eq!(child.current_thread().cpu.x[0], 0);
+        assert_eq!(child.memory.read_u32(0x1000).unwrap(), 0x1234_5678);
+        assert_eq!(child.fds.flags(fd), Ok(FD_CLOEXEC));
+
+        // Writes in either address space are private after fork.
+        parent.memory.write_u32(0x1000, 0xAAAA_BBBB).unwrap();
+        assert_eq!(child.memory.read_u32(0x1000).unwrap(), 0x1234_5678);
+        assert_eq!(parent.memory.read_u32(0x1000).unwrap(), 0xAAAA_BBBB);
+        parent.fds.close(fd);
+        assert!(child.fds.get(fd).is_some());
     }
 
     #[test]
