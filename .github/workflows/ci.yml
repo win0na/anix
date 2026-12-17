@@ -77,6 +77,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
 
+  ffi:
+    name: ffi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the anix-ios C header
+        run: bash scripts/check-ffi.sh
+
   simulator:
     name: simulator
     needs: changes
@@ -104,6 +113,18 @@ jobs:
           cargo build --locked --release -p anix-ios --target aarch64-apple-ios-sim
           mkdir -p apps/ios/RustLib
           cp target/aarch64-apple-ios-sim/release/libanix_ios.a apps/ios/RustLib/
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - name: Stage the bootstrap resources
+        run: |
+          set -euo pipefail
+          # The runner-native archive. The aarch64-linux iOS archive needs an
+          # emulated or cross builder; the device job builds the real one.
+          nix build .#anix-bootstrap
+          install -d apps/ios/Resources/Bootstrap
+          install -m 0644 result/bootstrap.tar.gz apps/ios/Resources/Bootstrap/bootstrap.tar.gz
+          install -m 0644 result/manifest.json apps/ios/Resources/Bootstrap/manifest.json
+          shasum -a 256 apps/ios/Resources/Bootstrap/manifest.json | tee bootstrap-manifest.sha256
+          echo "Bootstrap manifest: $(cat bootstrap-manifest.sha256)" >> "$GITHUB_STEP_SUMMARY"
       - name: Generate the project
         run: xcodegen generate --spec apps/ios/project.yml
       - name: Build for testing
@@ -244,6 +265,7 @@ jobs:
             xcodebuild.log
             boot-ipad.log
             boot-iphone.log
+            bootstrap-manifest.sha256
           compression-level: 0
           retention-days: 14
           if-no-files-found: warn
@@ -286,6 +308,18 @@ jobs:
           cargo build --locked --release -p anix-ios --target aarch64-apple-ios
           mkdir -p apps/ios/RustLib
           cp target/aarch64-apple-ios/release/libanix_ios.a apps/ios/RustLib/
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - name: Stage the bootstrap resources
+        run: |
+          set -euo pipefail
+          # The device guest is aarch64 Linux, so this needs an emulated or
+          # cross aarch64-linux builder on the macOS runner.
+          nix build .#anix-bootstrap --system aarch64-linux
+          install -d apps/ios/Resources/Bootstrap
+          install -m 0644 result/bootstrap.tar.gz apps/ios/Resources/Bootstrap/bootstrap.tar.gz
+          install -m 0644 result/manifest.json apps/ios/Resources/Bootstrap/manifest.json
+          shasum -a 256 apps/ios/Resources/Bootstrap/manifest.json | tee bootstrap-manifest.sha256
+          echo "Bootstrap manifest: $(cat bootstrap-manifest.sha256)" >> "$GITHUB_STEP_SUMMARY"
       - name: Generate the project
         run: xcodegen generate --spec apps/ios/project.yml
       - name: Archive the app

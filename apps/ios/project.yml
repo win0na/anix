@@ -49,6 +49,11 @@ targets:
     platform: iOS
     sources:
       - Sources/anix
+      - path: Resources/Bootstrap
+        buildPhase: resources
+        excludes:
+          - README.md
+          - .gitignore
     dependencies:
       - target: AnixCore
       - target: AnixShell

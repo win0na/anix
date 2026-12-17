@@ -20,8 +20,9 @@ Validate the repository without installing anything:
   - compare docs/reference.md with `anix help --markdown`
   - check README.md and docs/*.md against the budgets in docs/writing.md
   - check README.md and docs/*.md with Vale at error level
-  - run the opencode-dcp-fix Node tests
+  - check the opencode-dcp-fix Node tests
   - run the OpenCode Rex plugin tests in tests/opencode
+  - check the anix-ios C header against the Rust exports
   - syntax-check and shellcheck the Darwin activation fragments
   - run the apw adapter self-test through the CLI
   - run typos over the repository when typos is on PATH
@@ -817,6 +818,9 @@ while IFS= read -r -d '' file; do
       fail "shellcheck failed for ${file#"$repo_root"/}"
   fi
 done < <(find "$repo_root/scripts" -maxdepth 2 -type f ! -name '*.ps1' ! -name '*.nix' -print0)
+
+echo "==> ffi header"
+bash "$repo_root/scripts/check-ffi.sh" || fail "the anix-ios C header drifted from the Rust exports"
 
 echo "==> bash -n install.sh"
 bash -n "$repo_root/install.sh" || fail "syntax error in install.sh"

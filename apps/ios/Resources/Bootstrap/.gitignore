@@ -1,0 +1,3 @@
+# Build outputs of packages.<system>.anix-bootstrap; see README.md.
+bootstrap.tar.gz
+manifest.json
