@@ -14,7 +14,8 @@ let package = Package(
         // The Generated directory holds UniFFI output that XcodeGen compiles
         // through its own module map.
         .target(name: "AnixCore", exclude: ["Generated"]),
-        .testTarget(name: "AnixTests", dependencies: ["AnixCore"]),
+        .target(name: "AnixShell"),
+        .testTarget(name: "AnixTests", dependencies: ["AnixCore", "AnixShell"]),
     ],
     swiftLanguageModes: [.v6]
 )

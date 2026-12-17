@@ -1,0 +1,559 @@
+import Foundation
+import Observation
+
+/// The app's single source of truth across scenes.
+///
+/// The model outlives individual window scenes: the desktop scene, each guest
+/// window scene, and future external-display scenes share one instance. All
+/// side effects go through injected protocols so unit tests and debug launch
+/// arguments can substitute deterministic fixtures; the real implementations
+/// live in the `anix-ios` crate.
+@MainActor
+@Observable
+public final class AppModel {
+    // MARK: Injected services
+
+    private let runtime: any RuntimeControlling
+    private let bootstrap: any BootstrapServicing
+    private let secrets: any SecretsBrokering
+    private let configRepositories: any ConfigRepoStoring
+    private let inventory: any HostInventoryLoading
+    private let clock: any Clock
+    private let biometrics: any BiometricAuthorizing
+
+    // MARK: Launch and first-run state
+
+    public private(set) var launchPhase: LaunchPhase = .launching
+    public private(set) var wizardState: WizardState = .active(.configRepository)
+    public private(set) var wizardError: String?
+    public private(set) var hostNameError: String?
+    public private(set) var bootstrapState: BootstrapState = .idle
+    public private(set) var activeRepository: ConfigRepositorySummary?
+    public private(set) var hasDeviceAgeKey = false
+    public private(set) var recoveryCode: RecoveryCode?
+
+    /// The local device host name being edited in the wizard.
+    public var deviceHostName: String
+
+    public let deviceKind: DeviceKind
+    public let biometricsEnabled: Bool
+
+    // MARK: Runtime, hosts, and status
+
+    public private(set) var runtimeState: RuntimeState = .unavailable
+    public private(set) var hosts: [HostSummary] = []
+    public private(set) var hostsState: LoadState = .idle
+    public var activeHostID: HostSummary.ID?
+    public private(set) var systemStatus: SystemStatus
+    public private(set) var currentTime: Date
+    public private(set) var lastCheckpointAt: Date?
+    public private(set) var fileLocksReleased = false
+
+    // MARK: Workspaces
+
+    public private(set) var workspaces: [Workspace]
+    public private(set) var activeWorkspaceID: WorkspaceID
+    public private(set) var apps: [AppDescriptor]
+
+    // MARK: Scene lifecycle bookkeeping
+
+    private var scenePhases: [String: AppLifecyclePhase] = [:]
+    private var appliedPhase: AppLifecyclePhase?
+
+    // MARK: Init
+
+    public init(
+        runtime: any RuntimeControlling,
+        bootstrap: any BootstrapServicing,
+        secrets: any SecretsBrokering,
+        configRepository: any ConfigRepoStoring,
+        inventory: any HostInventoryLoading,
+        clock: any Clock,
+        biometrics: any BiometricAuthorizing,
+        deviceKind: DeviceKind = .pad,
+        launchAtDesktop: Bool = false,
+        systemStatus: SystemStatus = SystemStatus(),
+        apps: [AppDescriptor] = AppDescriptor.defaultCatalog,
+        biometricsEnabled: Bool = true
+    ) {
+        self.runtime = runtime
+        self.bootstrap = bootstrap
+        self.secrets = secrets
+        self.configRepositories = configRepository
+        self.inventory = inventory
+        self.clock = clock
+        self.biometrics = biometrics
+        self.deviceKind = deviceKind
+        self.biometricsEnabled = biometricsEnabled
+        self.deviceHostName = deviceKind.defaultHostName
+        self.systemStatus = systemStatus
+        self.currentTime = clock.now
+        self.apps = apps
+
+        let workspace = Workspace(name: "Main")
+        self.workspaces = [workspace]
+        self.activeWorkspaceID = workspace.id
+
+        if launchAtDesktop {
+            self.launchPhase = .desktop
+            self.wizardState = .ready
+            self.bootstrapState = .complete
+        }
+    }
+
+    // MARK: Derived state
+
+    public var activeWorkspace: Workspace? {
+        workspaces.first { $0.id == activeWorkspaceID }
+    }
+
+    public var activeHost: HostSummary? {
+        guard let activeHostID else { return nil }
+        return hosts.first { $0.id == activeHostID }
+    }
+
+    public var activeWindowTitle: String? {
+        activeWorkspace?.windows.first { $0.isActive && $0.isRunning }?.title
+    }
+
+    public var runningAppIDs: Set<String> {
+        Set(workspaces.flatMap(\.windows).filter(\.isRunning).map(\.appID))
+    }
+
+    public var pinnedApps: [AppDescriptor] {
+        apps.filter(\.isPinned)
+    }
+
+    public func window(_ id: GuestWindowID) -> GuestWindow? {
+        workspaces.flatMap(\.windows).first { $0.id == id }
+    }
+
+    // MARK: Launch
+
+    /// Runs once when the root view appears.
+    public func handleAppear() async {
+        switch launchPhase {
+        case .launching:
+            await prepare()
+        case .desktop:
+            activeRepository = await configRepositories.activeRepository()
+            hasDeviceAgeKey = await secrets.deviceAgeKeyState() == .present
+            await refreshHosts()
+            await refreshRuntimeStatus()
+        case .wizard:
+            break
+        }
+    }
+
+    /// Resumes the wizard at the first incomplete step.
+    public func prepare() async {
+        guard launchPhase == .launching else { return }
+        activeRepository = await configRepositories.activeRepository()
+        hasDeviceAgeKey = await secrets.deviceAgeKeyState() == .present
+        launchPhase = .wizard
+
+        if activeRepository != nil && hasDeviceAgeKey {
+            wizardState = .active(.bootstrap)
+            await startBootstrap()
+        } else if activeRepository != nil {
+            wizardState = .active(.deviceHostName)
+        } else {
+            wizardState = .active(.configRepository)
+        }
+    }
+
+    // MARK: Wizard: config repository
+
+    public func createConfigRepository(displayName: String) async {
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            wizardError = "Enter a repository name."
+            return
+        }
+        await chooseRepository {
+            try await self.configRepositories.createRepository(displayName: trimmed)
+        }
+    }
+
+    public func cloneConfigRepository(remote: String) async {
+        let trimmed = remote.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            wizardError = "Enter a repository URL."
+            return
+        }
+        await chooseRepository {
+            try await self.configRepositories.cloneRepository(remote: trimmed)
+        }
+    }
+
+    /// Switches the active config repository outside the wizard.
+    public func selectConfigRepository(_ repository: ConfigRepositorySummary) async {
+        do {
+            try await configRepositories.selectRepository(id: repository.id)
+            activeRepository = repository
+            wizardError = nil
+        } catch {
+            wizardError = error.localizedDescription
+        }
+    }
+
+    private func chooseRepository(
+        _ operation: () async throws -> ConfigRepositorySummary
+    ) async {
+        wizardError = nil
+        do {
+            let repository = try await operation()
+            try await configRepositories.selectRepository(id: repository.id)
+            activeRepository = repository
+            wizardState = .active(.deviceHostName)
+        } catch {
+            wizardError = error.localizedDescription
+        }
+    }
+
+    // MARK: Wizard: host name
+
+    public func confirmDeviceHostName() {
+        do {
+            try HostName.validate(deviceHostName)
+            deviceHostName = deviceHostName.trimmingCharacters(in: .whitespacesAndNewlines)
+            hostNameError = nil
+            wizardState = .active(.deviceKey)
+        } catch {
+            hostNameError = error.localizedDescription
+        }
+    }
+
+    // MARK: Wizard: device key
+
+    public func generateDeviceAgeKey() async {
+        wizardError = nil
+        if biometricsEnabled {
+            let authorized = await biometrics.authorize(reason: "Create the device age key")
+            guard authorized else {
+                wizardError = "Biometric authorization is required to create the device age key."
+                return
+            }
+        }
+        do {
+            recoveryCode = try await secrets.generateDeviceAgeKey()
+            hasDeviceAgeKey = await secrets.deviceAgeKeyState() == .present
+            wizardState = .active(.bootstrap)
+            await startBootstrap()
+        } catch {
+            wizardError = error.localizedDescription
+        }
+    }
+
+    // MARK: Wizard: bootstrap
+
+    public func startBootstrap() async {
+        if bootstrapState.isRunning { return }
+        bootstrapState = .running(BootstrapProgress(fraction: 0, message: "Preparing bootstrap"))
+        do {
+            try await bootstrap.run { [weak self] progress in
+                await self?.receive(progress)
+            }
+            bootstrapState = .complete
+            wizardState = .ready
+        } catch {
+            bootstrapState = .failed(error.localizedDescription)
+        }
+    }
+
+    public func retryBootstrap() async {
+        guard case .failed = bootstrapState else { return }
+        await startBootstrap()
+    }
+
+    private func receive(_ progress: BootstrapProgress) {
+        guard bootstrapState.isRunning else { return }
+        bootstrapState = .running(progress)
+    }
+
+    // MARK: Wizard: finish
+
+    public func enterDesktop() async {
+        guard wizardState == .ready else { return }
+        launchPhase = .desktop
+        await refreshHosts()
+        await refreshRuntimeStatus()
+    }
+
+    // MARK: Runtime
+
+    public func refreshRuntimeStatus() async {
+        runtimeState = await runtime.status()
+    }
+
+    public func startRuntime() async {
+        do {
+            try await runtime.start()
+        } catch {
+            runtimeState = .failed(error.localizedDescription)
+            return
+        }
+        await refreshRuntimeStatus()
+    }
+
+    public func stopRuntime() async {
+        do {
+            try await runtime.stop()
+        } catch {
+            runtimeState = .failed(error.localizedDescription)
+            return
+        }
+        await refreshRuntimeStatus()
+    }
+
+    /// Resets the guest and returns the window IDs whose scenes should close.
+    @discardableResult
+    public func resetRuntime() async -> [GuestWindowID] {
+        do {
+            try await runtime.reset()
+        } catch {
+            runtimeState = .failed(error.localizedDescription)
+            return []
+        }
+        await refreshRuntimeStatus()
+
+        var stopped: [GuestWindowID] = []
+        for workspaceIndex in workspaces.indices {
+            for windowIndex in workspaces[workspaceIndex].windows.indices {
+                workspaces[workspaceIndex].windows[windowIndex].isRunning = false
+                workspaces[workspaceIndex].windows[windowIndex].isActive = false
+                stopped.append(workspaces[workspaceIndex].windows[windowIndex].id)
+            }
+        }
+        return stopped
+    }
+
+    // MARK: Hosts
+
+    public func refreshHosts() async {
+        hostsState = .loading
+        do {
+            let loaded = try await inventory.loadHosts()
+            hosts = loaded
+            hostsState = .loaded
+            if activeHostID == nil {
+                activeHostID = loaded.first?.id
+            }
+        } catch {
+            hostsState = .failed(error.localizedDescription)
+        }
+    }
+
+    // MARK: Clock
+
+    public func refreshClock() {
+        currentTime = clock.now
+    }
+
+    // MARK: Scene lifecycle
+
+    /// Records one scene's phase and applies the aggregate when it changes.
+    ///
+    /// The runtime checkpoints and guest file locks are released only when
+    /// every connected scene is in the background. Repeated background
+    /// notifications from several scenes apply the transition once.
+    public func updateScenePhase(_ phase: AppLifecyclePhase, for sceneID: String) async {
+        scenePhases[sceneID] = phase
+        await reconcileScenePhase()
+    }
+
+    public func sceneDidDisconnect(_ sceneID: String) async {
+        scenePhases[sceneID] = nil
+        await reconcileScenePhase()
+    }
+
+    private func reconcileScenePhase() async {
+        let phases = scenePhases.values
+        let aggregate: AppLifecyclePhase
+        if phases.contains(.active) {
+            aggregate = .active
+        } else if phases.contains(.inactive) {
+            aggregate = .inactive
+        } else {
+            aggregate = .background
+        }
+
+        guard aggregate != appliedPhase else { return }
+        appliedPhase = aggregate
+
+        switch aggregate {
+        case .active, .inactive:
+            fileLocksReleased = false
+        case .background:
+            await runtime.prepareForBackground()
+            lastCheckpointAt = clock.now
+            fileLocksReleased = true
+        }
+    }
+
+    // MARK: Workspaces
+
+    @discardableResult
+    public func launchWindow(appID: String, title: String) -> GuestWindowID? {
+        guard let index = workspaces.firstIndex(where: { $0.id == activeWorkspaceID }) else {
+            return nil
+        }
+        let window = GuestWindow(appID: appID, title: title)
+        workspaces[index].windows.append(window)
+        return window.id
+    }
+
+    @discardableResult
+    public func closeWindow(_ id: GuestWindowID) -> Bool {
+        for workspaceIndex in workspaces.indices {
+            if let windowIndex = workspaces[workspaceIndex].windows.firstIndex(where: { $0.id == id }) {
+                workspaces[workspaceIndex].windows.remove(at: windowIndex)
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Activates a workspace and reports which scenes to open and dismiss.
+    ///
+    /// The previous workspace's windows are marked inactive before dismissal is
+    /// requested. iPadOS may keep a dismissed scene visible in Stage Manager,
+    /// so inactive content is a state, not a promise of OS-level hiding.
+    @discardableResult
+    public func switchWorkspace(to id: WorkspaceID) -> SceneActivation {
+        guard id != activeWorkspaceID,
+              let targetIndex = workspaces.firstIndex(where: { $0.id == id }),
+              let currentIndex = workspaces.firstIndex(where: { $0.id == activeWorkspaceID })
+        else {
+            return .none
+        }
+
+        var activation = SceneActivation()
+        for windowIndex in workspaces[currentIndex].windows.indices {
+            workspaces[currentIndex].windows[windowIndex].isActive = false
+            let windowID = workspaces[currentIndex].windows[windowIndex].id
+            activation.deactivate.append(windowID)
+            activation.dismiss.append(windowID)
+        }
+        for windowIndex in workspaces[targetIndex].windows.indices {
+            workspaces[targetIndex].windows[windowIndex].isActive = true
+            activation.open.append(workspaces[targetIndex].windows[windowIndex].id)
+        }
+        activeWorkspaceID = id
+        return activation
+    }
+
+    @discardableResult
+    public func createWorkspace(named name: String) -> WorkspaceID {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let workspace = Workspace(
+            name: trimmed.isEmpty ? "Workspace \(workspaces.count + 1)" : trimmed
+        )
+        workspaces.append(workspace)
+        return workspace.id
+    }
+
+    public func renameWorkspace(_ id: WorkspaceID, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let index = workspaces.firstIndex(where: { $0.id == id })
+        else {
+            return
+        }
+        workspaces[index].name = trimmed
+    }
+
+    /// Deletes a workspace unless it is the last one.
+    ///
+    /// Deleting the active workspace activates the first remaining workspace
+    /// and returns the scene activation for that change.
+    @discardableResult
+    public func deleteWorkspace(_ id: WorkspaceID) -> SceneActivation? {
+        guard workspaces.count > 1,
+              let index = workspaces.firstIndex(where: { $0.id == id })
+        else {
+            return nil
+        }
+
+        let removed = workspaces.remove(at: index)
+        var activation = SceneActivation()
+        for window in removed.windows {
+            activation.dismiss.append(window.id)
+            activation.deactivate.append(window.id)
+        }
+
+        if id == activeWorkspaceID {
+            activeWorkspaceID = workspaces[0].id
+            for windowIndex in workspaces[0].windows.indices {
+                workspaces[0].windows[windowIndex].isActive = true
+                activation.open.append(workspaces[0].windows[windowIndex].id)
+            }
+        }
+        return activation
+    }
+
+    /// Moves a window between workspaces and reports scene changes.
+    @discardableResult
+    public func moveWindow(_ windowID: GuestWindowID, to workspaceID: WorkspaceID) -> SceneActivation {
+        guard let sourceIndex = workspaces.firstIndex(where: { workspace in
+            workspace.windows.contains { $0.id == windowID }
+        }),
+        let windowIndex = workspaces[sourceIndex].windows.firstIndex(where: { $0.id == windowID }),
+        let initialTargetIndex = workspaces.firstIndex(where: { $0.id == workspaceID }),
+        initialTargetIndex != sourceIndex
+        else {
+            return .none
+        }
+
+        let sourceIsActive = sourceIndex == activeWorkspaceIndex
+        let targetIsActive = initialTargetIndex == activeWorkspaceIndex
+
+        var window = workspaces[sourceIndex].windows.remove(at: windowIndex)
+        guard let targetIndex = workspaces.firstIndex(where: { $0.id == workspaceID }) else {
+            return .none
+        }
+
+        var activation = SceneActivation()
+        if sourceIsActive {
+            window.isActive = false
+            activation.dismiss.append(window.id)
+            activation.deactivate.append(window.id)
+        }
+        if targetIsActive {
+            window.isActive = true
+            activation.open.append(window.id)
+        } else {
+            window.isActive = false
+        }
+        workspaces[targetIndex].windows.append(window)
+        return activation
+    }
+
+    /// Reconciles a restored scene value with the workspace model.
+    ///
+    /// `WindowGroup(for:)` restores the scene's `GuestWindowID` after relaunch.
+    /// The model is rebuilt from services, so an unknown ID is adopted into the
+    /// active workspace as a placeholder until the runtime reattaches a surface.
+    @discardableResult
+    public func adoptRestoredWindow(_ id: GuestWindowID) -> Bool {
+        if window(id) != nil { return true }
+        guard let index = workspaces.firstIndex(where: { $0.id == activeWorkspaceID }) else {
+            return false
+        }
+        workspaces[index].windows.append(
+            GuestWindow(id: id, appID: "restored", title: "Restored Window")
+        )
+        return true
+    }
+
+    // MARK: Apps
+
+    public func togglePin(_ appID: String) {
+        guard let index = apps.firstIndex(where: { $0.id == appID }) else { return }
+        apps[index].isPinned.toggle()
+    }
+
+    private var activeWorkspaceIndex: Int? {
+        workspaces.firstIndex { $0.id == activeWorkspaceID }
+    }
+}

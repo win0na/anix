@@ -11,6 +11,10 @@ settings:
     SWIFT_STRICT_CONCURRENCY: complete
     IPHONEOS_DEPLOYMENT_TARGET: "26.0"
     COMPILER_INDEX_STORE_ENABLE: NO
+  configs:
+    Debug:
+      # Fixture services and launch arguments are compiled only under DEBUG.
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG"
 targets:
   AnixCore:
     type: framework
@@ -31,6 +35,15 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         LIBRARY_SEARCH_PATHS: $(SRCROOT)/RustLib
         SWIFT_INCLUDE_PATHS: $(SRCROOT)/Sources/AnixCore/Generated
+  AnixShell:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Sources/AnixShell
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: moe.winona.anix.shell
+        GENERATE_INFOPLIST_FILE: YES
   anix:
     type: application
     platform: iOS
@@ -38,6 +51,7 @@ targets:
       - Sources/anix
     dependencies:
       - target: AnixCore
+      - target: AnixShell
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: moe.winona.anix
@@ -59,6 +73,7 @@ targets:
       - Tests/AnixTests
     dependencies:
       - target: AnixCore
+      - target: AnixShell
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: moe.winona.anix.tests
