@@ -19,6 +19,10 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ../../Cargo.lock;
 
+  # The package is the CLI; other workspace members have host-dependent
+  # tests that the Nix sandbox cannot run.
+  buildAndTestSubdir = "crates/anix";
+
   meta = with lib; {
     description = "Install and operate the anix hosts";
     homepage = "https://github.com/win0na/anix";
