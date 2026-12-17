@@ -133,6 +133,14 @@ impl<H: Host> Kernel<H> {
                     revents |= POLLOUT;
                 }
             }
+            FileDescriptor::Unix(socket) => {
+                if socket.poll_readable() {
+                    revents |= POLLIN;
+                }
+                if socket.poll_writable() {
+                    revents |= POLLOUT;
+                }
+            }
         }
         (revents & events) | (revents & (POLLERR | POLLHUP | POLLNVAL))
     }

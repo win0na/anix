@@ -1179,7 +1179,7 @@ fn socket_paths_stay_on_loopback() {
     );
     // Other address families are not translated.
     assert_eq!(
-        guest.call(nr::SOCKET, [1, 1, 0, 0, 0, 0]),
+        guest.call(nr::SOCKET, [10, 1, 0, 0, 0, 0]),
         -(errno::EAFNOSUPPORT) as i64
     );
 

@@ -8,9 +8,10 @@
 //! networking bridge for guest sockets" (`docs/ios-rescope-plan.md`,
 //! "Runtime and userland").
 //!
-//! The guest socket subset is TCP over IPv4 only: `AF_INET`/`SOCK_STREAM`.
-//! Datagram sockets, `AF_UNIX` paths, `sendmsg`/`recvmsg` and raw sockets are
-//! not translated and return an error from the syscall layer.
+//! The guest TCP socket subset is TCP over IPv4 only: `AF_INET`/`SOCK_STREAM`.
+//! `AF_UNIX` stream and datagram sockets are served separately from the
+//! in-memory namespace in [`crate::unix`]; `sendmsg`/`recvmsg` and raw sockets
+//! are not translated and return an error from the syscall layer.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};

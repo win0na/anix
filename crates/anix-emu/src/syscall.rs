@@ -32,6 +32,7 @@ mod polling;
 mod signals;
 mod sockets;
 mod tasks;
+mod unix;
 #[cfg(test)]
 mod test_support;
 
@@ -261,6 +262,8 @@ pub mod nr {
     pub const SCHED_YIELD: u64 = 124;
     /// `kill`.
     pub const KILL: u64 = 129;
+    /// `tgkill`.
+    pub const TGKILL: u64 = 131;
     /// `rt_sigaction`.
     pub const RT_SIGACTION: u64 = 134;
     /// `rt_sigprocmask`.
@@ -368,6 +371,8 @@ pub struct Kernel<H: Host> {
     pub vfs: Vfs,
     /// Host bridges.
     pub host: H,
+    /// In-memory namespace for AF_UNIX sockets.
+    unix: crate::unix::UnixNamespace,
     boot: Instant,
 }
 
@@ -377,6 +382,7 @@ impl<H: Host> Kernel<H> {
         Self {
             vfs,
             host,
+            unix: crate::unix::UnixNamespace::new(),
             boot: Instant::now(),
         }
     }
@@ -436,13 +442,27 @@ impl<H: Host> Kernel<H> {
                 args[3],
             ),
             nr::KILL => self.sys_kill(process, args[0] as i32, args[1] as i32),
+            nr::TGKILL => self.sys_tgkill(
+                process,
+                args[0] as i32,
+                args[1] as i32,
+                args[2] as i32,
+            ),
             nr::RT_SIGACTION => {
                 self.sys_rt_sigaction(process, args[0] as i32, args[1], args[2], args[3])
             }
             nr::RT_SIGPROCMASK => {
                 self.sys_rt_sigprocmask(process, args[0] as i32, args[1], args[2], args[3])
             }
-            nr::RT_SIGRETURN => self.sys_rt_sigreturn(process),
+            nr::RT_SIGRETURN => match self.sys_rt_sigreturn(process) {
+                Some(result) => result,
+                // The frame restored every register, x0 included: do not
+                // clobber it with a return value.
+                None => {
+                    process.deliver_pending_signals();
+                    return DispatchOutcome::Continue;
+                }
+            },
             nr::MMAP => self.sys_mmap(
                 process,
                 args[0],
@@ -665,6 +685,7 @@ impl<H: Host> Kernel<H> {
         };
 
         process.current_thread_mut().cpu.x[0] = result as u64;
+        process.deliver_pending_signals();
         DispatchOutcome::Continue
     }
 
@@ -686,6 +707,7 @@ impl<H: Host> Kernel<H> {
             Some(FileDescriptor::File(file)) => lock_file(file).write_bytes(&data),
             Some(FileDescriptor::PipeWrite(end)) => end.write(&data),
             Some(FileDescriptor::Socket(socket)) => socket.write(&data),
+            Some(FileDescriptor::Unix(socket)) => socket.write(&data, &self.unix),
             Some(FileDescriptor::Stdin)
             | Some(FileDescriptor::PipeRead(_))
             | None => Err(io::Error::from_raw_os_error(errno::EBADF)),
@@ -706,6 +728,7 @@ impl<H: Host> Kernel<H> {
             Some(FileDescriptor::File(file)) => lock_file(file).read_bytes(&mut data),
             Some(FileDescriptor::PipeRead(end)) => end.read(&mut data),
             Some(FileDescriptor::Socket(socket)) => socket.read(&mut data),
+            Some(FileDescriptor::Unix(socket)) => socket.read(&mut data),
             Some(FileDescriptor::Stdout)
             | Some(FileDescriptor::Stderr)
             | Some(FileDescriptor::PipeWrite(_))
@@ -1547,7 +1570,9 @@ fn fd_metadata(process: &Process, fd: i32) -> Result<GuestMetadata, i32> {
         Some(FileDescriptor::PipeRead(_)) | Some(FileDescriptor::PipeWrite(_)) => {
             Ok(pipe_metadata())
         }
-        Some(FileDescriptor::Socket(_)) => Ok(socket_metadata()),
+        Some(FileDescriptor::Socket(_)) | Some(FileDescriptor::Unix(_)) => {
+            Ok(socket_metadata())
+        }
         None => Err(errno::EBADF),
     }
 }

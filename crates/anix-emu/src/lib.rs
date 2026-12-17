@@ -28,6 +28,7 @@ pub mod process;
 pub mod pty;
 pub mod surface;
 pub mod syscall;
+pub mod unix;
 pub mod vfs;
 
 #[cfg(test)]

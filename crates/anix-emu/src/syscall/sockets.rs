@@ -1,15 +1,17 @@
-//! Socket syscalls over the loopback bridge.
+//! Socket syscalls over the loopback bridge and the unix namespace.
 //!
-//! The supported subset is TCP over IPv4: `socket(AF_INET, SOCK_STREAM)`,
-//! `bind`, `listen`, `accept`/`accept4`, `connect`, `getsockname`,
-//! `getpeername`, `sendto`, `recvfrom`, a no-op `setsockopt` subset and
-//! `shutdown`.
+//! The TCP subset is TCP over IPv4: `socket(AF_INET, SOCK_STREAM)`, `bind`,
+//! `listen`, `accept`/`accept4`, `connect`, `getsockname`, `getpeername`,
+//! `sendto`, `recvfrom`, a no-op `setsockopt` subset and `shutdown`. Every TCP
+//! address is confined to `127.0.0.1` ([`crate::net::LOOPBACK`]); binding or
+//! connecting anywhere else fails with `EACCES` before the host is touched,
+//! and binding a privileged port is refused the same way.
 //!
-//! Every address is confined to `127.0.0.1` ([`crate::net::LOOPBACK`]);
-//! binding or connecting anywhere else fails with `EACCES` before the host is
-//! touched, and binding a privileged port is refused the same way. Datagram
-//! sockets, `AF_UNIX` paths, `sendmsg`/`recvmsg` and raw sockets are not
-//! translated.
+//! `AF_UNIX` sockets (`SOCK_STREAM` and `SOCK_DGRAM`) are served from the
+//! kernel's in-memory namespace ([`crate::unix`]): paths are resolved through
+//! the guest VFS and abstract names (`\0name`) are supported. The same
+//! `bind`/`listen`/`accept`/`connect`/`sendto`/`recvfrom`/`shutdown` calls
+//! dispatch on the descriptor's socket kind; see `syscall::unix`.
 //!
 //! Sockets are non-blocking. `accept`, `recvfrom` and `sendto` return
 //! `EAGAIN` when they would wait, and the guest polls first. `connect` may
@@ -21,13 +23,18 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4};
 use crate::host::Host;
 use crate::net::GuestSocket;
 use crate::process::{FileDescriptor, Process, FD_CLOEXEC};
+use crate::unix::UnixSocket;
 
 use super::{errno, io_errno, Kernel, MAX_IO_LEN};
 
+/// `AF_UNIX`.
+pub const AF_UNIX: i32 = 1;
 /// `AF_INET`.
 pub const AF_INET: i32 = 2;
 /// `SOCK_STREAM`.
 pub const SOCK_STREAM: i32 = 1;
+/// `SOCK_DGRAM`.
+pub const SOCK_DGRAM: i32 = 2;
 /// `SOCK_NONBLOCK`; sockets are always non-blocking.
 pub const SOCK_NONBLOCK: i32 = 0o4000;
 /// `SOCK_CLOEXEC`.
@@ -83,6 +90,9 @@ impl<H: Host> Kernel<H> {
         protocol: i32,
     ) -> i64 {
         let socket_type = kind & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if domain == AF_UNIX {
+            return self.sys_socket_unix(process, kind, protocol);
+        }
         if domain != AF_INET {
             return -(errno::EAFNOSUPPORT) as i64;
         }
@@ -113,9 +123,15 @@ impl<H: Host> Kernel<H> {
         addr: u64,
         addrlen: i32,
     ) -> i64 {
-        let socket = match socket_of(process, fd) {
-            Ok(socket) => socket,
+        let handle = match socket_handle(process, fd) {
+            Ok(handle) => handle,
             Err(errno) => return -(errno) as i64,
+        };
+        let socket = match handle {
+            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Unix(socket) => {
+                return self.unix_bind(process, socket, addr, addrlen)
+            }
         };
         let address = match decode_sockaddr(process, addr, addrlen) {
             Ok(address) => address,
@@ -129,9 +145,13 @@ impl<H: Host> Kernel<H> {
 
     /// `listen(fd, backlog)`.
     pub(super) fn sys_listen(&mut self, process: &mut Process, fd: i32, backlog: i32) -> i64 {
-        let socket = match socket_of(process, fd) {
-            Ok(socket) => socket,
+        let handle = match socket_handle(process, fd) {
+            Ok(handle) => handle,
             Err(errno) => return -(errno) as i64,
+        };
+        let socket = match handle {
+            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Unix(socket) => return self.unix_listen(socket, backlog),
         };
         match socket.listen(backlog) {
             Ok(()) => 0,
@@ -151,9 +171,15 @@ impl<H: Host> Kernel<H> {
         if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
             return -(errno::EINVAL) as i64;
         }
-        let socket = match socket_of(process, fd) {
-            Ok(socket) => socket,
+        let handle = match socket_handle(process, fd) {
+            Ok(handle) => handle,
             Err(errno) => return -(errno) as i64,
+        };
+        let socket = match handle {
+            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Unix(socket) => {
+                return self.unix_accept(process, socket, addr, addrlen, flags)
+            }
         };
         let stream = match socket.accept() {
             Ok(stream) => stream,
@@ -188,9 +214,15 @@ impl<H: Host> Kernel<H> {
         addr: u64,
         addrlen: i32,
     ) -> i64 {
-        let socket = match socket_of(process, fd) {
-            Ok(socket) => socket,
+        let handle = match socket_handle(process, fd) {
+            Ok(handle) => handle,
             Err(errno) => return -(errno) as i64,
+        };
+        let socket = match handle {
+            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Unix(socket) => {
+                return self.unix_connect(process, socket, addr, addrlen)
+            }
         };
         let address = match decode_sockaddr(process, addr, addrlen) {
             Ok(address) => address,
@@ -210,9 +242,15 @@ impl<H: Host> Kernel<H> {
         addr: u64,
         addrlen: u64,
     ) -> i64 {
-        let socket = match socket_of(process, fd) {
-            Ok(socket) => socket,
+        let handle = match socket_handle(process, fd) {
+            Ok(handle) => handle,
             Err(errno) => return -(errno) as i64,
+        };
+        let socket = match handle {
+            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Unix(socket) => {
+                return self.unix_getsockname(process, socket, addr, addrlen)
+            }
         };
         match socket.local_addr() {
             Ok(address) => match write_sockaddr(process, addr, addrlen, address) {
@@ -231,9 +269,15 @@ impl<H: Host> Kernel<H> {
         addr: u64,
         addrlen: u64,
     ) -> i64 {
-        let socket = match socket_of(process, fd) {
-            Ok(socket) => socket,
+        let handle = match socket_handle(process, fd) {
+            Ok(handle) => handle,
             Err(errno) => return -(errno) as i64,
+        };
+        let socket = match handle {
+            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Unix(socket) => {
+                return self.unix_getpeername(process, socket, addr, addrlen)
+            }
         };
         match socket.peer_addr() {
             Ok(Some(address)) => match write_sockaddr(process, addr, addrlen, Some(address)) {
@@ -248,7 +292,8 @@ impl<H: Host> Kernel<H> {
     /// `sendto(fd, buf, len, flags, addr, addrlen)`.
     ///
     /// On a connected TCP socket the destination address is ignored, as Linux
-    /// does, so it is neither dereferenced nor validated.
+    /// does, so it is neither dereferenced nor validated. Unix sockets use it
+    /// as the datagram destination.
     pub(super) fn sys_sendto(
         &mut self,
         process: &mut Process,
@@ -256,15 +301,21 @@ impl<H: Host> Kernel<H> {
         buffer: u64,
         len: u64,
         _flags: i32,
-        _addr: u64,
-        _addrlen: i32,
+        addr: u64,
+        addrlen: i32,
     ) -> i64 {
         if len > MAX_IO_LEN {
             return -(errno::EINVAL) as i64;
         }
-        let socket = match socket_of(process, fd) {
-            Ok(socket) => socket,
+        let handle = match socket_handle(process, fd) {
+            Ok(handle) => handle,
             Err(errno) => return -(errno) as i64,
+        };
+        let socket = match handle {
+            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Unix(socket) => {
+                return self.unix_sendto(process, socket, buffer, len, addr, addrlen)
+            }
         };
         let mut data = vec![0u8; len as usize];
         if process.memory.read(buffer, &mut data).is_err() {
@@ -294,9 +345,15 @@ impl<H: Host> Kernel<H> {
         if len > MAX_IO_LEN {
             return -(errno::EINVAL) as i64;
         }
-        let socket = match socket_of(process, fd) {
-            Ok(socket) => socket,
+        let handle = match socket_handle(process, fd) {
+            Ok(handle) => handle,
             Err(errno) => return -(errno) as i64,
+        };
+        let socket = match handle {
+            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Unix(socket) => {
+                return self.unix_recvfrom(process, socket, buffer, len, flags, addr, addrlen)
+            }
         };
         let mut data = vec![0u8; len as usize];
         let result = if flags & MSG_PEEK != 0 {
@@ -334,7 +391,7 @@ impl<H: Host> Kernel<H> {
         optval: u64,
         optlen: i32,
     ) -> i64 {
-        if let Err(errno) = socket_of(process, fd) {
+        if let Err(errno) = socket_handle(process, fd) {
             return -(errno) as i64;
         }
         if optlen < 0 || optlen as u64 > MAX_IO_LEN {
@@ -364,9 +421,13 @@ impl<H: Host> Kernel<H> {
 
     /// `shutdown(fd, how)`.
     pub(super) fn sys_shutdown(&mut self, process: &mut Process, fd: i32, how: i32) -> i64 {
-        let socket = match socket_of(process, fd) {
-            Ok(socket) => socket,
+        let handle = match socket_handle(process, fd) {
+            Ok(handle) => handle,
             Err(errno) => return -(errno) as i64,
+        };
+        let socket = match handle {
+            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Unix(socket) => return self.unix_shutdown(socket, how),
         };
         let how = match how {
             SHUT_RD => Shutdown::Read,
@@ -381,13 +442,23 @@ impl<H: Host> Kernel<H> {
     }
 }
 
+/// A guest socket descriptor: the TCP bridge or a unix socket.
+#[derive(Clone, Debug)]
+enum SocketHandle {
+    /// Loopback TCP socket.
+    Tcp(GuestSocket),
+    /// AF_UNIX socket.
+    Unix(UnixSocket),
+}
+
 /// Looks up the socket behind `fd`.
 ///
 /// A closed descriptor is `EBADF`; an open non-socket descriptor is
 /// `ENOTSOCK`, like Linux.
-fn socket_of(process: &Process, fd: i32) -> Result<GuestSocket, i32> {
+fn socket_handle(process: &Process, fd: i32) -> Result<SocketHandle, i32> {
     match process.fds.get(fd) {
-        Some(FileDescriptor::Socket(socket)) => Ok(socket.clone()),
+        Some(FileDescriptor::Socket(socket)) => Ok(SocketHandle::Tcp(socket.clone())),
+        Some(FileDescriptor::Unix(socket)) => Ok(SocketHandle::Unix(socket.clone())),
         Some(_) => Err(errno::ENOTSOCK),
         None => Err(errno::EBADF),
     }
@@ -528,7 +599,7 @@ mod tests {
                 &mut kernel,
                 &mut process,
                 nr::SOCKET,
-                [1, SOCK_STREAM as u64, 0, 0, 0, 0]
+                [10, SOCK_STREAM as u64, 0, 0, 0, 0]
             ),
             -(errno::EAFNOSUPPORT) as i64
         );

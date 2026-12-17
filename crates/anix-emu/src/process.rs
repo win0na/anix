@@ -21,10 +21,11 @@ use std::time::Instant;
 
 use crate::cpu::{self, CpuError, CpuState, Step};
 use crate::host::Host;
-use crate::memory::{AddressSpace, MemoryError, Permissions};
+use crate::memory::{AddressSpace, MemoryError, Permissions, MMAP_BASE, PAGE_SIZE};
 use crate::net::GuestSocket;
 use crate::pipe::PipeEnd;
 use crate::syscall::{errno, DispatchOutcome, Kernel};
+use crate::unix::UnixSocket;
 use crate::vfs::OpenFile;
 
 /// Guest process identifier.
@@ -45,6 +46,43 @@ pub const NSIGNALS: usize = 64;
 pub const SIG_DFL: u64 = 0;
 /// `SIG_IGN`: ignore the signal.
 pub const SIG_IGN: u64 = 1;
+
+/// `SA_SIGINFO`: the handler takes three arguments.
+///
+/// Stored and reported back, but the frame still passes the signal number in
+/// `x0`; the `siginfo` and `ucontext` arguments are not built.
+pub const SA_SIGINFO: u64 = 0x0000_0004;
+/// `SA_RESTART`: restart interruptible calls.
+///
+/// Stored and reported back; it has no effect because the runtime never
+/// blocks a syscall.
+pub const SA_RESTART: u64 = 0x1000_0000;
+/// `SA_NODEFER`: do not block the delivered signal inside its handler.
+pub const SA_NODEFER: u64 = 0x4000_0000;
+/// `SA_RESETHAND`: reset the disposition to `SIG_DFL` on delivery.
+pub const SA_RESETHAND: u64 = 0x8000_0000;
+
+/// Magic at the base of a frame pushed for a caught signal.
+const SIGFRAME_MAGIC: u64 = 0x5349_4746_524D_4531;
+/// Size of one signal frame in bytes.
+const SIGFRAME_SIZE: u64 = 320;
+/// Offset of the saved signal number.
+const SIGFRAME_SIGNAL: usize = 8;
+/// Offset of the saved signal mask.
+const SIGFRAME_MASK: usize = 16;
+/// Offset of the saved condition flags.
+const SIGFRAME_NZCV: usize = 24;
+/// Offset of the saved program counter.
+const SIGFRAME_PC: usize = 32;
+/// Offset of the saved stack pointer.
+const SIGFRAME_SP: usize = 40;
+/// Offset of the first saved general register (`x0`).
+const SIGFRAME_X: usize = 48;
+
+/// Instruction that loads `x8` with the `rt_sigreturn` number.
+const TRAMPOLINE_MOV_X8: u32 = 0xD280_1168; // movz x8, #139
+/// Instruction that enters the kernel.
+const TRAMPOLINE_SVC: u32 = 0xD400_0001; // svc #0
 
 /// An open file description shared by every descriptor `dup`ed from it.
 pub type SharedFile = Arc<Mutex<OpenFile>>;
@@ -77,6 +115,11 @@ pub struct Thread {
     /// Address cleared and futex-woken when the thread exits
     /// (`CLONE_CHILD_CLEARTID`).
     pub clear_child_tid: Option<u64>,
+    /// Thread-directed pending signals (`tgkill`), as a bit set.
+    ///
+    /// Process-directed signals (`kill`) are pending in the process-wide
+    /// [`SignalState`] instead.
+    pub pending: u64,
 }
 
 /// The guest program break.
@@ -111,6 +154,8 @@ pub enum FileDescriptor {
     PipeWrite(PipeEnd),
     /// A loopback TCP socket.
     Socket(GuestSocket),
+    /// An AF_UNIX socket, stream or datagram.
+    Unix(UnixSocket),
 }
 
 /// A failed descriptor-table operation.
@@ -352,9 +397,11 @@ pub struct SignalAction {
 
 /// Per-process signal dispositions, blocked mask and pending set.
 ///
-/// The runtime records state but never delivers a signal to a guest handler:
-/// there is no signal frame machinery. `kill` applies the default action for
-/// terminating signals and drops the rest (see the syscall layer).
+/// Dispositions, the blocked mask and process-directed pending signals live
+/// here; thread-directed pending signals live on each [`Thread`]. Delivery
+/// happens at syscall boundaries ([`Process::deliver_pending_signals`]): a
+/// caught signal pushes a frame on the guest stack, a default action exits or
+/// is dropped, and an ignored signal is discarded.
 #[derive(Debug)]
 pub struct SignalState {
     actions: Vec<SignalAction>,
@@ -415,6 +462,18 @@ impl SignalState {
             self.pending |= 1 << (signal - 1);
         }
     }
+
+    /// Removes `signal` from the pending set.
+    pub fn clear_pending(&mut self, signal: u64) {
+        if (1..=NSIGNALS as u64).contains(&signal) {
+            self.pending &= !(1 << (signal - 1));
+        }
+    }
+
+    /// True when `signal` is pending.
+    pub fn is_pending(&self, signal: u64) -> bool {
+        (1..=NSIGNALS as u64).contains(&signal) && self.pending & (1 << (signal - 1)) != 0
+    }
 }
 
 impl Default for SignalState {
@@ -452,6 +511,7 @@ pub struct Process {
     next_tid: Tid,
     signals: SignalState,
     futex_waiters: Vec<FutexWaiter>,
+    trampoline: Option<u64>,
 }
 
 impl Process {
@@ -465,6 +525,7 @@ impl Process {
                 exited: false,
                 blocked: false,
                 clear_child_tid: None,
+                pending: 0,
             }],
             memory,
             fds: FileTable::new(),
@@ -475,6 +536,7 @@ impl Process {
             next_tid: pid.saturating_add(1),
             signals: SignalState::new(),
             futex_waiters: Vec::new(),
+            trampoline: None,
         }
     }
 
@@ -519,6 +581,7 @@ impl Process {
             exited: false,
             blocked: false,
             clear_child_tid,
+            pending: 0,
         });
         tid
     }
@@ -565,6 +628,214 @@ impl Process {
     /// Signal dispositions and masks, mutably.
     pub fn signals_mut(&mut self) -> &mut SignalState {
         &mut self.signals
+    }
+
+    /// Queues a process-directed signal, as `kill` does.
+    ///
+    /// The signal is delivered when the process next reaches a syscall
+    /// boundary: [`Process::deliver_pending_signals`] applies the disposition.
+    pub fn queue_signal(&mut self, signal: i32) {
+        if signal > 0 {
+            self.signals.set_pending(signal as u64);
+        }
+    }
+
+    /// Queues a thread-directed signal, as `tgkill` does.
+    ///
+    /// Returns false when no live thread has `tid`, which the caller reports
+    /// as `ESRCH`.
+    pub fn queue_thread_signal(&mut self, tid: Tid, signal: i32) -> bool {
+        if signal <= 0 {
+            return self
+                .threads
+                .iter()
+                .any(|thread| thread.tid == tid && !thread.exited);
+        }
+        match self
+            .threads
+            .iter_mut()
+            .find(|thread| thread.tid == tid && !thread.exited)
+        {
+            Some(thread) => {
+                thread.pending |= 1 << (signal - 1);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Queues `signal` for the calling thread, like libc `raise`.
+    ///
+    /// An invalid signal number is `EINVAL`; signal `0` is accepted and does
+    /// nothing, like `kill`'s existence check.
+    pub fn raise_signal(&mut self, signal: i32) -> Result<(), i32> {
+        if !(0..=NSIGNALS as i32).contains(&signal) {
+            return Err(errno::EINVAL);
+        }
+        let tid = self.current_tid();
+        self.queue_thread_signal(tid, signal);
+        Ok(())
+    }
+
+    /// Delivers pending signals that are not blocked.
+    ///
+    /// At most one caught signal is delivered per call: it pushes a frame on
+    /// the current thread's stack and redirects execution to the handler, so
+    /// later signals are left for the handler's own syscall boundary (or for
+    /// `rt_sigreturn`). Default actions exit the process; ignored signals are
+    /// dropped and the next pending one is considered.
+    pub fn deliver_pending_signals(&mut self) {
+        for _ in 0..NSIGNALS {
+            if self.exit_status.is_some() {
+                return;
+            }
+            let Some(signal) = self.next_deliverable_signal() else {
+                return;
+            };
+            self.clear_pending_signal(signal);
+            let action = self.signals.action(signal as u64).unwrap_or_default();
+            match action.handler {
+                SIG_IGN => continue,
+                SIG_DFL => {
+                    if default_terminates(signal) {
+                        self.request_exit(128 + signal);
+                        return;
+                    }
+                    continue;
+                }
+                handler => {
+                    if self.enter_handler(signal, handler, action).is_err() {
+                        // No usable stack for the frame: Linux forces
+                        // SIGSEGV when it cannot deliver.
+                        self.request_exit(128 + 11);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Restores the state saved by the frame at the stack pointer.
+    ///
+    /// This is `rt_sigreturn`: the frame was pushed by
+    /// [`Process::deliver_pending_signals`] before the handler ran. A bad
+    /// magic or an unreadable frame is `EINVAL`, never a panic.
+    pub fn sigreturn(&mut self) -> Result<(), i32> {
+        let index = self.current;
+        let cpu = self.threads[index].cpu;
+        let mut bytes = [0u8; SIGFRAME_SIZE as usize];
+        self.memory
+            .read(cpu.sp, &mut bytes)
+            .map_err(|_| errno::EINVAL)?;
+        if read_u64(&bytes, 0) != SIGFRAME_MAGIC {
+            return Err(errno::EINVAL);
+        }
+        let mut restored = cpu;
+        restored.nzcv = read_u64(&bytes, SIGFRAME_NZCV) as u32;
+        restored.pc = read_u64(&bytes, SIGFRAME_PC);
+        restored.sp = read_u64(&bytes, SIGFRAME_SP);
+        for (register, slot) in restored.x.iter_mut().enumerate() {
+            *slot = read_u64(&bytes, SIGFRAME_X + register * 8);
+        }
+        self.threads[index].cpu = restored;
+        self.signals.set_mask(read_u64(&bytes, SIGFRAME_MASK));
+        Ok(())
+    }
+
+    /// Lowest pending signal the current thread may receive.
+    fn next_deliverable_signal(&self) -> Option<i32> {
+        let pending = self.signals.pending() | self.threads[self.current].pending;
+        // SIGKILL and SIGSTOP can never be in the mask (rt_sigprocmask drops
+        // them), so the plain mask check is enough.
+        let deliverable = pending & !self.signals.mask();
+        if deliverable == 0 {
+            None
+        } else {
+            Some(deliverable.trailing_zeros() as i32 + 1)
+        }
+    }
+
+    /// Removes `signal` from both pending sets.
+    fn clear_pending_signal(&mut self, signal: i32) {
+        let bit = 1u64 << (signal - 1);
+        if self.signals.pending() & bit != 0 {
+            self.signals.clear_pending(signal as u64);
+        }
+        self.threads[self.current].pending &= !bit;
+    }
+
+    /// Builds a signal frame and redirects the current thread to `handler`.
+    fn enter_handler(
+        &mut self,
+        signal: i32,
+        handler: u64,
+        action: SignalAction,
+    ) -> Result<(), ()> {
+        let trampoline = self.ensure_trampoline()?;
+        let index = self.current;
+        let mut cpu = self.threads[index].cpu;
+        let old_mask = self.signals.mask();
+        let frame = cpu
+            .sp
+            .checked_sub(SIGFRAME_SIZE)
+            .ok_or(())?
+            & !0xF;
+        let mut bytes = [0u8; SIGFRAME_SIZE as usize];
+        write_u64(&mut bytes, 0, SIGFRAME_MAGIC);
+        write_u64(&mut bytes, SIGFRAME_SIGNAL, signal as u64);
+        write_u64(&mut bytes, SIGFRAME_MASK, old_mask);
+        write_u64(&mut bytes, SIGFRAME_NZCV, u64::from(cpu.nzcv));
+        write_u64(&mut bytes, SIGFRAME_PC, cpu.pc);
+        write_u64(&mut bytes, SIGFRAME_SP, cpu.sp);
+        for (register, value) in cpu.x.iter().enumerate() {
+            write_u64(&mut bytes, SIGFRAME_X + register * 8, *value);
+        }
+        self.memory.write(frame, &bytes).map_err(|_| ())?;
+
+        let mut mask = old_mask | action.mask;
+        if action.flags & SA_NODEFER == 0 {
+            mask |= 1 << (signal - 1);
+        }
+        let unblockable = (1u64 << 8) | (1u64 << 18); // SIGKILL, SIGSTOP
+        self.signals.set_mask(mask & !unblockable);
+        if action.flags & SA_RESETHAND != 0 {
+            self.signals
+                .set_action(signal as u64, SignalAction::default());
+        }
+
+        cpu.sp = frame;
+        cpu.pc = handler;
+        cpu.x[0] = signal as u64;
+        cpu.x[30] = trampoline;
+        self.threads[index].cpu = cpu;
+        Ok(())
+    }
+
+    /// Address of the `rt_sigreturn` trampoline, mapping it on first use.
+    ///
+    /// The page is placed in free guest address space and is executable, so a
+    /// handler can `ret` into `movz x8, #139; svc #0` without depending on
+    /// libc's restorer.
+    fn ensure_trampoline(&mut self) -> Result<u64, ()> {
+        if let Some(address) = self.trampoline {
+            return Ok(address);
+        }
+        let address = self
+            .memory
+            .find_free_range(MMAP_BASE, PAGE_SIZE)
+            .map_err(|_| ())?;
+        self.memory
+            .map(address, PAGE_SIZE, Permissions::READ_WRITE_EXECUTE)
+            .map_err(|_| ())?;
+        let mut code = Vec::with_capacity(8);
+        code.extend_from_slice(&TRAMPOLINE_MOV_X8.to_le_bytes());
+        code.extend_from_slice(&TRAMPOLINE_SVC.to_le_bytes());
+        self.memory.write(address, &code).map_err(|_| ())?;
+        self.memory
+            .protect(address, PAGE_SIZE, Permissions::READ_EXECUTE)
+            .map_err(|_| ())?;
+        self.trampoline = Some(address);
+        Ok(address)
     }
 
     /// Marks the process exited with `code`, as `exit_group` does.
@@ -739,6 +1010,28 @@ impl Process {
             .map(|offset| (self.current + offset) % len)
             .find(|index| !self.threads[*index].exited && !self.threads[*index].blocked)
     }
+}
+
+/// True when the default disposition of `signal` ends the process.
+///
+/// Stop/continue signals are ignored because the runtime does not model
+/// stopped threads, and Linux's default-ignore signals stay ignored.
+fn default_terminates(signal: i32) -> bool {
+    !matches!(
+        signal,
+        // SIGCHLD, SIGCONT, SIGURG, SIGWINCH.
+        17 | 18 | 23 | 28
+        // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU.
+        | 19 | 20 | 21 | 22
+    )
+}
+
+fn write_u64(buffer: &mut [u8], offset: usize, value: u64) {
+    buffer[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn read_u64(buffer: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(buffer[offset..offset + 8].try_into().expect("8 bytes"))
 }
 
 #[cfg(test)]
