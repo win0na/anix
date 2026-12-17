@@ -27,4 +27,6 @@ pub mod syscall;
 pub mod vfs;
 
 #[cfg(test)]
+mod isolation;
+#[cfg(test)]
 mod test_image;

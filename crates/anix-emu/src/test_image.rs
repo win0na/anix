@@ -75,6 +75,70 @@ pub fn elf_with_interp(interp: &str) -> Vec<u8> {
     image
 }
 
+/// One `PT_LOAD` segment for [`elf_with_loads`].
+#[derive(Clone, Copy, Debug)]
+pub struct TestLoad<'a> {
+    /// Virtual address the segment maps.
+    pub vaddr: u64,
+    /// `PF_R`, `PF_W`, `PF_X` flags.
+    pub flags: u32,
+    /// Bytes copied into the segment.
+    pub data: &'a [u8],
+    /// Memory size; `data.len()` when zero.
+    pub memsz: u64,
+}
+
+/// An ELF image with a header-covering segment at `base` plus `loads`.
+///
+/// The first `PT_LOAD` maps the ELF header and program header table at
+/// `base`, so the loader can resolve `AT_PHDR`. Every entry in `loads`
+/// becomes one more `PT_LOAD` whose file bytes follow the header table.
+pub fn elf_with_loads(etype: u16, entry: u64, base: u64, loads: &[TestLoad<'_>]) -> Vec<u8> {
+    let phnum = loads.len() as u16 + 1;
+    let headers = 64 + phnum as usize * 56;
+    let mut data_offset = headers;
+    let mut offsets = Vec::with_capacity(loads.len());
+    for load in loads {
+        offsets.push(data_offset);
+        data_offset += load.data.len();
+    }
+    let mut image = vec![0u8; data_offset];
+    write_header(&mut image, etype, entry, phnum);
+
+    let ph = 64;
+    put_u32(&mut image, ph, 1); // PT_LOAD
+    put_u32(&mut image, ph + 4, 5); // PF_R | PF_X
+    put_u64(&mut image, ph + 8, 0); // offset
+    put_u64(&mut image, ph + 16, base); // vaddr
+    put_u64(&mut image, ph + 24, base); // paddr
+    put_u64(&mut image, ph + 32, headers as u64); // filesz
+    put_u64(&mut image, ph + 40, headers as u64); // memsz
+    put_u64(&mut image, ph + 48, 0x1000); // align
+
+    for (index, load) in loads.iter().enumerate() {
+        let ph = 64 + (index + 1) * 56;
+        let offset = offsets[index];
+        put_u32(&mut image, ph, 1); // PT_LOAD
+        put_u32(&mut image, ph + 4, load.flags);
+        put_u64(&mut image, ph + 8, offset as u64);
+        put_u64(&mut image, ph + 16, load.vaddr);
+        put_u64(&mut image, ph + 24, load.vaddr);
+        put_u64(&mut image, ph + 32, load.data.len() as u64);
+        put_u64(
+            &mut image,
+            ph + 40,
+            if load.memsz == 0 {
+                load.data.len() as u64
+            } else {
+                load.memsz
+            },
+        );
+        put_u64(&mut image, ph + 48, 0x1000);
+        image[offset..offset + load.data.len()].copy_from_slice(load.data);
+    }
+    image
+}
+
 fn build(etype: u16, code: &[u32], data: &[u8]) -> Vec<u8> {
     let base = if etype == ET_EXEC { EXEC_BASE } else { 0 };
     let entry = base + CODE_OFFSET;
