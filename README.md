@@ -39,7 +39,7 @@ anix doctor        # what this machine is missing
 anix rebuild       # switch this host
 anix rebuild amac  # build the Mac from the NixOS machine
 anix mac           # prepare the Mac over SSH
-anix ios run       # build and launch a simulator app on macOS
+anix dev check     # run the local gate
 ```
 
 Run `anix install` again to update a host. Commands that change a host accept

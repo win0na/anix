@@ -13,6 +13,7 @@ mod checkout;
 mod cli;
 mod commands;
 mod config;
+mod dev;
 mod doctor;
 mod editor;
 mod gitops;
@@ -21,6 +22,7 @@ mod host;
 mod install;
 mod interop;
 mod ios;
+mod json;
 mod keychain;
 mod mac;
 mod nix;
@@ -91,8 +93,7 @@ fn parse_error(error: clap::Error, json: bool) -> ExitCode {
 /// contract stays honest.
 fn json_supported(command: &Command) -> bool {
     match command {
-        Command::Doctor(_) | Command::Rebuild(_) => true,
-        Command::Ios(args) => matches!(args.command, ios::Command::Doctor | ios::Command::Devices),
+        Command::Doctor(_) | Command::Rebuild(_) | Command::Dev(_) | Command::Ios(_) => true,
         Command::Tailscale(args) => matches!(&args.command, tailscale::Command::Status),
         Command::Rex(args) => matches!(&args.command, rex::Command::Status | rex::Command::Ide(_)),
         Command::Rea(args) => matches!(args.command, rea::Command::Status),
@@ -101,8 +102,8 @@ fn json_supported(command: &Command) -> bool {
 }
 
 const JSON_UNSUPPORTED: &str =
-    "--json is only supported by doctor, ios doctor, ios devices, tailscale status, rex status, \
-     rex ide, rea status, and rebuild; other commands reject it";
+    "--json is only supported by doctor, dev, ios, tailscale status, rex status, rex ide, \
+     rea status, and rebuild; other commands reject it";
 
 /// The error envelope a `--json` caller sees when the command cannot produce
 /// its normal payload. The struct keeps `ok` before `error` on the wire.
@@ -196,6 +197,7 @@ fn run(cli: Cli) -> Result<u8> {
             commands::projects(&ui, &config, &args.names, ui.dry_run)
         }
         Command::Cache(args) => cache::run(&ui, args),
+        Command::Dev(args) => dev::run(&ui, args),
         Command::Ios(args) => ios::run(&ui, args),
     }
 }

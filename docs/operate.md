@@ -31,9 +31,10 @@ Rebuild both hosts after you change `local/anix.toml` or a shared module.
 
 ## iOS
 
-- `anix ios` runs on the Mac only; run `anix ios doctor` there to check Xcode
-  and the simulator runtimes.
-- [iOS](ios.md) covers builds, tests, launches, screenshots, and devices.
+- `anix dev` runs the local gate and the GitHub Actions helpers on Linux or
+  macOS.
+- `anix ios` manages devices, apps, and the config repository.
+- [iOS](ios.md) covers both command groups, the JSON envelope, and exit codes.
 
 ## Services
 

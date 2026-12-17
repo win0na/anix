@@ -1,80 +1,81 @@
 # iOS
 
-Builds, tests, and runs an iOS app on a simulator from the Mac. Run these
-commands on macOS; they exit 2 on other hosts.
+`anix dev` runs the local gate and the GitHub Actions helpers. `anix ios`
+manages devices, apps, and the config repository. Both run on Linux and macOS.
+A command that needs tooling the platform lacks exits 3.
 
 ## Requirements
 
-- macOS 15 or newer with Xcode and an iOS simulator runtime.
-- `xcodegen` on `PATH` when a `project.yml` project has no `.xcodeproj`.
-- An iOS project: `project.yml`, an `.xcworkspace`, an `.xcodeproj`, or a
-  `Package.swift`.
+- A git checkout of this repository.
+- `gh` for the CI commands.
+- `xtool` and a local iOS SDK for `anix dev build`.
 
-`build`, `test`, and `run` find the nearest project above the current directory
-and require `--scheme NAME`. Pass `--project DIR` from elsewhere.
+## Run the local gate
 
-## Check Xcode
+`anix dev check` runs `scripts/check.sh` from the repository root and
+streams its output. It exits 0 when the gate passes and 1 when it fails.
+`anix dev check --fast` runs the short iteration gate.
 
-Run the check from the project.
+## Work with CI
 
-```sh
-anix ios doctor
-```
-
-The report covers the project, `xcodebuild`, and the simulator runtimes. Exit
-0 means the toolchain is ready; exit 1 names the missing piece.
-
-## Build and run
-
-List the simulators.
+`anix dev ci` dispatches the `ci` workflow on the active remote.
+`--workflow NAME` picks another workflow and `--ref REF` picks a branch or
+SHA. Add `--watch` to follow the run.
 
 ```sh
-anix ios devices
+anix dev ci --watch
 ```
 
-Boot a simulator with a name from that list.
+`anix dev logs <run-id>` streams a run's logs, `--job NAME` narrows them to
+one job, and `--follow` waits for the run first.
+`anix dev artifacts <run-id> --out DIR` downloads the run's artifacts,
+such as screenshots, logs, and `.xcresult` files.
+
+## Compile check
+
+On Linux, `anix dev build --sdk PATH` runs `xtool dev build` with `SDKROOT`
+set to a local iOS SDK. It is a compile check, not UI or simulator evidence.
+The command exits 3 when `xtool` or the SDK is missing.
+
+## Manage devices and apps
+
+Device commands take `--host NAME`, and `ANIX_HOST` names the default.
 
 ```sh
-anix ios boot "iPhone 16"
+anix ios pair --host aphone
+anix ios provision --host aphone --method github
+anix ios bootstrap --host aphone --image /path/to/image
+anix ios status --host aphone
 ```
 
-Build the Debug configuration, boot the simulator, and launch the app. Pass
-`--release` for the Release configuration and `--no-build` to reuse the last
-build.
+The device transport lives in the anix iOS app. Outside iOS these commands
+exit 3 with `requires the anix iOS app` instead of faking success.
+
+## Work with the config repository
+
+`anix ios config show` prints the resolved repository and whether
+`hosts/inventory.toml` exists. `anix ios config validate` parses the
+inventory as TOML and exits 2 on a parse error; `--host NAME` also resolves
+that host. `anix ios config sync` sends the repository to the app, and
+outside iOS it exits 3 too.
 
 ```sh
-anix ios run --scheme App --device "iPhone 16"
+anix ios config validate --host aphone
 ```
 
-Build without launching. The build uses a generic simulator destination when
-`--device` is omitted.
+Host names match `^a[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$` and are at most 32
+characters. An invalid name exits 2.
 
-```sh
-anix ios build --scheme App
+## JSON output
+
+Every command accepts `--json` and prints one envelope on stdout:
+
+```json
+{ "ok": true, "command": "ios status", "data": {}, "error": null }
 ```
 
-Run the tests on a simulator. Pass the device that should run them.
-
-```sh
-anix ios test --scheme App --device "iPhone 16"
-```
-
-Stop the simulator when you finish.
-
-```sh
-anix ios stop "iPhone 16"
-```
-
-## Capture a screenshot
-
-Save the current simulator screen as a PNG.
-
-```sh
-anix ios shot "iPhone 16" --out /tmp/app.png
-```
-
-## Limits
-
-- The commands target simulators. Device installs and signing stay in Xcode.
+Exit codes are 0 for success, 1 for a failed operation, 2 for a usage or
+inventory error, 3 for an unavailable platform or tool, and 4 for a
+transport error.
 
 [Reference](reference.md) lists every command, flag, and exit code.
