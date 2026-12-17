@@ -20,6 +20,8 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod pack;
+
 /// The bootstrap manifest schema this build reads.
 pub const SCHEMA_VERSION: u32 = 1;
 

@@ -508,6 +508,38 @@ fn manifest_paths_are_canonical_and_relative() {
     }
 }
 
+/// Verify a bootstrap built outside the test suite, such as the output of the
+/// `anix-bootstrap` Nix derivation. The derivation writes `bootstrap.tar.gz`
+/// and `manifest.json`; decompress the archive first and point the variables
+/// at the files:
+///
+/// ```sh
+/// gzip -dc bootstrap.tar.gz > bootstrap.tar
+/// ANIX_BOOTSTRAP_ARCHIVE=$PWD/bootstrap.tar \
+/// ANIX_BOOTSTRAP_MANIFEST=$PWD/manifest.json \
+///   cargo test -p anix-host -- --ignored a_built_bootstrap_installs
+/// ```
+#[test]
+#[ignore = "needs ANIX_BOOTSTRAP_ARCHIVE and ANIX_BOOTSTRAP_MANIFEST from a built bootstrap"]
+fn a_built_bootstrap_installs() {
+    let archive = std::env::var_os("ANIX_BOOTSTRAP_ARCHIVE")
+        .expect("set ANIX_BOOTSTRAP_ARCHIVE to the sealed tar");
+    let manifest = std::env::var_os("ANIX_BOOTSTRAP_MANIFEST")
+        .expect("set ANIX_BOOTSTRAP_MANIFEST to the manifest JSON");
+    let manifest = Manifest::load(Path::new(&manifest)).unwrap();
+    let archive = fs::read(Path::new(&archive)).unwrap();
+    let root = temp_root("built");
+    let installer = Installer::new(&root);
+    let install = installer.install(&manifest, &archive, 0).unwrap();
+    assert!(install.extracted);
+    assert_eq!(install.version, manifest.version);
+    assert!(installer
+        .version_dir(&manifest.version)
+        .join("bin/busybox")
+        .is_file());
+    done(&root);
+}
+
 #[test]
 fn relative_paths_are_normalized_safely() {
     for path in ["", "/etc/passwd", "../escape", "a/../../b", "a\\b", "a\0b"] {

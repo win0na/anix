@@ -269,6 +269,94 @@
           tailscaleEnabled = hostFlags.tailscale;
         };
       };
+
+      # The sealed embedded userland the iOS app installs: the anix CLI, Nix,
+      # BusyBox and a runtime marker, packed into the archive format
+      # crates/anix-host/src/bootstrap verifies. Parametric over the package
+      # set so the native x86_64-linux build and the aarch64-linux iOS target
+      # share one definition.
+      bootstrapFor = system: pkgs:
+        let
+          # The bootstrap only needs the CLI binary. Its test suite includes
+          # privilege-dependent anix-emu tests that the Nix sandbox cannot
+          # run; scripts/check.sh runs the tests outside the sandbox.
+          cli = pkgs.anix.overrideAttrs (old: {
+            doCheck = false;
+            # The CLI's meta.platforms omits aarch64-linux, the real iOS
+            # target; the bootstrap variant needs it to evaluate.
+            meta = (old.meta or { }) // {
+              platforms = lib.platforms.unix;
+            };
+          });
+          emuVersion =
+            (builtins.fromTOML (builtins.readFile ./crates/anix-emu/Cargo.toml)).package.version;
+          hostVersion =
+            (builtins.fromTOML (builtins.readFile ./crates/anix-host/Cargo.toml)).package.version;
+          # The packer is a build-time helper from anix-host, not a user tool.
+          packer = pkgs.rustPlatform.buildRustPackage {
+            pname = "anix-bootstrap-pack";
+            version = hostVersion;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./crates
+              ];
+            };
+            cargoLock.lockFile = ./Cargo.lock;
+            cargoBuildFlags = [
+              "-p"
+              "anix-host"
+              "--bin"
+              "anix-bootstrap-pack"
+            ];
+            doCheck = false;
+            meta.mainProgram = "anix-bootstrap-pack";
+          };
+          version = "${cli.version}+emu.${emuVersion}";
+        in
+        pkgs.runCommand "anix-bootstrap-${system}" {
+          nativeBuildInputs = [ pkgs.gzip ];
+          meta = {
+            description = "Sealed embedded iOS bootstrap: Nix, anix CLI and BusyBox";
+            platforms = [ system ];
+          };
+        } ''
+          root=$TMPDIR/root
+          mkdir -p "$root/bin" "$root/etc/anix" "$root/nix"
+
+          # The CLI for the target.
+          cp ${cli}/bin/anix "$root/bin/anix"
+
+          # Nix from nixpkgs. The wrapper output is a tree of symlinks into the
+          # real store paths; dereference them so the sealed archive carries
+          # regular files only.
+          cp -rL ${pkgs.nix}/. "$root/nix/"
+
+          # BusyBox is the base userland. The applet symlinks are installed
+          # from the single binary at activation, so the archive carries one
+          # copy.
+          install -Dm755 ${pkgs.busybox}/bin/busybox "$root/bin/busybox"
+
+          # The runtime is linked into the iOS app; the marker records which
+          # anix-emu version that runtime came from.
+          printf '{"runtime":"anix-emu","version":"%s"}\n' ${lib.escapeShellArg emuVersion} \
+            > "$root/etc/anix/runtime.json"
+
+          ${packer}/bin/anix-bootstrap-pack \
+            --source "$root" \
+            --version ${lib.escapeShellArg version} \
+            --schema 1 \
+            --archive "$TMPDIR/bootstrap.tar" \
+            --manifest "$TMPDIR/manifest.json"
+
+          # The manifest pins the sealed (uncompressed) tar; the gzip is the
+          # transport form the app embeds and decompresses before installing.
+          mkdir -p "$out"
+          gzip -9n -c "$TMPDIR/bootstrap.tar" > "$out/bootstrap.tar.gz"
+          cp "$TMPDIR/manifest.json" "$out/manifest.json"
+        '';
     in
     {
       nixosConfigurations.anix = nixpkgs.lib.nixosSystem {
@@ -320,6 +408,12 @@
           x86_64-linux.ttt = (pkgsFor nixpkgs "x86_64-linux").ttt;
           x86_64-linux.ttt-editor = (pkgsFor nixpkgs "x86_64-linux").ttt-editor;
           x86_64-linux.tsshd = (pkgsFor nixpkgs "x86_64-linux").tsshd;
+          x86_64-linux.anix-bootstrap =
+            bootstrapFor "x86_64-linux" (pkgsFor nixpkgs "x86_64-linux");
+          # The real iOS target. It needs an aarch64-linux builder, so it is
+          # defined here but not built by the native gate.
+          aarch64-linux.anix-bootstrap =
+            bootstrapFor "aarch64-linux" (pkgsFor nixpkgs "aarch64-linux");
           aarch64-darwin.anix = (pkgsFor nixpkgs-2605 "aarch64-darwin").anix;
           aarch64-darwin.brew-shim = (pkgsFor nixpkgs-2605 "aarch64-darwin").brew-shim;
           aarch64-darwin.fff-mcp = (pkgsFor nixpkgs-2605 "aarch64-darwin").fff-mcp;
