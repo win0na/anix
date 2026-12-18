@@ -23,6 +23,8 @@ public final class AppModel {
     public let fileBrowser: any FileBrowserServicing
     public let terminal: any TerminalSessionServicing
     public let hostHub: any HostHubServicing
+    public let runtimeSettings: any RuntimeSettingsServicing
+    public let capabilities: any CapabilityProbing
 
     // MARK: Launch and first-run state
 
@@ -80,7 +82,9 @@ public final class AppModel {
         biometricsEnabled: Bool = true,
         fileBrowser: any FileBrowserServicing = UnavailableFileBrowserService(),
         terminal: any TerminalSessionServicing = UnavailableTerminalService(),
-        hostHub: any HostHubServicing = UnavailableHostHubService()
+        hostHub: any HostHubServicing = UnavailableHostHubService(),
+        runtimeSettings: any RuntimeSettingsServicing = UnavailableRuntimeSettingsService(),
+        capabilities: any CapabilityProbing = UnavailableCapabilityProbe()
     ) {
         self.runtime = runtime
         self.bootstrap = bootstrap
@@ -92,6 +96,8 @@ public final class AppModel {
         self.fileBrowser = fileBrowser
         self.terminal = terminal
         self.hostHub = hostHub
+        self.runtimeSettings = runtimeSettings
+        self.capabilities = capabilities
         self.deviceKind = deviceKind
         self.biometricsEnabled = biometricsEnabled
         self.deviceHostName = deviceKind.defaultHostName

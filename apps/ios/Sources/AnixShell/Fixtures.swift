@@ -16,6 +16,7 @@ public struct LaunchOptions: Equatable, Sendable {
     public static let skipBootstrapArgument = "-anixSkipBootstrap"
     public static let fixtureInventoryArgument = "-anixFixtureInventory"
     public static let fixtureTerminalArgument = "-anixFixtureTerminal"
+    public static let fixtureDeveloperSignedArgument = "-anixFixtureDeveloperSigned"
     public static let disableBiometricsArgument = "-anixDisableBiometrics"
     public static let disableNetworkArgument = "-anixDisableNetwork"
 
@@ -23,6 +24,7 @@ public struct LaunchOptions: Equatable, Sendable {
     public var skipBootstrap: Bool
     public var fixtureInventory: Bool
     public var fixtureTerminal: Bool
+    public var fixtureDeveloperSigned: Bool
     public var disableBiometrics: Bool
     public var disableNetwork: Bool
 
@@ -31,6 +33,7 @@ public struct LaunchOptions: Equatable, Sendable {
             || skipBootstrap
             || fixtureInventory
             || fixtureTerminal
+            || fixtureDeveloperSigned
             || disableBiometrics
             || disableNetwork
     }
@@ -41,6 +44,7 @@ public struct LaunchOptions: Equatable, Sendable {
         self.skipBootstrap = arguments.contains(Self.skipBootstrapArgument)
         self.fixtureInventory = arguments.contains(Self.fixtureInventoryArgument)
         self.fixtureTerminal = arguments.contains(Self.fixtureTerminalArgument)
+        self.fixtureDeveloperSigned = arguments.contains(Self.fixtureDeveloperSignedArgument)
         self.disableBiometrics = arguments.contains(Self.disableBiometricsArgument)
         self.disableNetwork = arguments.contains(Self.disableNetworkArgument)
     }
@@ -1161,6 +1165,137 @@ public actor FixtureHostHubService: HostHubServicing {
     }
 }
 
+// MARK: - Runtime settings
+
+/// Distribution profile used by the deterministic capability fixture.
+public enum FixtureCapabilityProfile: String, CaseIterable, Equatable, Sendable {
+    case freeSideload
+    case developerSigned
+
+    public var displayName: String {
+        switch self {
+        case .freeSideload: "Free Sideload"
+        case .developerSigned: "Developer Signed"
+        }
+    }
+}
+
+/// Deterministic capability probe for debug runs and tests.
+///
+/// The free sideload profile reports the restricted capabilities a free Apple
+/// developer build has, and the developer-signed profile reports the
+/// capabilities of a paid developer build with the needed entitlements.
+public struct FixtureCapabilityProbe: CapabilityProbing {
+    public var profile: FixtureCapabilityProfile
+
+    public init(profile: FixtureCapabilityProfile = .freeSideload) {
+        self.profile = profile
+    }
+
+    public var statuses: [CapabilityKind: CapabilityStatus] {
+        switch profile {
+        case .freeSideload:
+            Self.freeSideloadStatuses
+        case .developerSigned:
+            Self.developerSignedStatuses
+        }
+    }
+
+    public func probe() async -> [CapabilityKind: CapabilityStatus] {
+        statuses
+    }
+
+    private static let freeSideloadStatuses: [CapabilityKind: CapabilityStatus] = [
+        .jit: .unavailable(reason: "JIT requires a developer-signed build."),
+        .gpuAcceleration: .degraded(fallback: "Software rendering (llvmpipe)"),
+        .multipleScenes: .available,
+        .backgroundKeepAlive: .degraded(fallback: "Paused on Suspend"),
+        .microphoneCapture: .unavailable(
+            reason: "Microphone permission is restricted for this build."
+        ),
+        .iCloudBackup: .unavailable(
+            reason: "iCloud requires a paid developer profile. Local backup remains available."
+        ),
+        .notifications: .available,
+        .externalDisplay: .degraded(fallback: "Mirrored display only"),
+    ]
+
+    private static let developerSignedStatuses: [CapabilityKind: CapabilityStatus] = [
+        .jit: .available,
+        .gpuAcceleration: .available,
+        .multipleScenes: .available,
+        .backgroundKeepAlive: .available,
+        .microphoneCapture: .available,
+        .iCloudBackup: .available,
+        .notifications: .available,
+        .externalDisplay: .available,
+    ]
+}
+
+/// Error injection for the fixture runtime settings service.
+public struct FixtureRuntimeSettingsBehavior: Equatable, Sendable {
+    public var failsLoad: Bool
+    public var failsSave: Bool
+    public var failsReset: Bool
+
+    public init(
+        failsLoad: Bool = false,
+        failsSave: Bool = false,
+        failsReset: Bool = false
+    ) {
+        self.failsLoad = failsLoad
+        self.failsSave = failsSave
+        self.failsReset = failsReset
+    }
+}
+
+/// Deterministic in-memory runtime settings storage for tests and debug runs.
+public actor FixtureRuntimeSettingsService: RuntimeSettingsServicing {
+    private let behavior: FixtureRuntimeSettingsBehavior
+    private var settings: RuntimeSettings
+
+    public private(set) var loadCount = 0
+    public private(set) var saveRequests: [RuntimeSettings] = []
+    public private(set) var resetCount = 0
+
+    public init(
+        settings: RuntimeSettings = .defaults,
+        behavior: FixtureRuntimeSettingsBehavior = FixtureRuntimeSettingsBehavior()
+    ) {
+        self.settings = settings
+        self.behavior = behavior
+    }
+
+    public var currentSettings: RuntimeSettings {
+        settings
+    }
+
+    public func loadSettings() async throws -> RuntimeSettings {
+        loadCount += 1
+        if behavior.failsLoad {
+            throw AnixServiceError("The fixture runtime settings could not be loaded.")
+        }
+        return settings
+    }
+
+    public func saveSettings(_ settings: RuntimeSettings) async throws {
+        saveRequests.append(settings)
+        if behavior.failsSave {
+            throw AnixServiceError("The fixture runtime settings could not be saved.")
+        }
+        self.settings = settings
+    }
+
+    public func resetSettings() async throws -> RuntimeSettings {
+        resetCount += 1
+        if behavior.failsReset {
+            throw AnixServiceError("The fixture runtime settings could not be reset.")
+        }
+        settings = .defaults
+        return settings
+    }
+}
+
 // MARK: - Container
 
 /// Wires fixture services from debug launch arguments.
@@ -1177,6 +1312,8 @@ public struct FixtureContainer {
     public let fileBrowser: FixtureFileBrowserService
     public let terminal: FixtureTerminalService
     public let hostHub: FixtureHostHubService
+    public let runtimeSettings: FixtureRuntimeSettingsService
+    public let capabilities: FixtureCapabilityProbe
 
     public init(
         arguments: [String] = ProcessInfo.processInfo.arguments,
@@ -1205,6 +1342,10 @@ public struct FixtureContainer {
         self.fileBrowser = FixtureFileBrowserService()
         self.terminal = FixtureTerminalService()
         self.hostHub = FixtureHostHubService(networkAvailable: !options.disableNetwork)
+        self.runtimeSettings = FixtureRuntimeSettingsService()
+        self.capabilities = FixtureCapabilityProbe(
+            profile: options.fixtureDeveloperSigned ? .developerSigned : .freeSideload
+        )
     }
 
     public func makeModel() -> AppModel {
@@ -1233,7 +1374,9 @@ public struct FixtureContainer {
             biometricsEnabled: !options.disableBiometrics,
             fileBrowser: fileBrowser,
             terminal: terminalService,
-            hostHub: hostHub
+            hostHub: hostHub,
+            runtimeSettings: runtimeSettings,
+            capabilities: capabilities
         )
 
         if options.skipBootstrap {

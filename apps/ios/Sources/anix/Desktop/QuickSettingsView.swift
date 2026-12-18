@@ -46,6 +46,16 @@ struct QuickSettingsView: View {
                 }
             }
             .buttonStyle(.bordered)
+
+            NavigationLink {
+                RuntimeSettingsView(
+                    service: model.runtimeSettings,
+                    capabilities: model.capabilities
+                )
+            } label: {
+                Label("Runtime Settings", systemImage: "slider.horizontal.3")
+            }
+            .accessibilityIdentifier("runtime-settings-link")
         }
     }
 

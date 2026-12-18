@@ -30,7 +30,9 @@ enum AppContainer {
             deviceKind: UIDevice.current.userInterfaceIdiom == .phone ? .phone : .pad,
             fileBrowser: UnavailableFileBrowserService(),
             terminal: UnavailableTerminalService(),
-            hostHub: UnavailableHostHubService()
+            hostHub: UnavailableHostHubService(),
+            runtimeSettings: UnavailableRuntimeSettingsService(),
+            capabilities: UnavailableCapabilityProbe()
         )
     }
 }
