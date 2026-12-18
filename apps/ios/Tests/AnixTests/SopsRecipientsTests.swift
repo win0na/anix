@@ -2,6 +2,7 @@
 import Testing
 @testable import AnixShell
 
+@MainActor
 @Suite("SOPS recipients")
 struct SopsRecipientsTests {
     private let keyQ = "age1" + String(repeating: "q", count: 58)
