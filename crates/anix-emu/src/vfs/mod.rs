@@ -16,6 +16,7 @@
 //! filesystem, and every path is still resolved and contained by
 //! [`Vfs::resolve`] before a host call happens.
 
+mod dev;
 mod metadata;
 mod procfs;
 
@@ -32,6 +33,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::syscall::errno;
 
 pub use metadata::{LockKind, LockRange, GUEST_GID, GUEST_UID, MAX_XATTR_NAME, MAX_XATTR_VALUE};
+use dev::DevState;
 use metadata::{InodeKey, LockError, Metadata, XattrError};
 pub(crate) use procfs::{ProcFdTarget, ProcMount, ProcSnapshot, ProcSystem};
 use procfs::{is_proc_path, ProcState};
@@ -89,6 +91,7 @@ pub struct Vfs {
     mounts: Vec<Mount>,
     shared: Arc<Mutex<Metadata>>,
     proc: Mutex<ProcState>,
+    dev: Mutex<DevState>,
 }
 
 impl Vfs {
@@ -106,6 +109,7 @@ impl Vfs {
             }],
             shared: Arc::new(Mutex::new(Metadata::default())),
             proc: Mutex::new(ProcState::default()),
+            dev: Mutex::new(DevState::default()),
         };
         vfs.sync_proc_mounts();
         Ok(vfs)
@@ -234,6 +238,31 @@ impl Vfs {
                 }
                 Pending::Normal(name) => {
                     let candidate = resolved.join(&name);
+                    if dev::is_dev_path(&candidate) {
+                        let node = self.dev_node(&candidate).ok_or(VfsError::NotFound)?;
+                        if let Some(target) = dev::readlink(node) {
+                            if queue.is_empty() && !follow_final {
+                                resolved = candidate;
+                                continue;
+                            }
+                            links += 1;
+                            if links > MAX_SYMLINKS {
+                                return Err(VfsError::SymlinkLoop);
+                            }
+                            if target.is_absolute() {
+                                resolved = PathBuf::from("/");
+                            }
+                            let mut target_components = pending_components(&target);
+                            target_components.append(&mut queue);
+                            queue = target_components;
+                        } else {
+                            if !queue.is_empty() && !matches!(node, dev::DevNode::Root | dev::DevNode::Pts) {
+                                return Err(VfsError::NotADirectory);
+                            }
+                            resolved = candidate;
+                        }
+                        continue;
+                    }
                     if is_proc_path(&candidate) {
                         let node = self.proc().node(&candidate).ok_or(VfsError::NotFound)?;
                         if node.is_symlink() {
@@ -293,6 +322,16 @@ impl Vfs {
         if is_proc_path(&resolved) {
             let state = self.proc();
             if state.node(&resolved).is_none() {
+                return Err(VfsError::NotFound);
+            }
+            return Ok(ResolvedPath {
+                guest: resolved,
+                host: PathBuf::new(),
+                read_only: true,
+            });
+        }
+        if dev::is_dev_path(&resolved) {
+            if self.dev_node(&resolved).is_none() {
                 return Err(VfsError::NotFound);
             }
             return Ok(ResolvedPath {
@@ -384,7 +423,11 @@ impl Vfs {
     /// Opens a guest file with Linux `open`/`openat` flags.
     pub fn open(&self, base: &Path, path: &Path, flags: i32) -> Result<OpenFile, VfsError> {
         let options = OpenFlags::from_linux(flags)?;
-        let resolved = self.resolve(base, path)?;
+        let resolved = if options.no_follow {
+            self.resolve_nofollow(base, path)?
+        } else {
+            self.resolve(base, path)?
+        };
         if is_proc_path(&resolved.guest) {
             if options.writes() {
                 return Err(VfsError::ReadOnlyFilesystem);
@@ -430,6 +473,9 @@ impl Vfs {
                 dir_offset: 0,
                 synthetic_metadata: Some(metadata),
             });
+        }
+        if dev::is_dev_path(&resolved.guest) {
+            return self.open_dev(&resolved, options, flags);
         }
         if options.writes() {
             Self::require_writable(&resolved)?;
@@ -585,7 +631,7 @@ impl Vfs {
         } else {
             self.resolve_nofollow(old_base, old)?
         };
-        if is_proc_path(&source.guest) {
+        if is_proc_path(&source.guest) || dev::is_dev_path(&source.guest) {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         let dest = self.resolve_nofollow(new_base, new)?;
@@ -629,6 +675,10 @@ impl Vfs {
             let state = self.proc();
             let node = state.node(&resolved.guest).ok_or(VfsError::NotFound)?;
             return state.readlink(&node).ok_or(VfsError::InvalidArgument);
+        }
+        if dev::is_dev_path(&resolved.guest) {
+            let node = self.dev_node(&resolved.guest).ok_or(VfsError::NotFound)?;
+            return dev::readlink(node).ok_or(VfsError::InvalidArgument);
         }
         fs::read_link(&resolved.host).map_err(io_to_vfs)
     }
@@ -742,6 +792,10 @@ impl Vfs {
             let node = state.node(&resolved.guest).ok_or(VfsError::NotFound)?;
             return state.metadata(&node).ok_or(VfsError::NotFound);
         }
+        if dev::is_dev_path(&resolved.guest) {
+            let node = self.dev_node(&resolved.guest).ok_or(VfsError::NotFound)?;
+            return Ok(dev::metadata(node));
+        }
         let host_meta = if nofollow {
             fs::symlink_metadata(&resolved.host)
         } else {
@@ -833,7 +887,7 @@ impl Vfs {
         } else {
             self.resolve_nofollow(base, path)?
         };
-        if is_proc_path(&resolved.guest) {
+        if is_proc_path(&resolved.guest) || dev::is_dev_path(&resolved.guest) {
             return Err(VfsError::NoData);
         }
         let inode = inode_key(&resolved.host, follow)?;
@@ -864,7 +918,7 @@ impl Vfs {
         } else {
             self.resolve_nofollow(base, path)?
         };
-        if is_proc_path(&resolved.guest) {
+        if is_proc_path(&resolved.guest) || dev::is_dev_path(&resolved.guest) {
             return Ok(Vec::new());
         }
         let inode = inode_key(&resolved.host, follow)?;
@@ -933,6 +987,20 @@ fn pending_components(path: &Path) -> VecDeque<Pending> {
 }
 
 fn open_with_options(path: &Path, options: OpenFlags) -> Result<File, VfsError> {
+    if options.path_only {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut open = OpenOptions::new();
+            open.read(true);
+            let mut flags = libc::O_PATH;
+            if options.no_follow {
+                flags |= libc::O_NOFOLLOW;
+            }
+            open.custom_flags(flags);
+            return open.open(path).map_err(io_to_vfs);
+        }
+    }
     let mut open = OpenOptions::new();
     open.read(options.read);
     open.write(options.write);
@@ -985,6 +1053,10 @@ pub struct OpenFlags {
     pub append: bool,
     /// `O_DIRECTORY`.
     pub directory: bool,
+    /// `O_PATH`: open only a descriptor to the resolved path.
+    pub path_only: bool,
+    /// `O_NOFOLLOW`: do not follow a symlink in the final component.
+    pub no_follow: bool,
 }
 
 impl OpenFlags {
@@ -1004,6 +1076,8 @@ impl OpenFlags {
             truncate: flags & 0o1000 != 0,
             append: flags & 0o2000 != 0,
             directory: flags & 0o200000 != 0,
+            path_only: flags & 0o10000000 != 0,
+            no_follow: flags & 0o400000 != 0,
         })
     }
 
@@ -1018,6 +1092,7 @@ enum OpenBacking {
     Host(File),
     Memory { data: Vec<u8>, offset: u64 },
     SyntheticDirectory,
+    Device(dev::DeviceFile),
 }
 
 /// An open file inside the guest root.
@@ -1064,7 +1139,7 @@ impl OpenFile {
     pub fn is_directory(&self) -> io::Result<bool> {
         match &self.backing {
             OpenBacking::Host(file) => file.metadata().map(|meta| meta.is_dir()),
-            OpenBacking::Memory { .. } => Ok(false),
+            OpenBacking::Memory { .. } | OpenBacking::Device(_) => Ok(false),
             OpenBacking::SyntheticDirectory => Ok(true),
         }
     }
@@ -1143,7 +1218,7 @@ impl OpenFile {
         match &self.backing {
             OpenBacking::Host(file) => file.metadata().map(|meta| meta.len()),
             OpenBacking::Memory { data, .. } => Ok(data.len() as u64),
-            OpenBacking::SyntheticDirectory => Ok(0),
+            OpenBacking::SyntheticDirectory | OpenBacking::Device(_) => Ok(0),
         }
     }
 
@@ -1163,8 +1238,12 @@ impl OpenFile {
 
     /// Reads into `buf`, returning the byte count.
     pub fn read_bytes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if matches!(self.backing, OpenBacking::Device(_)) && self.status_flags & 0o3 == 1 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
         match &mut self.backing {
             OpenBacking::Host(file) => file.read(buf),
+            OpenBacking::Device(device) => device.read(buf),
             OpenBacking::Memory { data, offset } => {
                 let start = (*offset).min(data.len() as u64) as usize;
                 let count = (data.len() - start).min(buf.len());
@@ -1178,8 +1257,17 @@ impl OpenFile {
 
     /// Writes `data`, returning the byte count.
     pub fn write_bytes(&mut self, data: &[u8]) -> io::Result<usize> {
+        if matches!(self.backing, OpenBacking::Device(_)) {
+            if !self.writable {
+                return Err(io::Error::from_raw_os_error(libc::EBADF));
+            }
+            if let OpenBacking::Device(device) = &mut self.backing {
+                return device.write(data);
+            }
+        }
         match &mut self.backing {
             OpenBacking::Host(file) => file.write(data),
+            OpenBacking::Device(_) => unreachable!(),
             OpenBacking::Memory { .. } | OpenBacking::SyntheticDirectory => {
                 if !self.writable {
                     Err(io::Error::from_raw_os_error(libc::EBADF))
@@ -1216,6 +1304,7 @@ impl OpenFile {
                 Ok(count)
             }
             OpenBacking::SyntheticDirectory => Err(io::Error::from_raw_os_error(libc::EISDIR)),
+            OpenBacking::Device(_) => Err(io::Error::from_raw_os_error(libc::ESPIPE)),
         }
     }
 
@@ -1245,6 +1334,7 @@ impl OpenFile {
                     Err(io::Error::from_raw_os_error(libc::EROFS))
                 }
             }
+            OpenBacking::Device(_) => Err(io::Error::from_raw_os_error(libc::ESPIPE)),
         }
     }
 
@@ -1294,6 +1384,7 @@ impl OpenFile {
                 Ok(next as u64)
             }
             OpenBacking::SyntheticDirectory => Err(invalid()),
+            OpenBacking::Device(_) => Err(io::Error::from_raw_os_error(libc::ESPIPE)),
         }
     }
 

@@ -34,6 +34,12 @@ const PR_GET_NAME: i32 = 16;
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
 /// `PR_GET_NO_NEW_PRIVS`.
 const PR_GET_NO_NEW_PRIVS: i32 = 39;
+/// `PR_SET_SECCOMP`.
+const PR_SET_SECCOMP: i32 = 22;
+/// `SECCOMP_MODE_STRICT`.
+const SECCOMP_MODE_STRICT: u64 = 1;
+/// `SECCOMP_MODE_FILTER`.
+const SECCOMP_MODE_FILTER: u64 = 2;
 
 /// `TCGETS`.
 const TCGETS: u64 = 0x5401;
@@ -47,6 +53,10 @@ const TCSETSF: u64 = 0x5404;
 const TIOCGWINSZ: u64 = 0x5413;
 /// `TIOCSWINSZ`.
 const TIOCSWINSZ: u64 = 0x5414;
+/// `TIOCGPTN`: read a pty master's slave number (`_IOR('T', 0x30, unsigned)`).
+const TIOCGPTN: u64 = 0x8004_5430;
+/// `TIOCSPTLCK`: lock or unlock a pty master's slave (`_IOW('T', 0x31, int)`).
+const TIOCSPTLCK: u64 = 0x4004_5431;
 
 /// Size of a guest `struct termios` on asm-generic 64-bit.
 const TERMIOS_SIZE: usize = 36;
@@ -305,6 +315,18 @@ impl<H: Host> Kernel<H> {
                 0
             }
             PR_GET_NO_NEW_PRIVS => process.no_new_privs() as i64,
+            // The runtime already enforces a fixed syscall surface and never
+            // executes guest code natively, so installing a guest seccomp
+            // filter is accepted as a no-op rather than weakening isolation.
+            PR_SET_SECCOMP => {
+                if arg2 != SECCOMP_MODE_STRICT && arg2 != SECCOMP_MODE_FILTER {
+                    return -(errno::EINVAL) as i64;
+                }
+                if arg2 == SECCOMP_MODE_FILTER && arg3 == 0 {
+                    return -(errno::EFAULT) as i64;
+                }
+                0
+            }
             _ => -(errno::EINVAL) as i64,
         }
     }
@@ -512,46 +534,115 @@ impl<H: Host> Kernel<H> {
         request: u64,
         arg: u64,
     ) -> i64 {
-        match process.fds.get(fd) {
+        let descriptor = match process.fds.get(fd) {
             None => return -(errno::EBADF) as i64,
-            Some(FileDescriptor::Stdin)
-            | Some(FileDescriptor::Stdout)
-            | Some(FileDescriptor::Stderr) => {}
-            Some(_) => return -(errno::ENOTTY) as i64,
-        }
-        match request {
-            TCGETS => {
-                let buffer = termios_bytes();
-                if process.memory.write(arg, &buffer).is_err() {
-                    return -(errno::EFAULT) as i64;
+            Some(descriptor) => descriptor.clone(),
+        };
+        match descriptor {
+            FileDescriptor::File(file) => {
+                let mut guard = lock_file(&file);
+                match request {
+                    TCGETS => {
+                        let Some(buffer) = guard.device_termios() else {
+                            return -(errno::ENOTTY) as i64;
+                        };
+                        if process.memory.write(arg, &buffer).is_err() {
+                            return -(errno::EFAULT) as i64;
+                        }
+                        0
+                    }
+                    TCSETS | TCSETSW | TCSETSF => {
+                        let mut buffer = [0u8; TERMIOS_SIZE];
+                        if process.memory.read(arg, &mut buffer).is_err() {
+                            return -(errno::EFAULT) as i64;
+                        }
+                        if guard.set_device_termios(&buffer) {
+                            0
+                        } else {
+                            -(errno::ENOTTY) as i64
+                        }
+                    }
+                    TIOCGWINSZ => {
+                        let Some(buffer) = guard.device_winsize() else {
+                            return -(errno::ENOTTY) as i64;
+                        };
+                        if process.memory.write(arg, &buffer).is_err() {
+                            return -(errno::EFAULT) as i64;
+                        }
+                        0
+                    }
+                    TIOCSWINSZ => {
+                        let mut buffer = [0u8; WINSIZE_SIZE];
+                        if process.memory.read(arg, &mut buffer).is_err() {
+                            return -(errno::EFAULT) as i64;
+                        }
+                        if guard.set_device_winsize(&buffer) {
+                            0
+                        } else {
+                            -(errno::ENOTTY) as i64
+                        }
+                    }
+                    TIOCGPTN => {
+                        let Some(number) = guard.device_pty_number() else {
+                            return -(errno::ENOTTY) as i64;
+                        };
+                        if process.memory.write(arg, &number.to_le_bytes()).is_err() {
+                            return -(errno::EFAULT) as i64;
+                        }
+                        0
+                    }
+                    TIOCSPTLCK => {
+                        let mut bytes = [0u8; 4];
+                        if process.memory.read(arg, &mut bytes).is_err() {
+                            return -(errno::EFAULT) as i64;
+                        }
+                        let locked = i32::from_le_bytes(bytes) != 0;
+                        if guard.set_device_pty_lock(locked) {
+                            0
+                        } else {
+                            -(errno::ENOTTY) as i64
+                        }
+                    }
+                    _ => -(errno::ENOTTY) as i64,
                 }
-                0
             }
-            TCSETS | TCSETSW | TCSETSF => {
-                let mut buffer = [0u8; TERMIOS_SIZE];
-                if process.memory.read(arg, &mut buffer).is_err() {
-                    return -(errno::EFAULT) as i64;
+            FileDescriptor::Stdin
+            | FileDescriptor::Stdout
+            | FileDescriptor::Stderr => match request {
+                TCGETS => {
+                    let buffer = termios_bytes();
+                    if process.memory.write(arg, &buffer).is_err() {
+                        return -(errno::EFAULT) as i64;
+                    }
+                    0
                 }
-                0
-            }
-            TIOCGWINSZ => {
-                let mut buffer = [0u8; WINSIZE_SIZE];
-                put_u16(&mut buffer, 0, 24);
-                put_u16(&mut buffer, 2, 80);
-                put_u16(&mut buffer, 4, 0);
-                put_u16(&mut buffer, 6, 0);
-                if process.memory.write(arg, &buffer).is_err() {
-                    return -(errno::EFAULT) as i64;
+                TCSETS | TCSETSW | TCSETSF => {
+                    let mut buffer = [0u8; TERMIOS_SIZE];
+                    if process.memory.read(arg, &mut buffer).is_err() {
+                        return -(errno::EFAULT) as i64;
+                    }
+                    0
                 }
-                0
-            }
-            TIOCSWINSZ => {
-                let mut buffer = [0u8; WINSIZE_SIZE];
-                if process.memory.read(arg, &mut buffer).is_err() {
-                    return -(errno::EFAULT) as i64;
+                TIOCGWINSZ => {
+                    let mut buffer = [0u8; WINSIZE_SIZE];
+                    put_u16(&mut buffer, 0, 24);
+                    put_u16(&mut buffer, 2, 80);
+                    put_u16(&mut buffer, 4, 0);
+                    put_u16(&mut buffer, 6, 0);
+                    if process.memory.write(arg, &buffer).is_err() {
+                        return -(errno::EFAULT) as i64;
+                    }
+                    0
                 }
-                0
-            }
+                TIOCSWINSZ => {
+                    let mut buffer = [0u8; WINSIZE_SIZE];
+                    if process.memory.read(arg, &mut buffer).is_err() {
+                        return -(errno::EFAULT) as i64;
+                    }
+                    0
+                }
+                _ => -(errno::ENOTTY) as i64,
+            },
             _ => -(errno::ENOTTY) as i64,
         }
     }
@@ -1052,6 +1143,34 @@ mod tests {
                 [PR_SET_NO_NEW_PRIVS as u64, 0, 0, 0, 0, 0]
             ),
             -(errno::EINVAL) as i64
+        );
+        // A guest seccomp filter is accepted as a runtime-enforced no-op.
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PRCTL,
+                [PR_SET_SECCOMP as u64, SECCOMP_MODE_FILTER, 0x1400, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PRCTL,
+                [PR_SET_SECCOMP as u64, 3, 0x1400, 0, 0, 0]
+            ),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PRCTL,
+                [PR_SET_SECCOMP as u64, SECCOMP_MODE_FILTER, 0, 0, 0, 0]
+            ),
+            -(errno::EFAULT) as i64
         );
         assert_eq!(
             call(&mut kernel, &mut process, nr::PRCTL, [999, 0, 0, 0, 0, 0]),
@@ -1911,6 +2030,97 @@ mod tests {
         process.memory.read(0x3100, &mut cwd).unwrap();
         assert_eq!(&cwd, b"/sub\0");
         assert_eq!(process.cwd(), Path::new("/sub"));
+    }
+
+    #[test]
+    fn pty_device_ioctls_and_master_slave_io() {
+        let (_temp, mut kernel, mut process) = setup("system-pty");
+        write_path(&mut process, 0x1000, "/dev/ptmx");
+        let master = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as i64 as u64, 0x1000, 2, 0, 0, 0],
+        );
+        assert!(master >= 3, "open /dev/ptmx: {master}");
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::IOCTL,
+                [master as u64, TIOCGPTN, 0x1100, 0, 0, 0]
+            ),
+            0
+        );
+        let number = read_u32(&process, 0x1100);
+        process.memory.write(0x1110, &0i32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::IOCTL,
+                [master as u64, TIOCSPTLCK, 0x1110, 0, 0, 0]
+            ),
+            0
+        );
+        write_path(&mut process, 0x1200, &format!("/dev/pts/{number}"));
+        let slave = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as i64 as u64, 0x1200, 2, 0, 0, 0],
+        );
+        assert!(slave >= 3, "open pty slave: {slave}");
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::IOCTL,
+                [slave as u64, TCGETS, 0x1300, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::IOCTL,
+                [master as u64, TIOCGWINSZ, 0x1380, 0, 0, 0]
+            ),
+            0
+        );
+        process.memory.write(0x1400, b"hi\n").unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::WRITE,
+                [slave as u64, 0x1400, 3, 0, 0, 0]
+            ),
+            3
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::READ,
+                [master as u64, 0x1500, 8, 0, 0, 0]
+            ),
+            3
+        );
+        let mut got = [0u8; 3];
+        process.memory.read(0x1500, &mut got).unwrap();
+        assert_eq!(&got, b"hi\n");
+        // Empty pty reads report EAGAIN instead of blocking.
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::READ,
+                [master as u64, 0x1500, 8, 0, 0, 0]
+            ),
+            -(errno::EAGAIN) as i64
+        );
     }
 
 }

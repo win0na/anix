@@ -208,6 +208,30 @@ pub struct Thread {
     pub wait: Option<WaitRequest>,
     /// Pending blocked `rt_sigtimedwait` request, if any.
     pub sigwait: Option<SigWaitRequest>,
+    /// Pending blocking `ppoll` request, if any.
+    pub poll_wait: Option<PollWait>,
+    /// Pending blocking `read` request, if any.
+    pub read_wait: Option<ReadWait>,
+}
+
+/// A thread parked in `ppoll` with no timeout waiting for descriptor readiness.
+#[derive(Clone, Copy, Debug)]
+pub struct PollWait {
+    /// Guest address of the `struct pollfd` array.
+    pub fds_addr: u64,
+    /// Number of entries in the array.
+    pub nfds: u64,
+}
+
+/// A thread parked in `read` on a descriptor that would block.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadWait {
+    /// Descriptor being read.
+    pub fd: i32,
+    /// Guest destination buffer.
+    pub buffer: u64,
+    /// Maximum byte count.
+    pub count: u64,
 }
 
 /// The guest program break.
@@ -726,6 +750,8 @@ impl Process {
                 altstack: None,
                 wait: None,
                 sigwait: None,
+                poll_wait: None,
+                read_wait: None,
             }],
             memory,
             fds: FileTable::new(),
@@ -804,6 +830,16 @@ impl Process {
         self.threads.iter().any(|thread| thread.wait.is_some())
     }
 
+    /// True when a thread is parked in `ppoll`.
+    pub fn has_poll_waiters(&self) -> bool {
+        self.threads.iter().any(|thread| thread.poll_wait.is_some())
+    }
+
+    /// True when a thread is parked in `read`.
+    pub fn has_read_waiters(&self) -> bool {
+        self.threads.iter().any(|thread| thread.read_wait.is_some())
+    }
+
     /// Linux wait status for a zombie process.
     pub fn wait_status(&self) -> i32 {
         if let Some(signal) = self.exit_signal {
@@ -852,6 +888,8 @@ impl Process {
                 altstack: None,
                 wait: None,
                 sigwait: None,
+                poll_wait: None,
+                read_wait: None,
             }],
             memory: self.memory.clone(),
             fds: self.fds.clone(),
@@ -916,6 +954,8 @@ impl Process {
             altstack: None,
             wait: None,
             sigwait: None,
+            poll_wait: None,
+            read_wait: None,
         }];
         self.signals.reset_for_exec();
         self.futex_waiters.clear();
@@ -1139,6 +1179,8 @@ impl Process {
             altstack: None,
             wait: None,
             sigwait: None,
+            poll_wait: None,
+            read_wait: None,
         });
         tid
     }
@@ -1656,9 +1698,31 @@ impl Process {
         let mut remaining = budget;
         while remaining > 0 {
             kernel.try_complete_wait(self);
+            if kernel.poll_waiters > 0 || kernel.read_waiters > 0 {
+                kernel.poll_check_countdown = kernel.poll_check_countdown.saturating_sub(1);
+                if kernel.poll_check_countdown == 0 {
+                    kernel.try_complete_poll_waits(self);
+                    kernel.try_complete_read_waits(self);
+                    kernel.try_complete_table_polls();
+                    kernel.try_complete_table_reads();
+                    if kernel.poll_waiters > 0 || kernel.read_waiters > 0 {
+                        kernel.poll_check_countdown = 4096;
+                    }
+                }
+            }
             self.try_complete_sigwaits();
             if self.has_runnable_thread() {
+                if kernel.has_runnable_table() && kernel.table_turn {
+                    let used = kernel.run_table_slice(1);
+                    kernel.table_turn = false;
+                    if used > 0 {
+                        remaining = remaining.saturating_sub(used);
+                        continue;
+                    }
+                }
+                let table_runnable = kernel.has_runnable_table();
                 let executed = self.step_one(kernel);
+                kernel.table_turn = table_runnable;
                 if executed {
                     remaining -= 1;
                 }
@@ -1667,6 +1731,7 @@ impl Process {
                 }
                 if executed && remaining > 0 && kernel.has_runnable_table() {
                     let used = kernel.run_table_slice(1);
+                    kernel.table_turn = false;
                     remaining = remaining.saturating_sub(used);
                 }
                 continue;
@@ -1679,6 +1744,7 @@ impl Process {
             }
             let used = kernel.run_table_slice(1);
             if used > 0 {
+                kernel.table_turn = false;
                 remaining = remaining.saturating_sub(used);
                 continue;
             }
@@ -1686,6 +1752,9 @@ impl Process {
                 return RunOutcome::Exited(status);
             }
             if self.has_blocked_threads() || self.has_waiting_threads() {
+                if kernel.poll_waiters > 0 || kernel.read_waiters > 0 {
+                    kernel.poll_check_countdown = 0;
+                }
                 return RunOutcome::Running;
             }
             return RunOutcome::Exited(self.exit_status.unwrap_or(0));
@@ -1695,7 +1764,7 @@ impl Process {
 
     fn next_runnable(&self) -> Option<usize> {
         let len = self.threads.len();
-        (0..len)
+        (1..=len)
             .map(|offset| (self.current + offset) % len)
             .find(|index| !self.threads[*index].exited && !self.threads[*index].blocked)
     }
@@ -1909,6 +1978,31 @@ mod tests {
             table.dup_to(fd, MAX_OPEN_FILES as i32),
             Err(DescriptorError::TableFull)
         );
+    }
+
+    #[test]
+    fn runnable_threads_take_turns() {
+        let temp = TempDir::new("process-threads");
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut kernel = Kernel::new(Vfs::new(&root).unwrap(), HeadlessHost::new());
+        let mut process = empty_process();
+        process
+            .memory
+            .map(0x1000, 2 * crate::memory::PAGE_SIZE, Permissions::READ_WRITE_EXECUTE)
+            .unwrap();
+        // add x0, x0, #1 ; b .-4 at both thread entry points.
+        process.memory.write_u32(0x1000, 0x9100_0400).unwrap();
+        process.memory.write_u32(0x1004, 0x17FF_FFFF).unwrap();
+        process.memory.write_u32(0x2000, 0x9100_0400).unwrap();
+        process.memory.write_u32(0x2004, 0x17FF_FFFF).unwrap();
+        process.current_thread_mut().cpu.pc = 0x1000;
+        process.spawn_thread(CpuState::new(0x2000, 0x8000), None);
+        for _ in 0..8 {
+            assert!(process.step_one(&mut kernel));
+        }
+        assert_eq!(process.threads()[0].cpu.x[0], 2);
+        assert_eq!(process.threads()[1].cpu.x[0], 2);
     }
 
     #[test]

@@ -44,6 +44,10 @@ pub struct CpuState {
     pub v: [u128; 32],
     /// Thread pointer register `tpidr_el0`.
     pub tpidr_el0: u64,
+    /// Floating-point control register.
+    pub fpcr: u32,
+    /// Floating-point status register.
+    pub fpsr: u32,
     /// Local exclusive monitor reservation: `(address, loaded value, bytes)`.
     pub exclusive: Option<(u64, u128, u32)>,
 }
@@ -58,6 +62,8 @@ impl CpuState {
             nzcv: 0,
             v: [0; 32],
             tpidr_el0: 0,
+            fpcr: 0,
+            fpsr: 0,
             exclusive: None,
         }
     }
@@ -328,6 +334,22 @@ fn execute(
                     return Err(unsupported(pc, word));
                 }
                 state.set_reg(rt, guest_counter_ticks());
+            }
+            (3, 4, 4, 0) => {
+                // FPCR
+                if read {
+                    state.set_reg(rt, u64::from(state.fpcr));
+                } else {
+                    state.fpcr = state.reg(rt) as u32;
+                }
+            }
+            (3, 4, 4, 1) => {
+                // FPSR
+                if read {
+                    state.set_reg(rt, u64::from(state.fpsr));
+                } else {
+                    state.fpsr = state.reg(rt) as u32;
+                }
             }
             _ => return Err(unsupported(pc, word)),
         }
@@ -835,6 +857,11 @@ fn execute(
         return execute_fp_immediate(state, pc, word);
     }
 
+    // Floating-point data-processing (1 source): FMOV/FABS/FNEG/FSQRT/FCVT/FRINT*
+    if word & 0xFF20_7C00 == 0x1E20_4000 {
+        return execute_fp_one_source(state, pc, word);
+    }
+
     // Floating-point data-processing (2 source): FADD/FSUB/FMUL/FDIV/FNMUL/FMAX/FMIN/...
     if word & 0xFF20_0C00 == 0x1E20_0800 {
         return execute_fp_two_source(state, pc, word);
@@ -855,9 +882,31 @@ fn execute(
         return execute_fp_compare(state, pc, word);
     }
 
+    // fmov between a general register and the top half of a 64-bit SIMD register
+    if word & 0xFFFE_FC00 == 0x9EAE_0000 {
+        let to_fp = (word >> 16) & 1 != 0;
+        let rn = ((word >> 5) & 0x1F) as u8;
+        let rd = (word & 0x1F) as u8;
+        if to_fp {
+            let value = state.reg(rn);
+            state.v[rd as usize] =
+                (state.v[rd as usize] & u128::from(u64::MAX))
+                    | (u128::from(value) << 64);
+        } else {
+            let value = (state.v[rn as usize] >> 64) as u64;
+            state.set_reg(rd, value);
+        }
+        return Ok(Step::Continue);
+    }
+
     // fmov between general-purpose and scalar SIMD&FP registers
     if word & 0x7F3E_0000 == 0x1E26_0000 {
         return execute_fmov_general(state, pc, word);
+    }
+
+    // Advanced SIMD vector x indexed element (MUL/MLA/MLS by element, ...)
+    if word & 0x9F00_0400 == 0x0F00_0000 {
+        return execute_simd_vector_indexed_element(state, pc, word);
     }
 
     // Advanced SIMD shift by immediate (scalar and vector USHR/SSHR/...)
@@ -2035,6 +2084,28 @@ fn execute_simd_three_same(
             state.v[rd] = result;
             Ok(Step::Continue)
         }
+        (false, 0x13) => {
+            // MUL (vector): lane-wise wrapping multiply.
+            let bits = 8u32 << size;
+            let mask = if bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << bits) - 1
+            };
+            let lane_count = (if q { 128 } else { 64 }) / bits as usize;
+            let lhs = state.v[rn];
+            let rhs = state.v[rm];
+            let mut result = 0u128;
+            for lane in 0..lane_count {
+                let shift = lane * bits as usize;
+                let a = ((lhs >> shift) as u64) & mask;
+                let b = ((rhs >> shift) as u64) & mask;
+                let product = a.wrapping_mul(b) & mask;
+                result |= u128::from(product) << shift;
+            }
+            state.v[rd] = result;
+            Ok(Step::Continue)
+        }
         (false, 20) | (true, 20) | (false, 21) | (true, 21) | (false, 23) => {
             // SMAXP/UMAXP, SMINP/UMINP, ADDP (vector pairwise).
             let bits = 8u32 << size;
@@ -2474,6 +2545,50 @@ fn execute_simd_two_register_misc(
     } else if size == 3 && !q {
         return Err(unsupported(pc, word));
     }
+    if opcode == 0x02 || opcode == 0x06 {
+        // Pairwise long add: SADDLP/UADDLP (0x02) and SADALP/UADALP (0x06).
+        // Source lanes are half the destination width; the optional
+        // accumulate adds the widened pairwise sum to the destination lanes.
+        if scalar || size == 3 {
+            return Err(unsupported(pc, word));
+        }
+        let src_bits = 8u32 << size;
+        let dst_bits = src_bits * 2;
+        let src_mask = (1u64 << src_bits) - 1;
+        let dst_mask = if dst_bits == 64 {
+            u128::from(u64::MAX)
+        } else {
+            (1u128 << dst_bits) - 1
+        };
+        let dst_lanes = (if q { 128usize } else { 64 }) / dst_bits as usize;
+        let operand = state.v[rn];
+        let old = state.v[rd];
+        let sign_bit = 1u64 << (src_bits - 1);
+        let extend = |value: u64| -> i128 {
+            if u {
+                i128::from(value)
+            } else if value & sign_bit != 0 {
+                i128::from((value | !src_mask) as i64)
+            } else {
+                i128::from(value)
+            }
+        };
+        let mut result = 0u128;
+        for i in 0..dst_lanes {
+            let shift = i * dst_bits as usize;
+            let first = ((operand >> shift) as u64) & src_mask;
+            let second = ((operand >> (shift + src_bits as usize)) as u64) & src_mask;
+            let mut value = extend(first) + extend(second);
+            if opcode == 0x06 {
+                let current = i128::from((old >> shift) as u64) & dst_mask as i128;
+                value += current;
+            }
+            let bits = (value as u128) & dst_mask;
+            result |= bits << shift;
+        }
+        state.v[rd] = result;
+        return Ok(Step::Continue);
+    }
     if opcode == 0x12 || opcode == 0x14 {
         // Narrowing extract: XTN/SQXTUN (0x12) and SQXTN/UQXTN (0x14).
         if scalar || size == 3 {
@@ -2849,6 +2964,57 @@ fn execute_simd_ls_single(
         };
         state.set_reg_or_sp(rn, base.wrapping_add(delta));
     }
+    Ok(Step::Continue)
+}
+
+fn execute_simd_vector_indexed_element(
+    state: &mut CpuState,
+    pc: u64,
+    word: u32,
+) -> Result<Step, CpuError> {
+    let q = (word >> 30) & 1 != 0;
+    let u = (word >> 29) & 1 != 0;
+    let size = (word >> 22) & 0x3;
+    let l = (word >> 21) & 1 != 0;
+    let m = (word >> 20) & 1 != 0;
+    let rm = ((word >> 16) & 0xF) as usize;
+    let opcode = (word >> 12) & 0xF;
+    let h = (word >> 11) & 1 != 0;
+    let rn = ((word >> 5) & 0x1F) as usize;
+    let rd = (word & 0x1F) as usize;
+    if u || opcode != 0x8 {
+        // Only MUL (vector, by element) is implemented so far.
+        return Err(unsupported(pc, word));
+    }
+    let (element_bits, index, vm) = match size {
+        1 => {
+            // 16-bit elements: 3-bit index; Vm only uses the Rm field.
+            let index = (u32::from(h) << 2) | (u32::from(l) << 1) | u32::from(m);
+            (16u32, index, rm)
+        }
+        2 => {
+            // 32-bit elements: 2-bit index; M is the high bit of Vm.
+            let index = (u32::from(h) << 1) | u32::from(l);
+            (32u32, index, rm | (usize::from(m) << 4))
+        }
+        _ => return Err(unsupported(pc, word)),
+    };
+    let mask = if element_bits == 32 {
+        u64::from(u32::MAX)
+    } else {
+        0xFFFF
+    };
+    let lanes = (if q { 128usize } else { 64 }) / element_bits as usize;
+    let element = ((state.v[vm] >> (index * element_bits)) as u64) & mask;
+    let source = state.v[rn];
+    let mut result = 0u128;
+    for lane in 0..lanes {
+        let shift = lane * element_bits as usize;
+        let value = ((source >> shift) as u64) & mask;
+        let product = value.wrapping_mul(element) & mask;
+        result |= u128::from(product) << shift;
+    }
+    state.v[rd] = result;
     Ok(Step::Continue)
 }
 
@@ -3444,6 +3610,80 @@ fn execute_fp_two_source(
     Ok(Step::Continue)
 }
 
+fn execute_fp_one_source(
+    state: &mut CpuState,
+    pc: u64,
+    word: u32,
+) -> Result<Step, CpuError> {
+    let ftype = (word >> 22) & 0x3;
+    let width = match ftype {
+        0 => 32u32,
+        1 => 64,
+        3 => 16,
+        _ => return Err(unsupported(pc, word)),
+    };
+    let opcode = (word >> 15) & 0x3F;
+    let rn = ((word >> 5) & 0x1F) as usize;
+    let rd = (word & 0x1F) as usize;
+    let mask = fp_width_mask(width);
+    let src = (state.v[rn] as u64) & mask;
+    let result = match opcode {
+        0x00 => src,
+        0x01 => src & !(1u64 << (width - 1)),
+        0x02 => src ^ (1u64 << (width - 1)),
+        0x03 => {
+            let value = fp_lane_to_f64(src, width);
+            match width {
+                16 => u64::from(f64_to_half_bits(value.sqrt())),
+                32 => {
+                    let value = f32::from_bits(src as u32).sqrt();
+                    u64::from(value.to_bits())
+                }
+                64 => value.sqrt().to_bits(),
+                _ => unreachable!("validated floating-point width"),
+            }
+        }
+        0x04 | 0x05 | 0x07 => {
+            let dst_width = match (ftype, opcode) {
+                (0, 0x05) | (3, 0x05) => 64u32,
+                (1, 0x04) | (3, 0x04) => 32,
+                (0, 0x07) | (1, 0x07) => 16,
+                _ => return Err(unsupported(pc, word)),
+            };
+            let value = fp_lane_to_f64(src, width);
+            match dst_width {
+                16 => u64::from(f64_to_half_bits(value)),
+                32 => u64::from((value as f32).to_bits()),
+                64 => value.to_bits(),
+                _ => unreachable!("validated conversion width"),
+            }
+        }
+        0x08..=0x0F => {
+            if opcode == 0x0D {
+                return Err(unsupported(pc, word));
+            }
+            let value = fp_lane_to_f64(src, width);
+            let rounded = match opcode {
+                0x08 | 0x0E | 0x0F => value.round_ties_even(),
+                0x09 => value.ceil(),
+                0x0A => value.floor(),
+                0x0B => value.trunc(),
+                0x0C => value.round(),
+                _ => unreachable!("matched FRINT opcode"),
+            };
+            match width {
+                16 => u64::from(f64_to_half_bits(rounded)),
+                32 => u64::from((rounded as f32).to_bits()),
+                64 => rounded.to_bits(),
+                _ => unreachable!("validated floating-point width"),
+            }
+        }
+        _ => return Err(unsupported(pc, word)),
+    };
+    state.v[rd] = u128::from(result);
+    Ok(Step::Continue)
+}
+
 fn fp_two_source_arith(op: ScalarFpArithOp, lhs: u64, rhs: u64, width: u32) -> u64 {
     match width {
         16 => {
@@ -3580,9 +3820,8 @@ fn execute_fp_to_int_general(
     let (rounding, unsigned) = match opcode {
         0x20 => (FpToIntRounding::NearestEven, false),
         0x21 => (FpToIntRounding::NearestEven, true),
-        // FCVTAS/FCVTAU (0x24/0x25) remain unsupported: the existing fmov
-        // decoder test asserts the bit-cleared fmov encoding that aliases
-        // FCVTAS is unsupported.
+        0x24 => (FpToIntRounding::NearestAway, false),
+        0x25 => (FpToIntRounding::NearestAway, true),
         0x28 => (FpToIntRounding::PlusInf, false),
         0x29 => (FpToIntRounding::PlusInf, true),
         0x30 => (FpToIntRounding::MinusInf, false),
@@ -4787,6 +5026,28 @@ mod tests {
         let (state, _) = run(&[0xD53B_E000]); // mrs x0, cntfrq_el0
         assert_eq!(state.x[0], GUEST_COUNTER_HZ);
 
+        // FPCR/FPSR reset to zero, read zero-extended, and write low 32 bits.
+        let (state, _) = run(&[0xD53B_4400]); // mrs x0, fpcr
+        assert_eq!(state.x[0], 0);
+        let (state, _) = run_mem(&[0xD53B_4401], |state, _| {
+            state.fpcr = 0x00C0_0040;
+        });
+        assert_eq!(state.x[1], 0x00C0_0040);
+        let (state, _) = run_mem(&[0xD51B_4402], |state, _| {
+            state.x[2] = 0xFFFF_FFFF_00C0_0040;
+        });
+        assert_eq!(state.fpcr, 0x00C0_0040);
+        let (state, _) = run(&[0xD53B_4420]); // mrs x0, fpsr
+        assert_eq!(state.x[0], 0);
+        let (state, _) = run_mem(&[0xD53B_4421], |state, _| {
+            state.fpsr = 0x8000_001F;
+        });
+        assert_eq!(state.x[1], 0x8000_001F);
+        let (state, _) = run_mem(&[0xD51B_4422], |state, _| {
+            state.x[2] = 0x1234_5678_9ABC_DEF0;
+        });
+        assert_eq!(state.fpsr, 0x9ABC_DEF0);
+
         assert_unsupported(0xD51B_00E5); // msr dczid_el0, x5
         assert_unsupported(0xD53B_E0E5); // unknown system register read
         assert_unsupported(0xD51B_E000); // msr cntfrq_el0, x0
@@ -5160,6 +5421,277 @@ mod tests {
 
         assert_unsupported(0x0EA0_5BFF);
         assert_unsupported(0x0E60_5BFF);
+    }
+
+    #[test]
+    fn simd_two_register_misc_pairwise_long_add() {
+        let enc = |q: u32, u: u32, size: u32, opcode: u32, rn: u32, rd: u32| -> u32 {
+            (q << 30)
+                | (u << 29)
+                | 0x0E00_0000
+                | (size << 22)
+                | (0x10 << 17)
+                | (opcode << 12)
+                | (2 << 10)
+                | (rn << 5)
+                | rd
+        };
+
+        // Exact fault: uaddlp v31.8h, v31.16b.
+        assert_eq!(enc(1, 1, 0, 0x02, 31, 31), 0x6E20_2BFF);
+        let bytes = [
+            0xffu8, 0x01, 0x80, 0x80, 0x7f, 0x00, 0x00, 0x01, 0xfe, 0x02, 0x81, 0x7f, 0xaa,
+            0x55, 0x34, 0xcc,
+        ];
+        let (state, _) = run_mem(&[0x6E20_2BFF], |state, _| {
+            state.v[31] = u128::from_le_bytes(bytes);
+        });
+        assert_eq!(
+            state.v[31],
+            u128::from_le_bytes([
+                0x00, 0x01, 0x00, 0x01, 0x7f, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0xff,
+                0x00, 0x00, 0x01,
+            ])
+        );
+
+        // saddlp v31.8h, v31.16b — signed pairs, including -128 + -128.
+        let signed = enc(1, 0, 0, 0x02, 31, 31);
+        assert_eq!(signed, 0x4E20_2BFF);
+        let (state, _) = run_mem(&[signed], |state, _| {
+            state.v[31] = u128::from_le_bytes(bytes);
+        });
+        assert_eq!(
+            state.v[31],
+            u128::from_le_bytes([
+                0x00, 0x00, 0x00, 0xff, 0x7f, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
+                0xff, 0x00, 0x00,
+            ])
+        );
+
+        // All element sizes, signedness and vector widths.
+        let source = u128::from_le_bytes([
+            0x80, 0x7f, 0xff, 0x01, 0xfe, 0x02, 0x81, 0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+            0x70, 0xaa,
+        ]);
+        for size in 0..=2u32 {
+            let src_bits = 8u32 << size;
+            let dst_bits = src_bits * 2;
+            let src_mask = (1u64 << src_bits) - 1;
+            let dst_mask = if dst_bits == 64 {
+                u128::from(u64::MAX)
+            } else {
+                (1u128 << dst_bits) - 1
+            };
+            for q in 0..=1u32 {
+                for u in 0..=1u32 {
+                    for opcode in [0x02u32, 0x06] {
+                        let lanes = (if q == 1 { 128usize } else { 64 }) / dst_bits as usize;
+                        let operand = if q == 1 {
+                            source
+                        } else {
+                            u128::from(source as u64)
+                        };
+                        let old = u128::from_le_bytes([
+                            0x01, 0x80, 0xff, 0x7f, 0x55, 0xaa, 0x34, 0xcc, 0x12, 0x34, 0x56,
+                            0x78, 0x9a, 0xbc, 0xde, 0xf0,
+                        ]);
+                        let mut expected = 0u128;
+                        for lane in 0..lanes {
+                            let shift = lane * dst_bits as usize;
+                            let a = ((operand >> shift) as u64) & src_mask;
+                            let b = ((operand >> (shift + src_bits as usize)) as u64)
+                                & src_mask;
+                            let extend = |v: u64| -> i128 {
+                                if u == 1 {
+                                    i128::from(v)
+                                } else if v & (1u64 << (src_bits - 1)) != 0 {
+                                    i128::from((v | !src_mask) as i64)
+                                } else {
+                                    i128::from(v)
+                                }
+                            };
+                            let mut value = extend(a) + extend(b);
+                            if opcode == 0x06 {
+                                value += i128::from((old >> shift) as u64)
+                                    & dst_mask as i128;
+                            }
+                            expected |= ((value as u128) & dst_mask) << shift;
+                        }
+                        let word = enc(q, u, size, opcode, 1, 2);
+                        let (state, _) = run_mem(&[word], |state, _| {
+                            state.v[1] = operand;
+                            state.v[2] = old;
+                        });
+                        assert_eq!(
+                            state.v[2], expected,
+                            "word {word:#010x} q={q} u={u} size={size} opcode={opcode:#x}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Accumulate wraps at the destination element width; no saturation.
+        let sadalp = enc(1, 0, 0, 0x06, 1, 2);
+        assert_eq!(sadalp, 0x4E20_6822);
+        let (state, _) = run_mem(&[sadalp], |state, _| {
+            state.v[1] = u128::from_le_bytes([
+                0xff, 0xff, 0x01, 0x01, 0x80, 0x80, 0x7f, 0x7f, 0, 0, 0, 0, 0, 0, 0, 0,
+            ]);
+            state.v[2] = u128::from_le_bytes([
+                0xff, 0x00, 0xff, 0x7f, 0x00, 0x80, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0,
+            ]);
+        });
+        assert_eq!(
+            state.v[2],
+            u128::from_le_bytes([
+                0xfd, 0x00, 0x01, 0x80, 0x00, 0x7f, 0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+            ])
+        );
+
+        let uadalp = enc(1, 1, 0, 0x06, 1, 2);
+        assert_eq!(uadalp, 0x6E20_6822);
+        let (state, _) = run_mem(&[uadalp], |state, _| {
+            state.v[1] = u128::from_le_bytes([
+                0xff, 0xff, 0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ]);
+            state.v[2] = u128::from_le_bytes([
+                0xfe, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ]);
+        });
+        assert_eq!(
+            state.v[2],
+            u128::from_le_bytes([
+                0xfc, 0x01, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ])
+        );
+
+        // 64-bit destination vectors clear the upper half, including accumulate.
+        let sadalp64 = enc(0, 0, 0, 0x06, 1, 2);
+        let (state, _) = run_mem(&[sadalp64], |state, _| {
+            state.v[1] = u128::from_le_bytes([1, 0, 2, 0, 3, 0, 4, 0, 5, 6, 7, 8, 9, 10, 11, 12]);
+            state.v[2] = u128::MAX;
+        });
+        assert_eq!(state.v[2], u128::from(0x0003_0002_0001_0000u64));
+
+        // Reserved/undefined encodings: size 3 and scalar forms.
+        assert_unsupported(enc(0, 0, 3, 0x02, 1, 2));
+        assert_unsupported(enc(1, 1, 3, 0x02, 1, 2));
+        assert_unsupported(enc(0, 1, 3, 0x06, 1, 2));
+        assert_unsupported(enc(1, 0, 3, 0x06, 1, 2));
+        assert_unsupported(enc(1, 0, 3, 0x02, 1, 2) | (1 << 28));
+        assert_unsupported(enc(1, 0, 0, 0x02, 1, 2) | (1 << 28));
+        assert_unsupported(enc(1, 1, 3, 0x06, 1, 2) | (1 << 28));
+        assert_unsupported(enc(1, 1, 0, 0x06, 1, 2) | (1 << 28));
+    }
+
+    #[test]
+    fn simd_vector_indexed_element_mul() {
+        let enc = |q: u32,
+                   u: u32,
+                   size: u32,
+                   l: u32,
+                   m: u32,
+                   rm: u32,
+                   opcode: u32,
+                   h: u32,
+                   rn: u32,
+                   rd: u32|
+         -> u32 {
+            (q << 30)
+                | (u << 29)
+                | 0x0F00_0000
+                | (size << 22)
+                | (l << 21)
+                | (m << 20)
+                | (rm << 16)
+                | (opcode << 12)
+                | (h << 11)
+                | (rn << 5)
+                | rd
+        };
+
+        // Exact fault: mul v31.4s, v31.4s, v25.s[0].
+        assert_eq!(enc(1, 0, 2, 0, 1, 9, 8, 0, 31, 31), 0x4F99_83FF);
+        let (state, _) = run_mem(&[0x4F99_83FF], |state, _| {
+            state.v[31] = u128::from(1u32)
+                | (u128::from(2u32) << 32)
+                | (u128::from(0x8000_0000u32) << 64)
+                | (u128::from(0xFFFF_FFFFu32) << 96);
+            state.v[25] = u128::from(3u32) | (u128::from(7u32) << 32);
+        });
+        assert_eq!(
+            state.v[31],
+            u128::from(3u32)
+                | (u128::from(6u32) << 32)
+                | (u128::from(0x8000_0000u32) << 64)
+                | (u128::from(0xFFFF_FFFD_u32) << 96)
+        );
+
+        // Index selection for 32-bit elements uses H:L; M is Vm's high bit.
+        let idx1 = enc(1, 0, 2, 1, 1, 9, 8, 0, 31, 30);
+        let (state, _) = run_mem(&[idx1], |state, _| {
+            state.v[31] = u128::from(5u32);
+            state.v[25] = u128::from(7u32) | (u128::from(9u32) << 32);
+        });
+        assert_eq!(state.v[30], u128::from(45u32));
+        let idx3 = enc(1, 0, 2, 1, 1, 9, 8, 1, 31, 30);
+        let (state, _) = run_mem(&[idx3], |state, _| {
+            state.v[31] = u128::from(5u32);
+            state.v[25] = u128::from(7u32) | (u128::from(11u32) << 96);
+        });
+        assert_eq!(state.v[30], u128::from(55u32));
+
+        // 64-bit forms clear the upper half of the destination register.
+        let mul2s = enc(0, 0, 2, 0, 0, 4, 8, 0, 3, 2);
+        let (state, _) = run_mem(&[mul2s], |state, _| {
+            state.v[3] = u128::from(3u32)
+                | (u128::from(4u32) << 32)
+                | (u128::MAX << 64);
+            state.v[4] = u128::from(5u32) | (u128::MAX << 32);
+            state.v[2] = u128::MAX;
+        });
+        assert_eq!(state.v[2], u128::from(15u32) | (u128::from(20u32) << 32));
+
+        // 16-bit indexed form: index = H:L:M, Vm comes from the 4-bit Rm field.
+        let mul4h = enc(0, 0, 1, 0, 0, 7, 8, 0, 1, 2);
+        let (state, _) = run_mem(&[mul4h], |state, _| {
+            state.v[1] = u128::from(2u16)
+                | (u128::from(0x8000u16) << 16)
+                | (u128::from(0xFFFFu16) << 32)
+                | (u128::from(4u16) << 48);
+            state.v[7] = u128::from(3u16);
+            state.v[2] = u128::MAX;
+        });
+        assert_eq!(state.v[2], u128::from(0x000C_FFFD_8000_0006u64));
+
+        let index6 = enc(0, 0, 1, 1, 0, 7, 8, 1, 1, 2);
+        let (state, _) = run_mem(&[index6], |state, _| {
+            state.v[1] = u128::from(1u16)
+                | (u128::from(2u16) << 16)
+                | (u128::from(3u16) << 32)
+                | (u128::from(4u16) << 48);
+            state.v[7] = u128::from(5u16) << 96;
+            state.v[2] = u128::MAX;
+        });
+        assert_eq!(state.v[2], u128::from(0x0014_000F_000A_0005u64));
+
+        let index7 = enc(0, 0, 1, 1, 1, 7, 8, 1, 1, 2);
+        let (state, _) = run_mem(&[index7], |state, _| {
+            state.v[1] = u128::from(1u16)
+                | (u128::from(2u16) << 16)
+                | (u128::from(3u16) << 32)
+                | (u128::from(4u16) << 48);
+            state.v[7] = u128::from(2u16) << 112;
+            state.v[2] = u128::MAX;
+        });
+        assert_eq!(state.v[2], u128::from(0x0008_0006_0004_0002u64));
+
+        // Invalid/unsupported encodings.
+        assert_unsupported(enc(1, 0, 0, 0, 0, 1, 8, 0, 2, 3));
+        assert_unsupported(enc(1, 0, 3, 0, 0, 1, 8, 0, 2, 3));
+        assert_unsupported(enc(1, 0, 2, 0, 0, 1, 0, 0, 2, 3));
+        assert_unsupported(enc(1, 1, 2, 0, 0, 1, 8, 0, 2, 3));
     }
 
     #[test]
@@ -5652,6 +6184,82 @@ mod tests {
     }
 
     #[test]
+    fn simd_three_same_mul() {
+        let make = |q: u32, u: u32, op: u32, size: u32, rn: u32, rm: u32, rd: u32| -> u32 {
+            (q << 30)
+                | (u << 29)
+                | 0x0E20_0400
+                | (size << 22)
+                | (rm << 16)
+                | (op << 11)
+                | (rn << 5)
+                | rd
+        };
+
+        // Exact fault: mul v31.2s, v31.2s, v28.2s.
+        assert_eq!(make(0, 0, 0x13, 2, 31, 28, 31), 0x0EBC_9FFF);
+        let (state, _) = run_mem(&[0x0EBC_9FFF], |state, _| {
+            state.v[31] = u128::from(0x8000_0000u32) | (u128::from(0xFFFF_FFFFu32) << 32);
+            state.v[28] = u128::from(3u32) | (u128::from(2u32) << 32);
+        });
+        assert_eq!(
+            state.v[31],
+            u128::from(0x8000_0000u32) | (u128::from(0xFFFF_FFFEu32) << 32)
+        );
+
+        // 8-bit, 16-bit and 64-bit elements, 64- and 128-bit vectors.
+        let (state, _) = run_mem(&[make(1, 0, 0x13, 0, 1, 2, 3)], |state, _| {
+            state.v[1] = u128::from_le_bytes([
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            ]);
+            state.v[2] = u128::from_le_bytes([
+                15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+            ]);
+        });
+        assert_eq!(
+            state.v[3],
+            u128::from_le_bytes([0, 14, 26, 36, 44, 50, 54, 56, 56, 54, 50, 44, 36, 26, 14, 0])
+        );
+
+        let (state, _) = run_mem(&[make(0, 0, 0x13, 1, 1, 2, 3)], |state, _| {
+            state.v[1] = u128::from(0x8001u16)
+                | (u128::from(3u16) << 16)
+                | (u128::from(0x1111u16) << 32)
+                | (u128::from(0x2222u16) << 48)
+                | (u128::MAX << 64);
+            state.v[2] = u128::from(2u16)
+                | (u128::from(4u16) << 16)
+                | (u128::from(5u16) << 32)
+                | (u128::from(7u16) << 48);
+            state.v[3] = u128::MAX;
+        });
+        assert_eq!(
+            state.v[3],
+            u128::from(0x0002u16)
+                | (u128::from(12u16) << 16)
+                | (u128::from(0x5555u16) << 32)
+                | (u128::from(0xEEEEu16) << 48)
+        );
+
+        let (state, _) = run_mem(&[make(1, 0, 0x13, 3, 1, 2, 3)], |state, _| {
+            state.v[1] = u128::from(0x8000_0000_0000_0001u64)
+                | (u128::from(7u64) << 64);
+            state.v[2] = u128::from(2u64) | (u128::from(3u64) << 64);
+        });
+        assert_eq!(
+            state.v[3],
+            u128::from(2u64) | (u128::from(21u64) << 64)
+        );
+
+        // Reserved/undefined encodings.
+        assert_unsupported(make(1, 1, 0x13, 2, 1, 2, 3));
+        assert_unsupported(make(0, 0, 0x13, 3, 1, 2, 3) & !(1 << 30));
+        let scalar =
+            0x5E00_0000 | (3 << 22) | (1 << 21) | (0x13 << 11) | (1 << 10) | (1 << 5) | 2;
+        assert_unsupported(scalar); // scalar form has no MUL encoding
+    }
+
+    #[test]
     fn simd_scalar_pairwise_addp() {
         let enc = |u: u32, o1: u32, sz: u32, op: u32, rn: u32, rd: u32| -> u32 {
             0x5E00_0000
@@ -6111,6 +6719,8 @@ mod tests {
         let ops = [
             (0x20u32, false, 0u8),
             (0x21, true, 0),
+            (0x24, false, 1),
+            (0x25, true, 1),
             (0x28, false, 2),
             (0x29, true, 2),
             (0x30, false, 3),
@@ -6519,8 +7129,158 @@ mod tests {
         assert_unsupported(0x9E26_03E0);
         assert_unsupported(0x1EA6_03E0);
         assert_unsupported(0x9EA6_03E0);
-        assert_unsupported(0x1E26_03E0 & !(1 << 17));
         assert_unsupported(0x1E26_03E0 & !(1 << 21));
+    }
+
+    #[test]
+    fn fmov_top_half_of_simd_register() {
+        // Exact fault: fmov v0.d[1], x3.
+        let (state, _) = run_mem(&[0x9EAF_0060], |state, _| {
+            state.v[0] = u128::from(0x1111_2222_3333_4444u64);
+            state.x[3] = 0xDEAD_BEEF_CAFE_BABE;
+        });
+        assert_eq!(
+            state.v[0],
+            u128::from(0x1111_2222_3333_4444u64)
+                | (u128::from(0xDEAD_BEEF_CAFE_BABEu64) << 64)
+        );
+
+        // Source XZR writes zero to the top half and preserves the low half.
+        let (state, _) = run_mem(&[0x9EAF_03E0], |state, _| {
+            state.v[0] = u128::MAX;
+        });
+        assert_eq!(state.v[0], u128::from(u64::MAX));
+
+        // Direction bit16 clear: fmov x3, v0.d[1].
+        let (state, _) = run_mem(&[0x9EAE_0003], |state, _| {
+            state.v[0] = u128::from(0x0123_4567_89AB_CDEFu64)
+                | (u128::from(0xFEDC_BA98_7654_3210u64) << 64);
+            state.x[3] = 0;
+        });
+        assert_eq!(state.x[3], 0xFEDC_BA98_7654_3210);
+
+        // Destination XZR discards the read.
+        let (state, _) = run_mem(&[0x9EAE_001F], |state, _| {
+            state.v[0] = u128::MAX;
+            state.x[30] = 0x5555_5555_5555_5555;
+        });
+        assert_eq!(state.x[30], 0x5555_5555_5555_5555);
+
+        // Low bits outside the encoding are reserved.
+        assert_unsupported(0x9EAF_0060 | (1 << 10));
+    }
+
+    #[test]
+    fn fp_one_source_encodings() {
+        let enc = |ftype: u32, op: u32, rn: u32, rd: u32| -> u32 {
+            0x1E20_4000 | (ftype << 22) | (op << 15) | (rn << 5) | rd
+        };
+        // Exact fault: fcvt d0, s0.
+        assert_eq!(enc(0, 0x05, 0, 0), 0x1E22_C000);
+        let (state, _) = run_mem(&[0x1E22_C000], |state, _| {
+            state.v[0] = u128::from(1.5f32.to_bits()) | (u128::MAX << 32);
+        });
+        assert_eq!(state.v[0], u128::from(1.5f64.to_bits()));
+
+        // FCVT across all three precisions.
+        let check = |word: u32, input: u64, expected: u64| {
+            let (state, _) = run_mem(&[word], |state, _| {
+                state.v[1] = u128::from(input) | (u128::MAX << 64);
+            });
+            assert_eq!(state.v[2], u128::from(expected), "word {word:#010x}");
+        };
+        check(enc(0, 0x05, 1, 2), 0x3FC0_0000, 0x3FF8_0000_0000_0000);
+        check(enc(3, 0x05, 1, 2), 0x3E00, 0x3FF8_0000_0000_0000);
+        check(enc(1, 0x04, 1, 2), 0x3FF8_0000_0000_0000, 0x3FC0_0000);
+        check(enc(3, 0x04, 1, 2), 0x3E00, 0x3FC0_0000);
+        check(enc(0, 0x07, 1, 2), 0x3FC0_0000, 0x3E00);
+        check(enc(1, 0x07, 1, 2), 0x3FF8_0000_0000_0000, 0x3E00);
+        // Overflow to infinity and underflow to zero on narrowing.
+        check(enc(1, 0x07, 1, 2), 0x47F0_0000_0000_0000, 0x7C00);
+        check(enc(1, 0x04, 1, 2), 0x3690_0000_0000_0000, 0);
+        // NaN conversion stays NaN.
+        let (state, _) = run_mem(&[enc(0, 0x05, 1, 2)], |state, _| {
+            state.v[1] = u128::from(0x7FC0_0000u32);
+        });
+        assert!(f64::from_bits(state.v[2] as u64).is_nan());
+
+        // FMOV/FABS/FNEG copy and flip the sign bit only, zeroing upper bits.
+        let (state, _) = run_mem(&[enc(0, 0x00, 1, 2)], |state, _| {
+            state.v[1] = u128::from(0x8000_0001u32) | (u128::MAX << 32);
+            state.v[2] = u128::MAX;
+        });
+        assert_eq!(state.v[2], u128::from(0x8000_0001u32));
+        let (state, _) = run_mem(&[enc(1, 0x01, 1, 2)], |state, _| {
+            state.v[1] = u128::from((-2.0f64).to_bits());
+        });
+        assert_eq!(state.v[2], u128::from(2.0f64.to_bits()));
+        let (state, _) = run_mem(&[enc(3, 0x02, 1, 2)], |state, _| {
+            state.v[1] = u128::from(0x3C00u16);
+        });
+        assert_eq!(state.v[2], u128::from(0xBC00u16));
+
+        // FSQRT for single, double and half.
+        let (state, _) = run_mem(&[enc(0, 0x03, 1, 2)], |state, _| {
+            state.v[1] = u128::from(9.0f32.to_bits());
+        });
+        assert_eq!(state.v[2], u128::from(3.0f32.to_bits()));
+        let (state, _) = run_mem(&[enc(1, 0x03, 1, 2)], |state, _| {
+            state.v[1] = u128::from(2.25f64.to_bits());
+        });
+        assert_eq!(state.v[2], u128::from(1.5f64.to_bits()));
+        let (state, _) = run_mem(&[enc(3, 0x03, 1, 2)], |state, _| {
+            state.v[1] = u128::from(0x4400u16); // 4.0
+        });
+        assert_eq!(state.v[2], u128::from(0x4000u16)); // 2.0
+
+        // FRINTN/P/M/Z/A/X/I for doubles.
+        for (op, input, expected) in [
+            (0x08u32, 2.5f64, 2.0f64),
+            (0x08, 3.5, 4.0),
+            (0x09, 2.1, 3.0),
+            (0x0A, 2.9, 2.0),
+            (0x0B, -2.9, -2.0),
+            (0x0C, 2.5, 3.0),
+            (0x0C, -2.5, -3.0),
+            (0x0E, 2.5, 2.0),
+            (0x0F, 3.5, 4.0),
+        ] {
+            let (state, _) = run_mem(&[enc(1, op, 1, 2)], |state, _| {
+                state.v[1] = u128::from(input.to_bits());
+            });
+            assert_eq!(
+                state.v[2],
+                u128::from(expected.to_bits()),
+                "op {op:#x} input {input}"
+            );
+        }
+
+        // Invalid/reserved encodings.
+        assert_unsupported(enc(2, 0x00, 1, 2));
+        assert_unsupported(enc(1, 0x05, 1, 2));
+        assert_unsupported(enc(0, 0x04, 1, 2));
+        assert_unsupported(enc(3, 0x07, 1, 2));
+        assert_unsupported(enc(1, 0x06, 1, 2));
+        assert_unsupported(enc(0, 0x0D, 1, 2));
+        assert_unsupported(enc(1, 0x10, 1, 2));
+        assert_unsupported(enc(0, 0x20, 1, 2));
+    }
+
+    #[test]
+    fn fp_to_int_general_round_to_nearest_away() {
+        // 0x1E24_03E0 / 0x1E25_03E0 alias bit-cleared fmov: FCVTAS/FCVTAU w0, s31.
+        for (word, bits, expected) in [
+            (0x1E24_03E0u32, 2.5f32.to_bits(), 3u64),
+            (0x1E24_03E0, (-2.5f32).to_bits(), (-3i64) as u64 & 0xFFFF_FFFF),
+            (0x1E25_03E0, 2.5f32.to_bits(), 3),
+            (0x1E25_03E0, (-2.5f32).to_bits(), 0),
+        ] {
+            let (state, _) = run_mem(&[word], |state, _| {
+                state.v[31] = u128::from(bits) | (u128::MAX << 32);
+                state.x[0] = 0xDEAD_BEEF;
+            });
+            assert_eq!(state.x[0], expected, "word {word:#010x} bits {bits:#010x}");
+        }
     }
 
     #[test]

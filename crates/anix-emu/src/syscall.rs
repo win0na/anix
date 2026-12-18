@@ -589,6 +589,15 @@ pub struct Kernel<H: Host> {
     active_externals: BTreeSet<Pid>,
     /// Round-robin cursor for the process table scheduler.
     schedule_cursor: Pid,
+    /// Whether the process table gets the next instruction when the root
+    /// process also has a runnable thread.
+    pub(crate) table_turn: bool,
+    /// Number of threads parked in blocking `ppoll`.
+    pub(crate) poll_waiters: usize,
+    /// Number of threads parked in blocking `read`.
+    pub(crate) read_waiters: usize,
+    /// Instructions until the next readiness check for parked waiters.
+    pub(crate) poll_check_countdown: u32,
     boot: Instant,
     boot_epoch: u64,
 }
@@ -608,6 +617,10 @@ impl<H: Host> Kernel<H> {
             next_pid: 1000,
             active_externals: BTreeSet::new(),
             schedule_cursor: 0,
+            table_turn: false,
+            poll_waiters: 0,
+            read_waiters: 0,
+            poll_check_countdown: 0,
             boot: Instant::now(),
             boot_epoch,
         }
@@ -1136,6 +1149,16 @@ impl<H: Host> Kernel<H> {
         let mut data = vec![0u8; count as usize];
         let read = match self.read_fd_bytes(process, fd, &mut data) {
             Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock
+                && (process.in_table() || self.has_runnable_table()) =>
+            {
+                let thread = process.current_thread_mut();
+                thread.read_wait = Some(crate::process::ReadWait { fd, buffer, count });
+                thread.blocked = true;
+                self.read_waiters += 1;
+                self.poll_check_countdown = 1;
+                return 0;
+            }
             Err(err) => return -(io_errno(&err)) as i64,
         };
         if process.memory.write(buffer, &data[..read]).is_err() {

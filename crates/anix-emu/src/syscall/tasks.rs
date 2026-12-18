@@ -1347,6 +1347,34 @@ mod tests {
     }
 
     #[test]
+    fn run_slice_gives_forked_child_turns_while_parent_spins() {
+        let (_temp, mut kernel, mut process) = setup("fork-fair");
+        process
+            .memory
+            .protect(SCRATCH, PAGE_SIZE, Permissions::READ_WRITE_EXECUTE)
+            .unwrap();
+        process.memory.write(SCRATCH, &child_write_exit_code(7)).unwrap();
+        process.memory.write_u32(SCRATCH + 0x200, 0x1400_0000).unwrap();
+        let child_pid = call(
+            &mut kernel,
+            &mut process,
+            nr::CLONE,
+            [SIGCHLD as u64, 0, 0, 0, 0, 0],
+        ) as u32;
+        process.current_thread_mut().cpu.pc = SCRATCH + 0x200;
+        for _ in 0..200 {
+            assert_eq!(
+                process.run_slice(1, &mut kernel),
+                RunOutcome::BudgetExhausted
+            );
+        }
+        assert_eq!(kernel.host.stdout, b"ok\n");
+        let child = kernel.process(child_pid).expect("zombie child");
+        assert!(child.is_exited());
+        assert_eq!(child.exit_status(), Some(7));
+    }
+
+    #[test]
     fn fork_child_writes_then_exits_and_parent_wait4_reaps_it() {
         let (_temp, mut kernel, mut process) = setup("fork-wait");
         process

@@ -3,18 +3,19 @@
 //! aarch64 has no `poll` syscall; libc implements `poll(2)` on top of
 //! `ppoll`, so that is the one translated here.
 //!
-//! The runtime never blocks a host thread, so `ppoll` does not wait: it
-//! validates the timeout and the temporary signal mask, then reports the
-//! readiness it can see. When nothing is ready it returns `0` immediately,
-//! as if the timeout had expired, whatever its value. Callers that need to
-//! wait re-poll. Regular files are always ready; the terminal and pipes
-//! report what is buffered; sockets report whether I/O would make progress.
+//! The runtime never blocks a host thread: when another guest context can
+//! run, an infinite `ppoll` parks the calling guest thread until a watched
+//! descriptor becomes ready (or a peer closes). With no other runnable
+//! context, or for finite timeouts, it reports the readiness it can see and
+//! returns `0` immediately when nothing is ready. Regular files are always
+//! ready; the terminal and pipes report what is buffered; sockets report
+//! whether I/O would make progress.
 
 use crate::event::EPOLLRDHUP;
 use crate::host::Host;
-use crate::process::{FileDescriptor, Process};
+use crate::process::{FileDescriptor, Pid, PollWait, Process};
 
-use super::{errno, Kernel};
+use super::{errno, lock_file, Kernel};
 
 /// `POLLIN`.
 pub const POLLIN: i16 = 0x1;
@@ -47,7 +48,8 @@ impl<H: Host> Kernel<H> {
         if nfds > MAX_POLL_FDS {
             return -(errno::EINVAL) as i64;
         }
-        if timeout != 0 {
+        let infinite = timeout == 0;
+        if !infinite {
             if let Err(errno) = super::tasks::read_timespec(process, timeout) {
                 return -(errno) as i64;
             }
@@ -63,17 +65,34 @@ impl<H: Host> Kernel<H> {
             // The temporary mask is not applied: the runtime never delivers
             // signals, so there is nothing for it to affect.
         }
+        let ready = match self.poll_results(process, fds, nfds) {
+            Ok(ready) => ready,
+            Err(errno) => return -(errno as i64),
+        };
+        if ready == 0 && infinite && (process.in_table() || self.has_runnable_table()) {
+            let thread = process.current_thread_mut();
+            thread.poll_wait = Some(PollWait { fds_addr: fds, nfds });
+            thread.blocked = true;
+            self.poll_waiters += 1;
+            self.poll_check_countdown = 1;
+        }
+        ready as i64
+    }
+
+    /// Evaluates a `pollfd` array, writes its `revents`, and returns the count
+    /// of descriptors with events.
+    fn poll_results(&mut self, process: &mut Process, fds: u64, nfds: u64) -> Result<i32, i32> {
         let mut ready = 0;
         for index in 0..nfds {
             let Some(at) = index
                 .checked_mul(POLLFD_SIZE)
                 .and_then(|offset| fds.checked_add(offset))
             else {
-                return -(errno::EFAULT) as i64;
+                return Err(errno::EFAULT);
             };
             let mut entry = [0u8; POLLFD_SIZE as usize];
             if process.memory.read(at, &mut entry).is_err() {
-                return -(errno::EFAULT) as i64;
+                return Err(errno::EFAULT);
             }
             let fd = i32::from_le_bytes(entry[0..4].try_into().expect("4 bytes"));
             let events = i16::from_le_bytes([entry[4], entry[5]]);
@@ -86,10 +105,128 @@ impl<H: Host> Kernel<H> {
                 .write(at + 6, &revents.to_le_bytes())
                 .is_err()
             {
-                return -(errno::EFAULT) as i64;
+                return Err(errno::EFAULT);
             }
         }
-        ready
+        Ok(ready)
+    }
+
+    /// Wakes threads whose blocking `ppoll` now has a ready descriptor.
+    pub(crate) fn try_complete_poll_waits(&mut self, process: &mut Process) {
+        if process.is_exited() {
+            let count = process
+                .threads()
+                .iter()
+                .filter(|thread| thread.poll_wait.is_some())
+                .count();
+            for thread in process.threads_mut() {
+                thread.poll_wait = None;
+                thread.blocked = false;
+            }
+            self.poll_waiters = self.poll_waiters.saturating_sub(count);
+            return;
+        }
+        let thread_count = process.threads().len();
+        for index in 0..thread_count {
+            let Some(wait) = process.threads()[index].poll_wait else {
+                continue;
+            };
+            let result = self.poll_results(process, wait.fds_addr, wait.nfds);
+            let complete = match &result {
+                Ok(count) => *count > 0,
+                Err(_) => true,
+            };
+            if !complete {
+                continue;
+            }
+            let value = match result {
+                Ok(count) => count as i64,
+                Err(errno) => -(errno as i64),
+            };
+            let thread = &mut process.threads_mut()[index];
+            thread.poll_wait = None;
+            thread.blocked = false;
+            thread.cpu.x[0] = value as u64;
+            self.poll_waiters = self.poll_waiters.saturating_sub(1);
+        }
+    }
+
+    /// Wakes threads whose blocking `read` can now make progress.
+    pub(crate) fn try_complete_read_waits(&mut self, process: &mut Process) {
+        if process.is_exited() {
+            let count = process
+                .threads()
+                .iter()
+                .filter(|thread| thread.read_wait.is_some())
+                .count();
+            for thread in process.threads_mut() {
+                thread.read_wait = None;
+                thread.blocked = false;
+            }
+            self.read_waiters = self.read_waiters.saturating_sub(count);
+            return;
+        }
+        let thread_count = process.threads().len();
+        for index in 0..thread_count {
+            let Some(wait) = process.threads()[index].read_wait else {
+                continue;
+            };
+            let mut data = vec![0u8; wait.count as usize];
+            let value = match self.read_fd_bytes(process, wait.fd, &mut data) {
+                Ok(read) => {
+                    if process.memory.write(wait.buffer, &data[..read]).is_err() {
+                        -(errno::EFAULT) as i64
+                    } else {
+                        read as i64
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(err) => -(super::io_errno(&err)) as i64,
+            };
+            let thread = &mut process.threads_mut()[index];
+            thread.read_wait = None;
+            thread.blocked = false;
+            thread.cpu.x[0] = value as u64;
+            self.read_waiters = self.read_waiters.saturating_sub(1);
+        }
+    }
+
+    /// Wakes blocked `read` waiters in the process table.
+    pub(crate) fn try_complete_table_reads(&mut self) {
+        if self.read_waiters == 0 {
+            return;
+        }
+        let pids: Vec<Pid> = self
+            .processes
+            .iter()
+            .filter(|(_, process)| process.has_read_waiters())
+            .map(|(pid, _)| pid)
+            .collect();
+        for pid in pids {
+            if let Some(mut process) = self.processes.remove(pid) {
+                self.try_complete_read_waits(&mut process);
+                self.processes.insert(pid, process);
+            }
+        }
+    }
+
+    /// Wakes blocked `ppoll` waiters in the process table.
+    pub(crate) fn try_complete_table_polls(&mut self) {
+        if self.poll_waiters == 0 {
+            return;
+        }
+        let pids: Vec<Pid> = self
+            .processes
+            .iter()
+            .filter(|(_, process)| process.has_poll_waiters())
+            .map(|(pid, _)| pid)
+            .collect();
+        for pid in pids {
+            if let Some(mut process) = self.processes.remove(pid) {
+                self.try_complete_poll_waits(&mut process);
+                self.processes.insert(pid, process);
+            }
+        }
     }
 
     /// Readiness of one descriptor, filtered to the requested events.
@@ -117,8 +254,26 @@ pub(super) fn descriptor_ready<H: Host>(host: &mut H, descriptor: &FileDescripto
             }
         }
         FileDescriptor::Stdout | FileDescriptor::Stderr => ready |= POLLOUT as u32,
-        // Regular files never block.
-        FileDescriptor::File(_) => ready |= (POLLIN | POLLOUT) as u32,
+        // Regular files never block; synthetic devices report buffered data.
+        FileDescriptor::File(file) => {
+            let guard = lock_file(file);
+            if let Some((readable, writable, hangup, error)) = guard.device_readiness() {
+                if readable {
+                    ready |= POLLIN as u32;
+                }
+                if writable {
+                    ready |= POLLOUT as u32;
+                }
+                if hangup {
+                    ready |= POLLHUP as u32;
+                }
+                if error {
+                    ready |= POLLERR as u32;
+                }
+            } else {
+                ready |= (POLLIN | POLLOUT) as u32;
+            }
+        }
         FileDescriptor::PipeRead(end) => {
             if end.is_readable() {
                 ready |= POLLIN as u32;
@@ -181,6 +336,7 @@ pub(super) fn descriptor_ready<H: Host>(host: &mut H, descriptor: &FileDescripto
 mod tests {
     use super::super::nr;
     use super::super::test_support::{call, setup};
+    use crate::pipe::PipeEnd;
     use super::*;
 
     fn write_pollfd(process: &mut Process, at: u64, fd: i32, events: i16) {
@@ -376,4 +532,67 @@ mod tests {
         assert!(revents & POLLIN != 0);
         assert!(revents & POLLHUP != 0);
     }
+    #[test]
+    fn blocking_poll_parks_until_a_descriptor_is_ready() {
+        let (_temp, mut kernel, mut process) = setup("ppoll-block");
+        let (read, mut write) = PipeEnd::new(16);
+        let fd = process
+            .fds
+            .insert(FileDescriptor::PipeRead(read))
+            .unwrap();
+        let child = process.fork_child(1000, process.pid());
+        kernel.processes.insert(1000, child);
+        write_pollfd(&mut process, 0x1000, fd, POLLIN);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0x1000, 1, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert!(process.current_thread().blocked);
+        assert_eq!(kernel.poll_waiters, 1);
+        write.write(b"x").unwrap();
+        kernel.try_complete_poll_waits(&mut process);
+        assert!(!process.current_thread().blocked);
+        assert!(process.current_thread().poll_wait.is_none());
+        assert_eq!(process.current_thread().cpu.x[0], 1);
+        assert_eq!(read_revents(&process, 0x1000), POLLIN);
+        assert_eq!(kernel.poll_waiters, 0);
+    }
+
+    #[test]
+    fn blocking_read_parks_until_data_is_available() {
+        let (_temp, mut kernel, mut process) = setup("read-block");
+        let (read, mut write) = PipeEnd::new(16);
+        let fd = process
+            .fds
+            .insert(FileDescriptor::PipeRead(read))
+            .unwrap();
+        let child = process.fork_child(1000, process.pid());
+        kernel.processes.insert(1000, child);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::READ,
+                [fd as u64, 0x1000, 4, 0, 0, 0]
+            ),
+            0
+        );
+        assert!(process.current_thread().blocked);
+        assert_eq!(kernel.read_waiters, 1);
+        write.write(b"ab").unwrap();
+        kernel.try_complete_read_waits(&mut process);
+        assert!(!process.current_thread().blocked);
+        assert!(process.current_thread().read_wait.is_none());
+        assert_eq!(process.current_thread().cpu.x[0], 2);
+        let mut got = [0u8; 2];
+        process.memory.read(0x1000, &mut got).unwrap();
+        assert_eq!(&got, b"ab");
+        assert_eq!(kernel.read_waiters, 0);
+    }
+
 }
