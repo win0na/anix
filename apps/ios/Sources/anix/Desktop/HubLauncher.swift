@@ -19,49 +19,62 @@ struct HubLauncher: View {
     @Binding var isManagementSidebarPresented: Bool
 
     var body: some View {
-        NavigationStack {
-            List {
-                workspaceSection
-                windowsSection
-                hostsSection
-                runtimeSection
-            }
-            .navigationTitle("anix")
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarLeading) {
-                    Button("Terminal", systemImage: "terminal") {
-                        isTerminalPresented = true
-                    }
-                    Button("Files", systemImage: "folder") {
-                        isFilesBrowserPresented = true
-                    }
+        ZStack(alignment: .trailing) {
+            NavigationStack {
+                List {
+                    workspaceSection
+                    windowsSection
+                    hostsSection
+                    runtimeSection
                 }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        isCommandPalettePresented = true
-                    } label: {
-                        Image(systemName: "magnifyingglass")
+                .navigationTitle("anix")
+                .toolbar {
+                    ToolbarItemGroup(placement: .topBarLeading) {
+                        Button("Terminal", systemImage: "terminal") {
+                            isTerminalPresented = true
+                        }
+                        Button("Files", systemImage: "folder") {
+                            isFilesBrowserPresented = true
+                        }
                     }
-                    .accessibilityLabel("Command palette")
-                    .accessibilityIdentifier("commandPaletteButton")
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button {
+                            isCommandPalettePresented = true
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                        }
+                        .accessibilityLabel("Command palette")
+                        .accessibilityIdentifier("commandPaletteButton")
 
-                    Menu {
-                        Button("Management", systemImage: "sidebar.right") {
-                            isManagementSidebarPresented = true
+                        Menu {
+                            Button("Management", systemImage: "sidebar.right") {
+                                isManagementSidebarPresented = true
+                            }
+                            Button("Quick Settings", systemImage: "gearshape") {
+                                isQuickSettingsPresented = true
+                            }
+                            Button("Host Manager", systemImage: "server.rack") {
+                                isHostManagerPresented = true
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
                         }
-                        Button("Quick Settings", systemImage: "gearshape") {
-                            isQuickSettingsPresented = true
-                        }
-                        Button("Host Manager", systemImage: "server.rack") {
-                            isHostManagerPresented = true
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
+                        .accessibilityLabel("More")
                     }
-                    .accessibilityLabel("More")
                 }
+            }
+
+            if isManagementSidebarPresented {
+                ManagementSidebarOverlay(
+                    isPresented: $isManagementSidebarPresented,
+                    isHostManagerPresented: $isHostManagerPresented,
+                    isQuickSettingsPresented: $isQuickSettingsPresented
+                )
+                .ignoresSafeArea()
+                .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
+        .animation(.snappy, value: isManagementSidebarPresented)
     }
 
     private var workspaceSection: some View {

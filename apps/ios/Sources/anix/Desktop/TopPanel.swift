@@ -76,11 +76,12 @@ struct TopPanel: View {
             Button {
                 isManagementSidebarPresented = true
             } label: {
-                StatusChip(
-                    systemImage: "desktopcomputer",
-                    text: model.activeHost?.name ?? "Local",
-                    accessibilityLabel: "Host"
-                )
+                Label(model.activeHost?.name ?? "Local", systemImage: "desktopcomputer")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Management")

@@ -59,14 +59,6 @@ struct DesktopRoot: View {
             }
         }
         .focusedSceneValue(\.shellCommandActions, shellCommandActions)
-        .inspector(isPresented: $isManagementSidebarPresented) {
-            ManagementSidebar(
-                isHostManagerPresented: $isHostManagerPresented,
-                isQuickSettingsPresented: $isQuickSettingsPresented
-            )
-            .environment(model)
-        }
-        .inspectorColumnWidth(min: 280, ideal: 320, max: 380)
         .sheet(isPresented: $isQuickSettingsPresented) {
             QuickSettingsView()
                 .environment(model)

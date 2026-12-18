@@ -34,18 +34,31 @@ struct DesktopScene: View {
 
                 Spacer(minLength: 12)
 
-                Group {
-                    if isLauncherVisible {
-                        LauncherOverview(
-                            sceneActions: sceneActions,
-                            isTerminalPresented: $isTerminalPresented
-                        )
+                ZStack(alignment: .trailing) {
+                    Group {
+                        if isLauncherVisible {
+                            LauncherOverview(
+                                sceneActions: sceneActions,
+                                isTerminalPresented: $isTerminalPresented
+                            )
                             .transition(.opacity)
-                    } else {
-                        DesktopCanvas()
+                        } else {
+                            DesktopCanvas()
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if isManagementSidebarPresented {
+                        ManagementSidebarOverlay(
+                            isPresented: $isManagementSidebarPresented,
+                            isHostManagerPresented: $isHostManagerPresented,
+                            isQuickSettingsPresented: $isQuickSettingsPresented
+                        )
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
 
                 Dock(
                     isLauncherVisible: $isLauncherVisible,
@@ -58,7 +71,10 @@ struct DesktopScene: View {
                 .padding(.bottom, 8)
             }
         }
-        .animation(reduceMotion ? nil : .snappy, value: isLauncherVisible)
+        .animation(
+            reduceMotion ? nil : .snappy,
+            value: isManagementSidebarPresented
+        )
     }
 }
 

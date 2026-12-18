@@ -105,6 +105,44 @@ struct ManagementSidebar: View {
     }
 }
 
+/// Slide-over overlay for the management sidebar. The host view places it
+/// over its content area so the desktop top panel and dock stay visible.
+struct ManagementSidebarOverlay: View {
+    @Binding var isPresented: Bool
+    @Binding var isHostManagerPresented: Bool
+    @Binding var isQuickSettingsPresented: Bool
+    var width: CGFloat = 340
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            Rectangle()
+                .fill(.black.opacity(0.16))
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    isPresented = false
+                }
+                .accessibilityHidden(true)
+
+            ManagementSidebar(
+                isHostManagerPresented: $isHostManagerPresented,
+                isQuickSettingsPresented: $isQuickSettingsPresented
+            )
+            .frame(width: width)
+            .frame(maxHeight: .infinity)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22))
+            .clipShape(RoundedRectangle(cornerRadius: 22))
+            .overlay {
+                RoundedRectangle(cornerRadius: 22)
+                    .strokeBorder(.separator, lineWidth: 0.5)
+            }
+            .shadow(color: .black.opacity(0.18), radius: 18, x: -4, y: 2)
+            .padding(.vertical, 10)
+            .padding(.trailing, 10)
+            .accessibilityIdentifier("managementSidebar")
+        }
+    }
+}
+
 #if DEBUG
 #Preview {
     let fixtures = FixtureContainer(
