@@ -15,8 +15,8 @@ final class AnixUITests: XCTestCase {
         app.launch()
 
         XCTAssertTrue(
-            app.staticTexts["anix"].waitForExistence(timeout: 20),
-            "the desktop shell title did not appear"
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the desktop launcher did not appear"
         )
         XCTAssertTrue(
             app.buttons["Terminal"].waitForExistence(timeout: 10),
