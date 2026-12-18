@@ -155,9 +155,11 @@ public actor FixtureConfigRepositoryStore: ConfigRepoStoring {
     public private(set) var active: ConfigRepositorySummary?
     public private(set) var created: [ConfigRepositorySummary] = []
     public private(set) var cloned: [ConfigRepositorySummary] = []
+    private let initialActive: ConfigRepositorySummary?
 
     public init(active: ConfigRepositorySummary? = nil) {
         self.active = active
+        self.initialActive = active
     }
 
     public func activeRepository() async -> ConfigRepositorySummary? {
@@ -165,9 +167,13 @@ public actor FixtureConfigRepositoryStore: ConfigRepoStoring {
     }
 
     public func repositories() async -> [ConfigRepositorySummary] {
-        var result = created + cloned
-        if let active, !result.contains(where: { $0.id == active.id }) {
-            result.insert(active, at: 0)
+        var result: [ConfigRepositorySummary] = []
+        if let active {
+            result.append(active)
+        }
+        let known = created + cloned + (initialActive.map { [$0] } ?? [])
+        for repository in known where !result.contains(where: { $0.id == repository.id }) {
+            result.append(repository)
         }
         return result
     }
@@ -195,7 +201,8 @@ public actor FixtureConfigRepositoryStore: ConfigRepoStoring {
 
     public func selectRepository(id: String) async throws {
         if active?.id == id { return }
-        if let match = (created + cloned).first(where: { $0.id == id }) {
+        let known = created + cloned + (initialActive.map { [$0] } ?? [])
+        if let match = known.first(where: { $0.id == id }) {
             active = match
             return
         }
