@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use crate::cpu::{self, CpuError, CpuState, Step};
@@ -31,7 +31,7 @@ use crate::net::GuestSocket;
 use crate::pipe::PipeEnd;
 use crate::syscall::{errno, DispatchOutcome, Kernel};
 use crate::unix::UnixSocket;
-use crate::vfs::OpenFile;
+use crate::vfs::{OpenFile, ProcFdTarget, ProcSnapshot};
 
 /// Guest process identifier.
 pub type Pid = u32;
@@ -53,6 +53,18 @@ const RLIM_INFINITY: u64 = u64::MAX;
 fn default_comm() -> [u8; 16] {
     let mut comm = [0u8; 16];
     comm[..4].copy_from_slice(b"anix");
+    comm
+}
+
+pub(crate) fn comm_from_path(path: &Path) -> [u8; 16] {
+    let mut comm = [0u8; 16];
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    let bytes = name.as_bytes();
+    let count = bytes.len().min(15);
+    comm[..count].copy_from_slice(&bytes[..count]);
     comm
 }
 
@@ -446,6 +458,15 @@ impl FileTable {
         }
     }
 
+    /// Iterates over open descriptors with their numbers.
+    pub fn open_entries(&self) -> impl Iterator<Item = (i32, &FileDescriptor)> {
+        self.entries.iter().enumerate().filter_map(|(fd, slot)| {
+            slot.descriptor
+                .as_ref()
+                .map(|descriptor| (fd as i32, descriptor))
+        })
+    }
+
     /// Closes every descriptor marked `FD_CLOEXEC`, for `execve`.
     pub fn close_cloexec(&mut self) {
         let closing: Vec<i32> = self
@@ -653,6 +674,9 @@ pub struct Process {
     sid: Pid,
     umask: u32,
     comm: [u8; 16],
+    exe: PathBuf,
+    argv: Vec<Vec<u8>>,
+    env: Vec<Vec<u8>>,
     dumpable: u32,
     pdeathsig: i32,
     no_new_privs: bool,
@@ -692,6 +716,9 @@ impl Process {
             sid: pid,
             umask: DEFAULT_UMASK,
             comm: default_comm(),
+            exe: PathBuf::from("/bin/anix"),
+            argv: Vec::new(),
+            env: Vec::new(),
             dumpable: 1,
             pdeathsig: 0,
             no_new_privs: false,
@@ -813,6 +840,9 @@ impl Process {
             sid: self.sid,
             umask: self.umask,
             comm: self.comm,
+            exe: self.exe.clone(),
+            argv: self.argv.clone(),
+            env: self.env.clone(),
             dumpable: self.dumpable,
             pdeathsig: self.pdeathsig,
             no_new_privs: self.no_new_privs,
@@ -833,6 +863,9 @@ impl Process {
         entry: u64,
         sp: u64,
         brk: Option<BrkRegion>,
+        exe: PathBuf,
+        argv: Vec<Vec<u8>>,
+        env: Vec<Vec<u8>>,
     ) {
         self.memory = memory;
         self.brk = brk;
@@ -855,6 +888,10 @@ impl Process {
         self.futex_waiters.clear();
         self.trampoline = None;
         self.fds.close_cloexec();
+        self.exe = exe;
+        self.comm = comm_from_path(&self.exe);
+        self.argv = argv;
+        self.env = env;
         self.dumpable = 1;
         self.pdeathsig = 0;
     }
@@ -924,6 +961,83 @@ impl Process {
     /// Replaces the task command name.
     pub fn set_comm(&mut self, comm: [u8; 16]) {
         self.comm = comm;
+    }
+
+    /// Guest path of the currently running executable.
+    pub fn exe_path(&self) -> &Path {
+        &self.exe
+    }
+
+    /// Replaces the guest executable path and task name.
+    pub fn set_exe_path(&mut self, exe: impl Into<PathBuf>) {
+        self.exe = exe.into();
+        self.comm = comm_from_path(&self.exe);
+    }
+
+    /// Guest `argv` of the current image.
+    pub fn argv(&self) -> &[Vec<u8>] {
+        &self.argv
+    }
+
+    /// Replaces the guest `argv`.
+    pub fn set_argv(&mut self, argv: Vec<Vec<u8>>) {
+        self.argv = argv;
+    }
+
+    /// Guest `envp` of the current image.
+    pub fn environment(&self) -> &[Vec<u8>] {
+        &self.env
+    }
+
+    /// Replaces the guest `envp`.
+    pub fn set_environment(&mut self, env: Vec<Vec<u8>>) {
+        self.env = env;
+    }
+
+    /// Builds the snapshot the synthetic `/proc` exposes for this process.
+    pub(crate) fn proc_snapshot(&self) -> ProcSnapshot {
+        let mut fds = BTreeMap::new();
+        for (fd, descriptor) in self.fds.open_entries() {
+            let target = match descriptor {
+                FileDescriptor::File(file) => {
+                    let guard = file.lock().unwrap_or_else(PoisonError::into_inner);
+                    ProcFdTarget::Path(guard.guest_path().to_path_buf())
+                }
+                FileDescriptor::Stdin
+                | FileDescriptor::Stdout
+                | FileDescriptor::Stderr
+                | FileDescriptor::PipeRead(_)
+                | FileDescriptor::PipeWrite(_) => ProcFdTarget::Pseudo(format!("pipe:[{fd}]")),
+                FileDescriptor::Socket(_) | FileDescriptor::Unix(_) => {
+                    ProcFdTarget::Pseudo(format!("socket:[{fd}]"))
+                }
+                FileDescriptor::EventFd(_) => {
+                    ProcFdTarget::Pseudo("anon_inode:[eventfd]".to_owned())
+                }
+                FileDescriptor::TimerFd(_) => {
+                    ProcFdTarget::Pseudo("anon_inode:[timerfd]".to_owned())
+                }
+                FileDescriptor::Epoll(_) => {
+                    ProcFdTarget::Pseudo("anon_inode:[eventpoll]".to_owned())
+                }
+            };
+            fds.insert(fd, target);
+        }
+        ProcSnapshot {
+            pid: self.pid,
+            ppid: self.ppid,
+            pgrp: self.pgid,
+            session: self.sid,
+            umask: self.umask,
+            comm: self.comm.to_vec(),
+            exe: self.exe.clone(),
+            cwd: self.cwd.clone(),
+            argv: self.argv.clone(),
+            env: self.env.clone(),
+            fds,
+            maps: String::new(),
+            threads: self.threads.len(),
+        }
     }
 
     /// Dumpable state reported by `PR_GET_DUMPABLE`.

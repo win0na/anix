@@ -420,10 +420,12 @@ impl<H: Host> Kernel<H> {
             Ok(resolved) => resolved,
             Err(err) => return -(err.errno()) as i64,
         };
-        match std::fs::metadata(&resolved.host) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return -(errno::ENOTDIR) as i64,
-            Err(err) => return -(io_errno(&err)) as i64,
+        let metadata = match self.vfs.statat(&base, &path, false) {
+            Ok(metadata) => metadata,
+            Err(err) => return -(err.errno()) as i64,
+        };
+        if metadata.mode & 0o170000 != 0o040000 {
+            return -(errno::ENOTDIR) as i64;
         }
         process.set_cwd(resolved.guest);
         0

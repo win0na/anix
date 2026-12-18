@@ -721,6 +721,30 @@ impl AddressSpace {
         self.pages.get(&(addr & !(PAGE_SIZE - 1))).map(|p| p.perms)
     }
 
+    /// Formats the mapped regions in Linux `/proc/<pid>/maps` style.
+    pub fn maps_text(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        let mut pages = self.pages.iter().peekable();
+        while let Some((&first, page)) = pages.next() {
+            let perms = page.perms;
+            let mut last = first + PAGE_SIZE;
+            while let Some((&next, next_page)) = pages.peek() {
+                if next != last || next_page.perms != perms {
+                    break;
+                }
+                last = next + PAGE_SIZE;
+                pages.next();
+            }
+            let read = if perms.read { 'r' } else { '-' };
+            let write = if perms.write { 'w' } else { '-' };
+            let execute = if perms.execute { 'x' } else { '-' };
+            let _ = writeln!(out, "{first:08x}-{last:08x} {read}{write}{execute}p 00000000 00:00 0");
+        }
+        out
+    }
+
     /// Returns true when the page containing `addr` is mapped.
     pub fn is_mapped(&self, addr: u64) -> bool {
         self.pages.contains_key(&(addr & !(PAGE_SIZE - 1)))

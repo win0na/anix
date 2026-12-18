@@ -454,6 +454,7 @@ impl<H: Host> Kernel<H> {
             .then_some(pid)
         })?;
         let child = self.processes.remove(pid)?;
+        self.vfs.remove_proc(pid);
         Some((pid, child.wait_status()))
     }
 
@@ -571,6 +572,7 @@ impl<H: Host> Kernel<H> {
             };
             if reparent_to == 0 && zombie {
                 self.processes.remove(child_pid);
+                self.vfs.remove_proc(child_pid);
             }
         }
     }
@@ -592,7 +594,15 @@ impl<H: Host> Kernel<H> {
         let argv = read_string_vector(process, argv)?;
         let env = read_string_vector(process, envp)?;
         let prepared = self.prepare_exec(process, path, argv, env)?;
-        process.replace_image(prepared.memory, prepared.entry, prepared.sp, prepared.brk);
+        process.replace_image(
+            prepared.memory,
+            prepared.entry,
+            prepared.sp,
+            prepared.brk,
+            prepared.exe,
+            prepared.argv,
+            prepared.env,
+        );
         Ok(())
     }
 
@@ -613,6 +623,9 @@ impl<H: Host> Kernel<H> {
                 .vfs
                 .resolve(process.cwd(), &current_path)
                 .map_err(|err| err.errno())?;
+            if resolved.host.as_os_str().is_empty() {
+                return Err(errno::EACCES);
+            }
             let metadata = fs::metadata(&resolved.host).map_err(|err| io_errno(&err))?;
             if !metadata.is_file() || !host_executable(&metadata) {
                 return Err(errno::EACCES);
@@ -668,6 +681,9 @@ impl<H: Host> Kernel<H> {
                 entry: loaded.entry,
                 sp,
                 brk,
+                exe: resolved.guest.clone(),
+                argv: current_argv,
+                env,
             });
         }
         Err(errno::ELOOP)
@@ -741,6 +757,9 @@ struct PreparedExec {
     entry: u64,
     sp: u64,
     brk: Option<BrkRegion>,
+    exe: PathBuf,
+    argv: Vec<Vec<u8>>,
+    env: Vec<Vec<u8>>,
 }
 
 /// Parsed `#!` interpreter line.

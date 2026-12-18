@@ -139,6 +139,14 @@ impl From<LoadError> for RunError {
 /// `options.argv`, `options.env` and the image's auxiliary vector, and the
 /// guest runs until it exits, faults, or reaches `options.max_instructions`.
 pub fn run_image(image: &[u8], options: &RunnerOptions) -> Result<RunResult, RunError> {
+    run_image_with_exe(image, options, None)
+}
+
+fn run_image_with_exe(
+    image: &[u8],
+    options: &RunnerOptions,
+    guest_exe: Option<&Path>,
+) -> Result<RunResult, RunError> {
     let vfs = Vfs::new(&options.root)?;
     let mut memory = AddressSpace::new();
     let loaded = loader::load(image, &mut memory, options.load_bias)?;
@@ -160,6 +168,23 @@ pub fn run_image(image: &[u8], options: &RunnerOptions) -> Result<RunResult, Run
             len: PAGE_SIZE,
         }))?;
     let mut process = Process::new(GUEST_PID, memory, loaded.entry, sp);
+    if let Some(guest_exe) = guest_exe {
+        process.set_exe_path(guest_exe);
+    }
+    process.set_argv(
+        options
+            .argv
+            .iter()
+            .map(|arg| arg.as_bytes().to_vec())
+            .collect(),
+    );
+    process.set_environment(
+        options
+            .env
+            .iter()
+            .map(|entry| entry.as_bytes().to_vec())
+            .collect(),
+    );
     process
         .enable_heap(heap_base, options.heap_size)
         .map_err(LoadError::Memory)?;
@@ -218,30 +243,47 @@ pub fn run_image(image: &[u8], options: &RunnerOptions) -> Result<RunResult, Run
 pub fn run_file(path: impl AsRef<Path>, options: &RunnerOptions) -> Result<RunResult, RunError> {
     let path = path.as_ref();
     let vfs = Vfs::new(&options.root)?;
-    let image_path = resolve_image_path(&vfs, path)?;
-    let image = fs::read(&image_path)?;
+    let image = resolve_image_path(&vfs, path)?;
+    let bytes = fs::read(&image.host)?;
 
     if options.argv.is_empty() {
         let mut effective = options.clone();
         effective.argv.push(path.to_string_lossy().into_owned());
-        run_image(&image, &effective)
+        run_image_with_exe(&bytes, &effective, Some(&image.guest))
     } else {
-        run_image(&image, options)
+        run_image_with_exe(&bytes, options, Some(&image.guest))
     }
 }
 
-fn resolve_image_path(vfs: &Vfs, path: &Path) -> Result<PathBuf, RunError> {
+struct ResolvedImage {
+    host: PathBuf,
+    guest: PathBuf,
+}
+
+fn resolve_image_path(vfs: &Vfs, path: &Path) -> Result<ResolvedImage, RunError> {
     let resolved = vfs.resolve(Path::new("/"), path);
     if let Ok(resolved) = &resolved {
         if resolved.host.exists() || !path.is_absolute() {
-            return Ok(resolved.host.clone());
+            return Ok(ResolvedImage {
+                host: resolved.host.clone(),
+                guest: resolved.guest.clone(),
+            });
         }
     }
     if path.is_absolute() && path.is_file() {
-        return Ok(path.to_path_buf());
+        return Ok(ResolvedImage {
+            host: path.to_path_buf(),
+            guest: resolved
+                .as_ref()
+                .map(|resolved| resolved.guest.clone())
+                .unwrap_or_else(|_| path.to_path_buf()),
+        });
     }
     match resolved {
-        Ok(resolved) => Ok(resolved.host),
+        Ok(resolved) => Ok(ResolvedImage {
+            host: resolved.host,
+            guest: resolved.guest,
+        }),
         Err(_) => Err(RunError::Io(io::Error::new(
             io::ErrorKind::NotFound,
             format!(

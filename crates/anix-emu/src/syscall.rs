@@ -575,11 +575,26 @@ impl<H: Host> Kernel<H> {
         self.processes.len()
     }
 
+    /// Refreshes the synthetic `/proc` view from guest process state.
+    fn sync_proc_state(&self, process: &Process) {
+        self.vfs.update_proc(process.proc_snapshot());
+        let snapshots: Vec<_> = self
+            .processes
+            .iter()
+            .map(|(_, child)| child.proc_snapshot())
+            .collect();
+        for snapshot in snapshots {
+            self.vfs.update_proc(snapshot);
+        }
+        self.vfs.set_proc_current(process.pid());
+    }
+
     /// Executes the syscall described by the current thread's registers.
     pub fn dispatch(&mut self, process: &mut Process) -> DispatchOutcome {
         if !process.in_table() {
             self.active_externals.insert(process.pid());
         }
+        self.sync_proc_state(process);
         let (number, args) = {
             let cpu = &process.current_thread().cpu;
             (
@@ -1082,6 +1097,10 @@ impl<H: Host> Kernel<H> {
             Ok(target) => target,
             Err(errno) => return -(errno) as i64,
         };
+        if path.to_string_lossy().ends_with("maps") {
+            self.vfs
+                .update_proc_maps(process.pid(), process.memory.maps_text());
+        }
         let created = flags & 0o100 != 0
             && !self
                 .vfs
@@ -2589,6 +2608,76 @@ mod tests {
         let mut target = [0u8; 9];
         process.memory.read(0x1200, &mut target).unwrap();
         assert_eq!(&target, b"hello.txt");
+    }
+
+    #[test]
+    fn proc_syscalls_expose_guest_process_state() {
+        let (temp, mut kernel, mut process) = setup();
+        let root = temp.path().join("root");
+        std::fs::write(root.join("hello.txt"), b"hello").unwrap();
+        process.set_exe_path("/bin/tiny");
+        process.set_argv(vec![b"/bin/tiny".to_vec(), b"--version".to_vec()]);
+
+        write_path(&mut process, 0x1000, "/proc/self/exe");
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::READLINKAT, [AT_FDCWD as u64, 0x1000, 0x1400, 64, 0, 0]),
+            9
+        );
+        let mut target = [0u8; 9];
+        process.memory.read(0x1400, &mut target).unwrap();
+        assert_eq!(&target, b"/bin/tiny");
+
+        write_path(&mut process, 0x1000, "hello.txt");
+        let file_fd = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1000, 0, 0, 0, 0],
+        );
+        assert!(file_fd >= 3);
+
+        let fd_link = format!("/proc/self/fd/{file_fd}");
+        write_path(&mut process, 0x1100, &fd_link);
+        let expected = b"/hello.txt";
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::READLINKAT,
+                [AT_FDCWD as u64, 0x1100, 0x1400, 64, 0, 0]
+            ),
+            expected.len() as i64
+        );
+        let mut target = vec![0u8; expected.len()];
+        process.memory.read(0x1400, &mut target).unwrap();
+        assert_eq!(target, expected);
+
+        write_path(&mut process, 0x1100, "/proc/self/cmdline");
+        let cmdline_fd = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1100, 0, 0, 0, 0],
+        );
+        assert!(cmdline_fd >= 3);
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::READ, [cmdline_fd as u64, 0x1600, 64, 0, 0, 0]),
+            (b"/bin/tiny\0--version\0".len()) as i64
+        );
+        let mut cmdline = vec![0u8; b"/bin/tiny\0--version\0".len()];
+        process.memory.read(0x1600, &mut cmdline).unwrap();
+        assert_eq!(cmdline, b"/bin/tiny\0--version\0");
+
+        write_path(&mut process, 0x1100, "/proc/99999/exe");
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::READLINKAT,
+                [AT_FDCWD as u64, 0x1100, 0x1400, 64, 0, 0]
+            ),
+            -(errno::ENOENT) as i64
+        );
     }
 
     #[test]

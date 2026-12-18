@@ -17,6 +17,7 @@
 //! [`Vfs::resolve`] before a host call happens.
 
 mod metadata;
+mod procfs;
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -32,6 +33,8 @@ use crate::syscall::errno;
 
 pub use metadata::{LockKind, LockRange, GUEST_GID, GUEST_UID, MAX_XATTR_NAME, MAX_XATTR_VALUE};
 use metadata::{InodeKey, LockError, Metadata, XattrError};
+pub(crate) use procfs::{ProcFdTarget, ProcSnapshot};
+use procfs::{is_proc_path, ProcState};
 
 /// Maximum number of symlinks followed while resolving one path.
 pub const MAX_SYMLINKS: u32 = 40;
@@ -85,6 +88,7 @@ pub struct Vfs {
     root: PathBuf,
     mounts: Vec<Mount>,
     shared: Arc<Mutex<Metadata>>,
+    proc: Mutex<ProcState>,
 }
 
 impl Vfs {
@@ -101,7 +105,32 @@ impl Vfs {
                 read_only: false,
             }],
             shared: Arc::new(Mutex::new(Metadata::default())),
+            proc: Mutex::new(ProcState::default()),
         })
+    }
+
+    /// Records one process snapshot for the synthetic `/proc`.
+    pub(crate) fn update_proc(&self, snapshot: ProcSnapshot) {
+        self.proc().update(snapshot);
+    }
+
+    /// Records the current guest pid named by `/proc/self`.
+    pub(crate) fn set_proc_current(&self, pid: u32) {
+        self.proc().set_current(pid);
+    }
+
+    /// Refreshes the synthetic `/proc/<pid>/maps` text for one process.
+    pub(crate) fn update_proc_maps(&self, pid: u32, maps: String) {
+        self.proc().update_maps(pid, maps);
+    }
+
+    /// Forgets a process after the kernel reaps it.
+    pub(crate) fn remove_proc(&self, pid: u32) {
+        self.proc().remove(pid);
+    }
+
+    fn proc(&self) -> MutexGuard<'_, ProcState> {
+        self.proc.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// Canonical guest root.
@@ -183,11 +212,40 @@ impl Vfs {
                     }
                 }
                 Pending::Normal(name) => {
+                    let candidate = resolved.join(&name);
+                    if is_proc_path(&candidate) {
+                        let node = self.proc().node(&candidate).ok_or(VfsError::NotFound)?;
+                        if node.is_symlink() {
+                            if queue.is_empty() && !follow_final {
+                                resolved = candidate;
+                                continue;
+                            }
+                            links += 1;
+                            if links > MAX_SYMLINKS {
+                                return Err(VfsError::SymlinkLoop);
+                            }
+                            let target = self
+                                .proc()
+                                .readlink(&node)
+                                .ok_or(VfsError::NotFound)?;
+                            if target.is_absolute() {
+                                resolved = PathBuf::from("/");
+                            }
+                            let mut target_components = pending_components(&target);
+                            target_components.append(&mut queue);
+                            queue = target_components;
+                        } else {
+                            if !queue.is_empty() && !node.is_directory() {
+                                return Err(VfsError::NotADirectory);
+                            }
+                            resolved = candidate;
+                        }
+                        continue;
+                    }
                     if queue.is_empty() && !follow_final {
                         resolved.push(name);
                         continue;
                     }
-                    let candidate = resolved.join(&name);
                     let host = self.host_path(&candidate)?;
                     let is_link = fs::symlink_metadata(&host)
                         .map(|meta| meta.file_type().is_symlink())
@@ -209,6 +267,18 @@ impl Vfs {
                     }
                 }
             }
+        }
+
+        if is_proc_path(&resolved) {
+            let state = self.proc();
+            if state.node(&resolved).is_none() {
+                return Err(VfsError::NotFound);
+            }
+            return Ok(ResolvedPath {
+                guest: resolved,
+                host: PathBuf::new(),
+                read_only: true,
+            });
         }
 
         let mount = self.mount_for(&resolved)?;
@@ -294,6 +364,52 @@ impl Vfs {
     pub fn open(&self, base: &Path, path: &Path, flags: i32) -> Result<OpenFile, VfsError> {
         let options = OpenFlags::from_linux(flags)?;
         let resolved = self.resolve(base, path)?;
+        if is_proc_path(&resolved.guest) {
+            if options.writes() {
+                return Err(VfsError::ReadOnlyFilesystem);
+            }
+            let (node, metadata, entries, content) = {
+                let state = self.proc();
+                let node = state.node(&resolved.guest).ok_or(VfsError::NotFound)?;
+                let metadata = state.metadata(&node).ok_or(VfsError::NotFound)?;
+                if options.directory && !node.is_directory() {
+                    return Err(VfsError::NotADirectory);
+                }
+                let entries = if node.is_directory() {
+                    Some(state.entries(&node).ok_or(VfsError::NotADirectory)?)
+                } else {
+                    None
+                };
+                let content = if node.is_file() {
+                    Some(state.contents(&node).ok_or(VfsError::InvalidArgument)?)
+                } else {
+                    None
+                };
+                (node, metadata, entries, content)
+            };
+            let backing = if node.is_directory() {
+                OpenBacking::SyntheticDirectory
+            } else {
+                OpenBacking::Memory {
+                    data: content.expect("proc file has contents"),
+                    offset: 0,
+                }
+            };
+            let description = self.shared().new_description();
+            return Ok(OpenFile {
+                backing,
+                guest_path: resolved.guest,
+                host_path: PathBuf::new(),
+                read_only: true,
+                writable: false,
+                status_flags: flags & OPEN_FILE_STATUS_MASK,
+                description,
+                shared: Arc::clone(&self.shared),
+                dir_cache: entries,
+                dir_offset: 0,
+                synthetic_metadata: Some(metadata),
+            });
+        }
         if options.writes() {
             Self::require_writable(&resolved)?;
         }
@@ -303,7 +419,7 @@ impl Vfs {
         }
         let description = self.shared().new_description();
         Ok(OpenFile {
-            file,
+            backing: OpenBacking::Host(file),
             guest_path: resolved.guest,
             host_path: resolved.host,
             read_only: resolved.read_only,
@@ -313,6 +429,7 @@ impl Vfs {
             shared: Arc::clone(&self.shared),
             dir_cache: None,
             dir_offset: 0,
+            synthetic_metadata: None,
         })
     }
 
@@ -447,6 +564,9 @@ impl Vfs {
         } else {
             self.resolve_nofollow(old_base, old)?
         };
+        if is_proc_path(&source.guest) {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
         let dest = self.resolve_nofollow(new_base, new)?;
         Self::require_writable(&dest)?;
         fs::hard_link(&source.host, &dest.host).map_err(io_to_vfs)
@@ -484,6 +604,11 @@ impl Vfs {
     /// Reads a symlink at `path` relative to `base` without following it.
     pub fn readlinkat(&self, base: &Path, path: &Path) -> Result<PathBuf, VfsError> {
         let resolved = self.resolve_nofollow(base, path)?;
+        if is_proc_path(&resolved.guest) {
+            let state = self.proc();
+            let node = state.node(&resolved.guest).ok_or(VfsError::NotFound)?;
+            return state.readlink(&node).ok_or(VfsError::InvalidArgument);
+        }
         fs::read_link(&resolved.host).map_err(io_to_vfs)
     }
 
@@ -591,6 +716,11 @@ impl Vfs {
         } else {
             self.resolve(base, path)?
         };
+        if is_proc_path(&resolved.guest) {
+            let state = self.proc();
+            let node = state.node(&resolved.guest).ok_or(VfsError::NotFound)?;
+            return state.metadata(&node).ok_or(VfsError::NotFound);
+        }
         let host_meta = if nofollow {
             fs::symlink_metadata(&resolved.host)
         } else {
@@ -682,6 +812,9 @@ impl Vfs {
         } else {
             self.resolve_nofollow(base, path)?
         };
+        if is_proc_path(&resolved.guest) {
+            return Err(VfsError::NoData);
+        }
         let inode = inode_key(&resolved.host, follow)?;
         self.shared()
             .get_xattr(inode, name)
@@ -710,6 +843,9 @@ impl Vfs {
         } else {
             self.resolve_nofollow(base, path)?
         };
+        if is_proc_path(&resolved.guest) {
+            return Ok(Vec::new());
+        }
         let inode = inode_key(&resolved.host, follow)?;
         Ok(self.shared().list_xattrs(inode))
     }
@@ -856,14 +992,22 @@ impl OpenFlags {
     }
 }
 
+#[derive(Debug)]
+enum OpenBacking {
+    Host(File),
+    Memory { data: Vec<u8>, offset: u64 },
+    SyntheticDirectory,
+}
+
 /// An open file inside the guest root.
 ///
 /// The open file description owns the guest's advisory locks: dropping it
 /// (`close`, process exit or a crashed guest) releases them all.
 #[derive(Debug)]
 pub struct OpenFile {
-    file: File,
+    backing: OpenBacking,
     guest_path: PathBuf,
+    /// Host path for host-backed files; empty for synthesized files.
     host_path: PathBuf,
     read_only: bool,
     writable: bool,
@@ -875,6 +1019,8 @@ pub struct OpenFile {
     dir_cache: Option<Vec<GuestDirEntry>>,
     /// Current entry index in `dir_cache`, moved by `lseek` on a directory.
     dir_offset: u64,
+    /// Metadata snapshot for a synthesized proc file or directory.
+    synthetic_metadata: Option<GuestMetadata>,
 }
 
 impl OpenFile {
@@ -895,7 +1041,11 @@ impl OpenFile {
 
     /// Whether this descriptor names a directory.
     pub fn is_directory(&self) -> io::Result<bool> {
-        self.file.metadata().map(|meta| meta.is_dir())
+        match &self.backing {
+            OpenBacking::Host(file) => file.metadata().map(|meta| meta.is_dir()),
+            OpenBacking::Memory { .. } => Ok(false),
+            OpenBacking::SyntheticDirectory => Ok(true),
+        }
     }
 
     /// Whether the file was opened with write access (`O_WRONLY`/`O_RDWR`).
@@ -911,24 +1061,28 @@ impl OpenFile {
     /// Replaces the mutable status flags while preserving the access mode.
     pub fn set_status_flags(&mut self, flags: i32) -> io::Result<()> {
         let updated = (self.status_flags & !STATUS_FLAGS_SETTABLE) | (flags & STATUS_FLAGS_SETTABLE);
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let fd = self.file.as_raw_fd();
-            let current = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            if current < 0 {
-                return Err(io::Error::last_os_error());
+        if let OpenBacking::Host(file) = &self.backing {
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                let fd = file.as_raw_fd();
+                let current = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                if current < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut host_flags = current & !(libc::O_APPEND | libc::O_NONBLOCK);
+                if updated & OPEN_FILE_APPEND != 0 {
+                    host_flags |= libc::O_APPEND;
+                }
+                if updated & OPEN_FILE_NONBLOCK != 0 {
+                    host_flags |= libc::O_NONBLOCK;
+                }
+                if unsafe { libc::fcntl(fd, libc::F_SETFL, host_flags) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
-            let mut host_flags = current & !(libc::O_APPEND | libc::O_NONBLOCK);
-            if updated & OPEN_FILE_APPEND != 0 {
-                host_flags |= libc::O_APPEND;
-            }
-            if updated & OPEN_FILE_NONBLOCK != 0 {
-                host_flags |= libc::O_NONBLOCK;
-            }
-            if unsafe { libc::fcntl(fd, libc::F_SETFL, host_flags) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
+            #[cfg(not(unix))]
+            let _ = file;
         }
         self.status_flags = updated;
         Ok(())
@@ -939,72 +1093,126 @@ impl OpenFile {
         if self.read_only {
             return Err(VfsError::ReadOnlyFilesystem);
         }
+        let OpenBacking::Host(file) = &mut self.backing else {
+            return Err(VfsError::NotSupported);
+        };
         let end = offset
             .checked_add(len)
             .ok_or(VfsError::InvalidArgument)?;
-        let current = self.file.metadata().map_err(io_to_vfs)?.len();
+        let current = file.metadata().map_err(io_to_vfs)?.len();
         if end > current {
-            self.file.set_len(end).map_err(io_to_vfs)?;
+            file.set_len(end).map_err(io_to_vfs)?;
         }
         Ok(())
     }
 
     /// Current length of the open file in bytes.
     pub fn size(&self) -> io::Result<u64> {
-        self.file.metadata().map(|meta| meta.len())
+        match &self.backing {
+            OpenBacking::Host(file) => file.metadata().map(|meta| meta.len()),
+            OpenBacking::Memory { data, .. } => Ok(data.len() as u64),
+            OpenBacking::SyntheticDirectory => Ok(0),
+        }
     }
 
     /// Metadata of the open file.
     pub fn metadata(&self) -> Result<GuestMetadata, VfsError> {
-        self.file
-            .metadata()
-            .map(|meta| guest_metadata(&meta))
-            .map_err(io_to_vfs)
+        if let Some(metadata) = self.synthetic_metadata {
+            return Ok(metadata);
+        }
+        match &self.backing {
+            OpenBacking::Host(file) => file
+                .metadata()
+                .map(|meta| guest_metadata(&meta))
+                .map_err(io_to_vfs),
+            _ => Err(VfsError::NotSupported),
+        }
     }
 
     /// Reads into `buf`, returning the byte count.
     pub fn read_bytes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.file.read(buf)
+        match &mut self.backing {
+            OpenBacking::Host(file) => file.read(buf),
+            OpenBacking::Memory { data, offset } => {
+                let start = (*offset).min(data.len() as u64) as usize;
+                let count = (data.len() - start).min(buf.len());
+                buf[..count].copy_from_slice(&data[start..start + count]);
+                *offset += count as u64;
+                Ok(count)
+            }
+            OpenBacking::SyntheticDirectory => Err(io::Error::from_raw_os_error(libc::EISDIR)),
+        }
     }
 
     /// Writes `data`, returning the byte count.
     pub fn write_bytes(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.file.write(data)
+        match &mut self.backing {
+            OpenBacking::Host(file) => file.write(data),
+            OpenBacking::Memory { .. } | OpenBacking::SyntheticDirectory => {
+                if !self.writable {
+                    Err(io::Error::from_raw_os_error(libc::EBADF))
+                } else {
+                    Err(io::Error::from_raw_os_error(libc::EROFS))
+                }
+            }
+        }
     }
 
     /// Reads at `offset` without moving the file position (`pread64`).
     pub fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            self.file.read_at(buf, offset)
-        }
-        #[cfg(not(unix))]
-        {
-            use std::io::{Read, Seek, SeekFrom};
-            let position = self.file.stream_position()?;
-            self.file.seek(SeekFrom::Start(offset))?;
-            let result = self.file.read(buf);
-            self.file.seek(SeekFrom::Start(position))?;
-            result
+        match &mut self.backing {
+            OpenBacking::Host(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+                    file.read_at(buf, offset)
+                }
+                #[cfg(not(unix))]
+                {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let position = file.stream_position()?;
+                    file.seek(SeekFrom::Start(offset))?;
+                    let result = file.read(buf);
+                    file.seek(SeekFrom::Start(position))?;
+                    result
+                }
+            }
+            OpenBacking::Memory { data, .. } => {
+                let start = offset.min(data.len() as u64) as usize;
+                let count = (data.len() - start).min(buf.len());
+                buf[..count].copy_from_slice(&data[start..start + count]);
+                Ok(count)
+            }
+            OpenBacking::SyntheticDirectory => Err(io::Error::from_raw_os_error(libc::EISDIR)),
         }
     }
 
     /// Writes at `offset` without moving the file position (`pwrite64`).
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<usize> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            self.file.write_at(data, offset)
-        }
-        #[cfg(not(unix))]
-        {
-            use std::io::{Seek, SeekFrom, Write};
-            let position = self.file.stream_position()?;
-            self.file.seek(SeekFrom::Start(offset))?;
-            let result = self.file.write(data);
-            self.file.seek(SeekFrom::Start(position))?;
-            result
+        match &mut self.backing {
+            OpenBacking::Host(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+                    file.write_at(data, offset)
+                }
+                #[cfg(not(unix))]
+                {
+                    use std::io::{Seek, SeekFrom, Write};
+                    let position = file.stream_position()?;
+                    file.seek(SeekFrom::Start(offset))?;
+                    let result = file.write(data);
+                    file.seek(SeekFrom::Start(position))?;
+                    result
+                }
+            }
+            OpenBacking::Memory { .. } | OpenBacking::SyntheticDirectory => {
+                if !self.writable {
+                    Err(io::Error::from_raw_os_error(libc::EBADF))
+                } else {
+                    Err(io::Error::from_raw_os_error(libc::EROFS))
+                }
+            }
         }
     }
 
@@ -1026,15 +1234,35 @@ impl OpenFile {
             self.dir_offset = next as u64;
             return Ok(next as u64);
         }
-        use std::io::{Seek, SeekFrom};
-        let from = match whence {
-            0 if offset >= 0 => SeekFrom::Start(offset as u64),
-            0 => return Err(invalid()),
-            1 => SeekFrom::Current(offset),
-            2 => SeekFrom::End(offset),
-            _ => return Err(invalid()),
-        };
-        self.file.seek(from)
+        match &mut self.backing {
+            OpenBacking::Host(file) => {
+                use std::io::{Seek, SeekFrom};
+                let from = match whence {
+                    0 if offset >= 0 => SeekFrom::Start(offset as u64),
+                    0 => return Err(invalid()),
+                    1 => SeekFrom::Current(offset),
+                    2 => SeekFrom::End(offset),
+                    _ => return Err(invalid()),
+                };
+                file.seek(from)
+            }
+            OpenBacking::Memory { data, offset: pos } => {
+                let end = data.len() as i64;
+                let next = match whence {
+                    0 if offset >= 0 => offset,
+                    0 => return Err(invalid()),
+                    1 => (*pos as i64).checked_add(offset).ok_or_else(invalid)?,
+                    2 => end.checked_add(offset).ok_or_else(invalid)?,
+                    _ => return Err(invalid()),
+                };
+                if next < 0 {
+                    return Err(invalid());
+                }
+                *pos = next as u64;
+                Ok(next as u64)
+            }
+            OpenBacking::SyntheticDirectory => Err(invalid()),
+        }
     }
 
     /// Reads the next `getdents64` records, at most `max_bytes` of them.
@@ -1047,7 +1275,12 @@ impl OpenFile {
             return Err(VfsError::NotADirectory);
         }
         if self.dir_cache.is_none() {
-            self.dir_cache = Some(read_directory_entries(&self.host_path)?);
+            match &self.backing {
+                OpenBacking::Host(_) => {
+                    self.dir_cache = Some(read_directory_entries(&self.host_path)?);
+                }
+                _ => self.dir_cache = Some(Vec::new()),
+            }
         }
         let entries = self.dir_cache.as_ref().expect("directory listing cached");
         let mut out = Vec::new();
@@ -1069,7 +1302,10 @@ impl OpenFile {
         if self.read_only {
             return Err(VfsError::ReadOnlyFilesystem);
         }
-        set_file_mode(&self.file, mode)
+        let OpenBacking::Host(file) = &self.backing else {
+            return Err(VfsError::NotSupported);
+        };
+        set_file_mode(file, mode)
     }
 
     /// Applies `fchown`: only clears setuid and setgid.
@@ -1077,7 +1313,10 @@ impl OpenFile {
         if self.read_only {
             return Err(VfsError::ReadOnlyFilesystem);
         }
-        clear_file_setid(&self.file)
+        let OpenBacking::Host(file) = &self.backing else {
+            return Err(VfsError::NotSupported);
+        };
+        clear_file_setid(file)
     }
 
     /// Applies `futimens`.
@@ -1085,13 +1324,25 @@ impl OpenFile {
         if self.read_only {
             return Err(VfsError::ReadOnlyFilesystem);
         }
-        let host_meta = self.file.metadata().map_err(io_to_vfs)?;
+        let OpenBacking::Host(file) = &self.backing else {
+            return Err(VfsError::NotSupported);
+        };
+        let host_meta = file.metadata().map_err(io_to_vfs)?;
         let times = file_times(&host_meta, atime, mtime);
-        self.file.set_times(times).map_err(io_to_vfs)
+        file.set_times(times).map_err(io_to_vfs)
     }
 
     fn inode(&self) -> Result<InodeKey, VfsError> {
-        let host_meta = self.file.metadata().map_err(io_to_vfs)?;
+        if let Some(metadata) = &self.synthetic_metadata {
+            return Ok(InodeKey {
+                device: metadata.device,
+                inode: metadata.inode,
+            });
+        }
+        let OpenBacking::Host(file) = &self.backing else {
+            return Err(VfsError::NotSupported);
+        };
+        let host_meta = file.metadata().map_err(io_to_vfs)?;
         Ok(inode_key_of(&host_meta))
     }
 
@@ -1233,17 +1484,20 @@ impl Drop for OpenFile {
 
 impl Read for OpenFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.file.read(buf)
+        self.read_bytes(buf)
     }
 }
 
 impl Write for OpenFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.file.write(buf)
+        self.write_bytes(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        match &mut self.backing {
+            OpenBacking::Host(file) => file.flush(),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -2354,6 +2608,217 @@ mod tests {
         second
             .fcntl_lock(2, F_SETLK, LockSpec::new(0, 10, Some(LockKind::Write)))
             .unwrap();
+    }
+
+    fn proc_snapshot(pid: u32, exe: &str) -> ProcSnapshot {
+        let mut snapshot = ProcSnapshot::default();
+        snapshot.pid = pid;
+        snapshot.pgrp = pid;
+        snapshot.session = pid;
+        snapshot.comm = b"nix".to_vec();
+        snapshot.exe = PathBuf::from(exe);
+        snapshot.cwd = PathBuf::from("/work");
+        snapshot.argv = vec![exe.as_bytes().to_vec(), b"--version".to_vec()];
+        snapshot.env = vec![b"HOME=/root".to_vec()];
+        snapshot.maps = "00400000-00401000 r-xp 00000000 00:00 0\n".to_owned();
+        snapshot
+            .fds
+            .insert(3, ProcFdTarget::Path(PathBuf::from("/hello.txt")));
+        snapshot
+    }
+
+    #[test]
+    fn proc_self_and_pid_links_resolve_and_readlink() {
+        let fixture = fixture();
+        let mut snapshot = proc_snapshot(1, "/nix/bin/nix");
+        snapshot
+            .fds
+            .insert(4, ProcFdTarget::Path(PathBuf::from("/hello.txt")));
+        fixture.vfs.update_proc(snapshot);
+        fixture.vfs.set_proc_current(1);
+
+        assert_eq!(
+            fixture.vfs.readlink(Path::new("/proc/self")).unwrap(),
+            Path::new("1")
+        );
+        assert_eq!(
+            fixture.vfs.readlink(Path::new("/proc/self/exe")).unwrap(),
+            Path::new("/nix/bin/nix")
+        );
+        assert_eq!(
+            fixture.vfs.readlink(Path::new("/proc/1/exe")).unwrap(),
+            Path::new("/nix/bin/nix")
+        );
+        assert_eq!(
+            fixture.vfs.readlink(Path::new("/proc/self/cwd")).unwrap(),
+            Path::new("/work")
+        );
+        assert_eq!(
+            fixture.vfs.stat(Path::new("/proc/self")).unwrap().mode & 0o170000,
+            0o040000
+        );
+        let link = fixture.vfs.lstat(Path::new("/proc/self/exe")).unwrap();
+        assert_eq!(link.mode & 0o170000, 0o120000);
+
+        // A second process is visible by pid; an unknown pid is ENOENT.
+        fixture.vfs.update_proc(proc_snapshot(42, "/bin/busybox"));
+        assert_eq!(
+            fixture.vfs.readlink(Path::new("/proc/42/exe")).unwrap(),
+            Path::new("/bin/busybox")
+        );
+        assert_eq!(
+            fixture
+                .vfs
+                .readlink(Path::new("/proc/999/exe"))
+                .unwrap_err()
+                .errno(),
+            errno::ENOENT
+        );
+        assert_eq!(
+            fixture.vfs.stat(Path::new("/proc/999")).unwrap_err().errno(),
+            errno::ENOENT
+        );
+    }
+
+    #[test]
+    fn proc_exe_symlink_follows_into_the_guest_root() {
+        let fixture = fixture();
+        let guest_exe = fixture.vfs.root().join("nix/bin/nix");
+        fs::create_dir_all(guest_exe.parent().unwrap()).unwrap();
+        fs::write(&guest_exe, b"nix-binary").unwrap();
+        fixture.vfs.update_proc(proc_snapshot(1, "/nix/bin/nix"));
+        fixture.vfs.set_proc_current(1);
+
+        assert_eq!(read_all(&fixture.vfs, "/proc/self/exe").unwrap(), b"nix-binary");
+        let stat = fixture.vfs.stat(Path::new("/proc/self/exe")).unwrap();
+        assert_eq!(stat.mode & 0o170000, 0o100000);
+        assert_eq!(stat.size, 10);
+    }
+
+    #[test]
+    fn proc_files_are_synthesized_and_read_only() {
+        let fixture = fixture();
+        fixture.vfs.update_proc(proc_snapshot(1, "/nix/bin/nix"));
+        fixture.vfs.set_proc_current(1);
+
+        let cmdline = read_all(&fixture.vfs, "/proc/self/cmdline").unwrap();
+        assert_eq!(cmdline, b"/nix/bin/nix\0--version\0");
+        let status = String::from_utf8(read_all(&fixture.vfs, "/proc/self/status").unwrap()).unwrap();
+        assert!(status.contains("Name:\tnix\n"));
+        assert!(status.contains("Pid:\t1\n"));
+        assert!(status.contains("PPid:\t0\n"));
+        assert_eq!(
+            read_all(&fixture.vfs, "/proc/1/maps").unwrap(),
+            b"00400000-00401000 r-xp 00000000 00:00 0\n"
+        );
+        assert_eq!(
+            read_all(&fixture.vfs, "/proc/1/comm").unwrap(),
+            b"nix\n"
+        );
+
+        let err = fixture
+            .vfs
+            .open(Path::new("/"), Path::new("/proc/self/cmdline"), O_WRONLY)
+            .unwrap_err();
+        assert_eq!(err.errno(), errno::EROFS);
+        assert_eq!(
+            fixture
+                .vfs
+                .readlink(Path::new("/proc/self/cmdline"))
+                .unwrap_err()
+                .errno(),
+            errno::EINVAL
+        );
+        assert_eq!(
+            fixture
+                .vfs
+                .mkdir(Path::new("/proc/1/new"), 0o755)
+                .unwrap_err()
+                .errno(),
+            errno::ENOENT
+        );
+    }
+
+    #[test]
+    fn proc_self_fd_exposes_guest_paths_and_directory_entries() {
+        let fixture = fixture();
+        fixture.vfs.update_proc(proc_snapshot(1, "/bin/busybox"));
+        fixture.vfs.set_proc_current(1);
+
+        assert_eq!(
+            fixture.vfs.readlink(Path::new("/proc/self/fd/3")).unwrap(),
+            Path::new("/hello.txt")
+        );
+        assert_eq!(
+            read_all(&fixture.vfs, "/proc/self/fd/3").unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            fixture
+                .vfs
+                .readlink(Path::new("/proc/self/fd/99"))
+                .unwrap_err()
+                .errno(),
+            errno::ENOENT
+        );
+
+        let mut dir = fixture.vfs.open(Path::new("/"), Path::new("/proc/self/fd"), O_RDONLY).unwrap();
+        let bytes = dir.read_directory(4096).unwrap();
+        assert!(bytes.windows(2).any(|window| window == b"3\0"));
+        // Reopen a fresh synthetic directory to check the entries are stable.
+        let mut dir = fixture.vfs.open(Path::new("/"), Path::new("/proc/1/fd"), O_RDONLY).unwrap();
+        let entries = dir.read_directory(4096).unwrap();
+        assert!(!entries.is_empty());
+    }
+
+    #[test]
+    fn proc_never_traverses_host_paths_and_rejects_parent_escapes() {
+        let fixture = fixture();
+        // Even if the host root has a proc directory with misleading files,
+        // the synthetic proc layer wins.
+        let host_proc = fixture.vfs.root().join("proc");
+        fs::create_dir_all(host_proc.join("self")).unwrap();
+        fs::write(host_proc.join("self/exe"), b"host").unwrap();
+        fs::write(host_proc.join("leak"), b"host").unwrap();
+        fixture.vfs.update_proc(proc_snapshot(1, "/bin/busybox"));
+        fixture.vfs.set_proc_current(1);
+
+        assert_eq!(
+            fixture.vfs.readlink(Path::new("/proc/self/exe")).unwrap(),
+            Path::new("/bin/busybox")
+        );
+        assert_eq!(
+            fixture.vfs.stat(Path::new("/proc/leak")).unwrap_err().errno(),
+            errno::ENOENT
+        );
+        assert_eq!(
+            fixture
+                .vfs
+                .open(Path::new("/"), Path::new("/proc/../outside.txt"), O_RDONLY)
+                .unwrap_err()
+                .errno(),
+            errno::ENOENT
+        );
+        for path in ["/proc/../../outside.txt", "/proc/self/../../../outside.txt"] {
+            assert_eq!(
+                fixture.vfs.readlink(Path::new(path)).unwrap_err().errno(),
+                errno::EACCES,
+                "{path}"
+            );
+            assert_eq!(
+                read_all(&fixture.vfs, path).unwrap_err().errno(),
+                errno::EACCES,
+                "{path}"
+            );
+        }
+        // Unknown pid components stay ENOENT rather than falling through.
+        for path in ["/proc/12345", "/proc/12345/exe", "/proc/notapid/status"] {
+            assert_eq!(
+                fixture.vfs.stat(Path::new(path)).unwrap_err().errno(),
+                errno::ENOENT,
+                "{path}"
+            );
+        }
     }
 
     #[test]
