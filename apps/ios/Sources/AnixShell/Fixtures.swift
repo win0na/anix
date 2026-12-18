@@ -1463,6 +1463,63 @@ public actor FixtureRuntimeSettingsService: RuntimeSettingsServicing {
     }
 }
 
+// MARK: - SOPS recipients
+
+public struct FixtureSopsRecipientBehavior: Sendable {
+    public var failsLoad: Bool
+    public var failsMutation: Bool
+
+    public init(failsLoad: Bool = false, failsMutation: Bool = false) {
+        self.failsLoad = failsLoad
+        self.failsMutation = failsMutation
+    }
+}
+
+/// Deterministic in-memory SOPS recipient roster for tests and debug builds.
+public actor FixtureSopsRecipientService: SopsRecipientServicing {
+    private var roster: SopsRecipientRoster
+    private let behavior: FixtureSopsRecipientBehavior
+
+    public private(set) var loadCount = 0
+
+    public init(
+        recipients: [SopsRecipient] = [],
+        behavior: FixtureSopsRecipientBehavior = FixtureSopsRecipientBehavior()
+    ) {
+        self.roster = SopsRecipientRoster(recipients: recipients)
+        self.behavior = behavior
+    }
+
+    public func recipients() async throws -> [SopsRecipient] {
+        loadCount += 1
+        if behavior.failsLoad {
+            throw AnixServiceError("The fixture SOPS recipients could not be loaded.")
+        }
+        return roster.recipients
+    }
+
+    public func addRecipient(hostName: String, publicKey: String) async throws -> SopsRecipient {
+        try checkMutation()
+        return try roster.add(hostName: hostName, publicKey: publicKey)
+    }
+
+    public func rotateRecipient(hostName: String, publicKey: String) async throws -> SopsRecipient {
+        try checkMutation()
+        return try roster.rotate(hostName: hostName, publicKey: publicKey)
+    }
+
+    public func removeRecipient(hostName: String) async throws {
+        try checkMutation()
+        _ = try roster.remove(hostName: hostName)
+    }
+
+    private func checkMutation() throws {
+        if behavior.failsMutation {
+            throw AnixServiceError("The fixture SOPS recipients could not be saved.")
+        }
+    }
+}
+
 // MARK: - Container
 
 /// Wires fixture services from debug launch arguments.
@@ -1480,6 +1537,7 @@ public struct FixtureContainer {
     public let terminal: FixtureTerminalService
     public let hostHub: FixtureHostHubService
     public let hostProvisioning: FixtureHostProvisioningService
+    public let sopsRecipients: FixtureSopsRecipientService
     public let runtimeSettings: FixtureRuntimeSettingsService
     public let capabilities: FixtureCapabilityProbe
 
@@ -1511,6 +1569,9 @@ public struct FixtureContainer {
         self.terminal = FixtureTerminalService()
         self.hostHub = FixtureHostHubService(networkAvailable: !options.disableNetwork)
         self.hostProvisioning = FixtureHostProvisioningService()
+        self.sopsRecipients = FixtureSopsRecipientService(
+            recipients: options.skipBootstrap ? Self.makeSopsRecipients() : []
+        )
         self.runtimeSettings = FixtureRuntimeSettingsService()
         self.capabilities = FixtureCapabilityProbe(
             profile: options.fixtureDeveloperSigned ? .developerSigned : .freeSideload
@@ -1545,6 +1606,7 @@ public struct FixtureContainer {
             terminal: terminalService,
             hostHub: hostHub,
             hostProvisioning: hostProvisioning,
+            sopsRecipients: sopsRecipients,
             runtimeSettings: runtimeSettings,
             capabilities: capabilities
         )
@@ -1563,6 +1625,19 @@ public struct FixtureContainer {
             HostSummary(name: "aphone", kind: .ios, status: onlineStatus),
             HostSummary(name: "awsl", kind: .nixosWSL, status: onlineStatus),
             HostSummary(name: "amac", kind: .darwin, status: .offline),
+        ]
+    }
+
+    private static func makeSopsRecipients() -> [SopsRecipient] {
+        [
+            SopsRecipient(
+                hostName: "aphone",
+                publicKey: "age1" + String(repeating: "q", count: 58)
+            ),
+            SopsRecipient(
+                hostName: "awsl",
+                publicKey: "age1" + String(repeating: "p", count: 58)
+            ),
         ]
     }
 }

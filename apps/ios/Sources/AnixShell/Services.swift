@@ -293,6 +293,44 @@ public struct UnavailableHostProvisioningService: HostProvisioningServicing {
     }
 }
 
+// MARK: - SOPS recipients
+
+/// Loads and edits the per-host age recipients used by SOPS.
+///
+/// The real implementation will read and update `.sops.yaml` in the active
+/// config repository; `UnavailableSopsRecipientService` reports the missing
+/// bridge and debug fixtures provide an in-memory roster.
+public protocol SopsRecipientServicing: Sendable {
+    func recipients() async throws -> [SopsRecipient]
+    func addRecipient(hostName: String, publicKey: String) async throws -> SopsRecipient
+    func rotateRecipient(hostName: String, publicKey: String) async throws -> SopsRecipient
+    func removeRecipient(hostName: String) async throws
+}
+
+/// A placeholder SOPS recipient service used until the bridge is linked.
+public struct UnavailableSopsRecipientService: SopsRecipientServicing {
+    private static let unavailableMessage =
+        "The SOPS recipient service is not linked in this build."
+
+    public init() {}
+
+    public func recipients() async throws -> [SopsRecipient] {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func addRecipient(hostName: String, publicKey: String) async throws -> SopsRecipient {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func rotateRecipient(hostName: String, publicKey: String) async throws -> SopsRecipient {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func removeRecipient(hostName: String) async throws {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+}
+
 // MARK: - Platform services
 
 /// A testable wall clock.

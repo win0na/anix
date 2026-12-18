@@ -11,10 +11,14 @@ struct SecretsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
+    @State private var recipientHostName = ""
+    @State private var recipientPublicKey = ""
+
     var body: some View {
         NavigationStack {
             Form {
                 keySection
+                sopsRecipientsSection
                 if model.isRecoveryCodeRevealed, let code = model.recoveryCode {
                     recoverySection(code)
                 }
@@ -33,6 +37,9 @@ struct SecretsView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .task {
+                await model.refreshSopsRecipients()
             }
             .task(id: model.isRecoveryCodeRevealed) {
                 guard model.isRecoveryCodeRevealed else { return }
@@ -68,6 +75,68 @@ struct SecretsView: View {
             )
             .font(.caption)
             .foregroundStyle(.secondary)
+        }
+    }
+
+    private var sopsRecipientsSection: some View {
+        Section("SOPS Recipients") {
+            if model.sopsRecipientList.isEmpty {
+                Text("No host recipients are enrolled yet.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(model.sopsRecipientList) { recipient in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(recipient.hostName)
+                            .font(.subheadline.weight(.semibold))
+                        Text(recipient.publicKey)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .swipeActions {
+                        Button("Remove", role: .destructive) {
+                            let hostName = recipient.hostName
+                            Task { await model.removeSopsRecipient(hostName: hostName) }
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("sops-recipient-\(recipient.hostName)")
+                }
+            }
+
+            TextField("Host name", text: $recipientHostName)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            TextField("Age public key", text: $recipientPublicKey)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.caption.monospaced())
+
+            Button("Enroll Recipient", systemImage: "person.badge.key") {
+                let hostName = recipientHostName
+                let publicKey = recipientPublicKey
+                Task {
+                    await model.addSopsRecipient(hostName: hostName, publicKey: publicKey)
+                    if model.sopsRecipientError == nil {
+                        recipientHostName = ""
+                        recipientPublicKey = ""
+                    }
+                }
+            }
+            .disabled(
+                recipientHostName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || recipientPublicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            )
+            .accessibilityIdentifier("enroll-sops-recipient")
+
+            if let error = model.sopsRecipientError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .accessibilityIdentifier("sops-recipient-error")
+            }
         }
     }
 

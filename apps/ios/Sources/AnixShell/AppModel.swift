@@ -24,6 +24,7 @@ public final class AppModel {
     public let terminal: any TerminalSessionServicing
     public let hostHub: any HostHubServicing
     public let hostProvisioning: any HostProvisioningServicing
+    public let sopsRecipients: any SopsRecipientServicing
     public let runtimeSettings: any RuntimeSettingsServicing
     public let capabilities: any CapabilityProbing
 
@@ -41,6 +42,8 @@ public final class AppModel {
     public private(set) var recoveryCode: RecoveryCode?
     public private(set) var secretsError: String?
     public private(set) var isRecoveryCodeRevealed = false
+    public private(set) var sopsRecipientList: [SopsRecipient] = []
+    public private(set) var sopsRecipientError: String?
 
     /// The local device host name being edited in the wizard.
     public var deviceHostName: String
@@ -89,6 +92,7 @@ public final class AppModel {
         terminal: any TerminalSessionServicing = UnavailableTerminalService(),
         hostHub: any HostHubServicing = UnavailableHostHubService(),
         hostProvisioning: any HostProvisioningServicing = UnavailableHostProvisioningService(),
+        sopsRecipients: any SopsRecipientServicing = UnavailableSopsRecipientService(),
         runtimeSettings: any RuntimeSettingsServicing = UnavailableRuntimeSettingsService(),
         capabilities: any CapabilityProbing = UnavailableCapabilityProbe()
     ) {
@@ -103,6 +107,7 @@ public final class AppModel {
         self.terminal = terminal
         self.hostHub = hostHub
         self.hostProvisioning = hostProvisioning
+        self.sopsRecipients = sopsRecipients
         self.runtimeSettings = runtimeSettings
         self.capabilities = capabilities
         self.deviceKind = deviceKind
@@ -161,6 +166,7 @@ public final class AppModel {
             activeRepository = await configRepositoryStore.activeRepository()
             configRepositories = await configRepositoryStore.repositories()
             hasDeviceAgeKey = await secrets.deviceAgeKeyState() == .present
+            await refreshSopsRecipients()
             await refreshHosts()
             await refreshRuntimeStatus()
         case .wizard:
@@ -381,6 +387,47 @@ public final class AppModel {
     public func hideRecoveryCode() {
         isRecoveryCodeRevealed = false
         recoveryCode = nil
+    }
+
+    // MARK: SOPS recipients
+
+    public func refreshSopsRecipients() async {
+        sopsRecipientError = nil
+        do {
+            sopsRecipientList = try await sopsRecipients.recipients()
+        } catch {
+            sopsRecipientError = error.localizedDescription
+        }
+    }
+
+    public func addSopsRecipient(hostName: String, publicKey: String) async {
+        sopsRecipientError = nil
+        do {
+            _ = try await sopsRecipients.addRecipient(hostName: hostName, publicKey: publicKey)
+            sopsRecipientList = try await sopsRecipients.recipients()
+        } catch {
+            sopsRecipientError = error.localizedDescription
+        }
+    }
+
+    public func rotateSopsRecipient(hostName: String, publicKey: String) async {
+        sopsRecipientError = nil
+        do {
+            _ = try await sopsRecipients.rotateRecipient(hostName: hostName, publicKey: publicKey)
+            sopsRecipientList = try await sopsRecipients.recipients()
+        } catch {
+            sopsRecipientError = error.localizedDescription
+        }
+    }
+
+    public func removeSopsRecipient(hostName: String) async {
+        sopsRecipientError = nil
+        do {
+            try await sopsRecipients.removeRecipient(hostName: hostName)
+            sopsRecipientList = try await sopsRecipients.recipients()
+        } catch {
+            sopsRecipientError = error.localizedDescription
+        }
     }
 
     public func retryBootstrap() async {
