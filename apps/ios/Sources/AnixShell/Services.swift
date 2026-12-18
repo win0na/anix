@@ -251,6 +251,48 @@ public struct UnavailableHostHubService: HostHubServicing {
     }
 }
 
+// MARK: - Provisioning
+
+/// Runs a host onboarding flow: preflight the target, verify its SSH host
+/// key, and execute the installer.
+///
+/// The real implementation will bridge provisioning over `anix-ios`;
+/// `UnavailableHostProvisioningService` reports the missing bridge and debug
+/// fixtures provide deterministic preflight and installer output.
+public protocol HostProvisioningServicing: Sendable {
+    func preflight(for target: ProvisioningTarget) async throws -> ProvisioningPreflight
+    func hostKey(for target: ProvisioningTarget) async throws -> String
+    func run(
+        target: ProvisioningTarget,
+        hostKey: String,
+        onLog: @escaping @Sendable (HostLogLine) async -> Void
+    ) async throws
+}
+
+/// A placeholder provisioning service used until the `anix-ios` bridge is linked.
+public struct UnavailableHostProvisioningService: HostProvisioningServicing {
+    private static let unavailableMessage =
+        "The host provisioning service is not linked in this build."
+
+    public init() {}
+
+    public func preflight(for target: ProvisioningTarget) async throws -> ProvisioningPreflight {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func hostKey(for target: ProvisioningTarget) async throws -> String {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func run(
+        target: ProvisioningTarget,
+        hostKey: String,
+        onLog: @escaping @Sendable (HostLogLine) async -> Void
+    ) async throws {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+}
+
 // MARK: - Platform services
 
 /// A testable wall clock.

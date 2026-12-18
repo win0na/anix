@@ -23,6 +23,7 @@ public final class AppModel {
     public let fileBrowser: any FileBrowserServicing
     public let terminal: any TerminalSessionServicing
     public let hostHub: any HostHubServicing
+    public let hostProvisioning: any HostProvisioningServicing
     public let runtimeSettings: any RuntimeSettingsServicing
     public let capabilities: any CapabilityProbing
 
@@ -87,6 +88,7 @@ public final class AppModel {
         fileBrowser: any FileBrowserServicing = UnavailableFileBrowserService(),
         terminal: any TerminalSessionServicing = UnavailableTerminalService(),
         hostHub: any HostHubServicing = UnavailableHostHubService(),
+        hostProvisioning: any HostProvisioningServicing = UnavailableHostProvisioningService(),
         runtimeSettings: any RuntimeSettingsServicing = UnavailableRuntimeSettingsService(),
         capabilities: any CapabilityProbing = UnavailableCapabilityProbe()
     ) {
@@ -100,6 +102,7 @@ public final class AppModel {
         self.fileBrowser = fileBrowser
         self.terminal = terminal
         self.hostHub = hostHub
+        self.hostProvisioning = hostProvisioning
         self.runtimeSettings = runtimeSettings
         self.capabilities = capabilities
         self.deviceKind = deviceKind

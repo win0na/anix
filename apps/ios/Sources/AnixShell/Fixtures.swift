@@ -1185,6 +1185,153 @@ public actor FixtureHostHubService: HostHubServicing {
     }
 }
 
+// MARK: - Provisioning
+
+/// Error injection and deterministic output for fixture provisioning flows.
+public struct FixtureHostProvisioningBehavior: Equatable, Sendable {
+    public var failsPreflight: Bool
+    public var failsHostKey: Bool
+    public var failsRun: Bool
+    public var presentedKey: String
+    public var preflightOverride: ProvisioningPreflight?
+
+    public init(
+        failsPreflight: Bool = false,
+        failsHostKey: Bool = false,
+        failsRun: Bool = false,
+        presentedKey: String = "SHA256:fixture-host-key",
+        preflightOverride: ProvisioningPreflight? = nil
+    ) {
+        self.failsPreflight = failsPreflight
+        self.failsHostKey = failsHostKey
+        self.failsRun = failsRun
+        self.presentedKey = presentedKey
+        self.preflightOverride = preflightOverride
+    }
+}
+
+/// One recorded fixture installer request.
+public struct FixtureProvisioningRun: Equatable, Sendable {
+    public let target: ProvisioningTarget
+    public let hostKey: String
+
+    public init(target: ProvisioningTarget, hostKey: String) {
+        self.target = target
+        self.hostKey = hostKey
+    }
+}
+
+/// Deterministic provisioning service for tests and debug runs.
+public actor FixtureHostProvisioningService: HostProvisioningServicing {
+    private let behavior: FixtureHostProvisioningBehavior
+
+    public private(set) var preflightRequests: [ProvisioningTarget] = []
+    public private(set) var hostKeyRequests: [ProvisioningTarget] = []
+    public private(set) var runRequests: [FixtureProvisioningRun] = []
+
+    public init(behavior: FixtureHostProvisioningBehavior = FixtureHostProvisioningBehavior()) {
+        self.behavior = behavior
+    }
+
+    public func preflight(for target: ProvisioningTarget) async throws -> ProvisioningPreflight {
+        preflightRequests.append(target)
+        if behavior.failsPreflight {
+            throw AnixServiceError(
+                "The fixture preflight failed for \(target.expectedHostname)."
+            )
+        }
+        if let override = behavior.preflightOverride {
+            return override
+        }
+        let disks: [ProvisioningDisk]
+        if let diskPath = target.diskPath {
+            disks = [
+                ProvisioningDisk(
+                    path: diskPath,
+                    sizeBytes: max(target.minimumDiskBytes, 32 * 1024 * 1024 * 1024)
+                )
+            ]
+        } else {
+            disks = []
+        }
+        return ProvisioningPreflight(
+            hostname: target.expectedHostname,
+            operatingSystem: "NixOS 26.05",
+            architecture: target.expectedArchitecture,
+            machineModel: "anix fixture",
+            disks: disks,
+            networkAvailable: true
+        )
+    }
+
+    public func hostKey(for target: ProvisioningTarget) async throws -> String {
+        hostKeyRequests.append(target)
+        if behavior.failsHostKey {
+            throw AnixServiceError(
+                "The fixture host key could not be read for \(target.expectedHostname)."
+            )
+        }
+        return behavior.presentedKey
+    }
+
+    public func run(
+        target: ProvisioningTarget,
+        hostKey: String,
+        onLog: @escaping @Sendable (HostLogLine) async -> Void
+    ) async throws {
+        runRequests.append(FixtureProvisioningRun(target: target, hostKey: hostKey))
+        if behavior.failsRun {
+            await onLog(
+                HostLogLine(
+                    id: "provisioning-error",
+                    timestamp: Self.stamp(4),
+                    level: .error,
+                    message: "installer: fixture failure injected"
+                )
+            )
+            throw AnixServiceError(
+                "The fixture installer failed for \(target.expectedHostname)."
+            )
+        }
+        await onLog(
+            HostLogLine(
+                id: "provisioning-0",
+                timestamp: Self.stamp(1),
+                level: .info,
+                message: "preflight: verified host key \(hostKey)"
+            )
+        )
+        await onLog(
+            HostLogLine(
+                id: "provisioning-1",
+                timestamp: Self.stamp(2),
+                level: .info,
+                message: "installer: verifying artifacts"
+            )
+        )
+        await onLog(
+            HostLogLine(
+                id: "provisioning-2",
+                timestamp: Self.stamp(3),
+                level: .info,
+                message: "installer: running \(target.kind.displayName) on \(target.expectedHostname)"
+            )
+        )
+        await onLog(
+            HostLogLine(
+                id: "provisioning-3",
+                timestamp: Self.stamp(4),
+                level: .info,
+                message: "installer: complete"
+            )
+        )
+    }
+
+    private static func stamp(_ seconds: TimeInterval) -> Date {
+        FixtureHostHubService.baseDate.addingTimeInterval(seconds)
+    }
+}
+
 // MARK: - Runtime settings
 
 /// Distribution profile used by the deterministic capability fixture.
@@ -1332,6 +1479,7 @@ public struct FixtureContainer {
     public let fileBrowser: FixtureFileBrowserService
     public let terminal: FixtureTerminalService
     public let hostHub: FixtureHostHubService
+    public let hostProvisioning: FixtureHostProvisioningService
     public let runtimeSettings: FixtureRuntimeSettingsService
     public let capabilities: FixtureCapabilityProbe
 
@@ -1362,6 +1510,7 @@ public struct FixtureContainer {
         self.fileBrowser = FixtureFileBrowserService()
         self.terminal = FixtureTerminalService()
         self.hostHub = FixtureHostHubService(networkAvailable: !options.disableNetwork)
+        self.hostProvisioning = FixtureHostProvisioningService()
         self.runtimeSettings = FixtureRuntimeSettingsService()
         self.capabilities = FixtureCapabilityProbe(
             profile: options.fixtureDeveloperSigned ? .developerSigned : .freeSideload
@@ -1395,6 +1544,7 @@ public struct FixtureContainer {
             fileBrowser: fileBrowser,
             terminal: terminalService,
             hostHub: hostHub,
+            hostProvisioning: hostProvisioning,
             runtimeSettings: runtimeSettings,
             capabilities: capabilities
         )

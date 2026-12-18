@@ -14,6 +14,7 @@ struct HostManagerView: View {
 
     @State private var hub: HostHubModel
     @State private var isRebuildConfirmationPresented = false
+    @State private var isProvisioningPresented = false
 
     init(service: any HostHubServicing) {
         _hub = State(initialValue: HostHubModel(service: service))
@@ -75,6 +76,10 @@ struct HostManagerView: View {
                     + "This action cannot be undone."
             )
         }
+        .sheet(isPresented: $isProvisioningPresented) {
+            ProvisioningView(service: model.hostProvisioning)
+                .environment(model)
+        }
     }
 
     // MARK: Sidebar
@@ -88,6 +93,15 @@ struct HostManagerView: View {
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("Hosts")
         .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    isProvisioningPresented = true
+                } label: {
+                    Label("Provision Host", systemImage: "plus")
+                }
+                .accessibilityLabel("Provision host")
+                .accessibilityIdentifier("provision-host")
+            }
             ToolbarItem(placement: .confirmationAction) {
                 if horizontalSizeClass == .compact {
                     Button("Done") { dismiss() }

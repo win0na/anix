@@ -20,6 +20,16 @@ public enum ProvisioningKind: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// Whether the flow installs onto a block device and needs a target disk.
+    public var requiresDisk: Bool {
+        switch self {
+        case .freshNixOS, .awinWindows, .awslWSL:
+            true
+        case .macPrep, .iosBootstrap:
+            false
+        }
+    }
+
     public var summary: String {
         switch self {
         case .freshNixOS:
