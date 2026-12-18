@@ -653,8 +653,10 @@ mod tests {
         let first = server.receive(&mut small, false).expect("recv");
         assert_eq!(first.copied, 3);
         assert_eq!(first.full_len, 5);
-        // The next datagram is still there, unconcatenated.
+        // The next datagram is still there, unconcatenated. Host UDP delivery
+        // is asynchronous, so wait for the second datagram to arrive.
         let mut large = [0u8; 16];
+        assert!(wait_until(|| server.poll_readable()));
         let second = server.receive(&mut large, false).expect("recv second");
         assert_eq!(second.copied, 6);
         assert_eq!(&large[..6], b"second");
@@ -667,6 +669,7 @@ mod tests {
         client.connect(addr).expect("connect datagram");
         assert_eq!(client.peer_addr().unwrap(), Some(addr));
         assert_eq!(client.write(b"connected").expect("write"), 9);
+        assert!(wait_until(|| server.poll_readable()));
         let third = server.receive(&mut large, false).expect("recv third");
         assert_eq!(third.copied, 9);
         assert_eq!(&large[..9], b"connected");

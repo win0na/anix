@@ -886,15 +886,20 @@ mod tests {
             0
         );
         sender.send_to(b"ping", Some(address)).expect("send udp");
-        assert_eq!(
-            call(
+        let mut ready = 0;
+        for _ in 0..10_000 {
+            ready = call(
                 &mut kernel,
                 &mut process,
                 nr::EPOLL_PWAIT,
-                [epfd as u64, 0x1200, 4, 0, 0, 0]
-            ),
-            1
-        );
+                [epfd as u64, 0x1200, 4, 0, 0, 0],
+            );
+            if ready != 0 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(ready, 1);
         let (events, data) = read_epoll_event_guest(&process, 0x1200);
         assert!(events & EPOLLIN != 0);
         assert_eq!(data, 0x1234);

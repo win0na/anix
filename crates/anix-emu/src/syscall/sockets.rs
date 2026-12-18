@@ -1109,6 +1109,23 @@ mod tests {
         (fd, u16::from_be_bytes(port))
     }
 
+    fn recv_retry(
+        kernel: &mut Kernel<HeadlessHost>,
+        process: &mut Process,
+        nr: u64,
+        args: [u64; 6],
+    ) -> i64 {
+        let mut result = -(errno::EAGAIN) as i64;
+        for _ in 0..10_000 {
+            result = call(kernel, process, nr, args);
+            if result != -(errno::EAGAIN) as i64 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        result
+    }
+
     fn new_udp_socket(kernel: &mut Kernel<HeadlessHost>, process: &mut Process) -> i32 {
         call(
             kernel,
@@ -1761,7 +1778,7 @@ mod tests {
 
         process.memory.write_u32(0x1200, 16).unwrap();
         assert_eq!(
-            call(
+            recv_retry(
                 &mut kernel,
                 &mut process,
                 nr::RECVFROM,
@@ -1780,7 +1797,7 @@ mod tests {
         // MSG_PEEK leaves the second datagram queued; MSG_TRUNC returns its
         // true length while copying only the buffer's share.
         assert_eq!(
-            call(
+            recv_retry(
                 &mut kernel,
                 &mut process,
                 nr::RECVFROM,
@@ -1789,7 +1806,7 @@ mod tests {
             3
         );
         assert_eq!(
-            call(
+            recv_retry(
                 &mut kernel,
                 &mut process,
                 nr::RECVFROM,
@@ -1845,7 +1862,7 @@ mod tests {
             9
         );
         assert_eq!(
-            call(
+            recv_retry(
                 &mut kernel,
                 &mut process,
                 nr::RECVFROM,
@@ -1978,7 +1995,7 @@ mod tests {
         write_iovec(&mut process, 0x1710, 0x1810, 6);
         write_msghdr(&mut process, 0x1900, 0x1a00, 16, 0x1700, 2);
         assert_eq!(
-            call(
+            recv_retry(
                 &mut kernel,
                 &mut process,
                 nr::RECVMSG,
@@ -2028,7 +2045,7 @@ mod tests {
         write_iovec(&mut process, 0x1700, 0x1800, 3);
         write_msghdr(&mut process, 0x1900, 0, 0, 0x1700, 1);
         assert_eq!(
-            call(
+            recv_retry(
                 &mut kernel,
                 &mut process,
                 nr::RECVMSG,
