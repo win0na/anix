@@ -14,7 +14,9 @@ use crate::host::Host;
 use crate::process::{FileDescriptor, Process, FD_CLOEXEC};
 use crate::unix::{UnixKind, UnixName, UnixSocket};
 
-use super::sockets::{AF_UNIX, MSG_PEEK, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM};
+use super::sockets::{
+    AF_UNIX, MSG_PEEK, MSG_TRUNC, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM,
+};
 use super::{bytes_to_path, errno, io_errno, path_bytes, Kernel, MAX_IO_LEN};
 
 /// Longest `sockaddr_un`: 2 bytes of family plus 108 bytes of path.
@@ -218,10 +220,11 @@ impl<H: Host> Kernel<H> {
             return -(errno::EINVAL) as i64;
         }
         let mut data = vec![0u8; len as usize];
-        let (read, sender) = match socket.recv_from(&mut data, flags & MSG_PEEK != 0) {
-            Ok(result) => result,
-            Err(err) => return -(io_errno(&err)) as i64,
-        };
+        let (read, full_len, sender) =
+            match socket.recv_from_full(&mut data, flags & MSG_PEEK != 0) {
+                Ok(result) => result,
+                Err(err) => return -(io_errno(&err)) as i64,
+            };
         if process.memory.write(buffer, &data[..read]).is_err() {
             return -(errno::EFAULT) as i64;
         }
@@ -230,7 +233,12 @@ impl<H: Host> Kernel<H> {
                 return -(errno) as i64;
             }
         }
-        read as i64
+        let result = if flags & MSG_TRUNC != 0 && socket.kind() == UnixKind::Datagram {
+            full_len
+        } else {
+            read
+        };
+        result as i64
     }
 
     /// `shutdown` on a unix socket.
@@ -252,7 +260,7 @@ impl<H: Host> Kernel<H> {
     /// Filesystem paths go through [`crate::vfs::Vfs::resolve`] from the guest
     /// root, so an escape is rejected with the VFS errno. `for_bind` also
     /// rejects a read-only mount with `EROFS`.
-    fn unix_name(
+    pub(super) fn unix_name(
         &self,
         process: &Process,
         addr: u64,
@@ -313,20 +321,8 @@ fn decode_unix_sockaddr(process: &Process, addr: u64, addrlen: i32) -> Result<Ra
     }
 }
 
-/// Writes a guest `sockaddr_un` and its length.
-fn write_unix_sockaddr(
-    process: &mut Process,
-    addr: u64,
-    addrlen: u64,
-    name: Option<&UnixName>,
-) -> Result<(), i32> {
-    if addr == 0 {
-        return Ok(());
-    }
-    let available = process
-        .memory
-        .read_u32(addrlen)
-        .map_err(|_| errno::EFAULT)? as usize;
+/// Encodes a guest `sockaddr_un` for `name`, or a bare family when `None`.
+pub(super) fn unix_sockaddr_bytes(name: Option<&UnixName>) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&(AF_UNIX as u16).to_le_bytes());
     if let Some(name) = name {
@@ -341,6 +337,24 @@ fn write_unix_sockaddr(
             }
         }
     }
+    bytes
+}
+
+/// Writes a guest `sockaddr_un` and its length.
+fn write_unix_sockaddr(
+    process: &mut Process,
+    addr: u64,
+    addrlen: u64,
+    name: Option<&UnixName>,
+) -> Result<(), i32> {
+    if addr == 0 {
+        return Ok(());
+    }
+    let available = process
+        .memory
+        .read_u32(addrlen)
+        .map_err(|_| errno::EFAULT)? as usize;
+    let bytes = unix_sockaddr_bytes(name);
     if available < bytes.len() {
         return Err(errno::EINVAL);
     }

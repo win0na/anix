@@ -1,22 +1,29 @@
 //! Socket syscalls over the loopback bridge and the unix namespace.
 //!
-//! The TCP subset is TCP over IPv4: `socket(AF_INET, SOCK_STREAM)`, `bind`,
-//! `listen`, `accept`/`accept4`, `connect`, `getsockname`, `getpeername`,
-//! `sendto`, `recvfrom`, a no-op `setsockopt` subset and `shutdown`. Every TCP
-//! address is confined to `127.0.0.1` ([`crate::net::LOOPBACK`]); binding or
-//! connecting anywhere else fails with `EACCES` before the host is touched,
-//! and binding a privileged port is refused the same way.
+//! The IPv4 subset is TCP and UDP over loopback:
+//! `socket(AF_INET, SOCK_STREAM | SOCK_DGRAM)`, `bind`, `listen`,
+//! `accept`/`accept4`, `connect`, `getsockname`, `getpeername`, `sendto`,
+//! `recvfrom`, `sendmsg`, `recvmsg`, `getsockopt`, a no-op `setsockopt`
+//! subset and `shutdown`. Every TCP and UDP address is confined to
+//! `127.0.0.1` ([`crate::net::LOOPBACK`]) and ports of at least
+//! [`crate::net::MIN_PORT`] (with port 0 allowed for `bind`); binding,
+//! connecting or sending anywhere else fails with `EACCES` before the host is
+//! touched.
 //!
 //! `AF_UNIX` sockets (`SOCK_STREAM` and `SOCK_DGRAM`) are served from the
 //! kernel's in-memory namespace ([`crate::unix`]): paths are resolved through
 //! the guest VFS and abstract names (`\0name`) are supported. The same
-//! `bind`/`listen`/`accept`/`connect`/`sendto`/`recvfrom`/`shutdown` calls
-//! dispatch on the descriptor's socket kind; see `syscall::unix`.
+//! `bind`/`listen`/`accept`/`connect`/`sendto`/`recvfrom`/`sendmsg`/
+//! `recvmsg`/`getsockopt`/`shutdown` calls dispatch on the descriptor's
+//! socket kind; see `syscall::unix`.
 //!
-//! Sockets are non-blocking. `accept`, `recvfrom` and `sendto` return
-//! `EAGAIN` when they would wait, and the guest polls first. `connect` may
-//! wait for the loopback handshake, which is bounded because only loopback is
-//! reachable.
+//! Sockets are non-blocking. `accept`, `recvfrom`, `recvmsg` and `sendto`
+//! return `EAGAIN` when they would wait, and the guest polls first. `connect`
+//! may wait for the loopback handshake, which is bounded because only
+//! loopback is reachable. UDP datagrams preserve their boundaries, `MSG_PEEK`
+//! leaves a datagram queued, and `MSG_TRUNC` returns the true datagram length.
+//! `sendmsg`/`recvmsg` ignore ancillary control data (the control-buffer
+//! length is reported as zero on receive).
 
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4};
 
@@ -46,6 +53,10 @@ pub const SOCK_CLOEXEC: i32 = 0o2_000_000;
 pub const SOL_SOCKET: i32 = 1;
 /// `SO_REUSEADDR`.
 pub const SO_REUSEADDR: i32 = 2;
+/// `SO_TYPE`.
+pub const SO_TYPE: i32 = 3;
+/// `SO_ERROR`.
+pub const SO_ERROR: i32 = 4;
 /// `SO_SNDBUF`.
 pub const SO_SNDBUF: i32 = 7;
 /// `SO_RCVBUF`.
@@ -58,8 +69,14 @@ pub const SO_LINGER: i32 = 13;
 pub const SO_RCVTIMEO: i32 = 20;
 /// `SO_SNDTIMEO`.
 pub const SO_SNDTIMEO: i32 = 21;
+/// Reported default receive buffer size.
+pub const DEFAULT_SO_RCVBUF: i32 = 212_992;
+/// Reported default send buffer size.
+pub const DEFAULT_SO_SNDBUF: i32 = 212_992;
 /// `IPPROTO_TCP`.
 pub const IPPROTO_TCP: i32 = 6;
+/// `IPPROTO_UDP`.
+pub const IPPROTO_UDP: i32 = 17;
 /// `TCP_NODELAY`.
 pub const TCP_NODELAY: i32 = 1;
 /// `TCP_KEEPIDLE`.
@@ -78,9 +95,19 @@ pub const SHUT_RDWR: i32 = 2;
 
 /// `MSG_PEEK`: return data without consuming it.
 pub const MSG_PEEK: i32 = 2;
+/// `MSG_TRUNC`: return the real datagram length, and report truncation in
+/// `recvmsg`'s `msg_flags`.
+pub const MSG_TRUNC: i32 = 0x20;
 
 /// Size of a guest `sockaddr_in`.
 const SOCKADDR_IN_SIZE: i32 = 16;
+
+/// Size of an aarch64 guest `struct msghdr`.
+const MSGHDR_SIZE: usize = 56;
+/// Size of an aarch64 guest `struct iovec`.
+const IOVEC_SIZE: u64 = 16;
+/// Linux `UIO_MAXIOV`, the largest iovec array accepted.
+const MAX_IOV: u64 = 1024;
 
 impl<H: Host> Kernel<H> {
     /// `socket(domain, type, protocol)`.
@@ -98,16 +125,22 @@ impl<H: Host> Kernel<H> {
         if domain != AF_INET {
             return -(errno::EAFNOSUPPORT) as i64;
         }
-        if socket_type != SOCK_STREAM {
-            return -(errno::ESOCKTNOSUPPORT) as i64;
-        }
-        if protocol != 0 && protocol != IPPROTO_TCP {
-            return -(errno::EPROTONOSUPPORT) as i64;
-        }
-        let fd = match process
-            .fds
-            .insert(FileDescriptor::Socket(GuestSocket::new()))
-        {
+        let socket = match socket_type {
+            SOCK_STREAM => {
+                if protocol != 0 && protocol != IPPROTO_TCP {
+                    return -(errno::EPROTONOSUPPORT) as i64;
+                }
+                GuestSocket::new()
+            }
+            SOCK_DGRAM => {
+                if protocol != 0 && protocol != IPPROTO_UDP {
+                    return -(errno::EPROTONOSUPPORT) as i64;
+                }
+                GuestSocket::new_datagram()
+            }
+            _ => return -(errno::ESOCKTNOSUPPORT) as i64,
+        };
+        let fd = match process.fds.insert(FileDescriptor::Socket(socket)) {
             Ok(fd) => fd,
             Err(err) => return -(err.errno()) as i64,
         };
@@ -130,7 +163,7 @@ impl<H: Host> Kernel<H> {
             Err(errno) => return -(errno) as i64,
         };
         let socket = match handle {
-            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Inet(socket) => socket,
             SocketHandle::Unix(socket) => {
                 return self.unix_bind(process, socket, addr, addrlen)
             }
@@ -152,7 +185,7 @@ impl<H: Host> Kernel<H> {
             Err(errno) => return -(errno) as i64,
         };
         let socket = match handle {
-            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Inet(socket) => socket,
             SocketHandle::Unix(socket) => return self.unix_listen(socket, backlog),
         };
         match socket.listen(backlog) {
@@ -178,7 +211,7 @@ impl<H: Host> Kernel<H> {
             Err(errno) => return -(errno) as i64,
         };
         let socket = match handle {
-            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Inet(socket) => socket,
             SocketHandle::Unix(socket) => {
                 return self.unix_accept(process, socket, addr, addrlen, flags)
             }
@@ -221,7 +254,7 @@ impl<H: Host> Kernel<H> {
             Err(errno) => return -(errno) as i64,
         };
         let socket = match handle {
-            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Inet(socket) => socket,
             SocketHandle::Unix(socket) => {
                 return self.unix_connect(process, socket, addr, addrlen)
             }
@@ -249,7 +282,7 @@ impl<H: Host> Kernel<H> {
             Err(errno) => return -(errno) as i64,
         };
         let socket = match handle {
-            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Inet(socket) => socket,
             SocketHandle::Unix(socket) => {
                 return self.unix_getsockname(process, socket, addr, addrlen)
             }
@@ -276,7 +309,7 @@ impl<H: Host> Kernel<H> {
             Err(errno) => return -(errno) as i64,
         };
         let socket = match handle {
-            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Inet(socket) => socket,
             SocketHandle::Unix(socket) => {
                 return self.unix_getpeername(process, socket, addr, addrlen)
             }
@@ -294,8 +327,9 @@ impl<H: Host> Kernel<H> {
     /// `sendto(fd, buf, len, flags, addr, addrlen)`.
     ///
     /// On a connected TCP socket the destination address is ignored, as Linux
-    /// does, so it is neither dereferenced nor validated. Unix sockets use it
-    /// as the datagram destination.
+    /// does, so it is neither dereferenced nor validated. On a UDP socket it
+    /// selects the destination (or the `connect`ed peer when null); Unix
+    /// sockets use it as the datagram destination.
     pub(super) fn sys_sendto(
         &mut self,
         process: &mut Process,
@@ -314,7 +348,7 @@ impl<H: Host> Kernel<H> {
             Err(errno) => return -(errno) as i64,
         };
         let socket = match handle {
-            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Inet(socket) => socket,
             SocketHandle::Unix(socket) => {
                 return self.unix_sendto(process, socket, buffer, len, addr, addrlen)
             }
@@ -323,7 +357,15 @@ impl<H: Host> Kernel<H> {
         if process.memory.read(buffer, &mut data).is_err() {
             return -(errno::EFAULT) as i64;
         }
-        match socket.write(&data) {
+        let target = if socket.is_datagram() && addr != 0 {
+            match decode_sockaddr(process, addr, addrlen) {
+                Ok(address) => Some(address),
+                Err(errno) => return -(errno) as i64,
+            }
+        } else {
+            None
+        };
+        match socket.send_to(&data, target) {
             Ok(written) => written as i64,
             Err(err) => -(io_errno(&err)) as i64,
         }
@@ -333,7 +375,9 @@ impl<H: Host> Kernel<H> {
     ///
     /// `MSG_PEEK` is honored; `MSG_DONTWAIT`, `MSG_WAITALL` and `MSG_NOSIGNAL`
     /// are accepted and have no further effect because the socket never
-    /// blocks and never raises `SIGPIPE`.
+    /// blocks and never raises `SIGPIPE`. On a datagram socket `MSG_TRUNC`
+    /// returns the datagram's true length even when the guest buffer is
+    /// smaller.
     pub(super) fn sys_recvfrom(
         &mut self,
         process: &mut Process,
@@ -352,31 +396,30 @@ impl<H: Host> Kernel<H> {
             Err(errno) => return -(errno) as i64,
         };
         let socket = match handle {
-            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Inet(socket) => socket,
             SocketHandle::Unix(socket) => {
                 return self.unix_recvfrom(process, socket, buffer, len, flags, addr, addrlen)
             }
         };
         let mut data = vec![0u8; len as usize];
-        let result = if flags & MSG_PEEK != 0 {
-            socket.peek(&mut data)
-        } else {
-            socket.read(&mut data)
-        };
-        let read = match result {
-            Ok(read) => read,
+        let received = match socket.receive(&mut data, flags & MSG_PEEK != 0) {
+            Ok(received) => received,
             Err(err) => return -(io_errno(&err)) as i64,
         };
-        if process.memory.write(buffer, &data[..read]).is_err() {
+        if process.memory.write(buffer, &data[..received.copied]).is_err() {
             return -(errno::EFAULT) as i64;
         }
         if addr != 0 {
-            let peer = socket.peer_addr().ok().flatten();
-            if let Err(errno) = write_sockaddr(process, addr, addrlen, peer) {
+            if let Err(errno) = write_sockaddr(process, addr, addrlen, received.peer) {
                 return -(errno) as i64;
             }
         }
-        read as i64
+        let result = if flags & MSG_TRUNC != 0 {
+            received.full_len
+        } else {
+            received.copied
+        };
+        result as i64
     }
 
     /// `setsockopt(fd, level, optname, optval, optlen)`.
@@ -419,6 +462,49 @@ impl<H: Host> Kernel<H> {
             | (IPPROTO_TCP, TCP_KEEPCNT) => 0,
             _ => -(errno::ENOPROTOOPT) as i64,
         }
+    }
+
+    /// `getsockopt(fd, level, optname, optval, optlen)`.
+    ///
+    /// Reports static values for the supported option subset: the socket
+    /// type, a zero error, the default buffer sizes and zero-valued flags and
+    /// timeouts. Unknown options report `ENOPROTOOPT`; a buffer shorter than
+    /// the option reports `EINVAL`.
+    pub(super) fn sys_getsockopt(
+        &mut self,
+        process: &mut Process,
+        fd: i32,
+        level: i32,
+        optname: i32,
+        optval: u64,
+        optlen: u64,
+    ) -> i64 {
+        let handle = match socket_handle(process, fd) {
+            Ok(handle) => handle,
+            Err(errno) => return -(errno) as i64,
+        };
+        let available = match process.memory.read_u32(optlen) {
+            Ok(available) => available as usize,
+            Err(_) => return -(errno::EFAULT) as i64,
+        };
+        let value = match socket_option_value(level, optname, socket_type(&handle)) {
+            Some(value) => value,
+            None => return -(errno::ENOPROTOOPT) as i64,
+        };
+        if available < value.len() {
+            return -(errno::EINVAL) as i64;
+        }
+        if process.memory.write(optval, &value).is_err() {
+            return -(errno::EFAULT) as i64;
+        }
+        if process
+            .memory
+            .write_u32(optlen, value.len() as u32)
+            .is_err()
+        {
+            return -(errno::EFAULT) as i64;
+        }
+        0
     }
 
     /// `socketpair(domain, type, protocol, sv)`.
@@ -532,7 +618,7 @@ impl<H: Host> Kernel<H> {
             Err(errno) => return -(errno) as i64,
         };
         let socket = match handle {
-            SocketHandle::Tcp(socket) => socket,
+            SocketHandle::Inet(socket) => socket,
             SocketHandle::Unix(socket) => return self.unix_shutdown(socket, how),
         };
         let how = match how {
@@ -546,13 +632,336 @@ impl<H: Host> Kernel<H> {
             Err(err) => -(io_errno(&err)) as i64,
         }
     }
+
+    /// `sendmsg(fd, msg, flags)`.
+    ///
+    /// Gathers the guest iovec array into one message and sends it through the
+    /// descriptor's socket kind. Ancillary control data is ignored; `MSG_PEEK`
+    /// and the other flags are handled by the receive path or have no effect
+    /// because sockets never block and emit no signals.
+    pub(super) fn sys_sendmsg(
+        &mut self,
+        process: &mut Process,
+        fd: i32,
+        msg: u64,
+        _flags: i32,
+    ) -> i64 {
+        let handle = match socket_handle(process, fd) {
+            Ok(handle) => handle,
+            Err(errno) => return -(errno) as i64,
+        };
+        let header = match read_msghdr(process, msg) {
+            Ok(header) => header,
+            Err(errno) => return -(errno) as i64,
+        };
+        let (iovs, total) = match read_iovecs(process, &header) {
+            Ok(iovs) => iovs,
+            Err(errno) => return -(errno) as i64,
+        };
+        let data = match gather_iov(process, &iovs, total) {
+            Ok(data) => data,
+            Err(errno) => return -(errno) as i64,
+        };
+        match handle {
+            SocketHandle::Inet(socket) => {
+                let target = if socket.is_datagram() && header.name != 0 {
+                    match decode_sockaddr(process, header.name, header.namelen) {
+                        Ok(address) => Some(address),
+                        Err(errno) => return -(errno) as i64,
+                    }
+                } else {
+                    None
+                };
+                match socket.send_to(&data, target) {
+                    Ok(written) => written as i64,
+                    Err(err) => -(io_errno(&err)) as i64,
+                }
+            }
+            SocketHandle::Unix(socket) => {
+                let target = if header.name != 0 {
+                    match self.unix_name(process, header.name, header.namelen, false) {
+                        Ok(name) => Some(name),
+                        Err(errno) => return -(errno) as i64,
+                    }
+                } else {
+                    None
+                };
+                match socket.send_to(&data, target, &self.unix) {
+                    Ok(written) => written as i64,
+                    Err(err) => -(io_errno(&err)) as i64,
+                }
+            }
+        }
+    }
+
+    /// `recvmsg(fd, msg, flags)`.
+    ///
+    /// Receives one message or datagram, scatters it across the guest iovec
+    /// array, fills the source address and writes the output name length,
+    /// control length (zero, because control data is ignored) and flags
+    /// (`MSG_TRUNC` when a datagram was truncated).
+    pub(super) fn sys_recvmsg(
+        &mut self,
+        process: &mut Process,
+        fd: i32,
+        msg: u64,
+        flags: i32,
+    ) -> i64 {
+        let handle = match socket_handle(process, fd) {
+            Ok(handle) => handle,
+            Err(errno) => return -(errno) as i64,
+        };
+        let header = match read_msghdr(process, msg) {
+            Ok(header) => header,
+            Err(errno) => return -(errno) as i64,
+        };
+        let (iovs, total) = match read_iovecs(process, &header) {
+            Ok(iovs) => iovs,
+            Err(errno) => return -(errno) as i64,
+        };
+        let mut data = vec![0u8; total];
+        let peek = flags & MSG_PEEK != 0;
+        match handle {
+            SocketHandle::Inet(socket) => {
+                let received = match socket.receive(&mut data, peek) {
+                    Ok(received) => received,
+                    Err(err) => return -(io_errno(&err)) as i64,
+                };
+                if let Err(errno) = scatter_iov(process, &iovs, &data[..received.copied]) {
+                    return -(errno) as i64;
+                }
+                if header.name != 0 {
+                    let bytes = encode_sockaddr_in(received.peer);
+                    if let Err(errno) =
+                        write_msghdr_name(process, msg, header.name, header.namelen, &bytes)
+                    {
+                        return -(errno) as i64;
+                    }
+                }
+                let datagram = socket.is_datagram();
+                let output_flags = if datagram && received.copied < received.full_len {
+                    MSG_TRUNC as u32
+                } else {
+                    0
+                };
+                if let Err(errno) = write_recvmsg_output(process, msg, output_flags) {
+                    return -(errno) as i64;
+                }
+                let result = if flags & MSG_TRUNC != 0 && datagram {
+                    received.full_len
+                } else {
+                    received.copied
+                };
+                result as i64
+            }
+            SocketHandle::Unix(socket) => {
+                let (copied, full_len, sender) =
+                    match socket.recv_from_full(&mut data, peek) {
+                        Ok(result) => result,
+                        Err(err) => return -(io_errno(&err)) as i64,
+                    };
+                if let Err(errno) = scatter_iov(process, &iovs, &data[..copied]) {
+                    return -(errno) as i64;
+                }
+                if header.name != 0 {
+                    let bytes = super::unix::unix_sockaddr_bytes(sender.as_ref());
+                    if let Err(errno) =
+                        write_msghdr_name(process, msg, header.name, header.namelen, &bytes)
+                    {
+                        return -(errno) as i64;
+                    }
+                }
+                let datagram = socket.kind() == UnixKind::Datagram;
+                let output_flags = if datagram && copied < full_len {
+                    MSG_TRUNC as u32
+                } else {
+                    0
+                };
+                if let Err(errno) = write_recvmsg_output(process, msg, output_flags) {
+                    return -(errno) as i64;
+                }
+                let result = if flags & MSG_TRUNC != 0 && datagram {
+                    full_len
+                } else {
+                    copied
+                };
+                result as i64
+            }
+        }
+    }
 }
 
-/// A guest socket descriptor: the TCP bridge or a unix socket.
+/// Parsed address and iovec fields of a guest `struct msghdr`.
+struct GuestMsghdr {
+    name: u64,
+    namelen: i32,
+    iov: u64,
+    iovlen: u64,
+}
+
+/// Reads a guest aarch64 `struct msghdr`.
+fn read_msghdr(process: &Process, at: u64) -> Result<GuestMsghdr, i32> {
+    let mut bytes = [0u8; MSGHDR_SIZE];
+    process
+        .memory
+        .read(at, &mut bytes)
+        .map_err(|_| errno::EFAULT)?;
+    Ok(GuestMsghdr {
+        name: u64::from_le_bytes(bytes[0..8].try_into().expect("8 bytes")),
+        namelen: i32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")),
+        iov: u64::from_le_bytes(bytes[16..24].try_into().expect("8 bytes")),
+        iovlen: u64::from_le_bytes(bytes[24..32].try_into().expect("8 bytes")),
+    })
+}
+
+/// Reads a guest iovec array and returns its entries and total length.
+fn read_iovecs(
+    process: &Process,
+    header: &GuestMsghdr,
+) -> Result<(Vec<(u64, u64)>, usize), i32> {
+    if header.iovlen > MAX_IOV {
+        return Err(errno::EINVAL);
+    }
+    let mut iovs = Vec::with_capacity(header.iovlen as usize);
+    let mut total: u64 = 0;
+    for index in 0..header.iovlen {
+        let offset = index.checked_mul(IOVEC_SIZE).ok_or(errno::EINVAL)?;
+        let at = header.iov.checked_add(offset).ok_or(errno::EFAULT)?;
+        let mut entry = [0u8; IOVEC_SIZE as usize];
+        process
+            .memory
+            .read(at, &mut entry)
+            .map_err(|_| errno::EFAULT)?;
+        let base = u64::from_le_bytes(entry[0..8].try_into().expect("8 bytes"));
+        let len = u64::from_le_bytes(entry[8..16].try_into().expect("8 bytes"));
+        total = total.checked_add(len).ok_or(errno::EINVAL)?;
+        if total > MAX_IO_LEN {
+            return Err(errno::EINVAL);
+        }
+        iovs.push((base, len));
+    }
+    Ok((iovs, total as usize))
+}
+
+/// Gathers guest iovecs into one contiguous message.
+fn gather_iov(process: &Process, iovs: &[(u64, u64)], total: usize) -> Result<Vec<u8>, i32> {
+    let mut data = vec![0u8; total];
+    let mut offset = 0usize;
+    for &(base, len) in iovs {
+        let len = len as usize;
+        if len == 0 {
+            continue;
+        }
+        process
+            .memory
+            .read(base, &mut data[offset..offset + len])
+            .map_err(|_| errno::EFAULT)?;
+        offset += len;
+    }
+    Ok(data)
+}
+
+/// Scatters a message across guest iovecs.
+fn scatter_iov(process: &mut Process, iovs: &[(u64, u64)], data: &[u8]) -> Result<(), i32> {
+    let mut offset = 0usize;
+    for &(base, len) in iovs {
+        if offset >= data.len() {
+            break;
+        }
+        let take = (len as usize).min(data.len() - offset);
+        if take == 0 {
+            continue;
+        }
+        process
+            .memory
+            .write(base, &data[offset..offset + take])
+            .map_err(|_| errno::EFAULT)?;
+        offset += take;
+    }
+    Ok(())
+}
+
+/// Copies a received address into the guest `msg_name` buffer and updates
+/// `msg_namelen` to the full encoded address length, truncating the bytes when
+/// the guest buffer is smaller as Linux does.
+fn write_msghdr_name(
+    process: &mut Process,
+    msg: u64,
+    name: u64,
+    namelen: i32,
+    bytes: &[u8],
+) -> Result<(), i32> {
+    if namelen < 0 {
+        return Err(errno::EINVAL);
+    }
+    let copy_len = (namelen as usize).min(bytes.len());
+    if copy_len > 0 {
+        process
+            .memory
+            .write(name, &bytes[..copy_len])
+            .map_err(|_| errno::EFAULT)?;
+    }
+    process
+        .memory
+        .write_u32(msg + 8, bytes.len() as u32)
+        .map_err(|_| errno::EFAULT)?;
+    Ok(())
+}
+
+/// Writes the output control-length and flag fields of a guest msghdr.
+fn write_recvmsg_output(process: &mut Process, msg: u64, flags: u32) -> Result<(), i32> {
+    process
+        .memory
+        .write_u64(msg + 40, 0)
+        .map_err(|_| errno::EFAULT)?;
+    process
+        .memory
+        .write_u32(msg + 48, flags)
+        .map_err(|_| errno::EFAULT)?;
+    Ok(())
+}
+
+/// Returns the Linux socket type for `handle`.
+fn socket_type(handle: &SocketHandle) -> i32 {
+    match handle {
+        SocketHandle::Inet(socket) => {
+            if socket.is_datagram() {
+                SOCK_DGRAM
+            } else {
+                SOCK_STREAM
+            }
+        }
+        SocketHandle::Unix(socket) => match socket.kind() {
+            UnixKind::Stream => SOCK_STREAM,
+            UnixKind::Datagram => SOCK_DGRAM,
+        },
+    }
+}
+
+/// Encodes the value `getsockopt` reports for a supported option.
+fn socket_option_value(level: i32, optname: i32, kind: i32) -> Option<Vec<u8>> {
+    let int = |value: i32| value.to_le_bytes().to_vec();
+    match (level, optname) {
+        (SOL_SOCKET, SO_TYPE) => Some(int(kind)),
+        (SOL_SOCKET, SO_ERROR) => Some(int(0)),
+        (SOL_SOCKET, SO_RCVBUF) => Some(int(DEFAULT_SO_RCVBUF)),
+        (SOL_SOCKET, SO_SNDBUF) => Some(int(DEFAULT_SO_SNDBUF)),
+        (SOL_SOCKET, SO_REUSEADDR) | (SOL_SOCKET, SO_KEEPALIVE) => Some(int(0)),
+        (SOL_SOCKET, SO_LINGER) => Some(vec![0u8; 8]),
+        (SOL_SOCKET, SO_RCVTIMEO) | (SOL_SOCKET, SO_SNDTIMEO) => Some(vec![0u8; 16]),
+        (IPPROTO_TCP, TCP_NODELAY)
+        | (IPPROTO_TCP, TCP_KEEPIDLE)
+        | (IPPROTO_TCP, TCP_KEEPINTVL)
+        | (IPPROTO_TCP, TCP_KEEPCNT) => Some(int(0)),
+        _ => None,
+    }
+}
+
+/// A guest socket descriptor: the IPv4 bridge or a unix socket.
 #[derive(Clone, Debug)]
 enum SocketHandle {
-    /// Loopback TCP socket.
-    Tcp(GuestSocket),
+    /// Loopback TCP or UDP socket.
+    Inet(GuestSocket),
     /// AF_UNIX socket.
     Unix(UnixSocket),
 }
@@ -563,7 +972,7 @@ enum SocketHandle {
 /// `ENOTSOCK`, like Linux.
 fn socket_handle(process: &Process, fd: i32) -> Result<SocketHandle, i32> {
     match process.fds.get(fd) {
-        Some(FileDescriptor::Socket(socket)) => Ok(SocketHandle::Tcp(socket.clone())),
+        Some(FileDescriptor::Socket(socket)) => Ok(SocketHandle::Inet(socket.clone())),
         Some(FileDescriptor::Unix(socket)) => Ok(SocketHandle::Unix(socket.clone())),
         Some(_) => Err(errno::ENOTSOCK),
         None => Err(errno::EBADF),
@@ -589,6 +998,20 @@ fn decode_sockaddr(process: &Process, addr: u64, addrlen: i32) -> Result<SocketA
     Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)))
 }
 
+/// Encodes a guest `sockaddr_in`.
+fn encode_sockaddr_in(address: Option<SocketAddr>) -> [u8; SOCKADDR_IN_SIZE as usize] {
+    let (ip, port) = match address {
+        Some(SocketAddr::V4(v4)) => (*v4.ip(), v4.port()),
+        Some(SocketAddr::V6(v6)) => (Ipv4Addr::UNSPECIFIED, v6.port()),
+        None => (Ipv4Addr::UNSPECIFIED, 0),
+    };
+    let mut bytes = [0u8; SOCKADDR_IN_SIZE as usize];
+    bytes[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+    bytes[2..4].copy_from_slice(&port.to_be_bytes());
+    bytes[4..8].copy_from_slice(&ip.octets());
+    bytes
+}
+
 /// Writes a guest `sockaddr_in` and its length.
 fn write_sockaddr(
     process: &mut Process,
@@ -606,15 +1029,7 @@ fn write_sockaddr(
     if (available as i32) < SOCKADDR_IN_SIZE {
         return Err(errno::EINVAL);
     }
-    let (ip, port) = match address {
-        Some(SocketAddr::V4(v4)) => (*v4.ip(), v4.port()),
-        Some(SocketAddr::V6(v6)) => (Ipv4Addr::UNSPECIFIED, v6.port()),
-        None => (Ipv4Addr::UNSPECIFIED, 0),
-    };
-    let mut bytes = [0u8; SOCKADDR_IN_SIZE as usize];
-    bytes[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
-    bytes[2..4].copy_from_slice(&port.to_be_bytes());
-    bytes[4..8].copy_from_slice(&ip.octets());
+    let bytes = encode_sockaddr_in(address);
     process
         .memory
         .write(addr, &bytes)
@@ -694,6 +1109,68 @@ mod tests {
         (fd, u16::from_be_bytes(port))
     }
 
+    fn new_udp_socket(kernel: &mut Kernel<HeadlessHost>, process: &mut Process) -> i32 {
+        call(
+            kernel,
+            process,
+            nr::SOCKET,
+            [
+                AF_INET as u64,
+                (SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC) as u64,
+                IPPROTO_UDP as u64,
+                0,
+                0,
+                0,
+            ],
+        ) as i32
+    }
+
+    fn bound_udp(kernel: &mut Kernel<HeadlessHost>, process: &mut Process) -> (i32, u16) {
+        let fd = new_udp_socket(kernel, process);
+        assert!(fd >= 3);
+        write_sockaddr_in(process, 0x1000, [127, 0, 0, 1], 0);
+        assert_eq!(
+            call(kernel, process, nr::BIND, [fd as u64, 0x1000, 16, 0, 0, 0]),
+            0
+        );
+        process.memory.write_u32(0x1200, 16).unwrap();
+        assert_eq!(
+            call(
+                kernel,
+                process,
+                nr::GETSOCKNAME,
+                [fd as u64, 0x1100, 0x1200, 0, 0, 0]
+            ),
+            0
+        );
+        let mut port = [0u8; 2];
+        process.memory.read(0x1102, &mut port).unwrap();
+        (fd, u16::from_be_bytes(port))
+    }
+
+    fn write_iovec(process: &mut Process, at: u64, base: u64, len: u64) {
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&base.to_le_bytes());
+        bytes[8..16].copy_from_slice(&len.to_le_bytes());
+        process.memory.write(at, &bytes).unwrap();
+    }
+
+    fn write_msghdr(
+        process: &mut Process,
+        at: u64,
+        name: u64,
+        namelen: i32,
+        iov: u64,
+        iovlen: u64,
+    ) {
+        let mut bytes = [0u8; MSGHDR_SIZE];
+        bytes[0..8].copy_from_slice(&name.to_le_bytes());
+        bytes[8..12].copy_from_slice(&namelen.to_le_bytes());
+        bytes[16..24].copy_from_slice(&iov.to_le_bytes());
+        bytes[24..32].copy_from_slice(&iovlen.to_le_bytes());
+        process.memory.write(at, &bytes).unwrap();
+    }
+
     #[test]
     fn socket_creation_is_typed() {
         let (_temp, mut kernel, mut process) = setup("socket");
@@ -714,7 +1191,7 @@ mod tests {
                 &mut kernel,
                 &mut process,
                 nr::SOCKET,
-                [AF_INET as u64, 2, 0, 0, 0, 0]
+                [AF_INET as u64, 3, 0, 0, 0, 0]
             ),
             -(errno::ESOCKTNOSUPPORT) as i64
         );
@@ -726,6 +1203,26 @@ mod tests {
                 [AF_INET as u64, SOCK_STREAM as u64, 17, 0, 0, 0]
             ),
             -(errno::EPROTONOSUPPORT) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SOCKET,
+                [AF_INET as u64, SOCK_DGRAM as u64, IPPROTO_TCP as u64, 0, 0, 0]
+            ),
+            -(errno::EPROTONOSUPPORT) as i64
+        );
+        let datagram = new_udp_socket(&mut kernel, &mut process);
+        assert!(datagram >= 3);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::FCNTL,
+                [datagram as u64, 1, 0, 0, 0, 0]
+            ),
+            FD_CLOEXEC as i64
         );
     }
 
@@ -1201,5 +1698,728 @@ mod tests {
         );
         // Only the three standard streams remain: no descriptors leaked.
         assert_eq!(process.fds.open_count(), 3);
+    }
+
+    #[test]
+    fn udp_datagrams_roundtrip_preserve_boundaries_and_honor_shutdown() {
+        let (_temp, mut kernel, mut process) = setup("udp-datagrams");
+        let (server, port) = bound_udp(&mut kernel, &mut process);
+        assert_ne!(port, 0);
+        let client = new_udp_socket(&mut kernel, &mut process);
+        assert!(client >= 3);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::FCNTL,
+                [client as u64, 1, 0, 0, 0, 0]
+            ),
+            FD_CLOEXEC as i64
+        );
+        write_sockaddr_in(&mut process, 0x1000, [127, 0, 0, 1], port);
+
+        // Empty queue reports EAGAIN instead of blocking.
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RECVFROM,
+                [server as u64, 0x1400, 16, 0, 0, 0]
+            ),
+            -(errno::EAGAIN) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::LISTEN,
+                [server as u64, 1, 0, 0, 0, 0]
+            ),
+            -(errno::ENOTSUP) as i64
+        );
+
+        process.memory.write(0x1300, b"first").unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SENDTO,
+                [client as u64, 0x1300, 5, 0, 0x1000, 16]
+            ),
+            5
+        );
+        process.memory.write(0x1320, b"second!").unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SENDTO,
+                [client as u64, 0x1320, 7, 0, 0x1000, 16]
+            ),
+            7
+        );
+
+        process.memory.write_u32(0x1200, 16).unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RECVFROM,
+                [server as u64, 0x1400, 16, 0, 0x1100, 0x1200]
+            ),
+            5
+        );
+        let mut first = [0u8; 5];
+        process.memory.read(0x1400, &mut first).unwrap();
+        assert_eq!(&first, b"first");
+        let mut sender = [0u8; 4];
+        process.memory.read(0x1104, &mut sender).unwrap();
+        assert_eq!(sender, [127, 0, 0, 1]);
+        assert_eq!(process.memory.read_u32(0x1200).unwrap(), 16);
+
+        // MSG_PEEK leaves the second datagram queued; MSG_TRUNC returns its
+        // true length while copying only the buffer's share.
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RECVFROM,
+                [server as u64, 0x1440, 3, MSG_PEEK as u64, 0, 0]
+            ),
+            3
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RECVFROM,
+                [server as u64, 0x1440, 3, MSG_TRUNC as u64, 0, 0]
+            ),
+            7
+        );
+        let mut truncated = [0u8; 3];
+        process.memory.read(0x1440, &mut truncated).unwrap();
+        assert_eq!(&truncated, b"sec");
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RECVFROM,
+                [server as u64, 0x1400, 16, 0, 0, 0]
+            ),
+            -(errno::EAGAIN) as i64
+        );
+
+        // connect records the default destination and lets write/sendto omit
+        // an address.
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::CONNECT,
+                [client as u64, 0x1000, 16, 0, 0, 0]
+            ),
+            0
+        );
+        process.memory.write_u32(0x1200, 16).unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::GETPEERNAME,
+                [client as u64, 0x1100, 0x1200, 0, 0, 0]
+            ),
+            0
+        );
+        let mut peer_port = [0u8; 2];
+        process.memory.read(0x1102, &mut peer_port).unwrap();
+        assert_eq!(u16::from_be_bytes(peer_port), port);
+        process.memory.write(0x1360, b"connected").unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::WRITE,
+                [client as u64, 0x1360, 9, 0, 0, 0]
+            ),
+            9
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RECVFROM,
+                [server as u64, 0x1400, 16, 0, 0, 0]
+            ),
+            9
+        );
+        let mut connected = [0u8; 9];
+        process.memory.read(0x1400, &mut connected).unwrap();
+        assert_eq!(&connected, b"connected");
+
+        // Shutdown is only valid on a connected datagram socket.
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SHUTDOWN,
+                [server as u64, SHUT_WR as u64, 0, 0, 0, 0]
+            ),
+            -(errno::ENOTCONN) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SHUTDOWN,
+                [client as u64, SHUT_WR as u64, 0, 0, 0, 0]
+            ),
+            0
+        );
+        process.memory.write(0x1380, b"x").unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SENDTO,
+                [client as u64, 0x1380, 1, 0, 0, 0]
+            ),
+            -(errno::EPIPE) as i64
+        );
+    }
+
+    #[test]
+    fn udp_addresses_are_restricted_to_loopback_and_unprivileged_ports() {
+        let (_temp, mut kernel, mut process) = setup("udp-deny");
+        let fd = new_udp_socket(&mut kernel, &mut process);
+        assert!(fd >= 3);
+
+        for (ip, port) in [
+            ([192, 0, 2, 1], 5000u16),
+            ([0, 0, 0, 0], 0u16),
+            ([127, 0, 0, 1], 80u16),
+        ] {
+            write_sockaddr_in(&mut process, 0x1000, ip, port);
+            assert_eq!(
+                call(
+                    &mut kernel,
+                    &mut process,
+                    nr::BIND,
+                    [fd as u64, 0x1000, 16, 0, 0, 0]
+                ),
+                -(errno::EACCES) as i64
+            );
+            assert_eq!(
+                call(
+                    &mut kernel,
+                    &mut process,
+                    nr::CONNECT,
+                    [fd as u64, 0x1000, 16, 0, 0, 0]
+                ),
+                -(errno::EACCES) as i64
+            );
+        }
+
+        process.memory.write(0x1300, b"x").unwrap();
+        for (ip, port) in [
+            ([192, 0, 2, 1], 5000u16),
+            ([127, 0, 0, 1], 0u16),
+            ([127, 0, 0, 1], 1023u16),
+        ] {
+            write_sockaddr_in(&mut process, 0x1000, ip, port);
+            assert_eq!(
+                call(
+                    &mut kernel,
+                    &mut process,
+                    nr::SENDTO,
+                    [fd as u64, 0x1300, 1, 0, 0x1000, 16]
+                ),
+                -(errno::EACCES) as i64
+            );
+        }
+        // Failed bind/connect/send never created a host socket.
+        process.memory.write_u32(0x1200, 16).unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::GETSOCKNAME,
+                [fd as u64, 0x1100, 0x1200, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(process.memory.read_u32(0x1104).unwrap(), 0);
+        assert_eq!(process.memory.read_u32(0x1100).unwrap() & 0xffff, AF_INET as u32);
+    }
+
+    #[test]
+    fn udp_sendmsg_gathers_and_recvmsg_scatters() {
+        let (_temp, mut kernel, mut process) = setup("udp-sendmsg");
+        let (server, port) = bound_udp(&mut kernel, &mut process);
+        let client = new_udp_socket(&mut kernel, &mut process);
+        write_sockaddr_in(&mut process, 0x1000, [127, 0, 0, 1], port);
+
+        process.memory.write(0x1400, b"hello").unwrap();
+        process.memory.write(0x1410, b"world").unwrap();
+        write_iovec(&mut process, 0x1500, 0x1400, 5);
+        write_iovec(&mut process, 0x1510, 0x1410, 5);
+        write_msghdr(&mut process, 0x1600, 0x1000, 16, 0x1500, 2);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SENDMSG,
+                [client as u64, 0x1600, 0, 0, 0, 0]
+            ),
+            10
+        );
+
+        write_iovec(&mut process, 0x1700, 0x1800, 4);
+        write_iovec(&mut process, 0x1710, 0x1810, 6);
+        write_msghdr(&mut process, 0x1900, 0x1a00, 16, 0x1700, 2);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RECVMSG,
+                [server as u64, 0x1900, 0, 0, 0, 0]
+            ),
+            10
+        );
+        let mut left = [0u8; 4];
+        let mut right = [0u8; 6];
+        process.memory.read(0x1800, &mut left).unwrap();
+        process.memory.read(0x1810, &mut right).unwrap();
+        assert_eq!(&left, b"hell");
+        assert_eq!(&right, b"oworld");
+        assert_eq!(process.memory.read_u32(0x1908).unwrap(), 16);
+        assert_eq!(process.memory.read_u32(0x1900 + 48).unwrap(), 0);
+        assert_eq!(process.memory.read_u64(0x1900 + 40).unwrap(), 0);
+        let mut sender_ip = [0u8; 4];
+        process.memory.read(0x1a04, &mut sender_ip).unwrap();
+        assert_eq!(sender_ip, [127, 0, 0, 1]);
+
+        // Nothing queued: recvmsg reports EAGAIN.
+        write_msghdr(&mut process, 0x1900, 0, 0, 0x1700, 2);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RECVMSG,
+                [server as u64, 0x1900, 0, 0, 0, 0]
+            ),
+            -(errno::EAGAIN) as i64
+        );
+
+        // Truncation sets MSG_TRUNC in msg_flags and returns the full length
+        // when MSG_TRUNC is requested.
+        process.memory.write(0x1420, b"abcdef").unwrap();
+        write_iovec(&mut process, 0x1500, 0x1420, 6);
+        write_msghdr(&mut process, 0x1600, 0x1000, 16, 0x1500, 1);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SENDMSG,
+                [client as u64, 0x1600, 0, 0, 0, 0]
+            ),
+            6
+        );
+        write_iovec(&mut process, 0x1700, 0x1800, 3);
+        write_msghdr(&mut process, 0x1900, 0, 0, 0x1700, 1);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RECVMSG,
+                [server as u64, 0x1900, MSG_TRUNC as u64, 0, 0, 0]
+            ),
+            6
+        );
+        assert_eq!(
+            process.memory.read_u32(0x1900 + 48).unwrap(),
+            MSG_TRUNC as u32
+        );
+        let mut truncated = [0u8; 3];
+        process.memory.read(0x1800, &mut truncated).unwrap();
+        assert_eq!(&truncated, b"abc");
+
+        // Malformed msghdr/iovec arguments are rejected cleanly.
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SENDMSG,
+                [client as u64, 0xDEAD_0000, 0, 0, 0, 0]
+            ),
+            -(errno::EFAULT) as i64
+        );
+        write_msghdr(&mut process, 0x1b00, 0, 0, 0x1500, MAX_IOV + 1);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SENDMSG,
+                [client as u64, 0x1b00, 0, 0, 0, 0]
+            ),
+            -(errno::EINVAL) as i64
+        );
+        write_msghdr(&mut process, 0x1b00, 0, 0, 0xDEAD_0000, 1);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SENDMSG,
+                [client as u64, 0x1b00, 0, 0, 0, 0]
+            ),
+            -(errno::EFAULT) as i64
+        );
+        write_iovec(&mut process, 0x1500, 0xDEAD_0000, 5);
+        write_msghdr(&mut process, 0x1b00, 0, 0, 0x1500, 1);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SENDMSG,
+                [client as u64, 0x1b00, 0, 0, 0, 0]
+            ),
+            -(errno::EFAULT) as i64
+        );
+    }
+
+    #[test]
+    fn unix_stream_sendmsg_and_recvmsg_scatter_and_honor_peek() {
+        let (_temp, mut kernel, mut process) = setup("unix-sendmsg-stream");
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SOCKETPAIR,
+                [AF_UNIX as u64, SOCK_STREAM as u64, 0, 0x1000, 0, 0]
+            ),
+            0
+        );
+        let (left, right) = read_pair(&process, 0x1000);
+
+        // Empty stream reports EAGAIN through recvmsg.
+        write_iovec(&mut process, 0x1400, 0x1500, 1);
+        write_iovec(&mut process, 0x1410, 0x1510, 5);
+        write_msghdr(&mut process, 0x1600, 0, 0, 0x1400, 2);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RECVMSG,
+                [right as u64, 0x1600, 0, 0, 0, 0]
+            ),
+            -(errno::EAGAIN) as i64
+        );
+
+        process.memory.write(0x1200, b"ab").unwrap();
+        process.memory.write(0x1210, b"cdef").unwrap();
+        write_iovec(&mut process, 0x1100, 0x1200, 2);
+        write_iovec(&mut process, 0x1110, 0x1210, 4);
+        write_msghdr(&mut process, 0x1300, 0, 0, 0x1100, 2);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SENDMSG,
+                [left as u64, 0x1300, 0, 0, 0, 0]
+            ),
+            6
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RECVMSG,
+                [right as u64, 0x1600, 0, 0, 0, 0]
+            ),
+            6
+        );
+        let mut first = [0u8; 1];
+        let mut rest = [0u8; 5];
+        process.memory.read(0x1500, &mut first).unwrap();
+        process.memory.read(0x1510, &mut rest).unwrap();
+        assert_eq!(&first, b"a");
+        assert_eq!(&rest, b"bcdef");
+        assert_eq!(process.memory.read_u32(0x1600 + 48).unwrap(), 0);
+        assert_eq!(process.memory.read_u64(0x1600 + 40).unwrap(), 0);
+
+        // MSG_PEEK on a unix stream leaves data queued.
+        process.memory.write(0x1220, b"xy").unwrap();
+        write_iovec(&mut process, 0x1120, 0x1220, 2);
+        write_msghdr(&mut process, 0x1320, 0, 0, 0x1120, 1);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SENDMSG,
+                [left as u64, 0x1320, 0, 0, 0, 0]
+            ),
+            2
+        );
+        write_iovec(&mut process, 0x1420, 0x1520, 2);
+        write_msghdr(&mut process, 0x1620, 0, 0, 0x1420, 1);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RECVMSG,
+                [right as u64, 0x1620, MSG_PEEK as u64, 0, 0, 0]
+            ),
+            2
+        );
+        let mut peeked = [0u8; 2];
+        process.memory.read(0x1520, &mut peeked).unwrap();
+        assert_eq!(&peeked, b"xy");
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RECVMSG,
+                [right as u64, 0x1620, 0, 0, 0, 0]
+            ),
+            2
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RECVMSG,
+                [right as u64, 0x1620, 0, 0, 0, 0]
+            ),
+            -(errno::EAGAIN) as i64
+        );
+    }
+
+    #[test]
+    fn unix_datagram_sendmsg_and_recvmsg_report_truncation() {
+        let (_temp, mut kernel, mut process) = setup("unix-sendmsg-dgram");
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SOCKETPAIR,
+                [AF_UNIX as u64, SOCK_DGRAM as u64, 0, 0x1000, 0, 0]
+            ),
+            0
+        );
+        let (left, right) = read_pair(&process, 0x1000);
+        process.memory.write(0x1200, b"abc").unwrap();
+        process.memory.write(0x1210, b"de").unwrap();
+        write_iovec(&mut process, 0x1100, 0x1200, 3);
+        write_iovec(&mut process, 0x1110, 0x1210, 2);
+        write_msghdr(&mut process, 0x1300, 0, 0, 0x1100, 2);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SENDMSG,
+                [left as u64, 0x1300, 0, 0, 0, 0]
+            ),
+            5
+        );
+
+        write_iovec(&mut process, 0x1400, 0x1500, 3);
+        write_msghdr(&mut process, 0x1600, 0, 0, 0x1400, 1);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RECVMSG,
+                [right as u64, 0x1600, MSG_TRUNC as u64, 0, 0, 0]
+            ),
+            5
+        );
+        let mut data = [0u8; 3];
+        process.memory.read(0x1500, &mut data).unwrap();
+        assert_eq!(&data, b"abc");
+        assert_eq!(
+            process.memory.read_u32(0x1600 + 48).unwrap(),
+            MSG_TRUNC as u32
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::RECVMSG,
+                [right as u64, 0x1600, 0, 0, 0, 0]
+            ),
+            -(errno::EAGAIN) as i64
+        );
+    }
+
+    #[test]
+    fn tcp_sendmsg_and_recvmsg_transfer_scattered_data() {
+        let (_temp, mut kernel, mut process) = setup("tcp-sendmsg");
+        let (server, port) = bound_listener(&mut kernel, &mut process);
+        let client = new_socket(&mut kernel, &mut process);
+        write_sockaddr_in(&mut process, 0x1000, [127, 0, 0, 1], port);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::CONNECT,
+                [client as u64, 0x1000, 16, 0, 0, 0]
+            ),
+            0
+        );
+        process.memory.write_u32(0x1200, 16).unwrap();
+        let mut accepted = -(errno::EAGAIN) as i64;
+        for _ in 0..10_000 {
+            accepted = call(
+                &mut kernel,
+                &mut process,
+                nr::ACCEPT,
+                [server as u64, 0x1100, 0x1200, 0, 0, 0],
+            );
+            if accepted >= 0 {
+                break;
+            }
+            assert_eq!(accepted, -(errno::EAGAIN) as i64);
+            std::thread::yield_now();
+        }
+        assert!(accepted >= 3, "accept failed: {accepted}");
+        let accepted = accepted as i32;
+
+        process.memory.write(0x1300, b"ping").unwrap();
+        process.memory.write(0x1310, b"pong").unwrap();
+        write_iovec(&mut process, 0x1400, 0x1300, 4);
+        write_iovec(&mut process, 0x1410, 0x1310, 4);
+        write_msghdr(&mut process, 0x1500, 0, 0, 0x1400, 2);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::SENDMSG,
+                [client as u64, 0x1500, 0, 0, 0, 0]
+            ),
+            8
+        );
+        write_iovec(&mut process, 0x1600, 0x1700, 3);
+        write_iovec(&mut process, 0x1610, 0x1710, 5);
+        write_msghdr(&mut process, 0x1800, 0, 0, 0x1600, 2);
+        let mut read = -(errno::EAGAIN) as i64;
+        for _ in 0..10_000 {
+            read = call(
+                &mut kernel,
+                &mut process,
+                nr::RECVMSG,
+                [accepted as u64, 0x1800, 0, 0, 0, 0],
+            );
+            if read != -(errno::EAGAIN) as i64 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(read, 8);
+        let mut left = [0u8; 3];
+        let mut right = [0u8; 5];
+        process.memory.read(0x1700, &mut left).unwrap();
+        process.memory.read(0x1710, &mut right).unwrap();
+        assert_eq!(&left, b"pin");
+        assert_eq!(&right, b"gpong");
+    }
+
+    fn get_sockopt(
+        kernel: &mut Kernel<HeadlessHost>,
+        process: &mut Process,
+        fd: i32,
+        level: i32,
+        optname: i32,
+        value: u64,
+        len: u32,
+    ) -> (i64, u32) {
+        process.memory.write_u32(0x1f00, len).unwrap();
+        let result = call(
+            kernel,
+            process,
+            nr::GETSOCKOPT,
+            [
+                fd as u64,
+                level as u64,
+                optname as u64,
+                value,
+                0x1f00,
+                0,
+            ],
+        );
+        (result, process.memory.read_u32(0x1f00).unwrap())
+    }
+
+    #[test]
+    fn getsockopt_reports_supported_values_and_validation() {
+        let (_temp, mut kernel, mut process) = setup("getsockopt");
+        let tcp = new_socket(&mut kernel, &mut process);
+        let udp = new_udp_socket(&mut kernel, &mut process);
+        let unix_dgram = call(
+            &mut kernel,
+            &mut process,
+            nr::SOCKET,
+            [AF_UNIX as u64, SOCK_DGRAM as u64, 0, 0, 0, 0],
+        ) as i32;
+        assert!(tcp >= 3 && udp >= 3 && unix_dgram >= 3);
+
+        let result = get_sockopt(&mut kernel, &mut process, tcp, SOL_SOCKET, SO_TYPE, 0x1e00, 4);
+        assert_eq!(result, (0, 4));
+        assert_eq!(process.memory.read_u32(0x1e00).unwrap() as i32, SOCK_STREAM);
+        let result = get_sockopt(&mut kernel, &mut process, udp, SOL_SOCKET, SO_TYPE, 0x1e00, 4);
+        assert_eq!(result, (0, 4));
+        assert_eq!(process.memory.read_u32(0x1e00).unwrap() as i32, SOCK_DGRAM);
+        let result = get_sockopt(&mut kernel, &mut process, unix_dgram, SOL_SOCKET, SO_TYPE, 0x1e00, 4);
+        assert_eq!(result, (0, 4));
+        assert_eq!(process.memory.read_u32(0x1e00).unwrap() as i32, SOCK_DGRAM);
+
+        assert_eq!(get_sockopt(&mut kernel, &mut process, tcp, SOL_SOCKET, SO_ERROR, 0x1e00, 4), (0, 4));
+        assert_eq!(process.memory.read_u32(0x1e00).unwrap(), 0);
+        assert_eq!(get_sockopt(&mut kernel, &mut process, tcp, SOL_SOCKET, SO_RCVBUF, 0x1e00, 4), (0, 4));
+        assert_eq!(
+            process.memory.read_u32(0x1e00).unwrap() as i32,
+            DEFAULT_SO_RCVBUF
+        );
+        assert_eq!(get_sockopt(&mut kernel, &mut process, tcp, SOL_SOCKET, SO_SNDBUF, 0x1e00, 4), (0, 4));
+        assert_eq!(
+            process.memory.read_u32(0x1e00).unwrap() as i32,
+            DEFAULT_SO_SNDBUF
+        );
+        assert_eq!(get_sockopt(&mut kernel, &mut process, tcp, SOL_SOCKET, SO_REUSEADDR, 0x1e00, 4), (0, 4));
+        assert_eq!(process.memory.read_u32(0x1e00).unwrap(), 0);
+        assert_eq!(get_sockopt(&mut kernel, &mut process, tcp, SOL_SOCKET, SO_LINGER, 0x1e00, 8), (0, 8));
+        assert_eq!(process.memory.read_u64(0x1e00).unwrap(), 0);
+        assert_eq!(get_sockopt(&mut kernel, &mut process, tcp, IPPROTO_TCP, TCP_NODELAY, 0x1e00, 4), (0, 4));
+        assert_eq!(process.memory.read_u32(0x1e00).unwrap(), 0);
+
+        assert_eq!(
+            get_sockopt(&mut kernel, &mut process, tcp, SOL_SOCKET, 999, 0x1e00, 4).0,
+            -(errno::ENOPROTOOPT) as i64
+        );
+        assert_eq!(
+            get_sockopt(&mut kernel, &mut process, tcp, SOL_SOCKET, SO_TYPE, 0x1e00, 2).0,
+            -(errno::EINVAL) as i64
+        );
+        process.memory.write_u32(0x1f00, 4).unwrap();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::GETSOCKOPT,
+                [tcp as u64, SOL_SOCKET as u64, SO_TYPE as u64, 0x1e00, 0xDEAD_0000, 0]
+            ),
+            -(errno::EFAULT) as i64
+        );
+        assert_eq!(
+            get_sockopt(&mut kernel, &mut process, tcp, SOL_SOCKET, SO_TYPE, 0xDEAD_0000, 4).0,
+            -(errno::EFAULT) as i64
+        );
+        assert_eq!(
+            get_sockopt(&mut kernel, &mut process, 1, SOL_SOCKET, SO_TYPE, 0x1e00, 4).0,
+            -(errno::ENOTSOCK) as i64
+        );
+        assert_eq!(
+            get_sockopt(&mut kernel, &mut process, 99, SOL_SOCKET, SO_TYPE, 0x1e00, 4).0,
+            -(errno::EBADF) as i64
+        );
     }
 }

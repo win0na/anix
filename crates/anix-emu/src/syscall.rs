@@ -371,8 +371,14 @@ pub mod nr {
     pub const RECVFROM: u64 = 207;
     /// `setsockopt`.
     pub const SETSOCKOPT: u64 = 208;
+    /// `getsockopt`.
+    pub const GETSOCKOPT: u64 = 209;
     /// `shutdown`.
     pub const SHUTDOWN: u64 = 210;
+    /// `sendmsg`.
+    pub const SENDMSG: u64 = 211;
+    /// `recvmsg`.
+    pub const RECVMSG: u64 = 212;
     /// `brk`.
     pub const BRK: u64 = 214;
     /// `munmap`.
@@ -741,7 +747,21 @@ impl<H: Host> Kernel<H> {
                 args[3],
                 args[4] as i32,
             ),
+            nr::GETSOCKOPT => self.sys_getsockopt(
+                process,
+                args[0] as i32,
+                args[1] as i32,
+                args[2] as i32,
+                args[3],
+                args[4],
+            ),
             nr::SHUTDOWN => self.sys_shutdown(process, args[0] as i32, args[1] as i32),
+            nr::SENDMSG => {
+                self.sys_sendmsg(process, args[0] as i32, args[1], args[2] as i32)
+            }
+            nr::RECVMSG => {
+                self.sys_recvmsg(process, args[0] as i32, args[1], args[2] as i32)
+            }
             nr::GETRANDOM => self.sys_getrandom(process, args[0], args[1], args[2] as i32),
             nr::WRITE => self.sys_write(process, args[0] as i32, args[1], args[2]),
             nr::READ => self.sys_read(process, args[0] as i32, args[1], args[2]),

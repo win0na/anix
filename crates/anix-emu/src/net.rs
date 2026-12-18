@@ -2,26 +2,37 @@
 //!
 //! [`LoopbackBridge`] binds a loopback listener on an ephemeral port and
 //! [`exchange`] connects, sends bytes and reads the reply. [`GuestSocket`] is
-//! the guest-facing TCP socket: every bind and connect is restricted to
-//! `127.0.0.1`, so the guest can talk to services on the loopback interface
-//! and nothing else. This is the host side of the plan's "User-mode
-//! networking bridge for guest sockets" (`docs/ios-rescope-plan.md`,
-//! "Runtime and userland").
+//! the guest-facing IPv4 socket: every bind, connect and datagram destination
+//! is restricted to `127.0.0.1` and an unprivileged port, so the guest can
+//! talk to services on the loopback interface and nothing else. This is the
+//! host side of the plan's "User-mode networking bridge for guest sockets"
+//! (`docs/ios-rescope-plan.md`, "Runtime and userland").
 //!
-//! The guest TCP socket subset is TCP over IPv4 only: `AF_INET`/`SOCK_STREAM`.
-//! `AF_UNIX` stream and datagram sockets are served separately from the
-//! in-memory namespace in [`crate::unix`]; `sendmsg`/`recvmsg` and raw sockets
-//! are not translated and return an error from the syscall layer.
+//! The guest IPv4 socket subset is TCP and UDP over IPv4 only:
+//! `AF_INET`/`SOCK_STREAM` and `AF_INET`/`SOCK_DGRAM`. `AF_UNIX` stream and
+//! datagram sockets are served separately from the in-memory namespace in
+//! [`crate::unix`]; raw sockets are not translated and return an error from
+//! the syscall layer.
+//!
+//! Datagram receives never block: an empty queue reports
+//! [`std::io::ErrorKind::WouldBlock`] (`EAGAIN` in the guest) and the guest
+//! polls first. A received datagram is read from the host in full so its
+//! boundary and true length are preserved, then at most the guest buffer's
+//! length is copied into it.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The only address guest sockets may bind or connect to.
 pub const LOOPBACK: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
-/// Lowest TCP port an unprivileged guest may bind.
+/// Lowest TCP or UDP port an unprivileged guest may bind or reach.
 pub const MIN_PORT: u16 = 1024;
+
+/// Largest IPv4 UDP payload, including the UDP header, used to drain a host
+/// datagram without truncating it before the guest copy.
+const MAX_UDP_DATAGRAM: usize = 65_535;
 
 /// A loopback TCP listener for guest sockets.
 #[derive(Debug)]
@@ -62,7 +73,7 @@ pub fn exchange(addr: SocketAddr, request: &[u8]) -> io::Result<Vec<u8>> {
     Ok(response)
 }
 
-fn lock(state: &Arc<Mutex<SocketState>>) -> MutexGuard<'_, SocketState> {
+fn lock(state: &Arc<Mutex<InetState>>) -> MutexGuard<'_, InetState> {
     state.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
@@ -80,132 +91,271 @@ enum SocketState {
     Connected(TcpStream),
 }
 
-/// A guest TCP socket shared by `dup`ed descriptors.
+/// State of a guest UDP socket.
+#[derive(Debug, Default)]
+struct DatagramState {
+    /// The host socket, created lazily on the first bind, connect or send so
+    /// an untouched socket still reports no local address.
+    socket: Option<UdpSocket>,
+    /// The peer set by `connect`.
+    peer: Option<SocketAddr>,
+    /// `shutdown(SHUT_RD)` was requested.
+    shutdown_read: bool,
+    /// `shutdown(SHUT_WR)` was requested.
+    shutdown_write: bool,
+}
+
+impl DatagramState {
+    /// Returns the host socket, binding it to an ephemeral loopback port when
+    /// it does not exist yet.
+    fn ensure_socket(&mut self) -> io::Result<&mut UdpSocket> {
+        if self.socket.is_none() {
+            let socket = UdpSocket::bind((LOOPBACK, 0))?;
+            socket.set_nonblocking(true)?;
+            self.socket = Some(socket);
+        }
+        Ok(self.socket.as_mut().expect("socket was just installed"))
+    }
+}
+
+#[derive(Debug)]
+enum InetState {
+    Stream(SocketState),
+    Datagram(DatagramState),
+}
+
+/// The result of receiving from a guest IPv4 socket.
+#[derive(Clone, Copy, Debug)]
+pub struct Received {
+    /// Bytes copied into the caller's buffer.
+    pub copied: usize,
+    /// True length of the stream read or datagram before guest truncation.
+    pub full_len: usize,
+    /// Peer or sender address, when the socket has one.
+    pub peer: Option<SocketAddr>,
+}
+
+/// A guest IPv4 socket (TCP stream or UDP datagram) shared by `dup`ed
+/// descriptors.
 ///
 /// All operations are non-blocking once the socket is listening or
 /// connected: a call that would wait fails with
 /// [`std::io::ErrorKind::WouldBlock`] and the guest is expected to poll.
 #[derive(Clone, Debug)]
-pub struct GuestSocket(Arc<Mutex<SocketState>>);
+pub struct GuestSocket(Arc<Mutex<InetState>>);
 
 impl GuestSocket {
-    /// Creates an unbound TCP socket.
+    /// Creates an unbound TCP stream socket.
     pub fn new() -> Self {
-        Self(Arc::new(Mutex::new(SocketState::Unbound)))
+        Self(Arc::new(Mutex::new(InetState::Stream(SocketState::Unbound))))
+    }
+
+    /// Creates an unbound UDP datagram socket.
+    pub fn new_datagram() -> Self {
+        Self(Arc::new(Mutex::new(InetState::Datagram(
+            DatagramState::default(),
+        ))))
+    }
+
+    /// True for a UDP datagram socket, false for a TCP stream socket.
+    pub fn is_datagram(&self) -> bool {
+        matches!(*lock(&self.0), InetState::Datagram(_))
     }
 
     /// Binds to `addr`, which must be `127.0.0.1` with a port of 0 or at
     /// least [`MIN_PORT`].
     pub fn bind(&self, addr: SocketAddr) -> io::Result<()> {
-        ensure_loopback(&addr)?;
-        if addr.port() != 0 && addr.port() < MIN_PORT {
-            return Err(io::Error::from_raw_os_error(libc::EACCES));
-        }
+        ensure_allowed(&addr, true)?;
         let mut state = lock(&self.0);
-        if !matches!(*state, SocketState::Unbound) {
-            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        match &mut *state {
+            InetState::Stream(stream) => {
+                if !matches!(*stream, SocketState::Unbound) {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                let listener = TcpListener::bind(addr)?;
+                *stream = SocketState::Listening {
+                    listener,
+                    pending: VecDeque::new(),
+                };
+                Ok(())
+            }
+            InetState::Datagram(udp) => {
+                if udp.socket.is_some() {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                let socket = UdpSocket::bind(addr)?;
+                socket.set_nonblocking(true)?;
+                udp.socket = Some(socket);
+                Ok(())
+            }
         }
-        let listener = TcpListener::bind(addr)?;
-        *state = SocketState::Listening {
-            listener,
-            pending: VecDeque::new(),
-        };
-        Ok(())
     }
 
-    /// Marks the socket listening. `backlog` is ignored because the host
-    /// listener keeps its own queue; the argument is documented, not honored.
+    /// Marks the stream socket listening. `backlog` is ignored because the
+    /// host listener keeps its own queue; the argument is documented, not
+    /// honored. Datagram sockets report `EOPNOTSUPP`.
     pub fn listen(&self, backlog: i32) -> io::Result<()> {
         let _ = backlog;
         let mut state = lock(&self.0);
         match &mut *state {
-            SocketState::Listening { listener, .. } => {
-                listener.set_nonblocking(true)?;
-                Ok(())
-            }
-            SocketState::Unbound => Err(io::Error::from_raw_os_error(libc::EINVAL)),
-            _ => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            InetState::Stream(stream) => match stream {
+                SocketState::Listening { listener, .. } => {
+                    listener.set_nonblocking(true)?;
+                    Ok(())
+                }
+                SocketState::Unbound => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+                _ => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            },
+            InetState::Datagram(_) => Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
         }
     }
 
-    /// Connects to `addr`, which must be `127.0.0.1`.
+    /// Connects to `addr`, which must be `127.0.0.1` with a port of at least
+    /// [`MIN_PORT`].
     ///
-    /// The connect itself may wait briefly for the loopback handshake; the
-    /// returned stream is non-blocking.
+    /// Stream connect may wait briefly for the loopback handshake; the
+    /// returned stream is non-blocking. Datagram connect only records the
+    /// default destination and filter.
     pub fn connect(&self, addr: SocketAddr) -> io::Result<()> {
-        ensure_loopback(&addr)?;
+        ensure_allowed(&addr, false)?;
         let mut state = lock(&self.0);
-        match *state {
-            SocketState::Unbound => {
-                let stream = TcpStream::connect(addr)?;
-                stream.set_nonblocking(true)?;
-                *state = SocketState::Connected(stream);
+        match &mut *state {
+            InetState::Stream(stream) => match stream {
+                SocketState::Unbound => {
+                    let stream_socket = TcpStream::connect(addr)?;
+                    stream_socket.set_nonblocking(true)?;
+                    *stream = SocketState::Connected(stream_socket);
+                    Ok(())
+                }
+                SocketState::Connected(_) => Err(io::Error::from_raw_os_error(libc::EISCONN)),
+                _ => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            },
+            InetState::Datagram(udp) => {
+                {
+                    let socket = udp.ensure_socket()?;
+                    socket.connect(addr)?;
+                }
+                udp.peer = Some(addr);
+                udp.shutdown_read = false;
+                udp.shutdown_write = false;
                 Ok(())
             }
-            SocketState::Connected(_) => Err(io::Error::from_raw_os_error(libc::EISCONN)),
-            _ => Err(io::Error::from_raw_os_error(libc::EINVAL)),
         }
     }
 
-    /// Accepts a connection on a listening socket.
+    /// Accepts a connection on a listening stream socket.
     pub fn accept(&self) -> io::Result<TcpStream> {
         let mut state = lock(&self.0);
         match &mut *state {
-            SocketState::Listening { listener, pending } => {
-                if let Some(stream) = pending.pop_front() {
-                    return Ok(stream);
+            InetState::Stream(stream) => match stream {
+                SocketState::Listening { listener, pending } => {
+                    if let Some(stream) = pending.pop_front() {
+                        return Ok(stream);
+                    }
+                    let (stream, _) = listener.accept()?;
+                    stream.set_nonblocking(true)?;
+                    Ok(stream)
                 }
-                let (stream, _) = listener.accept()?;
-                stream.set_nonblocking(true)?;
-                Ok(stream)
-            }
-            _ => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+                _ => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            },
+            InetState::Datagram(_) => Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
         }
     }
 
-    /// Reads from a connected socket.
+    /// Receives bytes or one datagram, returning truncation details and peer.
+    pub fn receive(&self, buf: &mut [u8], peek: bool) -> io::Result<Received> {
+        let mut state = lock(&self.0);
+        match &mut *state {
+            InetState::Stream(stream) => match stream {
+                SocketState::Connected(stream) => {
+                    let result = if peek { stream.peek(buf) } else { stream.read(buf) };
+                    let copied = result?;
+                    let peer = stream.peer_addr().ok();
+                    Ok(Received {
+                        copied,
+                        full_len: copied,
+                        peer,
+                    })
+                }
+                _ => Err(io::Error::from_raw_os_error(libc::ENOTCONN)),
+            },
+            InetState::Datagram(udp) => receive_datagram(udp, buf, peek),
+        }
+    }
+
+    /// Reads from a connected stream or receives a datagram.
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut state = lock(&self.0);
-        match &mut *state {
-            SocketState::Connected(stream) => stream.read(buf),
-            _ => Err(io::Error::from_raw_os_error(libc::ENOTCONN)),
-        }
+        Ok(self.receive(buf, false)?.copied)
     }
 
-    /// Peeks at buffered data without consuming it.
+    /// Peeks at stream data or a queued datagram without consuming it.
     pub fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut state = lock(&self.0);
-        match &mut *state {
-            SocketState::Connected(stream) => stream.peek(buf),
-            _ => Err(io::Error::from_raw_os_error(libc::ENOTCONN)),
-        }
+        Ok(self.receive(buf, true)?.copied)
     }
 
-    /// Writes to a connected socket.
+    /// Writes to a connected stream or sends a datagram to the connected peer.
     pub fn write(&self, data: &[u8]) -> io::Result<usize> {
         let mut state = lock(&self.0);
         match &mut *state {
-            SocketState::Connected(stream) => stream.write(data),
-            _ => Err(io::Error::from_raw_os_error(libc::ENOTCONN)),
+            InetState::Stream(stream) => match stream {
+                SocketState::Connected(stream) => stream.write(data),
+                _ => Err(io::Error::from_raw_os_error(libc::ENOTCONN)),
+            },
+            InetState::Datagram(udp) => send_datagram(udp, data, None),
         }
     }
 
-    /// Shuts down part or all of a connected socket.
+    /// Sends to `target` for a datagram socket, or writes a stream socket
+    /// while ignoring `target`.
+    pub fn send_to(&self, data: &[u8], target: Option<SocketAddr>) -> io::Result<usize> {
+        let mut state = lock(&self.0);
+        match &mut *state {
+            InetState::Stream(stream) => match stream {
+                SocketState::Connected(stream) => stream.write(data),
+                _ => Err(io::Error::from_raw_os_error(libc::ENOTCONN)),
+            },
+            InetState::Datagram(udp) => send_datagram(udp, data, target),
+        }
+    }
+
+    /// Shuts down part or all of a connected stream or datagram socket.
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         let mut state = lock(&self.0);
         match &mut *state {
-            SocketState::Connected(stream) => stream.shutdown(how),
-            _ => Err(io::Error::from_raw_os_error(libc::ENOTCONN)),
+            InetState::Stream(stream) => match stream {
+                SocketState::Connected(stream) => stream.shutdown(how),
+                _ => Err(io::Error::from_raw_os_error(libc::ENOTCONN)),
+            },
+            InetState::Datagram(udp) => {
+                if udp.peer.is_none() {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTCONN));
+                }
+                match how {
+                    Shutdown::Read => udp.shutdown_read = true,
+                    Shutdown::Write => udp.shutdown_write = true,
+                    Shutdown::Both => {
+                        udp.shutdown_read = true;
+                        udp.shutdown_write = true;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
-    /// The local address, or `None` for an unbound socket.
+    /// The local address, or `None` for an untouched socket.
     pub fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
         let state = lock(&self.0);
         match &*state {
-            SocketState::Listening { listener, .. } => listener.local_addr().map(Some),
-            SocketState::Connected(stream) => stream.local_addr().map(Some),
-            _ => Ok(None),
+            InetState::Stream(SocketState::Listening { listener, .. }) => {
+                listener.local_addr().map(Some)
+            }
+            InetState::Stream(SocketState::Connected(stream)) => stream.local_addr().map(Some),
+            InetState::Stream(SocketState::Unbound) => Ok(None),
+            InetState::Datagram(udp) => match &udp.socket {
+                Some(socket) => socket.local_addr().map(Some),
+                None => Ok(None),
+            },
         }
     }
 
@@ -213,52 +363,74 @@ impl GuestSocket {
     pub fn peer_addr(&self) -> io::Result<Option<SocketAddr>> {
         let state = lock(&self.0);
         match &*state {
-            SocketState::Connected(stream) => stream.peer_addr().map(Some),
-            _ => Ok(None),
+            InetState::Stream(SocketState::Connected(stream)) => stream.peer_addr().map(Some),
+            InetState::Stream(_) => Ok(None),
+            InetState::Datagram(udp) => Ok(udp.peer),
         }
     }
 
-    /// True when a read or accept would make progress.
+    /// True when a read, accept or datagram receive would make progress.
     ///
     /// A listening socket accepts one pending connection into its queue so a
     /// following `accept` cannot lose it.
     pub fn poll_readable(&self) -> bool {
         let mut state = lock(&self.0);
         match &mut *state {
-            SocketState::Connected(stream) => {
+            InetState::Stream(stream) => match stream {
+                SocketState::Connected(stream) => {
+                    let mut probe = [0u8; 1];
+                    match stream.peek(&mut probe) {
+                        Ok(_) => true,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => false,
+                        Err(_) => true,
+                    }
+                }
+                SocketState::Listening { listener, pending } => {
+                    if !pending.is_empty() {
+                        return true;
+                    }
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            if stream.set_nonblocking(true).is_ok() {
+                                pending.push_back(stream);
+                            }
+                            true
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => false,
+                        Err(_) => true,
+                    }
+                }
+                SocketState::Unbound => false,
+            },
+            InetState::Datagram(udp) => {
+                if udp.shutdown_read {
+                    return true;
+                }
+                let Some(socket) = udp.socket.as_ref() else {
+                    return false;
+                };
                 let mut probe = [0u8; 1];
-                match stream.peek(&mut probe) {
+                match socket.peek_from(&mut probe) {
                     Ok(_) => true,
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => false,
                     Err(_) => true,
                 }
             }
-            SocketState::Listening { listener, pending } => {
-                if !pending.is_empty() {
-                    return true;
-                }
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        if stream.set_nonblocking(true).is_ok() {
-                            pending.push_back(stream);
-                        }
-                        true
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => false,
-                    Err(_) => true,
-                }
-            }
-            _ => false,
         }
     }
 
-    /// True when a write would make progress.
+    /// True when a write or send would make progress.
     ///
-    /// This is optimistic for connected sockets: the host send buffer is
-    /// assumed to have room, and a later write may still return
-    /// `WouldBlock`.
+    /// This is optimistic for connected stream sockets: the host send buffer
+    /// is assumed to have room, and a later write may still return
+    /// `WouldBlock`. Datagram sockets are writable until shut down for
+    /// writing.
     pub fn poll_writable(&self) -> bool {
-        matches!(*lock(&self.0), SocketState::Connected(_))
+        match &*lock(&self.0) {
+            InetState::Stream(SocketState::Connected(_)) => true,
+            InetState::Stream(_) => false,
+            InetState::Datagram(udp) => !udp.shutdown_write,
+        }
     }
 }
 
@@ -272,8 +444,61 @@ impl GuestSocket {
     /// Wraps an already-accepted connection as a non-blocking guest socket.
     pub fn from_stream(stream: TcpStream) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
-        Ok(Self(Arc::new(Mutex::new(SocketState::Connected(stream)))))
+        Ok(Self(Arc::new(Mutex::new(InetState::Stream(
+            SocketState::Connected(stream),
+        )))))
     }
+}
+
+/// Receives one datagram under the lock, draining it fully from the host.
+fn receive_datagram(
+    udp: &DatagramState,
+    buf: &mut [u8],
+    peek: bool,
+) -> io::Result<Received> {
+    if udp.shutdown_read {
+        return Ok(Received {
+            copied: 0,
+            full_len: 0,
+            peer: udp.peer,
+        });
+    }
+    let Some(socket) = udp.socket.as_ref() else {
+        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+    };
+    let mut host = vec![0u8; MAX_UDP_DATAGRAM];
+    let (length, peer) = if peek {
+        socket.peek_from(&mut host)?
+    } else {
+        socket.recv_from(&mut host)?
+    };
+    let copied = length.min(buf.len());
+    buf[..copied].copy_from_slice(&host[..copied]);
+    Ok(Received {
+        copied,
+        full_len: length,
+        peer: Some(peer),
+    })
+}
+
+/// Sends one datagram to `target` or the connected peer.
+fn send_datagram(
+    udp: &mut DatagramState,
+    data: &[u8],
+    target: Option<SocketAddr>,
+) -> io::Result<usize> {
+    if udp.shutdown_write {
+        return Err(io::Error::from_raw_os_error(libc::EPIPE));
+    }
+    if let Some(addr) = target {
+        ensure_allowed(&addr, false)?;
+    }
+    let destination = match target.or(udp.peer) {
+        Some(addr) => addr,
+        None => return Err(io::Error::from_raw_os_error(libc::EDESTADDRREQ)),
+    };
+    let socket = udp.ensure_socket()?;
+    socket.send_to(data, destination)
 }
 
 fn ensure_loopback(addr: &SocketAddr) -> io::Result<()> {
@@ -281,6 +506,17 @@ fn ensure_loopback(addr: &SocketAddr) -> io::Result<()> {
         IpAddr::V4(ip) if ip == LOOPBACK => Ok(()),
         _ => Err(io::Error::from_raw_os_error(libc::EACCES)),
     }
+}
+
+/// Confines `addr` to loopback and an unprivileged port. Bind ports may be
+/// zero to request an ephemeral port; peers may not use port zero.
+fn ensure_allowed(addr: &SocketAddr, allow_zero_port: bool) -> io::Result<()> {
+    ensure_loopback(addr)?;
+    let port = addr.port();
+    if port < MIN_PORT && !(allow_zero_port && port == 0) {
+        return Err(io::Error::from_raw_os_error(libc::EACCES));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -369,6 +605,10 @@ mod tests {
             socket.bind(privileged).unwrap_err().raw_os_error(),
             Some(libc::EACCES)
         );
+        assert_eq!(
+            socket.connect(privileged).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
     }
 
     #[test]
@@ -381,5 +621,102 @@ mod tests {
         let err = server.accept().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         assert!(!server.poll_readable());
+    }
+
+    #[test]
+    fn guest_datagrams_preserve_boundaries_and_report_truncation() {
+        let server = GuestSocket::new_datagram();
+        assert!(server.is_datagram());
+        server
+            .bind(SocketAddr::from((LOOPBACK, 0)))
+            .expect("bind loopback");
+        let addr = server.local_addr().unwrap().expect("bound address");
+        assert_eq!(addr.ip(), IpAddr::V4(LOOPBACK));
+        assert_ne!(addr.port(), 0);
+
+        let client = GuestSocket::new_datagram();
+        assert_eq!(
+            client.write(b"x").unwrap_err().raw_os_error(),
+            Some(libc::EDESTADDRREQ)
+        );
+        assert_eq!(client.send_to(b"world", Some(addr)).expect("send"), 5);
+        assert_eq!(client.send_to(b"second", Some(addr)).expect("send"), 6);
+
+        assert!(wait_until(|| server.poll_readable()));
+        let mut small = [0u8; 3];
+        let peeked = server.receive(&mut small, true).expect("peek");
+        assert_eq!(peeked.copied, 3);
+        assert_eq!(peeked.full_len, 5);
+        assert_eq!(&small, b"wor");
+        assert_eq!(peeked.peer.map(|peer| peer.port()), Some(client.local_addr().unwrap().unwrap().port()));
+
+        let first = server.receive(&mut small, false).expect("recv");
+        assert_eq!(first.copied, 3);
+        assert_eq!(first.full_len, 5);
+        // The next datagram is still there, unconcatenated.
+        let mut large = [0u8; 16];
+        let second = server.receive(&mut large, false).expect("recv second");
+        assert_eq!(second.copied, 6);
+        assert_eq!(&large[..6], b"second");
+        assert_eq!(
+            server.receive(&mut large, false).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        // Connected datagrams use the recorded peer for write.
+        client.connect(addr).expect("connect datagram");
+        assert_eq!(client.peer_addr().unwrap(), Some(addr));
+        assert_eq!(client.write(b"connected").expect("write"), 9);
+        let third = server.receive(&mut large, false).expect("recv third");
+        assert_eq!(third.copied, 9);
+        assert_eq!(&large[..9], b"connected");
+        // Unconnected/connected shutdown is observable.
+        client.shutdown(Shutdown::Write).expect("shutdown write");
+        assert_eq!(
+            client.write(b"x").unwrap_err().raw_os_error(),
+            Some(libc::EPIPE)
+        );
+        let fresh = GuestSocket::new_datagram();
+        assert_eq!(
+            fresh.shutdown(Shutdown::Read).unwrap_err().raw_os_error(),
+            Some(libc::ENOTCONN)
+        );
+    }
+
+    #[test]
+    fn guest_datagrams_refuse_non_loopback_destinations_and_ports() {
+        let socket = GuestSocket::new_datagram();
+        let wildcard = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+        assert_eq!(
+            socket.bind(wildcard).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+        let privileged = SocketAddr::from((LOOPBACK, 80));
+        assert_eq!(
+            socket.bind(privileged).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+        let external = SocketAddr::from(([192, 0, 2, 1], 5000));
+        assert_eq!(
+            socket.connect(external).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+        // A peer port below MIN_PORT, including zero, is refused.
+        for port in [0, 53, 1023] {
+            let denied = SocketAddr::from((LOOPBACK, port));
+            assert_eq!(
+                socket.send_to(b"x", Some(denied)).unwrap_err().raw_os_error(),
+                Some(libc::EACCES)
+            );
+        }
+        assert_eq!(
+            socket
+                .send_to(b"x", Some(external))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EACCES)
+        );
+        // Nothing was sent, so no local address was assigned.
+        assert_eq!(socket.local_addr().unwrap(), None);
     }
 }

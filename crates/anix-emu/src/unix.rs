@@ -289,6 +289,23 @@ impl StreamEnd {
         Err(would_block())
     }
 
+    /// Peeks at buffered bytes without consuming them.
+    pub fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let stream = lock(&self.stream);
+        let incoming = stream.incoming_ref(self.side);
+        if !incoming.is_empty() {
+            let count = buf.len().min(incoming.len());
+            for (slot, byte) in buf.iter_mut().zip(incoming.iter()).take(count) {
+                *slot = *byte;
+            }
+            return Ok(count);
+        }
+        if stream.side_ref(self.side).read || stream.side_ref(self.side.peer()).write {
+            return Ok(0);
+        }
+        Err(would_block())
+    }
+
     /// Writes bytes to the peer, buffering at most [`MAX_STREAM_BUFFER`].
     ///
     /// `EAGAIN` when the buffer is full, `EPIPE` after this side shut down for
@@ -507,6 +524,24 @@ impl StreamSocket {
             _ => None,
         }
     }
+
+    fn poll_readable(&self) -> bool {
+        match &*lock(&self.0) {
+            StreamSocketState::Bound { node, .. } => match &*lock_node(node) {
+                Node::Stream { pending, .. } => !pending.is_empty(),
+                _ => false,
+            },
+            StreamSocketState::Connected(end) => end.poll_readable(),
+            StreamSocketState::Unbound => false,
+        }
+    }
+
+    fn poll_writable(&self) -> bool {
+        match &*lock(&self.0) {
+            StreamSocketState::Connected(end) => end.poll_writable(),
+            _ => false,
+        }
+    }
 }
 
 /// A unix datagram socket.
@@ -581,6 +616,17 @@ impl DatagramSocket {
     /// An unbound or empty socket is `EAGAIN`; `MSG_PEEK` leaves the message
     /// queued.
     pub fn recv(&self, buf: &mut [u8], peek: bool) -> io::Result<(usize, Option<UnixName>)> {
+        let (count, _, sender) = self.recv_with_len(buf, peek)?;
+        Ok((count, sender))
+    }
+
+    /// Like [`DatagramSocket::recv`], also returning the datagram's true
+    /// length before guest-buffer truncation.
+    pub fn recv_with_len(
+        &self,
+        buf: &mut [u8],
+        peek: bool,
+    ) -> io::Result<(usize, usize, Option<UnixName>)> {
         let state = lock(&self.0);
         let Some((_, node)) = &state.bound else {
             return Err(would_block());
@@ -592,13 +638,14 @@ impl DatagramSocket {
         let Some(front) = queue.front() else {
             return Err(would_block());
         };
-        let count = buf.len().min(front.data.len());
+        let full_len = front.data.len();
+        let count = buf.len().min(full_len);
         buf[..count].copy_from_slice(&front.data[..count]);
         let sender = front.sender.clone();
         if !peek {
             queue.pop_front();
         }
-        Ok((count, sender))
+        Ok((count, full_len, sender))
     }
 
     fn local_name(&self) -> Option<UnixName> {
@@ -678,6 +725,14 @@ impl UnixSocket {
         }
     }
 
+    /// Whether this socket is stream- or message-oriented.
+    pub fn kind(&self) -> UnixKind {
+        match self {
+            Self::Stream(_) => UnixKind::Stream,
+            Self::Datagram(_) => UnixKind::Datagram,
+        }
+    }
+
     /// Reads from a connected stream, or receives one datagram.
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
@@ -713,9 +768,24 @@ impl UnixSocket {
         buf: &mut [u8],
         peek: bool,
     ) -> io::Result<(usize, Option<UnixName>)> {
+        let (count, _, sender) = self.recv_from_full(buf, peek)?;
+        Ok((count, sender))
+    }
+
+    /// Receives from a stream or datagram, also returning the true message
+    /// length before guest-buffer truncation.
+    pub fn recv_from_full(
+        &self,
+        buf: &mut [u8],
+        peek: bool,
+    ) -> io::Result<(usize, usize, Option<UnixName>)> {
         match self {
-            Self::Stream(socket) => socket.end()?.read(buf).map(|count| (count, None)),
-            Self::Datagram(socket) => socket.recv(buf, peek),
+            Self::Stream(socket) => {
+                let end = socket.end()?;
+                let count = if peek { end.peek(buf)? } else { end.read(buf)? };
+                Ok((count, count, None))
+            }
+            Self::Datagram(socket) => socket.recv_with_len(buf, peek),
         }
     }
 
@@ -746,14 +816,7 @@ impl UnixSocket {
     /// True when a read, accept or receive would make progress.
     pub fn poll_readable(&self) -> bool {
         match self {
-            Self::Stream(socket) => match &*lock(&socket.0) {
-                StreamSocketState::Bound { node, .. } => match &*lock_node(node) {
-                    Node::Stream { pending, .. } => !pending.is_empty(),
-                    _ => false,
-                },
-                StreamSocketState::Connected(end) => end.poll_readable(),
-                StreamSocketState::Unbound => false,
-            },
+            Self::Stream(socket) => socket.poll_readable(),
             Self::Datagram(socket) => socket.poll_readable(),
         }
     }
@@ -761,10 +824,7 @@ impl UnixSocket {
     /// True when a write or send would make progress.
     pub fn poll_writable(&self) -> bool {
         match self {
-            Self::Stream(socket) => match &*lock(&socket.0) {
-                StreamSocketState::Connected(end) => end.poll_writable(),
-                _ => false,
-            },
+            Self::Stream(socket) => socket.poll_writable(),
             Self::Datagram(_) => true,
         }
     }
