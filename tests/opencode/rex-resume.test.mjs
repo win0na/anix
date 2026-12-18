@@ -149,3 +149,10 @@ test("resumeReport rejects missing inputs instead of writing a bad report", () =
   assert.throws(() => resumeReport({ pid: 1, argv: ["x"] }), /token/);
   assert.throws(() => clearReport({ pid: 1 }), /token/);
 });
+
+test("the TUI plugin is registered in cli.json", async () => {
+  const cli = JSON.parse(
+    await readFile(new URL("../../home/default/opencode/cli.json", import.meta.url), "utf8"),
+  );
+  assert.ok(cli.plugins.includes("./rex-resume"));
+});

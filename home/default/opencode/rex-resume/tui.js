@@ -2,7 +2,9 @@
 //
 // The TUI is the process that owns the terminal inside a Rex block, so it
 // reports how to bring itself back: `opencode --session <root>`. The record is
-// replaced by a new report and cleared when the TUI disposes.
+// replaced by a new report and cleared when the TUI disposes. Register it in
+// cli.json, not tui.jsonc: the server half in opencode.json cannot see the
+// token in the TUI process environment.
 import { Plugin } from "@opencode/plugin/tui";
 import { clearReport, createLiveness, forgetToken, recallToken, resumeReport } from "./osc.js";
 

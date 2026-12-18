@@ -6,6 +6,7 @@
   },
   "plugins": [
     "./rex-session-env",
+    "./rex-resume",
     "oh-my-opencode-slim@latest",
     "./herdr-opencode",
     "./oc-title-strip",
