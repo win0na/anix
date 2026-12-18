@@ -497,7 +497,13 @@ fn send_datagram(
         Some(addr) => addr,
         None => return Err(io::Error::from_raw_os_error(libc::EDESTADDRREQ)),
     };
+    let connected_to_peer = udp.peer.is_some() && (target.is_none() || target == udp.peer);
     let socket = udp.ensure_socket()?;
+    if connected_to_peer {
+        // A connected datagram socket rejects sendto() with an explicit
+        // destination on Darwin; use send() for the recorded peer.
+        return socket.send(data);
+    }
     socket.send_to(data, destination)
 }
 

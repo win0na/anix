@@ -7,15 +7,20 @@ final class AnixUITests: XCTestCase {
 
     func testLaunch() throws {
         let app = XCUIApplication()
+        app.launchArguments = [
+            "-anixFixture",
+            "-anixSkipBootstrap",
+            "-anixFixtureInventory",
+        ]
         app.launch()
 
         XCTAssertTrue(
             app.staticTexts["anix"].waitForExistence(timeout: 20),
-            "the app title did not appear"
+            "the desktop shell title did not appear"
         )
         XCTAssertTrue(
-            app.staticTexts["Runtime status: unavailable"].waitForExistence(timeout: 10),
-            "the runtime status placeholder did not appear"
+            app.buttons["Terminal"].waitForExistence(timeout: 10),
+            "the dock terminal button did not appear"
         )
 
         let attachment = XCTAttachment(screenshot: app.screenshot())
