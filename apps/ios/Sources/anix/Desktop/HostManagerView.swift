@@ -15,6 +15,7 @@ struct HostManagerView: View {
     @State private var hub: HostHubModel
     @State private var isRebuildConfirmationPresented = false
     @State private var isProvisioningPresented = false
+    @State private var isEnrollmentPresented = false
 
     init(service: any HostHubServicing) {
         _hub = State(initialValue: HostHubModel(service: service))
@@ -80,6 +81,13 @@ struct HostManagerView: View {
             ProvisioningView(service: model.hostProvisioning)
                 .environment(model)
         }
+        .sheet(isPresented: $isEnrollmentPresented) {
+            HostEnrollmentView(
+                clock: SystemClock(),
+                activeRepository: model.activeRepository,
+                initialHostName: model.activeHost?.name ?? ""
+            )
+        }
     }
 
     // MARK: Sidebar
@@ -93,7 +101,7 @@ struct HostManagerView: View {
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("Hosts")
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     isProvisioningPresented = true
                 } label: {
@@ -101,6 +109,13 @@ struct HostManagerView: View {
                 }
                 .accessibilityLabel("Provision host")
                 .accessibilityIdentifier("provision-host")
+                Button {
+                    isEnrollmentPresented = true
+                } label: {
+                    Label("Enroll Host", systemImage: "person.badge.key")
+                }
+                .accessibilityLabel("Enroll host")
+                .accessibilityIdentifier("enroll-host")
             }
             ToolbarItem(placement: .confirmationAction) {
                 if horizontalSizeClass == .compact {
