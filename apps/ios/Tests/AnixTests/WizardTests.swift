@@ -38,12 +38,12 @@ struct WizardTests {
 
     // MARK: Host name validation
 
-    @Test(arguments: ["aphone", "apad", "a1", "a-device", "averylongbutvalidhost"])
+    @Test(arguments: ["aphone", "apad", "a1", "adevice", "averylongbutvalidhost"])
     func validHostNamesPass(_ name: String) {
         #expect(HostName.isValid(name))
     }
 
-    @Test(arguments: ["", "phone", "Anix", "a-", "-a", "a_device", "1phone"])
+    @Test(arguments: ["", "phone", "Anix", "a-", "-a", "a-device", "a_device", "1phone"])
     func invalidHostNamesFail(_ name: String) {
         #expect(!HostName.isValid(name))
     }
