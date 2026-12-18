@@ -38,6 +38,8 @@ public final class AppModel {
     public private(set) var configRepositories: [ConfigRepositorySummary] = []
     public private(set) var hasDeviceAgeKey = false
     public private(set) var recoveryCode: RecoveryCode?
+    public private(set) var secretsError: String?
+    public private(set) var isRecoveryCodeRevealed = false
 
     /// The local device host name being edited in the wizard.
     public var deviceHostName: String
@@ -324,6 +326,58 @@ public final class AppModel {
         } catch {
             bootstrapState = .failed(error.localizedDescription)
         }
+    }
+
+    // MARK: Secrets
+
+    /// Creates the device age key from Settings without advancing the wizard.
+    public func createDeviceAgeKey() async {
+        secretsError = nil
+        if biometricsEnabled {
+            let authorized = await biometrics.authorize(reason: "Create the device age key")
+            guard authorized else {
+                secretsError = "Biometric authorization is required to create the device age key."
+                return
+            }
+        }
+        do {
+            recoveryCode = try await secrets.generateDeviceAgeKey()
+            hasDeviceAgeKey = await secrets.deviceAgeKeyState() == .present
+            isRecoveryCodeRevealed = true
+        } catch {
+            secretsError = error.localizedDescription
+        }
+    }
+
+    /// Reveals the existing recovery code after a fresh biometric check.
+    public func revealRecoveryCode() async {
+        secretsError = nil
+        guard hasDeviceAgeKey else {
+            secretsError = "Generate the device age key first."
+            return
+        }
+        if biometricsEnabled {
+            let authorized = await biometrics.authorize(reason: "Show the device age recovery code")
+            guard authorized else {
+                secretsError = "Biometric authorization is required to show the recovery code."
+                isRecoveryCodeRevealed = false
+                return
+            }
+        }
+        do {
+            recoveryCode = try await secrets.recoveryCode()
+            isRecoveryCodeRevealed = true
+        } catch {
+            recoveryCode = nil
+            isRecoveryCodeRevealed = false
+            secretsError = error.localizedDescription
+        }
+    }
+
+    /// Clears the recovery payload after the view closes or its timer expires.
+    public func hideRecoveryCode() {
+        isRecoveryCodeRevealed = false
+        recoveryCode = nil
     }
 
     public func retryBootstrap() async {

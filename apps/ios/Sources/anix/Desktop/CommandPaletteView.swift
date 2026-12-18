@@ -14,6 +14,7 @@ struct CommandPaletteView: View {
     @Binding var isHostManagerPresented: Bool
     @Binding var isFilesBrowserPresented: Bool
     @Binding var isTerminalPresented: Bool
+    @Binding var isSecretsPresented: Bool
 
     @State private var query = ""
 
@@ -100,6 +101,8 @@ struct CommandPaletteView: View {
             isHostManagerPresented = true
         case .openQuickSettings:
             isQuickSettingsPresented = true
+        case .openSecrets:
+            isSecretsPresented = true
         case .newWorkspace:
             _ = model.createWorkspace(named: "Workspace \(model.workspaces.count + 1)")
         case .switchWorkspace(let id):

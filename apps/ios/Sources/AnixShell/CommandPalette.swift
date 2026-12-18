@@ -7,6 +7,7 @@ public enum CommandPaletteAction: Equatable, Hashable, Sendable {
     case openTerminal
     case openHostHub
     case openQuickSettings
+    case openSecrets
     case newWorkspace
     case switchWorkspace(WorkspaceID)
     case launchApp(String)
@@ -86,6 +87,14 @@ public enum CommandPalette {
                 systemImage: "gearshape",
                 keywords: ["settings", "quick", "runtime", "preferences", "controls"],
                 action: .openQuickSettings
+            ),
+            CommandPaletteEntry(
+                id: "secrets.open",
+                title: "Secrets",
+                subtitle: "Device age key and recovery code",
+                systemImage: "key",
+                keywords: ["secrets", "keys", "age", "recovery", "sops", "credentials"],
+                action: .openSecrets
             ),
             CommandPaletteEntry(
                 id: "workspace.new",

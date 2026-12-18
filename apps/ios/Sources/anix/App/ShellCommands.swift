@@ -8,6 +8,7 @@ struct ShellCommandActions {
     let openTerminal: () -> Void
     let openHostHub: () -> Void
     let openQuickSettings: () -> Void
+    let openSecrets: () -> Void
     let openCommandPalette: () -> Void
     let newWorkspace: () -> Void
     let nextWorkspace: () -> Void
@@ -48,6 +49,9 @@ struct ShellCommands: Commands {
                 .disabled(actions == nil)
             Button("Quick Settings") { actions?.openQuickSettings() }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
+                .disabled(actions == nil)
+            Button("Secrets") { actions?.openSecrets() }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(actions == nil)
             Divider()
             Button("New Workspace") { actions?.newWorkspace() }

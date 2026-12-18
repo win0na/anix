@@ -147,6 +147,11 @@ public actor FixtureSecretsBroker: SecretsBrokering {
         if let generated {
             return generated
         }
+        if state == .present {
+            let code = RecoveryCode(payload: "anix-age:fixture-device-key")
+            generated = code
+            return code
+        }
         throw AnixServiceError("No device age key exists yet.")
     }
 }

@@ -22,6 +22,7 @@ struct CommandPaletteTests {
         #expect(entries.contains { $0.action == .openFiles })
         #expect(entries.contains { $0.action == .openTerminal })
         #expect(entries.contains { $0.action == .openHostHub })
+        #expect(entries.contains { $0.action == .openSecrets })
         #expect(entries.contains { $0.action == .switchWorkspace(work.id) })
         #expect(entries.contains { $0.action == .launchApp("editor") })
         #expect(entries.contains { $0.action == .togglePin("browser") })

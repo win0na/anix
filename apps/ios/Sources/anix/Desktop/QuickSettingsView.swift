@@ -13,6 +13,7 @@ struct QuickSettingsView: View {
                 runtimeSection
                 bootstrapSection
                 deviceSection
+                secretsSection
                 repositorySection
             }
             .navigationTitle("Quick Settings")
@@ -97,6 +98,18 @@ struct QuickSettingsView: View {
             Button("Refresh Hosts", systemImage: "arrow.clockwise") {
                 Task { await model.refreshHosts() }
             }
+        }
+    }
+
+    private var secretsSection: some View {
+        Section("Secrets") {
+            LabeledContent("Device age key", value: model.hasDeviceAgeKey ? "Ready" : "Missing")
+            NavigationLink {
+                SecretsView()
+            } label: {
+                Label("Secrets", systemImage: "key")
+            }
+            .accessibilityIdentifier("secrets-link")
         }
     }
 

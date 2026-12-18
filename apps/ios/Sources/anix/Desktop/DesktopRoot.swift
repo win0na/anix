@@ -22,6 +22,7 @@ struct DesktopRoot: View {
     @State private var isFilesBrowserPresented = false
     @State private var isTerminalPresented = false
     @State private var isCommandPalettePresented = false
+    @State private var isSecretsPresented = false
 
     var body: some View {
         Group {
@@ -69,13 +70,18 @@ struct DesktopRoot: View {
         .sheet(isPresented: $isTerminalPresented) {
             TerminalTabsView(service: model.terminal)
         }
+        .sheet(isPresented: $isSecretsPresented) {
+            SecretsView()
+                .environment(model)
+        }
         .sheet(isPresented: $isCommandPalettePresented) {
             CommandPaletteView(
                 isLauncherVisible: $isLauncherVisible,
                 isQuickSettingsPresented: $isQuickSettingsPresented,
                 isHostManagerPresented: $isHostManagerPresented,
                 isFilesBrowserPresented: $isFilesBrowserPresented,
-                isTerminalPresented: $isTerminalPresented
+                isTerminalPresented: $isTerminalPresented,
+                isSecretsPresented: $isSecretsPresented
             )
             .environment(model)
         }
@@ -96,6 +102,7 @@ struct DesktopRoot: View {
             openTerminal: { isTerminalPresented = true },
             openHostHub: { isHostManagerPresented = true },
             openQuickSettings: { isQuickSettingsPresented = true },
+            openSecrets: { isSecretsPresented = true },
             openCommandPalette: { isCommandPalettePresented = true },
             newWorkspace: {
                 let id = model.createWorkspace(named: "Workspace \(model.workspaces.count + 1)")
