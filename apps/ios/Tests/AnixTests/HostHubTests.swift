@@ -98,7 +98,7 @@ struct HostHubTests {
         #expect(model.doctorStatusSummary == "1 failed, 1 warning")
         #expect(model.checks.contains { $0.status == .fail })
 
-        let awslLogs = await service.loadLogs(for: "awsl")
+        let awslLogs = try await service.loadLogs(for: "awsl")
         #expect(model.logs == awslLogs)
         #expect(model.logs.contains { $0.level == .debug })
         #expect(model.logs.contains { $0.level == .error })
