@@ -96,6 +96,58 @@ public protocol HostInventoryLoading: Sendable {
     func loadHosts() async throws -> [HostSummary]
 }
 
+// MARK: - Files
+
+/// Lists and mutates files for the unified native file browser.
+///
+/// The real implementation will bridge the guest filesystem and the `anix-ios`
+/// host bridge over FFI; fixtures provide deterministic trees for tests and
+/// debug runs.
+public protocol FileBrowserServicing: Sendable {
+    func rootPath(for location: FileBrowserLocation) async throws -> String
+    func listDirectory(_ path: String) async throws -> [FileEntry]
+    func search(_ query: String, in directory: String) async throws -> [FileEntry]
+    func rename(_ path: String, to newName: String) async throws
+    func move(_ paths: [String], to directory: String) async throws
+    func copy(_ paths: [String], to directory: String) async throws
+    func delete(_ paths: [String]) async throws
+}
+
+/// A placeholder file service used until the `anix-ios` bridge is linked.
+public struct UnavailableFileBrowserService: FileBrowserServicing {
+    private static let unavailableMessage = "The file browser service is not linked in this build."
+
+    public init() {}
+
+    public func rootPath(for location: FileBrowserLocation) async throws -> String {
+        throw AnixServiceError("\(location.title) is unavailable until the file browser service is linked.")
+    }
+
+    public func listDirectory(_ path: String) async throws -> [FileEntry] {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func search(_ query: String, in directory: String) async throws -> [FileEntry] {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func rename(_ path: String, to newName: String) async throws {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func move(_ paths: [String], to directory: String) async throws {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func copy(_ paths: [String], to directory: String) async throws {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func delete(_ paths: [String]) async throws {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+}
+
 // MARK: - Platform services
 
 /// A testable wall clock.

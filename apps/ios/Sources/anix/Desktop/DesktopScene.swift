@@ -10,6 +10,7 @@ struct DesktopScene: View {
     @Binding var isLauncherVisible: Bool
     @Binding var isQuickSettingsPresented: Bool
     @Binding var isHostManagerPresented: Bool
+    @Binding var isFilesBrowserPresented: Bool
 
     private var sceneActions: SceneActions {
         SceneActions(openWindow: openWindow, dismissWindow: dismissWindow)
@@ -41,6 +42,7 @@ struct DesktopScene: View {
                 Dock(
                     isLauncherVisible: $isLauncherVisible,
                     isHostManagerPresented: $isHostManagerPresented,
+                    isFilesBrowserPresented: $isFilesBrowserPresented,
                     sceneActions: sceneActions
                 )
                 .padding(.horizontal, 12)

@@ -8,6 +8,7 @@ struct Dock: View {
 
     @Binding var isLauncherVisible: Bool
     @Binding var isHostManagerPresented: Bool
+    @Binding var isFilesBrowserPresented: Bool
     let sceneActions: SceneActions
 
     var body: some View {
@@ -39,9 +40,9 @@ struct Dock: View {
             DockButton(
                 title: "Files",
                 systemImage: "folder",
-                isRunning: model.runningAppIDs.contains("files")
+                isRunning: isFilesBrowserPresented
             ) {
-                launch(appID: "files", title: "Files")
+                isFilesBrowserPresented = true
             }
 
             DockButton(

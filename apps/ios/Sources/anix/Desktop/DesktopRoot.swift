@@ -17,19 +17,22 @@ struct DesktopRoot: View {
     @State private var isLauncherVisible = true
     @State private var isQuickSettingsPresented = false
     @State private var isHostManagerPresented = false
+    @State private var isFilesBrowserPresented = false
 
     var body: some View {
         Group {
             if usesCompactHub {
                 HubLauncher(
                     isQuickSettingsPresented: $isQuickSettingsPresented,
-                    isHostManagerPresented: $isHostManagerPresented
+                    isHostManagerPresented: $isHostManagerPresented,
+                    isFilesBrowserPresented: $isFilesBrowserPresented
                 )
             } else {
                 DesktopScene(
                     isLauncherVisible: $isLauncherVisible,
                     isQuickSettingsPresented: $isQuickSettingsPresented,
-                    isHostManagerPresented: $isHostManagerPresented
+                    isHostManagerPresented: $isHostManagerPresented,
+                    isFilesBrowserPresented: $isFilesBrowserPresented
                 )
             }
         }
@@ -50,6 +53,9 @@ struct DesktopRoot: View {
         .sheet(isPresented: $isHostManagerPresented) {
             HostManagerView()
                 .environment(model)
+        }
+        .sheet(isPresented: $isFilesBrowserPresented) {
+            FilesBrowserView(service: model.fileBrowser)
         }
     }
 

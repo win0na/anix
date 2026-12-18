@@ -13,6 +13,7 @@ struct HubLauncher: View {
 
     @Binding var isQuickSettingsPresented: Bool
     @Binding var isHostManagerPresented: Bool
+    @Binding var isFilesBrowserPresented: Bool
 
     var body: some View {
         NavigationStack {
@@ -24,9 +25,12 @@ struct HubLauncher: View {
             }
             .navigationTitle("anix")
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .topBarLeading) {
                     Button("Terminal", systemImage: "terminal") {
                         launch(appID: "terminal", title: "Terminal")
+                    }
+                    Button("Files", systemImage: "folder") {
+                        isFilesBrowserPresented = true
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {

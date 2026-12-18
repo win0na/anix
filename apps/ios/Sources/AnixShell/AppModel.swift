@@ -20,6 +20,7 @@ public final class AppModel {
     private let inventory: any HostInventoryLoading
     private let clock: any Clock
     private let biometrics: any BiometricAuthorizing
+    public let fileBrowser: any FileBrowserServicing
 
     // MARK: Launch and first-run state
 
@@ -74,7 +75,8 @@ public final class AppModel {
         launchAtDesktop: Bool = false,
         systemStatus: SystemStatus = SystemStatus(),
         apps: [AppDescriptor] = AppDescriptor.defaultCatalog,
-        biometricsEnabled: Bool = true
+        biometricsEnabled: Bool = true,
+        fileBrowser: any FileBrowserServicing = UnavailableFileBrowserService()
     ) {
         self.runtime = runtime
         self.bootstrap = bootstrap
@@ -83,6 +85,7 @@ public final class AppModel {
         self.inventory = inventory
         self.clock = clock
         self.biometrics = biometrics
+        self.fileBrowser = fileBrowser
         self.deviceKind = deviceKind
         self.biometricsEnabled = biometricsEnabled
         self.deviceHostName = deviceKind.defaultHostName
