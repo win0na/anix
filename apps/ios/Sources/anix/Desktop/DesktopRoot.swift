@@ -54,7 +54,7 @@ struct DesktopRoot: View {
                 .environment(model)
         }
         .sheet(isPresented: $isHostManagerPresented) {
-            HostManagerView()
+            HostManagerView(service: model.hostHub)
                 .environment(model)
         }
         .sheet(isPresented: $isFilesBrowserPresented) {

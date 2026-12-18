@@ -196,6 +196,60 @@ public struct UnavailableTerminalService: TerminalSessionServicing {
     }
 }
 
+// MARK: - Host hub
+
+/// Loads host details, doctor checks, and logs, and runs host actions.
+///
+/// The real implementation will bridge host status, doctor, and rebuild
+/// commands over `anix-ios`; `UnavailableHostHubService` reports the missing
+/// bridge and debug fixtures provide deterministic hosts, checks, and logs.
+public protocol HostHubServicing: Sendable {
+    func loadDetail(for hostID: String) async throws -> HostDetail
+    func loadDoctorChecks(for hostID: String) async throws -> [HostDoctorCheck]
+    func loadLogs(for hostID: String) async throws -> [HostLogLine]
+    func runDoctor(
+        for hostID: String,
+        onLog: @escaping @Sendable (HostLogLine) async -> Void
+    ) async throws -> [HostDoctorCheck]
+    func rebuild(
+        for hostID: String,
+        onLog: @escaping @Sendable (HostLogLine) async -> Void
+    ) async throws
+}
+
+/// A placeholder host hub service used until the `anix-ios` bridge is linked.
+public struct UnavailableHostHubService: HostHubServicing {
+    private static let unavailableMessage = "The host hub service is not linked in this build."
+
+    public init() {}
+
+    public func loadDetail(for hostID: String) async throws -> HostDetail {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func loadDoctorChecks(for hostID: String) async throws -> [HostDoctorCheck] {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func loadLogs(for hostID: String) async throws -> [HostLogLine] {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func runDoctor(
+        for hostID: String,
+        onLog: @escaping @Sendable (HostLogLine) async -> Void
+    ) async throws -> [HostDoctorCheck] {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func rebuild(
+        for hostID: String,
+        onLog: @escaping @Sendable (HostLogLine) async -> Void
+    ) async throws {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+}
+
 // MARK: - Platform services
 
 /// A testable wall clock.

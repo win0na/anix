@@ -22,6 +22,7 @@ public final class AppModel {
     private let biometrics: any BiometricAuthorizing
     public let fileBrowser: any FileBrowserServicing
     public let terminal: any TerminalSessionServicing
+    public let hostHub: any HostHubServicing
 
     // MARK: Launch and first-run state
 
@@ -78,7 +79,8 @@ public final class AppModel {
         apps: [AppDescriptor] = AppDescriptor.defaultCatalog,
         biometricsEnabled: Bool = true,
         fileBrowser: any FileBrowserServicing = UnavailableFileBrowserService(),
-        terminal: any TerminalSessionServicing = UnavailableTerminalService()
+        terminal: any TerminalSessionServicing = UnavailableTerminalService(),
+        hostHub: any HostHubServicing = UnavailableHostHubService()
     ) {
         self.runtime = runtime
         self.bootstrap = bootstrap
@@ -89,6 +91,7 @@ public final class AppModel {
         self.biometrics = biometrics
         self.fileBrowser = fileBrowser
         self.terminal = terminal
+        self.hostHub = hostHub
         self.deviceKind = deviceKind
         self.biometricsEnabled = biometricsEnabled
         self.deviceHostName = deviceKind.defaultHostName

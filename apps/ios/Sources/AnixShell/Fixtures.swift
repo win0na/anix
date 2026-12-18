@@ -747,6 +747,420 @@ public actor FixtureTerminalService: TerminalSessionServicing {
     }
 }
 
+// MARK: - Host hub
+
+/// Error injection for fixture host hub requests and actions.
+public struct FixtureHostHubBehavior: Equatable, Sendable {
+    public var failsDetailLoad: Bool
+    public var failsDoctorChecks: Bool
+    public var failsLogLoad: Bool
+    public var failsDoctorAction: Bool
+    public var failsRebuildAction: Bool
+
+    public init(
+        failsDetailLoad: Bool = false,
+        failsDoctorChecks: Bool = false,
+        failsLogLoad: Bool = false,
+        failsDoctorAction: Bool = false,
+        failsRebuildAction: Bool = false
+    ) {
+        self.failsDetailLoad = failsDetailLoad
+        self.failsDoctorChecks = failsDoctorChecks
+        self.failsLogLoad = failsLogLoad
+        self.failsDoctorAction = failsDoctorAction
+        self.failsRebuildAction = failsRebuildAction
+    }
+}
+
+/// Deterministic host hub data for tests and debug runs.
+///
+/// The fixture serves `aphone`, `awsl`, and `amac` with fixed overview fields,
+/// doctor findings, and log transcripts. Actions append fixed log lines and
+/// report them through the callback; no process or network is touched.
+public actor FixtureHostHubService: HostHubServicing {
+    public static let baseDate = Date(timeIntervalSince1970: 1_767_000_000)
+    public static let configRevision = "fixture-config@8a20a8c"
+
+    private struct HostFixture: Sendable {
+        var detail: HostDetail
+        var checks: [HostDoctorCheck]
+        var logs: [HostLogLine]
+    }
+
+    private let behavior: FixtureHostHubBehavior
+    private var fixtures: [String: HostFixture]
+    private var logCounters: [String: Int] = [:]
+
+    public private(set) var detailRequests: [String] = []
+    public private(set) var doctorRequests: [String] = []
+    public private(set) var rebuildRequests: [String] = []
+
+    public init(
+        networkAvailable: Bool = true,
+        behavior: FixtureHostHubBehavior = FixtureHostHubBehavior()
+    ) {
+        self.behavior = behavior
+        self.fixtures = Self.makeFixtures(networkAvailable: networkAvailable)
+    }
+
+    // MARK: Loading
+
+    public func loadDetail(for hostID: String) async throws -> HostDetail {
+        detailRequests.append(hostID)
+        if behavior.failsDetailLoad {
+            throw AnixServiceError(
+                "The fixture host hub could not load host details for \(hostID)."
+            )
+        }
+        guard let fixture = fixtures[hostID] else {
+            throw AnixServiceError("Unknown fixture host \(hostID).")
+        }
+        return fixture.detail
+    }
+
+    public func loadDoctorChecks(for hostID: String) async throws -> [HostDoctorCheck] {
+        if behavior.failsDoctorChecks {
+            throw AnixServiceError(
+                "The fixture host hub could not load doctor checks for \(hostID)."
+            )
+        }
+        guard let fixture = fixtures[hostID] else {
+            throw AnixServiceError("Unknown fixture host \(hostID).")
+        }
+        return fixture.checks
+    }
+
+    public func loadLogs(for hostID: String) async throws -> [HostLogLine] {
+        if behavior.failsLogLoad {
+            throw AnixServiceError("The fixture host hub could not load logs for \(hostID).")
+        }
+        guard let fixture = fixtures[hostID] else {
+            throw AnixServiceError("Unknown fixture host \(hostID).")
+        }
+        return fixture.logs
+    }
+
+    // MARK: Actions
+
+    public func runDoctor(
+        for hostID: String,
+        onLog: @escaping @Sendable (HostLogLine) async -> Void
+    ) async throws -> [HostDoctorCheck] {
+        doctorRequests.append(hostID)
+        guard let fixture = fixtures[hostID] else {
+            throw AnixServiceError("Unknown fixture host \(hostID).")
+        }
+        if behavior.failsDoctorAction {
+            await emit(
+                hostID: hostID,
+                timestamp: Self.stamp(30),
+                level: .error,
+                message: "doctor: fixture failure injected",
+                onLog: onLog
+            )
+            throw AnixServiceError("The fixture doctor run failed for \(hostID).")
+        }
+        await emit(
+            hostID: hostID,
+            timestamp: Self.stamp(3_600),
+            level: .info,
+            message: "doctor: checking \(hostID)",
+            onLog: onLog
+        )
+        await emit(
+            hostID: hostID,
+            timestamp: Self.stamp(3_601),
+            level: .info,
+            message: "doctor: inspected \(fixture.checks.count) checks",
+            onLog: onLog
+        )
+        await emit(
+            hostID: hostID,
+            timestamp: Self.stamp(3_602),
+            level: .info,
+            message: "doctor: finished for \(hostID)",
+            onLog: onLog
+        )
+        return fixture.checks
+    }
+
+    public func rebuild(
+        for hostID: String,
+        onLog: @escaping @Sendable (HostLogLine) async -> Void
+    ) async throws {
+        rebuildRequests.append(hostID)
+        guard let fixture = fixtures[hostID] else {
+            throw AnixServiceError("Unknown fixture host \(hostID).")
+        }
+        guard fixture.detail.summary.status == .online else {
+            throw AnixServiceError(
+                "Host \(hostID) is offline; rebuild requires a reachable host."
+            )
+        }
+        if behavior.failsRebuildAction {
+            await emit(
+                hostID: hostID,
+                timestamp: Self.stamp(60),
+                level: .error,
+                message: "rebuild: fixture failure injected",
+                onLog: onLog
+            )
+            throw AnixServiceError("The fixture rebuild failed for \(hostID).")
+        }
+        await emit(
+            hostID: hostID,
+            timestamp: Self.stamp(7_200),
+            level: .info,
+            message: "rebuild: evaluating \(Self.configRevision)",
+            onLog: onLog
+        )
+        await emit(
+            hostID: hostID,
+            timestamp: Self.stamp(7_201),
+            level: .info,
+            message: "rebuild: activating configuration",
+            onLog: onLog
+        )
+        await emit(
+            hostID: hostID,
+            timestamp: Self.stamp(7_202),
+            level: .info,
+            message: "rebuild: complete",
+            onLog: onLog
+        )
+    }
+
+    // MARK: Emission
+
+    private func emit(
+        hostID: String,
+        timestamp: Date,
+        level: HostLogLevel,
+        message: String,
+        onLog: @escaping @Sendable (HostLogLine) async -> Void
+    ) async {
+        let index = logCounters[hostID, default: 0]
+        logCounters[hostID] = index + 1
+        let line = HostLogLine(
+            id: "\(hostID)-action-\(index)",
+            timestamp: timestamp,
+            level: level,
+            message: message
+        )
+        if var fixture = fixtures[hostID] {
+            fixture.logs.append(line)
+            fixtures[hostID] = fixture
+        }
+        await onLog(line)
+    }
+
+    // MARK: Fixture data
+
+    private static func stamp(_ seconds: TimeInterval) -> Date {
+        baseDate.addingTimeInterval(seconds)
+    }
+
+    private static func makeFixtures(networkAvailable: Bool) -> [String: HostFixture] {
+        let onlineStatus: HostStatus = networkAvailable ? .online : .offline
+        let revision = configRevision
+
+        let aphoneSummary = HostSummary(name: "aphone", kind: .ios, status: onlineStatus)
+        let aphoneDetail = HostDetail(
+            summary: aphoneSummary,
+            overview: HostOverview(
+                address: "127.0.0.1 (local)",
+                operatingSystem: "iOS 26.0",
+                architecture: "arm64",
+                uptime: networkAvailable ? "2d 4h" : nil,
+                configRevision: revision,
+                lastSeen: stamp(networkAvailable ? 0 : -3_600)
+            )
+        )
+        let aphoneChecks = [
+            HostDoctorCheck(
+                id: "aphone-runtime",
+                title: "Runtime",
+                status: .pass,
+                detail: "Guest Linux runtime is running."
+            ),
+            HostDoctorCheck(
+                id: "aphone-config",
+                title: "Config repository",
+                status: .pass,
+                detail: "\(revision) is current."
+            ),
+            HostDoctorCheck(
+                id: "aphone-memory",
+                title: "Guest memory",
+                status: .warn,
+                detail: "Guest memory is capped at 8 GiB on this device."
+            ),
+        ]
+        let aphoneLogs = [
+            HostLogLine(
+                id: "aphone-log-0",
+                timestamp: stamp(-300),
+                level: .info,
+                message: "hub: connected to aphone"
+            ),
+            HostLogLine(
+                id: "aphone-log-1",
+                timestamp: stamp(-240),
+                level: .info,
+                message: "runtime: guest Linux is running"
+            ),
+            HostLogLine(
+                id: "aphone-log-2",
+                timestamp: stamp(-180),
+                level: .info,
+                message: "config: \(revision) is current"
+            ),
+            HostLogLine(
+                id: "aphone-log-3",
+                timestamp: stamp(-120),
+                level: .warn,
+                message: "memory: guest memory limited to 8 GiB"
+            ),
+        ]
+
+        let awslSummary = HostSummary(name: "awsl", kind: .nixosWSL, status: onlineStatus)
+        let awslDetail = HostDetail(
+            summary: awslSummary,
+            overview: HostOverview(
+                address: "100.64.0.21",
+                operatingSystem: "NixOS 26.05 (WSL2)",
+                architecture: "x86_64",
+                uptime: networkAvailable ? "5d 11h" : nil,
+                configRevision: revision,
+                lastSeen: stamp(networkAvailable ? -60 : -3_600)
+            )
+        )
+        let awslChecks = [
+            HostDoctorCheck(
+                id: "awsl-ssh",
+                title: "SSH host key",
+                status: .pass,
+                detail: "Pinned SHA-256 fingerprint matches the inventory."
+            ),
+            HostDoctorCheck(
+                id: "awsl-nix",
+                title: "Nix daemon",
+                status: .fail,
+                detail: "systemd unit nix-daemon.service is not active."
+            ),
+            HostDoctorCheck(
+                id: "awsl-memory",
+                title: "WSL memory",
+                status: .warn,
+                detail: "WSL2 memory limit is unset."
+            ),
+        ]
+        let awslLogs = [
+            HostLogLine(
+                id: "awsl-log-0",
+                timestamp: stamp(-300),
+                level: .debug,
+                message: "ssh: negotiating cipher aes256-gcm@openssh.com"
+            ),
+            HostLogLine(
+                id: "awsl-log-1",
+                timestamp: stamp(-290),
+                level: .info,
+                message: "ssh: connected to guest@awsl"
+            ),
+            HostLogLine(
+                id: "awsl-log-2",
+                timestamp: stamp(-240),
+                level: .info,
+                message: "nix-daemon: starting rebuild"
+            ),
+            HostLogLine(
+                id: "awsl-log-3",
+                timestamp: stamp(-200),
+                level: .warn,
+                message: "wsl: memory limit is unset"
+            ),
+            HostLogLine(
+                id: "awsl-log-4",
+                timestamp: stamp(-180),
+                level: .error,
+                message: "nix-daemon: unit nix-daemon.service failed"
+            ),
+        ]
+
+        let amacSummary = HostSummary(name: "amac", kind: .darwin, status: .offline)
+        let amacDetail = HostDetail(
+            summary: amacSummary,
+            overview: HostOverview(
+                address: "100.64.0.31",
+                operatingSystem: "macOS 26.0",
+                architecture: "arm64",
+                uptime: nil,
+                configRevision: revision,
+                lastSeen: stamp(-86_400)
+            )
+        )
+        let amacChecks = [
+            HostDoctorCheck(
+                id: "amac-config",
+                title: "Config repository",
+                status: .pass,
+                detail: "Cached checkout \(revision) is available."
+            ),
+            HostDoctorCheck(
+                id: "amac-connectivity",
+                title: "Connectivity",
+                status: .warn,
+                detail: "Host is offline; showing the last known state."
+            ),
+            HostDoctorCheck(
+                id: "amac-ssh",
+                title: "SSH reachability",
+                status: .fail,
+                detail: "No response from 100.64.0.31."
+            ),
+        ]
+        let amacLogs = [
+            HostLogLine(
+                id: "amac-log-0",
+                timestamp: stamp(-86_400),
+                level: .info,
+                message: "hub: last successful contact with amac"
+            ),
+            HostLogLine(
+                id: "amac-log-1",
+                timestamp: stamp(-3_600),
+                level: .warn,
+                message: "hub: host amac is offline"
+            ),
+            HostLogLine(
+                id: "amac-log-2",
+                timestamp: stamp(-60),
+                level: .error,
+                message: "ssh: connection to guest@amac timed out"
+            ),
+        ]
+
+        return [
+            "aphone": HostFixture(
+                detail: aphoneDetail,
+                checks: aphoneChecks,
+                logs: aphoneLogs
+            ),
+            "awsl": HostFixture(
+                detail: awslDetail,
+                checks: awslChecks,
+                logs: awslLogs
+            ),
+            "amac": HostFixture(
+                detail: amacDetail,
+                checks: amacChecks,
+                logs: amacLogs
+            ),
+        ]
+    }
+}
+
 // MARK: - Container
 
 /// Wires fixture services from debug launch arguments.
@@ -762,6 +1176,7 @@ public struct FixtureContainer {
     public let biometrics: FixtureBiometricAuthorizer
     public let fileBrowser: FixtureFileBrowserService
     public let terminal: FixtureTerminalService
+    public let hostHub: FixtureHostHubService
 
     public init(
         arguments: [String] = ProcessInfo.processInfo.arguments,
@@ -789,6 +1204,7 @@ public struct FixtureContainer {
         self.biometrics = FixtureBiometricAuthorizer()
         self.fileBrowser = FixtureFileBrowserService()
         self.terminal = FixtureTerminalService()
+        self.hostHub = FixtureHostHubService(networkAvailable: !options.disableNetwork)
     }
 
     public func makeModel() -> AppModel {
@@ -816,7 +1232,8 @@ public struct FixtureContainer {
             ),
             biometricsEnabled: !options.disableBiometrics,
             fileBrowser: fileBrowser,
-            terminal: terminalService
+            terminal: terminalService,
+            hostHub: hostHub
         )
 
         if options.skipBootstrap {

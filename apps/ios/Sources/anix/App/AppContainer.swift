@@ -29,7 +29,8 @@ enum AppContainer {
             biometrics: UnlinkedBiometricAuthorizer(),
             deviceKind: UIDevice.current.userInterfaceIdiom == .phone ? .phone : .pad,
             fileBrowser: UnavailableFileBrowserService(),
-            terminal: UnavailableTerminalService()
+            terminal: UnavailableTerminalService(),
+            hostHub: UnavailableHostHubService()
         )
     }
 }
