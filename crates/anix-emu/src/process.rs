@@ -112,6 +112,8 @@ pub const SA_RESETHAND: u64 = 0x8000_0000;
 const SIGFRAME_MAGIC: u64 = 0x5349_4746_524D_4531;
 /// Size of one signal frame in bytes.
 const SIGFRAME_SIZE: u64 = 320;
+/// Size of the guest `siginfo_t` written by `rt_sigtimedwait`.
+const SIGINFO_SIZE: usize = 128;
 /// Offset of the saved signal number.
 const SIGFRAME_SIGNAL: usize = 8;
 /// Offset of the saved signal mask.
@@ -160,6 +162,27 @@ pub struct WaitRequest {
     pub rusage_addr: u64,
 }
 
+/// A `rt_sigtimedwait` call blocked until a matching signal or deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SigWaitRequest {
+    /// Signal set the thread is waiting for.
+    pub mask: u64,
+    /// Guest `siginfo_t` output address, or zero.
+    pub siginfo_addr: u64,
+    /// Deadline after which the wait returns `EAGAIN`, or `None` for no
+    /// timeout.
+    pub deadline: Option<Instant>,
+}
+
+/// Alternate signal stack configured for a thread by `sigaltstack`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AltStack {
+    /// Base address (`ss_sp`).
+    pub sp: u64,
+    /// Size in bytes (`ss_size`).
+    pub size: u64,
+}
+
 /// One guest thread.
 #[derive(Debug)]
 pub struct Thread {
@@ -179,8 +202,12 @@ pub struct Thread {
     /// Process-directed signals (`kill`) are pending in the process-wide
     /// [`SignalState`] instead.
     pub pending: u64,
+    /// Alternate signal stack, or `None` when disabled.
+    pub altstack: Option<AltStack>,
     /// Pending blocked `wait4` request, if any.
     pub wait: Option<WaitRequest>,
+    /// Pending blocked `rt_sigtimedwait` request, if any.
+    pub sigwait: Option<SigWaitRequest>,
 }
 
 /// The guest program break.
@@ -696,7 +723,9 @@ impl Process {
                 blocked: false,
                 clear_child_tid: None,
                 pending: 0,
+                altstack: None,
                 wait: None,
+                sigwait: None,
             }],
             memory,
             fds: FileTable::new(),
@@ -820,7 +849,9 @@ impl Process {
                 blocked: false,
                 clear_child_tid: None,
                 pending: 0,
+                altstack: None,
                 wait: None,
+                sigwait: None,
             }],
             memory: self.memory.clone(),
             fds: self.fds.clone(),
@@ -882,7 +913,9 @@ impl Process {
             blocked: false,
             clear_child_tid: None,
             pending: 0,
+            altstack: None,
             wait: None,
+            sigwait: None,
         }];
         self.signals.reset_for_exec();
         self.futex_waiters.clear();
@@ -1103,7 +1136,9 @@ impl Process {
             blocked: false,
             clear_child_tid,
             pending: 0,
+            altstack: None,
             wait: None,
+            sigwait: None,
         });
         tid
     }
@@ -1197,6 +1232,72 @@ impl Process {
         let tid = self.current_tid();
         self.queue_thread_signal(tid, signal);
         Ok(())
+    }
+
+    /// Removes and returns the lowest pending signal in `mask` for the
+    /// calling thread.
+    ///
+    /// Thread-directed pending signals take priority over process-directed
+    /// ones, matching Linux's `dequeue_signal`.
+    pub(crate) fn take_pending_signal(&mut self, mask: u64) -> Option<i32> {
+        let index = self.current;
+        self.take_pending_signal_for(index, mask)
+    }
+
+    fn take_pending_signal_for(&mut self, index: usize, mask: u64) -> Option<i32> {
+        let available = (self.signals.pending() | self.threads[index].pending) & mask;
+        if available == 0 {
+            return None;
+        }
+        let signal = available.trailing_zeros() as i32 + 1;
+        let bit = 1u64 << (signal - 1);
+        if self.threads[index].pending & bit != 0 {
+            self.threads[index].pending &= !bit;
+        } else {
+            self.signals.clear_pending(signal as u64);
+        }
+        Some(signal)
+    }
+
+    /// Completes blocked `rt_sigtimedwait` requests whose signal is pending
+    /// or whose timeout has expired.
+    ///
+    /// A matching signal is consumed and its number becomes the syscall
+    /// result, with a small zeroed `siginfo_t` written when requested.
+    /// Expired waits return `EAGAIN`. Other blocked waits stay parked.
+    pub(crate) fn try_complete_sigwaits(&mut self) {
+        let now = Instant::now();
+        let len = self.threads.len();
+        for index in 0..len {
+            if self.threads[index].exited {
+                continue;
+            }
+            let Some(request) = self.threads[index].sigwait else {
+                continue;
+            };
+            let result = if let Some(signal) = self.take_pending_signal_for(index, request.mask)
+            {
+                if request.siginfo_addr != 0 {
+                    let mut info = [0u8; SIGINFO_SIZE];
+                    info[0..4].copy_from_slice(&signal.to_le_bytes());
+                    if self.memory.write(request.siginfo_addr, &info).is_ok() {
+                        i64::from(signal)
+                    } else {
+                        -(errno::EFAULT) as i64
+                    }
+                } else {
+                    i64::from(signal)
+                }
+            } else if request.deadline.is_some_and(|deadline| deadline <= now) {
+                -(errno::EAGAIN) as i64
+            } else {
+                continue;
+            };
+            let thread = &mut self.threads[index];
+            thread.sigwait = None;
+            thread.blocked = false;
+            thread.cpu.x[0] = result as u64;
+        }
     }
 
     /// Delivers pending signals that are not blocked.
@@ -1376,6 +1477,7 @@ impl Process {
             thread.exited = true;
             thread.blocked = false;
             thread.wait = None;
+            thread.sigwait = None;
         }
         self.futex_waiters.clear();
     }
@@ -1390,6 +1492,7 @@ impl Process {
             thread.exited = true;
             thread.blocked = false;
             thread.wait = None;
+            thread.sigwait = None;
         }
         self.futex_waiters.clear();
     }
@@ -1406,6 +1509,7 @@ impl Process {
         self.threads[index].exited = true;
         self.threads[index].blocked = false;
         self.threads[index].wait = None;
+        self.threads[index].sigwait = None;
         self.futex_waiters.retain(|waiter| waiter.tid != tid);
         if let Some(address) = clear_child_tid {
             if self.memory.write_u32(address, 0).is_ok() {
@@ -1552,6 +1656,7 @@ impl Process {
         let mut remaining = budget;
         while remaining > 0 {
             kernel.try_complete_wait(self);
+            self.try_complete_sigwaits();
             if self.has_runnable_thread() {
                 let executed = self.step_one(kernel);
                 if executed {

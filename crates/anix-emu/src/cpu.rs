@@ -2044,6 +2044,56 @@ fn execute_simd_two_register_misc(
     } else if size == 3 && !q {
         return Err(unsupported(pc, word));
     }
+    if opcode == 0x12 || opcode == 0x14 {
+        // Narrowing extract: XTN/SQXTUN (0x12) and SQXTN/UQXTN (0x14).
+        if scalar || size == 3 {
+            return Err(unsupported(pc, word));
+        }
+        let src_bits = 16u32 << size;
+        let dst_bits = 8u32 << size;
+        let dst_mask = if dst_bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << dst_bits) - 1
+        };
+        let src_mask = if src_bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << src_bits) - 1
+        };
+        let src_lanes = (64 / dst_bits) as usize;
+        let dst_base = if q { src_lanes } else { 0 };
+        let operand = state.v[rn];
+        let mut result = if q { state.v[rd] } else { 0 };
+        for i in 0..src_lanes {
+            let src = ((operand >> (i * src_bits as usize)) as u64) & src_mask;
+            let signed = sign_extend(src, src_bits) as i64 as i128;
+            let value = match (u, opcode) {
+                (false, 0x12) => src & dst_mask,
+                (true, 0x12) => {
+                    // SQXTUN: signed input saturated to unsigned range.
+                    let max = i128::from(dst_mask);
+                    signed.clamp(0, max) as u64
+                }
+                (false, 0x14) => {
+                    // SQXTN: signed input saturated to signed range.
+                    let max = (1i128 << (dst_bits - 1)) - 1;
+                    let min = -(1i128 << (dst_bits - 1));
+                    (signed.clamp(min, max) as u64) & dst_mask
+                }
+                (true, 0x14) => {
+                    // UQXTN: unsigned input saturated to unsigned range.
+                    src.min(dst_mask)
+                }
+                _ => unreachable!("narrow opcode matched above"),
+            };
+            let shift = (dst_base + i) * dst_bits as usize;
+            let lane_mask = u128::from(dst_mask) << shift;
+            result = (result & !lane_mask) | (u128::from(value) << shift);
+        }
+        state.v[rd] = result;
+        return Ok(Step::Continue);
+    }
     let bits = 8u32 << size;
     let mask = if bits == 64 {
         u64::MAX
@@ -4128,6 +4178,156 @@ mod tests {
         assert_unsupported(make(1, 10, 0, 1, 1, 0));
         assert_unsupported(make(0, 9, 3, 0, 1, 0));
         assert_unsupported(make(0, 12, 0, 1, 1, 0));
+    }
+
+    #[test]
+    fn simd_narrow_extract_xtn_sqxtn_uqxtn_sqxtun() {
+        let enc = |q: bool, u: bool, size: u32, opcode: u32, rn: u32, rd: u32| -> u32 {
+            0x0E20_0800
+                | ((q as u32) << 30)
+                | ((u as u32) << 29)
+                | (size << 22)
+                | (opcode << 12)
+                | (rn << 5)
+                | rd
+        };
+        assert_eq!(enc(false, false, 2, 0x12, 31, 31), 0x0EA1_2BFF);
+
+        // Exact fault: xtn v31.2s, v31.2d truncates each 64-bit lane.
+        let (state, _) = run_mem(&[0x0EA1_2BFF], |state, _| {
+            state.v[31] = u128::from(0x1234_5678_9ABC_DEF0u64)
+                | (u128::from(0x0000_0001_FFFF_FFFFu64) << 64);
+        });
+        assert_eq!(
+            state.v[31],
+            u128::from(0x9ABC_DEF0u32) | (u128::from(0xFFFF_FFFFu32) << 32)
+        );
+
+        // 8-bit and 16-bit extracts, including zeroing the high half with Q=0.
+        let (state, _) = run_mem(&[enc(false, false, 0, 0x12, 1, 2)], |state, _| {
+            state.v[1] = 0xFFEE_DDCC_BBAA_9988_7766_5544_3322_1100u128;
+            state.v[2] = u128::MAX;
+        });
+        assert_eq!(state.v[2], 0xEECC_AA88_6644_2200u64 as u128);
+
+        let (state, _) = run_mem(&[enc(false, false, 1, 0x12, 1, 2)], |state, _| {
+            state.v[1] = u128::from(0x0000_FFFF_0000_8000u64)
+                | (u128::from(0x1111_2222_3333_4444u64) << 64);
+        });
+        assert_eq!(
+            state.v[2],
+            u128::from(0x8000u16)
+                | (u128::from(0xFFFFu16) << 16)
+                | (u128::from(0x4444u16) << 32)
+                | (u128::from(0x2222u16) << 48)
+        );
+
+        // XTN2 Q=1 writes the upper half and preserves the lower half.
+        let (state, _) = run_mem(&[enc(true, false, 0, 0x12, 1, 2)], |state, _| {
+            state.v[1] = u128::from(0x8001_7FFF_00FF_1234u64)
+                | (u128::from(0x0102_0304_0506_0708u64) << 64);
+            state.v[2] = u128::from(0xDEAD_BEEF_CAFE_BABEu64)
+                | (u128::from(0x5555_5555_5555_5555u64) << 64);
+        });
+        let expected = u128::from(0xDEAD_BEEF_CAFE_BABEu64)
+            | (u128::from(u64::from_le_bytes([
+                0x34, 0xFF, 0xFF, 0x01, 0x08, 0x06, 0x04, 0x02,
+            ])) << 64);
+        assert_eq!(state.v[2], expected);
+
+        // SQXTN: signed saturating narrow from 16-bit to 8-bit lanes.
+        let (state, _) = run_mem(&[enc(false, false, 0, 0x14, 1, 2)], |state, _| {
+            let lanes: [i16; 8] = [127, 128, 32767, -1, -2, -128, -129, -32768];
+            let mut raw = 0u128;
+            for (i, lane) in lanes.iter().enumerate() {
+                raw |= u128::from(*lane as u16) << (i * 16);
+            }
+            state.v[1] = raw;
+        });
+        let expected_bytes: [u8; 16] = [
+            127, 127, 127, 0xFF, 0xFE, 0x80, 0x80, 0x80, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(state.v[2], u128::from_le_bytes(expected_bytes));
+
+        // UQXTN: unsigned input saturated to the unsigned destination range.
+        let (state, _) = run_mem(&[enc(false, true, 1, 0x14, 1, 2)], |state, _| {
+            state.v[1] = u128::from(0u32)
+                | (u128::from(0xFFFF_FFFFu32) << 32)
+                | (u128::from(0x0000_10000u32) << 64)
+                | (u128::from(0x1234u32) << 96);
+        });
+        assert_eq!(
+            state.v[2],
+            u128::from(0u16)
+                | (u128::from(0xFFFFu16) << 16)
+                | (u128::from(0xFFFFu16) << 32)
+                | (u128::from(0x1234u16) << 48)
+        );
+
+        // SQXTUN: signed input saturated to the unsigned destination range.
+        let (state, _) = run_mem(&[enc(false, true, 0, 0x12, 1, 2)], |state, _| {
+            let lanes: [i16; 8] = [-5, 0, 255, 256, 127, -32768, 32767, 42];
+            let mut raw = 0u128;
+            for (i, lane) in lanes.iter().enumerate() {
+                raw |= u128::from(*lane as u16) << (i * 16);
+            }
+            state.v[1] = raw;
+        });
+        assert_eq!(
+            state.v[2],
+            u128::from_le_bytes([0, 0, 255, 255, 127, 0, 255, 42, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+
+        // 64-bit source lanes and SQXTN2 / UQXTN2 / SQXTUN2 upper-half writes.
+        let (state, _) = run_mem(&[enc(true, false, 2, 0x14, 1, 2)], |state, _| {
+            state.v[1] = u128::from((-1i64) as u64)
+                | (u128::from(0x1_0000_0000u64) << 64);
+            state.v[2] = u128::from(0xAAAA_BBBB_CCCC_DDDDu64)
+                | (u128::from(0x1111_1111_1111_1111u64) << 64);
+        });
+        assert_eq!(
+            state.v[2],
+            u128::from(0xAAAA_BBBB_CCCC_DDDDu64)
+                | (u128::from(0xFFFF_FFFFu32) << 64)
+                | (u128::from(0x7FFF_FFFFu32) << 96)
+        );
+
+        let (state, _) = run_mem(&[enc(true, true, 2, 0x14, 1, 2)], |state, _| {
+            state.v[1] = u128::from(u64::MAX) | (u128::from(u64::MAX) << 64);
+            state.v[2] = u128::from(1u64) | (u128::from(7u64) << 64);
+        });
+        assert_eq!(
+            state.v[2],
+            u128::from(1u64)
+                | (u128::from(0xFFFF_FFFFu32) << 64)
+                | (u128::from(0xFFFF_FFFFu32) << 96)
+        );
+
+        let (state, _) = run_mem(&[enc(true, true, 2, 0x12, 1, 2)], |state, _| {
+            state.v[1] = u128::from((-1i64) as u64)
+                | (u128::from(0x1_0000_0000u64) << 64);
+            state.v[2] = u128::from(3u64) | (u128::from(0u64) << 32);
+        });
+        assert_eq!(
+            state.v[2],
+            u128::from(3u64) | (u128::from(0xFFFF_FFFFu32) << 96)
+        );
+
+        // Reserved/undefined encodings.
+        assert_unsupported(enc(true, false, 3, 0x12, 1, 2)); // size 11
+        assert_unsupported(enc(false, true, 3, 0x14, 1, 2)); // size 11
+        assert_unsupported(enc(true, false, 3, 0x14, 1, 2)); // size 11
+        // Scalar narrow encodings do not exist.
+        let scalar = |u: u32, opcode: u32| -> u32 {
+            0x5E20_0800
+                | (u << 29)
+                | (3 << 22)
+                | (opcode << 12)
+                | (1 << 5)
+                | 2
+        };
+        assert_unsupported(scalar(0, 0x12));
+        assert_unsupported(scalar(0, 0x14));
     }
 
     #[test]

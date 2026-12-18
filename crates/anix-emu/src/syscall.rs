@@ -306,6 +306,10 @@ pub mod nr {
     pub const READ: u64 = 63;
     /// `write`.
     pub const WRITE: u64 = 64;
+    /// `readv`.
+    pub const READV: u64 = 65;
+    /// `writev`.
+    pub const WRITEV: u64 = 66;
     /// `pread64`.
     pub const PREAD64: u64 = 67;
     /// `pwrite64`.
@@ -348,10 +352,14 @@ pub mod nr {
     pub const KILL: u64 = 129;
     /// `tgkill`.
     pub const TGKILL: u64 = 131;
+    /// `sigaltstack`.
+    pub const SIGALTSTACK: u64 = 132;
     /// `rt_sigaction`.
     pub const RT_SIGACTION: u64 = 134;
     /// `rt_sigprocmask`.
     pub const RT_SIGPROCMASK: u64 = 135;
+    /// `rt_sigtimedwait`.
+    pub const RT_SIGTIMEDWAIT: u64 = 137;
     /// `rt_sigreturn`.
     pub const RT_SIGRETURN: u64 = 139;
     /// `getpid`.
@@ -672,11 +680,15 @@ impl<H: Host> Kernel<H> {
                 args[1] as i32,
                 args[2] as i32,
             ),
+            nr::SIGALTSTACK => self.sys_sigaltstack(process, args[0], args[1]),
             nr::RT_SIGACTION => {
                 self.sys_rt_sigaction(process, args[0] as i32, args[1], args[2], args[3])
             }
             nr::RT_SIGPROCMASK => {
                 self.sys_rt_sigprocmask(process, args[0] as i32, args[1], args[2], args[3])
+            }
+            nr::RT_SIGTIMEDWAIT => {
+                self.sys_rt_sigtimedwait(process, args[0], args[1], args[2], args[3])
             }
             nr::RT_SIGRETURN => match self.sys_rt_sigreturn(process) {
                 Some(result) => result,
@@ -828,6 +840,10 @@ impl<H: Host> Kernel<H> {
             nr::GETRANDOM => self.sys_getrandom(process, args[0], args[1], args[2] as i32),
             nr::WRITE => self.sys_write(process, args[0] as i32, args[1], args[2]),
             nr::READ => self.sys_read(process, args[0] as i32, args[1], args[2]),
+            nr::WRITEV => {
+                self.sys_writev(process, args[0] as i32, args[1], args[2] as i64)
+            }
+            nr::READV => self.sys_readv(process, args[0] as i32, args[1], args[2] as i64),
             nr::CLOSE => sys_close(process, args[0] as i32),
             nr::OPENAT => self.sys_openat(
                 process,
@@ -1029,26 +1045,7 @@ impl<H: Host> Kernel<H> {
         if process.memory.read(buffer, &mut data).is_err() {
             return -(errno::EFAULT) as i64;
         }
-        let result = match process.fds.get_mut(fd) {
-            Some(FileDescriptor::Stdout) => {
-                self.host.write_stdout(&data).map(|()| count as usize)
-            }
-            Some(FileDescriptor::Stderr) => {
-                self.host.write_stderr(&data).map(|()| count as usize)
-            }
-            Some(FileDescriptor::File(file)) => lock_file(file).write_bytes(&data),
-            Some(FileDescriptor::PipeWrite(end)) => end.write(&data),
-            Some(FileDescriptor::Socket(socket)) => socket.write(&data),
-            Some(FileDescriptor::Unix(socket)) => socket.write(&data, &self.unix),
-            Some(FileDescriptor::EventFd(event)) => event.write(&data),
-            Some(FileDescriptor::TimerFd(_)) | Some(FileDescriptor::Epoll(_)) => {
-                Err(io::Error::from(io::ErrorKind::InvalidInput))
-            }
-            Some(FileDescriptor::Stdin)
-            | Some(FileDescriptor::PipeRead(_))
-            | None => Err(io::Error::from_raw_os_error(errno::EBADF)),
-        };
-        match result {
+        match self.write_fd_bytes(process, fd, &data) {
             Ok(written) => written as i64,
             Err(err) => -(io_errno(&err)) as i64,
         }
@@ -1059,23 +1056,7 @@ impl<H: Host> Kernel<H> {
             return -(errno::EINVAL) as i64;
         }
         let mut data = vec![0u8; count as usize];
-        let result = match process.fds.get_mut(fd) {
-            Some(FileDescriptor::Stdin) => self.host.read_input(&mut data),
-            Some(FileDescriptor::File(file)) => lock_file(file).read_bytes(&mut data),
-            Some(FileDescriptor::PipeRead(end)) => end.read(&mut data),
-            Some(FileDescriptor::Socket(socket)) => socket.read(&mut data),
-            Some(FileDescriptor::Unix(socket)) => socket.read(&mut data),
-            Some(FileDescriptor::EventFd(event)) => event.read_into(&mut data),
-            Some(FileDescriptor::TimerFd(timer)) => timer.read_into(&mut data),
-            Some(FileDescriptor::Epoll(_)) => {
-                Err(io::Error::from(io::ErrorKind::InvalidInput))
-            }
-            Some(FileDescriptor::Stdout)
-            | Some(FileDescriptor::Stderr)
-            | Some(FileDescriptor::PipeWrite(_))
-            | None => Err(io::Error::from_raw_os_error(errno::EBADF)),
-        };
-        let read = match result {
+        let read = match self.read_fd_bytes(process, fd, &mut data) {
             Ok(read) => read,
             Err(err) => return -(io_errno(&err)) as i64,
         };
@@ -1083,6 +1064,116 @@ impl<H: Host> Kernel<H> {
             return -(errno::EFAULT) as i64;
         }
         read as i64
+    }
+
+    fn sys_writev(
+        &mut self,
+        process: &mut Process,
+        fd: i32,
+        iov: u64,
+        iovcnt: i64,
+    ) -> i64 {
+        let (iovs, total) = match read_iovecs(process, iov, iovcnt) {
+            Ok(entries) => entries,
+            Err(err) => return -(err as i64),
+        };
+        let data = match gather_iov(process, &iovs, total) {
+            Ok(data) => data,
+            Err(err) => return -(err as i64),
+        };
+        match self.write_fd_bytes(process, fd, &data) {
+            Ok(written) => written as i64,
+            Err(err) => -(io_errno(&err)) as i64,
+        }
+    }
+
+    fn sys_readv(
+        &mut self,
+        process: &mut Process,
+        fd: i32,
+        iov: u64,
+        iovcnt: i64,
+    ) -> i64 {
+        let (iovs, total) = match read_iovecs(process, iov, iovcnt) {
+            Ok(entries) => entries,
+            Err(err) => return -(err as i64),
+        };
+        let mut data = vec![0u8; total];
+        let read = match self.read_fd_bytes(process, fd, &mut data) {
+            Ok(read) => read,
+            Err(err) => return -(io_errno(&err)) as i64,
+        };
+        let mut offset = 0usize;
+        let mut remaining = read;
+        for &(base, len) in &iovs {
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(len as usize);
+            if take > 0 {
+                if process
+                    .memory
+                    .write(base, &data[offset..offset + take])
+                    .is_err()
+                {
+                    return -(errno::EFAULT) as i64;
+                }
+            }
+            offset += take;
+            remaining -= take;
+        }
+        read as i64
+    }
+
+    fn write_fd_bytes(
+        &mut self,
+        process: &mut Process,
+        fd: i32,
+        data: &[u8],
+    ) -> io::Result<usize> {
+        match process.fds.get_mut(fd) {
+            Some(FileDescriptor::Stdout) => {
+                self.host.write_stdout(data).map(|()| data.len())
+            }
+            Some(FileDescriptor::Stderr) => {
+                self.host.write_stderr(data).map(|()| data.len())
+            }
+            Some(FileDescriptor::File(file)) => lock_file(file).write_bytes(data),
+            Some(FileDescriptor::PipeWrite(end)) => end.write(data),
+            Some(FileDescriptor::Socket(socket)) => socket.write(data),
+            Some(FileDescriptor::Unix(socket)) => socket.write(data, &self.unix),
+            Some(FileDescriptor::EventFd(event)) => event.write(data),
+            Some(FileDescriptor::TimerFd(_)) | Some(FileDescriptor::Epoll(_)) => {
+                Err(io::Error::from(io::ErrorKind::InvalidInput))
+            }
+            Some(FileDescriptor::Stdin)
+            | Some(FileDescriptor::PipeRead(_))
+            | None => Err(io::Error::from_raw_os_error(errno::EBADF)),
+        }
+    }
+
+    fn read_fd_bytes(
+        &mut self,
+        process: &mut Process,
+        fd: i32,
+        data: &mut [u8],
+    ) -> io::Result<usize> {
+        match process.fds.get_mut(fd) {
+            Some(FileDescriptor::Stdin) => self.host.read_input(data),
+            Some(FileDescriptor::File(file)) => lock_file(file).read_bytes(data),
+            Some(FileDescriptor::PipeRead(end)) => end.read(data),
+            Some(FileDescriptor::Socket(socket)) => socket.read(data),
+            Some(FileDescriptor::Unix(socket)) => socket.read(data),
+            Some(FileDescriptor::EventFd(event)) => event.read_into(data),
+            Some(FileDescriptor::TimerFd(timer)) => timer.read_into(data),
+            Some(FileDescriptor::Epoll(_)) => {
+                Err(io::Error::from(io::ErrorKind::InvalidInput))
+            }
+            Some(FileDescriptor::Stdout)
+            | Some(FileDescriptor::Stderr)
+            | Some(FileDescriptor::PipeWrite(_))
+            | None => Err(io::Error::from_raw_os_error(errno::EBADF)),
+        }
     }
 
     fn sys_openat(
@@ -1815,6 +1906,56 @@ fn sys_brk(process: &mut Process, requested: u64) -> i64 {
     brk.current as i64
 }
 
+/// Size of a guest aarch64 `struct iovec`.
+const IOVEC_SIZE: u64 = 16;
+/// Linux `UIO_MAXIOV`, the largest iovec count accepted.
+const MAX_IOV: u64 = 1024;
+
+fn read_iovecs(process: &Process, iov: u64, count: i64) -> Result<(Vec<(u64, u64)>, usize), i32> {
+    if !(0..=MAX_IOV as i64).contains(&count) {
+        return Err(errno::EINVAL);
+    }
+    if count == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let mut entries = Vec::with_capacity(count as usize);
+    let mut total: u64 = 0;
+    for index in 0..count as u64 {
+        let offset = index.checked_mul(IOVEC_SIZE).ok_or(errno::EFAULT)?;
+        let at = iov.checked_add(offset).ok_or(errno::EFAULT)?;
+        let mut entry = [0u8; IOVEC_SIZE as usize];
+        process
+            .memory
+            .read(at, &mut entry)
+            .map_err(|_| errno::EFAULT)?;
+        let base = u64::from_le_bytes(entry[0..8].try_into().expect("8 bytes"));
+        let len = u64::from_le_bytes(entry[8..16].try_into().expect("8 bytes"));
+        total = total.checked_add(len).ok_or(errno::EINVAL)?;
+        if total > MAX_IO_LEN {
+            return Err(errno::EINVAL);
+        }
+        entries.push((base, len));
+    }
+    Ok((entries, total as usize))
+}
+
+fn gather_iov(process: &Process, iovs: &[(u64, u64)], total: usize) -> Result<Vec<u8>, i32> {
+    let mut data = vec![0u8; total];
+    let mut offset = 0usize;
+    for &(base, len) in iovs {
+        let len = len as usize;
+        if len == 0 {
+            continue;
+        }
+        process
+            .memory
+            .read(base, &mut data[offset..offset + len])
+            .map_err(|_| errno::EFAULT)?;
+        offset += len;
+    }
+    Ok(data)
+}
+
 fn io_errno(err: &io::Error) -> i32 {
     if let Some(code) = err.raw_os_error() {
         return errno::from_host(code);
@@ -2286,6 +2427,245 @@ mod tests {
         assert_eq!(
             call(&mut kernel, &mut process, nr::WRITE, [9, 0x1000, 1, 0, 0, 0]),
             -(errno::EBADF) as i64
+        );
+    }
+
+    fn write_iov(process: &mut Process, at: u64, base: u64, len: u64) {
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&base.to_le_bytes());
+        bytes[8..16].copy_from_slice(&len.to_le_bytes());
+        process.memory.write(at, &bytes).unwrap();
+    }
+
+    #[test]
+    fn writev_gathers_iovecs_to_the_host() {
+        let (_temp, mut kernel, mut process) = setup();
+        process.memory.write(0x1000, b"abc").unwrap();
+        process.memory.write(0x1100, b"X").unwrap();
+        process.memory.write(0x1200, b"def").unwrap();
+        write_iov(&mut process, 0x1300, 0x1000, 3);
+        write_iov(&mut process, 0x1310, 0x1100, 0);
+        write_iov(&mut process, 0x1320, 0x1200, 3);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::WRITEV,
+                [1, 0x1300, 3, 0, 0, 0]
+            ),
+            6
+        );
+        assert_eq!(kernel.host.stdout, b"abcdef");
+
+        // Zero iovecs writes nothing; a bad descriptor still reports EBADF.
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::WRITEV,
+                [1, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::WRITEV,
+                [9, 0, 0, 0, 0, 0]
+            ),
+            -(errno::EBADF) as i64
+        );
+    }
+
+    #[test]
+    fn writev_validates_iov_and_buffers() {
+        let (_temp, mut kernel, mut process) = setup();
+        process.memory.write(0x1000, b"abc").unwrap();
+        write_iov(&mut process, 0x1300, 0x1000, 3);
+
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::WRITEV,
+                [1, 0x1300, (-1i64) as u64, 0, 0, 0]
+            ),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::WRITEV,
+                [1, 0x1300, MAX_IOV + 1, 0, 0, 0]
+            ),
+            -(errno::EINVAL) as i64
+        );
+        write_iov(&mut process, 0x1310, 0x1000, MAX_IO_LEN + 1);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::WRITEV,
+                [1, 0x1300, 2, 0, 0, 0]
+            ),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::WRITEV,
+                [1, 0xDEAD_0000, 1, 0, 0, 0]
+            ),
+            -(errno::EFAULT) as i64
+        );
+        write_iov(&mut process, 0x1300, 0xDEAD_0000, 1);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::WRITEV,
+                [1, 0x1300, 1, 0, 0, 0]
+            ),
+            -(errno::EFAULT) as i64
+        );
+        // A zero-length entry does not touch its base pointer.
+        write_iov(&mut process, 0x1300, 0xDEAD_0000, 0);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::WRITEV,
+                [1, 0x1300, 1, 0, 0, 0]
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn readv_scatters_into_iovecs() {
+        let (_temp, mut kernel, mut process) = setup();
+        process.memory.write(0x1000, b"/file.txt\0").unwrap();
+        let fd = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1000, (O_WRONLY | O_CREAT) as u64, 0o644, 0, 0],
+        );
+        assert!(fd >= 3);
+        process.memory.write(0x1100, b"hello").unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::WRITE, [fd as u64, 0x1100, 5, 0, 0, 0]),
+            5
+        );
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::CLOSE, [fd as u64, 0, 0, 0, 0, 0]),
+            0
+        );
+        process.memory.write(0x1200, b"/file.txt\0").unwrap();
+        let fd = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1200, 0u64, 0, 0, 0],
+        );
+        assert!(fd >= 3);
+        write_iov(&mut process, 0x1300, 0x1400, 0);
+        write_iov(&mut process, 0x1310, 0x1500, 2);
+        write_iov(&mut process, 0x1320, 0x1600, 3);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::READV,
+                [fd as u64, 0x1300, 3, 0, 0, 0]
+            ),
+            5
+        );
+        let mut first = [0u8; 2];
+        let mut second = [0u8; 3];
+        process.memory.read(0x1500, &mut first).unwrap();
+        process.memory.read(0x1600, &mut second).unwrap();
+        assert_eq!(&first, b"he");
+        assert_eq!(&second, b"llo");
+    }
+
+    #[test]
+    fn readv_validates_iov_fd_and_pointers() {
+        let (_temp, mut kernel, mut process) = setup();
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::READV,
+                [9, 0, 0, 0, 0, 0]
+            ),
+            -(errno::EBADF) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::READV,
+                [0, 0, (-1i64) as u64, 0, 0, 0]
+            ),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::READV,
+                [0, 0xDEAD_0000, 1, 0, 0, 0]
+            ),
+            -(errno::EFAULT) as i64
+        );
+
+        // Empty stdin leaves the invalid destination untouched; a file with
+        // data reports EFAULT when scattering into it.
+        write_iov(&mut process, 0x1300, 0xDEAD_0000, 1);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::READV,
+                [0, 0x1300, 1, 0, 0, 0]
+            ),
+            0
+        );
+        process.memory.write(0x1000, b"/file.txt\0").unwrap();
+        let fd = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1000, (O_WRONLY | O_CREAT) as u64, 0o644, 0, 0],
+        );
+        process.memory.write(0x1100, b"z").unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::WRITE, [fd as u64, 0x1100, 1, 0, 0, 0]),
+            1
+        );
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::CLOSE, [fd as u64, 0, 0, 0, 0, 0]),
+            0
+        );
+        process.memory.write(0x1200, b"/file.txt\0").unwrap();
+        let fd = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1200, 0u64, 0, 0, 0],
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::READV,
+                [fd as u64, 0x1300, 1, 0, 0, 0]
+            ),
+            -(errno::EFAULT) as i64
         );
     }
 

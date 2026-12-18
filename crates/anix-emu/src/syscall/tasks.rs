@@ -8,8 +8,8 @@
 //! space and inherits descriptors, cwd, umask and signal dispositions. A
 //! `vfork`-style `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)` is rejected with
 //! `EINVAL` rather than sharing an address space between two processes.
-//! `CLONE_SETTLS` is accepted and ignored because the CPU model has no
-//! thread-pointer register.
+//! `CLONE_SETTLS` sets the child thread's `tpidr_el0` from clone's `tls`
+//! argument.
 //!
 //! `execve` loads a static aarch64 ELF64 image (or follows a `#!` script to
 //! its interpreter) into the current process, replacing its address space,
@@ -65,7 +65,7 @@ pub const CLONE_SIGHAND: u64 = 0x0000_0800;
 pub const CLONE_THREAD: u64 = 0x0001_0000;
 /// `CLONE_SYSVSEM`: share System V semaphore undo state.
 pub const CLONE_SYSVSEM: u64 = 0x0004_0000;
-/// `CLONE_SETTLS`: set the child thread pointer (accepted, ignored).
+/// `CLONE_SETTLS`: set the child thread pointer from clone's `tls` argument.
 pub const CLONE_SETTLS: u64 = 0x0008_0000;
 /// `CLONE_PARENT_SETTID`: store the child tid at the parent pointer.
 pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
@@ -73,6 +73,9 @@ pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 /// `CLONE_CHILD_SETTID`: store the child tid at the child pointer.
 pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+/// `CLONE_DETACHED`: ignored by Linux since 2.6.2, but still set by glibc's
+/// `pthread_create` on some arches.
+pub const CLONE_DETACHED: u64 = 0x0040_0000;
 
 /// `SIGCHLD`, the exit signal `fork` passes in clone's low byte.
 pub const SIGCHLD: i32 = 17;
@@ -102,11 +105,12 @@ const CLONE_SUPPORTED: u64 = CLONE_VM
     | CLONE_SETTLS
     | CLONE_PARENT_SETTID
     | CLONE_CHILD_SETTID
-    | CLONE_CHILD_CLEARTID;
+    | CLONE_CHILD_CLEARTID
+    | CLONE_DETACHED;
 
 /// Flags accepted for process-creating clone (no `CLONE_VM`/`CLONE_THREAD`).
 const PROCESS_CLONE_SUPPORTED: u64 =
-    CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+    CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | CLONE_DETACHED;
 
 impl<H: Host> Kernel<H> {
     /// `clone(flags, stack, parent_tid, tls, child_tid)`.
@@ -116,16 +120,15 @@ impl<H: Host> Kernel<H> {
     /// child process with a copied address space, the aarch64 implementation
     /// of `fork`: the exit signal must be zero or `SIGCHLD`, the child resumes
     /// after the `svc` with `x0 = 0`, and the parent receives the child's pid.
-    /// A zero `stack` keeps the parent's stack pointer. `CLONE_SETTLS` is
-    /// accepted for threads but ignored because the CPU model has no thread
-    /// pointer register.
+    /// A zero `stack` keeps the parent's stack pointer. `CLONE_SETTLS` sets
+    /// the child's `tpidr_el0` to `tls`.
     pub(super) fn sys_clone(
         &mut self,
         process: &mut Process,
         flags: u64,
         stack: u64,
         parent_tid: u64,
-        _tls: u64,
+        tls: u64,
         child_tid: u64,
     ) -> i64 {
         let exit_signal = (flags & 0xFF) as i32;
@@ -165,11 +168,15 @@ impl<H: Host> Kernel<H> {
             }
 
             // The child resumes after the `svc` with x0 = 0 and the requested
-            // stack; everything else is inherited from the parent.
+            // stack; everything else is inherited from the parent, except
+            // `tpidr_el0` when `CLONE_SETTLS` gives the child its own TLS.
             let mut cpu = process.current_thread().cpu;
             cpu.x[0] = 0;
             if stack != 0 {
                 cpu.sp = stack;
+            }
+            if clone_flags & CLONE_SETTLS != 0 {
+                cpu.tpidr_el0 = tls;
             }
             let clear_child_tid = (clone_flags & CLONE_CHILD_CLEARTID != 0).then_some(child_tid);
             let tid = process.spawn_thread(cpu, clear_child_tid);
@@ -1007,6 +1014,66 @@ mod tests {
         assert_eq!(child.cpu.x[0], 0);
         assert_eq!(child.cpu.sp, 0x9000);
         assert_eq!(child.clear_child_tid, Some(0x1004));
+    }
+
+    #[test]
+    fn clone_sets_child_thread_pointer_with_settls() {
+        let (_temp, mut kernel, mut process) = setup("clone-tls");
+        process.current_thread_mut().cpu.tpidr_el0 = 0x1111_2222_3333_4444;
+        let tid = call(
+            &mut kernel,
+            &mut process,
+            nr::CLONE,
+            [clone_flags(), 0x9000, 0, 0x5555_6666_7777_8888, 0, 0],
+        );
+        assert!(tid > 0, "clone failed: {tid}");
+        let child = process
+            .threads()
+            .iter()
+            .find(|t| t.tid == tid as u32)
+            .unwrap();
+        assert_eq!(child.cpu.tpidr_el0, 0x5555_6666_7777_8888);
+        // The parent's thread pointer is untouched.
+        assert_eq!(
+            process.threads()[0].cpu.tpidr_el0,
+            0x1111_2222_3333_4444
+        );
+
+        // Without CLONE_SETTLS the child inherits the parent's pointer.
+        let tid = call(
+            &mut kernel,
+            &mut process,
+            nr::CLONE,
+            [clone_flags() & !CLONE_SETTLS, 0x9000, 0, 0xAAAA, 0, 0],
+        );
+        assert!(tid > 0);
+        let child = process
+            .threads()
+            .iter()
+            .find(|t| t.tid == tid as u32)
+            .unwrap();
+        assert_eq!(
+            child.cpu.tpidr_el0,
+            0x1111_2222_3333_4444
+        );
+    }
+
+    #[test]
+    fn clone_ignores_detached_flag() {
+        let (_temp, mut kernel, mut process) = setup("clone-detached");
+        let flags = clone_flags() | CLONE_DETACHED;
+        let tid = call(
+            &mut kernel,
+            &mut process,
+            nr::CLONE,
+            [flags, 0x9000, 0, 0, 0, 0],
+        );
+        assert!(tid > 0, "clone failed: {tid}");
+        assert_eq!(process.threads().len(), 2);
+        let tid = tid as u32;
+        let child = process.threads().iter().find(|t| t.tid == tid).unwrap();
+        assert_eq!(child.clear_child_tid, None);
+        assert_eq!(child.cpu.sp, 0x9000);
     }
 
     #[test]
