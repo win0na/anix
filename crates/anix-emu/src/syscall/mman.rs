@@ -14,10 +14,9 @@
 //! the same time: the runtime's W^X policy (see [`crate::jit`]) rejects
 //! `PROT_WRITE | PROT_EXEC` for both `mmap` and `mprotect` with `EACCES`.
 //!
-//! The page bound is an intentional eager-host-memory limit: pages are
-//! allocated when mapped, not on first fault. `MAP_NORESERVE` therefore does
-//! not exempt a request from the limit; requests larger than the remaining
-//! budget still fail with `ENOMEM`.
+//! Anonymous `MAP_NORESERVE` mappings reserve sparse address space without
+//! host pages. Pages enter the eager-host-memory budget only when a guest
+//! write materializes them, so gigabyte-scale reservations succeed.
 //!
 //! `msync` writes dirty shared pages back through the VFS; `MS_SYNC`,
 //! `MS_ASYNC` and `MS_INVALIDATE` behave the same because there is no page
@@ -379,12 +378,20 @@ fn map_region<H: Host>(
         }
     };
 
+    // Anonymous `MAP_NORESERVE` mappings reserve sparse address space and
+    // back pages only when the guest writes them, like Linux overcommit.
+    let sparse = flags & MAP_NORESERVE != 0
+        && flags & MAP_ANONYMOUS != 0
+        && !fixed
+        && !no_replace;
+
     // Check the page budget before choosing an address or allocating.
-    // Pages are eagerly host-backed, so MAP_NORESERVE does not bypass this.
-    let pages = len / PAGE_SIZE;
-    let available = MAX_MAPPED_PAGES.saturating_sub(process.memory.mapped_pages()) as u64;
-    if pages > available {
-        return Err(errno::ENOMEM);
+    if !sparse {
+        let pages = len / PAGE_SIZE;
+        let available = MAX_MAPPED_PAGES.saturating_sub(process.memory.mapped_pages()) as u64;
+        if pages > available {
+            return Err(errno::ENOMEM);
+        }
     }
 
     let target = if fixed || no_replace {
@@ -411,6 +418,10 @@ fn map_region<H: Host>(
     }
 
     match file {
+        None if sparse => process
+            .memory
+            .reserve(target, len, permissions)
+            .map_err(|err| memory_errno(&err))?,
         None => process
             .memory
             .map(target, len, permissions)
@@ -1513,40 +1524,83 @@ mod tests {
     }
 
     #[test]
-    fn oversized_noreverse_mappings_fail_with_enomem() {
+    fn noreverse_mappings_reserve_sparse_address_space() {
         let (_temp, mut kernel, mut process) = setup("mmap-noreverse");
         let before = process.memory.mapped_pages();
         let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
-        let over_budget = (MAX_MAPPED_PAGES as u64 + 1) * PAGE_SIZE;
-        assert_eq!(
-            mmap(
-                &mut kernel,
-                &mut process,
-                0,
-                over_budget,
-                PROT_READ | PROT_WRITE,
-                flags,
-                -1,
-                0,
-            ),
-            -(errno::ENOMEM) as i64
+        let huge = (MAX_MAPPED_PAGES as u64 + 1) * PAGE_SIZE;
+        let mapping = mmap(
+            &mut kernel,
+            &mut process,
+            0,
+            huge,
+            PROT_READ | PROT_WRITE,
+            flags,
+            -1,
+            0,
         );
-        // Nix's Boehm GC probes gigabyte-scale MAP_NORESERVE mappings; the
-        // eager host-page cap rejects them without allocating anything.
-        assert_eq!(
-            mmap(
-                &mut kernel,
-                &mut process,
-                0,
-                0x4000_0000,
-                PROT_READ | PROT_WRITE,
-                flags,
-                -1,
-                0,
-            ),
-            -(errno::ENOMEM) as i64
-        );
+        assert!(mapping > 0);
+        let addr = mapping as u64;
         assert_eq!(process.memory.mapped_pages(), before);
+        assert!(process.memory.is_mapped(addr));
+        assert!(process.memory.is_mapped(addr + huge - PAGE_SIZE));
+        assert_eq!(
+            process.memory.permissions(addr),
+            Some(Permissions::READ_WRITE)
+        );
+        let mut buf = [0xFFu8; 8];
+        process.memory.read(addr, &mut buf).unwrap();
+        assert_eq!(buf, [0u8; 8]);
+
+        // Touching one page materializes only that page.
+        let tail = addr + huge - PAGE_SIZE;
+        process.memory.write(tail, b"tail").unwrap();
+        assert_eq!(process.memory.mapped_pages(), before + 1);
+        let mut got = [0u8; 4];
+        process.memory.read(tail, &mut got).unwrap();
+        assert_eq!(&got, b"tail");
+
+        // Nix's allocator reserves gigabyte PROT_NONE holes, then commits
+        // subranges with mprotect.
+        let gigabyte = mmap(
+            &mut kernel,
+            &mut process,
+            0,
+            0x4000_0000,
+            PROT_NONE,
+            flags,
+            -1,
+            0,
+        );
+        assert!(gigabyte > 0);
+        let gigabyte = gigabyte as u64;
+        assert_eq!(process.memory.mapped_pages(), before + 1);
+        assert!(matches!(
+            process.memory.read(gigabyte, &mut buf[..4]),
+            Err(MemoryError::PermissionDenied { .. })
+        ));
+        assert_eq!(
+            mprotect(
+                &mut kernel,
+                &mut process,
+                gigabyte,
+                PAGE_SIZE * 2,
+                PROT_READ | PROT_WRITE
+            ),
+            0
+        );
+        assert_eq!(process.memory.mapped_pages(), before + 1);
+        process.memory.write(gigabyte + PAGE_SIZE, b"ok").unwrap();
+        assert_eq!(process.memory.mapped_pages(), before + 2);
+        assert_eq!(
+            munmap(&mut kernel, &mut process, gigabyte, 0x4000_0000),
+            0
+        );
+        assert!(!process.memory.is_mapped(gigabyte));
+        assert_eq!(process.memory.mapped_pages(), before + 1);
+        assert_eq!(munmap(&mut kernel, &mut process, addr, huge), 0);
+        assert_eq!(process.memory.mapped_pages(), before);
+        assert!(!process.memory.is_mapped(addr));
     }
 
     #[test]

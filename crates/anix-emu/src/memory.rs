@@ -333,10 +333,23 @@ impl Drop for Page {
     }
 }
 
+/// Unpopulated pages of a sparse `MAP_NORESERVE` anonymous mapping.
+///
+/// Reservations carry permissions and zero contents but no host page until a
+/// guest write touches them. This mirrors overcommitted Linux mappings and
+/// keeps gigabyte-scale address reservations cheap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reservation {
+    /// Exclusive end address in pages.
+    end: u64,
+    perms: Permissions,
+}
+
 /// A page-granular guest address space.
 #[derive(Default)]
 pub struct AddressSpace {
     pages: BTreeMap<u64, Page>,
+    reservations: BTreeMap<u64, Reservation>,
 }
 
 impl Clone for AddressSpace {
@@ -348,6 +361,7 @@ impl Clone for AddressSpace {
     fn clone(&self) -> Self {
         Self {
             pages: self.pages.clone(),
+            reservations: self.reservations.clone(),
         }
     }
 }
@@ -356,6 +370,132 @@ impl AddressSpace {
     /// Creates an empty address space.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn reservation_at(&self, page: u64) -> Option<(u64, Reservation)> {
+        let (&start, reservation) = self.reservations.range(..=page).next_back()?;
+        (page < reservation.end).then_some((start, *reservation))
+    }
+
+    fn reservation_conflict(&self, first: u64, end: u64) -> Option<(u64, u64)> {
+        if let Some((_, reservation)) = self.reservations.range(..first).next_back() {
+            if reservation.end > first {
+                return Some((first, reservation.end));
+            }
+        }
+        self.reservations
+            .range(first..end)
+            .next()
+            .map(|(&start, reservation)| (start, reservation.end))
+    }
+
+    fn page_conflict(&self, first: u64, end: u64) -> Option<u64> {
+        self.pages.range(first..end).next().map(|(&page, _)| page)
+    }
+
+    fn first_conflict(&self, first: u64, end: u64) -> Option<u64> {
+        let page = self.page_conflict(first, end);
+        let reserved = self
+            .reservation_conflict(first, end)
+            .map(|(start, _)| start);
+        match (page, reserved) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn insert_reservation(&mut self, start: u64, end: u64, perms: Permissions) {
+        let mut first = start;
+        let mut last = end;
+        if let Some((&previous, reservation)) = self.reservations.range(..start).next_back() {
+            if reservation.end == start && reservation.perms == perms {
+                self.reservations.remove(&previous);
+                first = previous;
+            }
+        }
+        if let Some((&next, reservation)) = self.reservations.range(end..).next() {
+            if next == end && reservation.perms == perms {
+                last = reservation.end;
+                self.reservations.remove(&next);
+            }
+        }
+        self.reservations.insert(
+            first,
+            Reservation {
+                end: last,
+                perms,
+            },
+        );
+    }
+
+    fn remove_reservations(&mut self, first: u64, end: u64) {
+        let keys: Vec<u64> = self
+            .reservations
+            .range(..end)
+            .filter(|(_, reservation)| reservation.end > first)
+            .map(|(&start, _)| start)
+            .collect();
+        for start in keys {
+            let reservation = self
+                .reservations
+                .remove(&start)
+                .expect("collected reservation exists");
+            if start < first {
+                self.insert_reservation(start, first, reservation.perms);
+            }
+            if reservation.end > end {
+                self.insert_reservation(end, reservation.end, reservation.perms);
+            }
+        }
+    }
+
+    fn protect_reservations(&mut self, first: u64, end: u64, perms: Permissions) {
+        let keys: Vec<u64> = self
+            .reservations
+            .range(..end)
+            .filter(|(_, reservation)| reservation.end > first)
+            .map(|(&start, _)| start)
+            .collect();
+        for start in keys {
+            let reservation = self
+                .reservations
+                .remove(&start)
+                .expect("collected reservation exists");
+            let overlap_start = start.max(first);
+            let overlap_end = reservation.end.min(end);
+            if start < first {
+                self.insert_reservation(start, first, reservation.perms);
+            }
+            self.insert_reservation(overlap_start, overlap_end, perms);
+            if reservation.end > end {
+                self.insert_reservation(end, reservation.end, reservation.perms);
+            }
+        }
+    }
+
+    /// Reserves anonymous pages without backing them yet.
+    ///
+    /// Used for `MAP_NORESERVE` mappings: the range behaves like a mapped
+    /// zero-filled region for permission checks and reads, while writes
+    /// materialize only the touched pages. Reservations are not charged
+    /// against [`MAX_MAPPED_PAGES`] until their pages are touched.
+    pub fn reserve(
+        &mut self,
+        addr: u64,
+        len: u64,
+        perms: Permissions,
+    ) -> Result<(), MemoryError> {
+        let (first, last) = checked_page_range(addr, len)?;
+        let end = last
+            .checked_add(PAGE_SIZE)
+            .ok_or(MemoryError::OutOfRange { addr, len })?;
+        if let Some(conflict) = self.first_conflict(first, end) {
+            return Err(MemoryError::AlreadyMapped { addr: conflict });
+        }
+        self.insert_reservation(first, end, perms);
+        Ok(())
     }
 
     /// Maps `len` bytes starting at `addr` with `perms`.
@@ -371,10 +511,11 @@ impl AddressSpace {
                 limit: MAX_MAPPED_PAGES,
             });
         }
-        for page in pages(first, last) {
-            if self.pages.contains_key(&page) {
-                return Err(MemoryError::AlreadyMapped { addr: page });
-            }
+        let end = last
+            .checked_add(PAGE_SIZE)
+            .ok_or(MemoryError::OutOfRange { addr, len })?;
+        if let Some(conflict) = self.first_conflict(first, end) {
+            return Err(MemoryError::AlreadyMapped { addr: conflict });
         }
         for page in pages(first, last) {
             self.pages.insert(page, Page::new(perms));
@@ -421,10 +562,11 @@ impl AddressSpace {
                 limit: MAX_MAPPED_PAGES,
             });
         }
-        for page in pages(first, last) {
-            if self.pages.contains_key(&page) {
-                return Err(MemoryError::AlreadyMapped { addr: page });
-            }
+        let end = last
+            .checked_add(PAGE_SIZE)
+            .ok_or(MemoryError::OutOfRange { addr, len })?;
+        if let Some(conflict) = self.first_conflict(first, end) {
+            return Err(MemoryError::AlreadyMapped { addr: conflict });
         }
         if shared && perms.write && !file.writable() {
             return Err(MemoryError::BackingNotWritable { addr: first });
@@ -494,26 +636,28 @@ impl AddressSpace {
     /// file open for writing. A failed call changes no page.
     pub fn protect(&mut self, addr: u64, len: u64, perms: Permissions) -> Result<(), MemoryError> {
         let (first, last) = checked_page_range(addr, len)?;
-        for page in pages(first, last) {
-            let entry = self
-                .pages
-                .get(&page)
-                .ok_or(MemoryError::Unmapped { addr: page })?;
-            if perms.write {
-                if let Some(backing) = &entry.backing {
-                    if backing.shared && !backing.file.writable() {
-                        return Err(MemoryError::BackingNotWritable { addr: page });
+        let end = last + PAGE_SIZE;
+        let mut cursor = first;
+        while cursor < end {
+            if let Some(entry) = self.pages.get(&cursor) {
+                if perms.write {
+                    if let Some(backing) = &entry.backing {
+                        if backing.shared && !backing.file.writable() {
+                            return Err(MemoryError::BackingNotWritable { addr: cursor });
+                        }
                     }
                 }
+                cursor += PAGE_SIZE;
+            } else if let Some((_, reservation)) = self.reservation_at(cursor) {
+                cursor = reservation.end;
+            } else {
+                return Err(MemoryError::Unmapped { addr: cursor });
             }
         }
-        for page in pages(first, last) {
-            let entry = self
-                .pages
-                .get_mut(&page)
-                .ok_or(MemoryError::Unmapped { addr: page })?;
+        for (_, entry) in self.pages.range_mut(first..end) {
             entry.perms = perms;
         }
+        self.protect_reservations(first, end, perms);
         Ok(())
     }
 
@@ -540,6 +684,7 @@ impl AddressSpace {
             }
             self.pages.remove(&page);
         }
+        self.remove_reservations(first, last + PAGE_SIZE);
         match failure {
             Some(err) => Err(err),
             None => Ok(()),
@@ -616,7 +761,8 @@ impl AddressSpace {
                 });
             }
             let extra = new_count - old_count;
-            if self.pages.range(old_end..new_end).next().is_none() {
+            let conflict = self.first_conflict(old_end, new_end);
+            if conflict.is_none() {
                 if self.pages.len().saturating_add(extra) > MAX_MAPPED_PAGES {
                     return Err(MemoryError::AddressSpaceFull {
                         limit: MAX_MAPPED_PAGES,
@@ -626,13 +772,9 @@ impl AddressSpace {
                 return Ok(old_addr);
             }
             if !may_move {
-                let conflict = self
-                    .pages
-                    .range(old_end..new_end)
-                    .next()
-                    .map(|(&page, _)| page)
-                    .unwrap_or(old_end);
-                return Err(MemoryError::AlreadyMapped { addr: conflict });
+                return Err(MemoryError::AlreadyMapped {
+                    addr: conflict.unwrap_or(old_end),
+                });
             }
             if self.pages.len().saturating_add(extra) > MAX_MAPPED_PAGES {
                 return Err(MemoryError::AddressSpaceFull {
@@ -695,7 +837,7 @@ impl AddressSpace {
                 limit: MAX_MAPPED_PAGES,
             });
         }
-        if target_mapped > 0 {
+        if self.first_conflict(target, target_end).is_some() {
             self.unmap_loose(target, new_bytes)?;
         }
         if new_count < old_count {
@@ -734,14 +876,21 @@ impl AddressSpace {
     /// be mapped.
     pub fn discard(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
         let (first, last) = checked_page_range(addr, len)?;
-        for page in pages(first, last) {
-            let entry = self
-                .pages
-                .get_mut(&page)
-                .ok_or(MemoryError::Unmapped { addr: page })?;
+        let end = last + PAGE_SIZE;
+        let mut cursor = first;
+        while cursor < end {
+            if self.pages.contains_key(&cursor) {
+                cursor += PAGE_SIZE;
+            } else if let Some((_, reservation)) = self.reservation_at(cursor) {
+                cursor = reservation.end;
+            } else {
+                return Err(MemoryError::Unmapped { addr: cursor });
+            }
+        }
+        for (page, entry) in self.pages.range_mut(first..end) {
             if entry.backing.is_some() {
-                entry.write_back(page)?;
-                entry.reload(page)?;
+                entry.write_back(*page)?;
+                entry.reload(*page)?;
             } else {
                 entry.data.fill(0);
             }
@@ -770,11 +919,19 @@ impl AddressSpace {
             if end > MAX_GUEST_ADDR {
                 return Err(MemoryError::OutOfRange { addr: hint, len });
             }
-            match self.pages.range(candidate..end).next() {
-                Some((&page, _)) => {
-                    candidate = page + PAGE_SIZE;
-                }
-                None => return Ok(candidate),
+            let page_conflict = self
+                .pages
+                .range(candidate..end)
+                .next()
+                .map(|(&page, _)| page + PAGE_SIZE);
+            let reservation_conflict = self
+                .reservation_conflict(candidate, end)
+                .map(|(_, reservation_end)| reservation_end);
+            match (page_conflict, reservation_conflict) {
+                (Some(page), Some(reserved)) => candidate = page.min(reserved),
+                (Some(page), None) => candidate = page,
+                (None, Some(reserved)) => candidate = reserved,
+                (None, None) => return Ok(candidate),
             }
         }
     }
@@ -803,15 +960,18 @@ impl AddressSpace {
         let mut current = addr;
         while current < end {
             let page_addr = current & !(PAGE_SIZE - 1);
-            let page = self
-                .pages
-                .get(&page_addr)
-                .ok_or(MemoryError::Unmapped { addr: current })?;
-            if !page.perms.contains(required) {
+            let actual = if let Some(page) = self.pages.get(&page_addr) {
+                page.perms
+            } else if let Some((_, reservation)) = self.reservation_at(page_addr) {
+                reservation.perms
+            } else {
+                return Err(MemoryError::Unmapped { addr: current });
+            };
+            if !actual.contains(required) {
                 return Err(MemoryError::PermissionDenied {
                     addr: current,
                     required,
-                    actual: page.perms,
+                    actual,
                 });
             }
             current = (page_addr + PAGE_SIZE).min(end);
@@ -826,13 +986,15 @@ impl AddressSpace {
         while done < buf.len() {
             let current = addr + done as u64;
             let page_addr = current & !(PAGE_SIZE - 1);
-            let page = self
-                .pages
-                .get(&page_addr)
-                .ok_or(MemoryError::Unmapped { addr: current })?;
             let offset = (current - page_addr) as usize;
             let count = (PAGE_SIZE as usize - offset).min(buf.len() - done);
-            buf[done..done + count].copy_from_slice(&page.data[offset..offset + count]);
+            if let Some(page) = self.pages.get(&page_addr) {
+                buf[done..done + count].copy_from_slice(&page.data[offset..offset + count]);
+            } else if self.reservation_at(page_addr).is_some() {
+                buf[done..done + count].fill(0);
+            } else {
+                return Err(MemoryError::Unmapped { addr: current });
+            }
             done += count;
         }
         Ok(())
@@ -841,10 +1003,34 @@ impl AddressSpace {
     /// Copies `data` into the guest at `addr`.
     pub fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
         self.check_access(addr, data.len() as u64, Permissions::WRITE)?;
+        if !data.is_empty() {
+            let end = addr
+                .checked_add(data.len() as u64)
+                .ok_or(MemoryError::OutOfRange {
+                    addr,
+                    len: data.len() as u64,
+                })?;
+            let mut fresh = 0usize;
+            let mut page = addr & !(PAGE_SIZE - 1);
+            while page < end {
+                if !self.pages.contains_key(&page) {
+                    fresh += 1;
+                }
+                page += PAGE_SIZE;
+            }
+            if self.pages.len().saturating_add(fresh) > MAX_MAPPED_PAGES {
+                return Err(MemoryError::AddressSpaceFull {
+                    limit: MAX_MAPPED_PAGES,
+                });
+            }
+        }
         let mut done = 0;
         while done < data.len() {
             let current = addr + done as u64;
             let page_addr = current & !(PAGE_SIZE - 1);
+            if !self.pages.contains_key(&page_addr) {
+                self.materialize_reserved_page(page_addr)?;
+            }
             let page = self
                 .pages
                 .get_mut(&page_addr)
@@ -855,6 +1041,22 @@ impl AddressSpace {
             page.mark_dirty();
             done += count;
         }
+        Ok(())
+    }
+
+    fn materialize_reserved_page(&mut self, page: u64) -> Result<(), MemoryError> {
+        let Some((start, reservation)) = self.reservation_at(page) else {
+            return Err(MemoryError::Unmapped { addr: page });
+        };
+        let page_end = page + PAGE_SIZE;
+        self.reservations.remove(&start);
+        if start < page {
+            self.insert_reservation(start, page, reservation.perms);
+        }
+        if reservation.end > page_end {
+            self.insert_reservation(page_end, reservation.end, reservation.perms);
+        }
+        self.pages.insert(page, Page::new(reservation.perms));
         Ok(())
     }
 
@@ -901,7 +1103,11 @@ impl AddressSpace {
 
     /// Permissions of the page containing `addr`, if it is mapped.
     pub fn permissions(&self, addr: u64) -> Option<Permissions> {
-        self.pages.get(&(addr & !(PAGE_SIZE - 1))).map(|p| p.perms)
+        let page = addr & !(PAGE_SIZE - 1);
+        self.pages
+            .get(&page)
+            .map(|page| page.perms)
+            .or_else(|| self.reservation_at(page).map(|(_, reservation)| reservation.perms))
     }
 
     /// Formats the mapped regions in Linux `/proc/<pid>/maps` style.
@@ -930,7 +1136,8 @@ impl AddressSpace {
 
     /// Returns true when the page containing `addr` is mapped.
     pub fn is_mapped(&self, addr: u64) -> bool {
-        self.pages.contains_key(&(addr & !(PAGE_SIZE - 1)))
+        let page = addr & !(PAGE_SIZE - 1);
+        self.pages.contains_key(&page) || self.reservation_at(page).is_some()
     }
 
     /// Number of mapped pages.
@@ -946,6 +1153,7 @@ impl AddressSpace {
     /// write-back errors.
     pub fn clear(&mut self) {
         self.pages.clear();
+        self.reservations.clear();
     }
 }
 
@@ -1084,6 +1292,132 @@ mod tests {
         let mut out = vec![0u8; data.len()];
         space.read(0x1000, &mut out).unwrap();
         assert_eq!(out, data);
+    }
+
+    #[test]
+    fn sparse_reservations_back_pages_on_write() {
+        let mut space = AddressSpace::new();
+        let base = 0x4000_0000;
+        let len = 1u64 << 30;
+        space
+            .reserve(base, len, Permissions::READ_WRITE)
+            .unwrap();
+        assert_eq!(space.mapped_pages(), 0);
+        assert!(space.is_mapped(base));
+        assert!(space.is_mapped(base + len - PAGE_SIZE));
+        assert_eq!(
+            space.permissions(base + 123 * PAGE_SIZE),
+            Some(Permissions::READ_WRITE)
+        );
+        let mut buf = [0xFFu8; 8];
+        space.read(base + 99 * PAGE_SIZE + 7, &mut buf).unwrap();
+        assert_eq!(buf, [0u8; 8]);
+        assert_eq!(
+            space.find_free_range(base, PAGE_SIZE).unwrap(),
+            base + len
+        );
+
+        space.write(base + PAGE_SIZE, b"abc").unwrap();
+        assert_eq!(space.mapped_pages(), 1);
+        let mut got = [0u8; 4];
+        space.read(base + PAGE_SIZE, &mut got).unwrap();
+        assert_eq!(&got[..3], b"abc");
+        assert_eq!(got[3], 0);
+        assert_eq!(space.read_u64(base + 2 * PAGE_SIZE).unwrap(), 0);
+        assert_eq!(space.mapped_pages(), 1);
+
+        assert_eq!(
+            space.map(base, PAGE_SIZE, Permissions::READ),
+            Err(MemoryError::AlreadyMapped { addr: base })
+        );
+        assert_eq!(
+            space.reserve(base + PAGE_SIZE, PAGE_SIZE, Permissions::READ),
+            Err(MemoryError::AlreadyMapped {
+                addr: base + PAGE_SIZE
+            })
+        );
+
+        space.unmap_loose(base, len).unwrap();
+        assert_eq!(space.mapped_pages(), 0);
+        assert!(!space.is_mapped(base));
+        assert_eq!(space.permissions(base), None);
+        space.map(base, PAGE_SIZE, Permissions::READ).unwrap();
+        assert_eq!(space.mapped_pages(), 1);
+    }
+
+    #[test]
+    fn sparse_reservations_split_on_protect_and_clone() {
+        let mut space = AddressSpace::new();
+        let base = 0x5000_0000;
+        space.reserve(base, PAGE_SIZE * 4, Permissions::NONE).unwrap();
+        assert_eq!(space.mapped_pages(), 0);
+        let mut buf = [0u8; 4];
+        assert!(matches!(
+            space.read(base, &mut buf),
+            Err(MemoryError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            space.write(base, b"x"),
+            Err(MemoryError::PermissionDenied { .. })
+        ));
+        assert_eq!(space.mapped_pages(), 0);
+
+        space
+            .protect(base + PAGE_SIZE, PAGE_SIZE * 2, Permissions::READ_WRITE)
+            .unwrap();
+        assert_eq!(space.permissions(base), Some(Permissions::NONE));
+        assert_eq!(
+            space.permissions(base + PAGE_SIZE),
+            Some(Permissions::READ_WRITE)
+        );
+        assert_eq!(
+            space.permissions(base + PAGE_SIZE * 3),
+            Some(Permissions::NONE)
+        );
+        space.write(base + PAGE_SIZE * 2, b"ok").unwrap();
+        assert_eq!(space.mapped_pages(), 1);
+
+        let mut other = space.clone();
+        assert_eq!(other.mapped_pages(), 1);
+        assert_eq!(
+            other.permissions(base + PAGE_SIZE),
+            Some(Permissions::READ_WRITE)
+        );
+        assert_eq!(other.permissions(base), Some(Permissions::NONE));
+        let mut got = [0u8; 2];
+        other.read(base + PAGE_SIZE * 2, &mut got).unwrap();
+        assert_eq!(&got, b"ok");
+        other.write(base + PAGE_SIZE, b"z").unwrap();
+        assert_eq!(other.mapped_pages(), 2);
+        assert_eq!(space.mapped_pages(), 1);
+
+        space
+            .protect(base + PAGE_SIZE * 2, PAGE_SIZE, Permissions::READ)
+            .unwrap();
+        assert_eq!(
+            space.permissions(base + PAGE_SIZE * 2),
+            Some(Permissions::READ)
+        );
+        assert!(matches!(
+            space.write(base + PAGE_SIZE * 2, b"x"),
+            Err(MemoryError::PermissionDenied { .. })
+        ));
+
+        space.unmap_loose(base, PAGE_SIZE).unwrap();
+        assert_eq!(space.permissions(base), None);
+        assert!(!space.is_mapped(base));
+        assert!(space.is_mapped(base + PAGE_SIZE));
+        assert_eq!(
+            space.protect(base, PAGE_SIZE, Permissions::READ),
+            Err(MemoryError::Unmapped { addr: base })
+        );
+        space
+            .protect(base + PAGE_SIZE, PAGE_SIZE * 2, Permissions::READ_WRITE)
+            .unwrap();
+        assert_eq!(
+            space.permissions(base + PAGE_SIZE * 2),
+            Some(Permissions::READ_WRITE)
+        );
     }
 
     #[test]

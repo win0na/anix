@@ -443,6 +443,8 @@ pub mod nr {
     pub const STATFS: u64 = 43;
     /// `fstatfs`.
     pub const FSTATFS: u64 = 44;
+    /// `ftruncate`.
+    pub const FTRUNCATE: u64 = 46;
     /// `fallocate`.
     pub const FALLOCATE: u64 = 47;
     /// `chdir`.
@@ -805,6 +807,7 @@ impl<H: Host> Kernel<H> {
                 args[3] as i64,
             ),
             nr::LSEEK => self.sys_lseek(process, args[0] as i32, args[1] as i64, args[2] as i32),
+            nr::FTRUNCATE => self.sys_ftruncate(process, args[0] as i32, args[1] as i64),
             nr::FSYNC | nr::FDATASYNC => self.sys_sync(process, args[0] as i32),
             nr::FACESSAT | nr::FACESSAT2 => self.sys_faccessat(
                 process,

@@ -224,6 +224,27 @@ impl<H: Host> Kernel<H> {
         }
     }
 
+    /// `ftruncate(fd, length)`.
+    pub(super) fn sys_ftruncate(&mut self, process: &mut Process, fd: i32, length: i64) -> i64 {
+        if length < 0 {
+            return -(errno::EINVAL) as i64;
+        }
+        match process.fds.get(fd) {
+            None => -(errno::EBADF) as i64,
+            Some(FileDescriptor::File(file)) => {
+                let mut guard = lock_file(file);
+                if !guard.writable() {
+                    return -(errno::EINVAL) as i64;
+                }
+                match guard.truncate(length as u64) {
+                    Ok(()) => 0,
+                    Err(err) => -(err.errno()) as i64,
+                }
+            }
+            Some(_) => -(errno::EINVAL) as i64,
+        }
+    }
+
     /// `fsync(fd)` and `fdatasync(fd)`: documented no-ops for files.
     ///
     /// Returns 0 for a regular file, `EINVAL` for a pipe or socket (as Linux
@@ -851,6 +872,134 @@ mod tests {
         assert_eq!(
             call(&mut kernel, &mut process, nr::LSEEK, [99, 0, 0, 0, 0, 0]),
             -(errno::EBADF) as i64
+        );
+    }
+
+    #[test]
+    fn ftruncate_resizes_files_and_reports_typed_errors() {
+        let (temp, mut kernel, mut process) = setup("ftruncate");
+        let path = temp.path().join("root").join("db");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let fd = open(&mut kernel, &mut process, "/db", 2);
+        assert!(fd >= 3);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::LSEEK,
+                [fd as u64, 4, 0, 0, 0, 0]
+            ),
+            4
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::FTRUNCATE,
+                [fd as u64, 6, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"012345");
+        // ftruncate does not move the file offset.
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::LSEEK,
+                [fd as u64, 0, 1, 0, 0, 0]
+            ),
+            4
+        );
+
+        // Extending fills with zero bytes.
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::FTRUNCATE,
+                [fd as u64, 8, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"012345\0\0");
+
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::FTRUNCATE,
+                [fd as u64, (-1i64) as u64, 0, 0, 0, 0]
+            ),
+            -(errno::EINVAL) as i64
+        );
+
+        // A descriptor not open for writing, a pipe, and a closed fd.
+        let ro = open(&mut kernel, &mut process, "/db", O_RDONLY);
+        assert!(ro >= 3);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::FTRUNCATE,
+                [ro as u64, 1, 0, 0, 0, 0]
+            ),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PIPE2,
+                [0x1200, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let pipe_fd = process.memory.read_u32(0x1200).unwrap() as i32;
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::FTRUNCATE,
+                [pipe_fd as u64, 1, 0, 0, 0, 0]
+            ),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::FTRUNCATE,
+                [999, 1, 0, 0, 0, 0]
+            ),
+            -(errno::EBADF) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::CLOSE,
+                [fd as u64, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::FTRUNCATE,
+                [fd as u64, 1, 0, 0, 0, 0]
+            ),
+            -(errno::EBADF) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::CLOSE,
+                [ro as u64, 0, 0, 0, 0, 0]
+            ),
+            0
         );
     }
 

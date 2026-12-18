@@ -54,7 +54,10 @@ pub const AT_ENTRY: u64 = 9;
 /// Default top of the initial process stack.
 pub const DEFAULT_STACK_TOP: u64 = 0x0000_7FFF_FFFF_0000;
 /// Default size of the initial process stack.
-pub const DEFAULT_STACK_SIZE: u64 = 64 * 1024;
+///
+/// The runtime maps this eagerly instead of growing the stack on fault, so it
+/// matches the default 8 MiB `RLIMIT_STACK` soft limit.
+pub const DEFAULT_STACK_SIZE: u64 = 8 * 1024 * 1024;
 
 /// A parsed `Elf64_Phdr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -646,6 +649,28 @@ mod tests {
             index += 1;
         }
         assert!(found_entry);
+    }
+
+    #[test]
+    fn default_stack_covers_deep_stack_use() {
+        let image = tiny_elf(ET_EXEC);
+        let mut space = AddressSpace::new();
+        let loaded = load(&image, &mut space, 0).unwrap();
+        let sp = build_initial_stack(
+            &mut space,
+            DEFAULT_STACK_TOP,
+            DEFAULT_STACK_SIZE,
+            &["tiny"],
+            &[] as &[&str],
+            &loaded.auxv(),
+        )
+        .unwrap();
+        assert_eq!(sp % 16, 0);
+        assert_eq!(DEFAULT_STACK_SIZE, 8 * 1024 * 1024);
+        // Deep startup stack use must stay inside the mapped initial stack.
+        space.write_u64(DEFAULT_STACK_TOP - 128 * 1024, 0x1234).unwrap();
+        assert_eq!(space.read_u64(DEFAULT_STACK_TOP - 128 * 1024).unwrap(), 0x1234);
+        assert!(space.is_mapped(DEFAULT_STACK_TOP - DEFAULT_STACK_SIZE));
     }
 
     #[test]

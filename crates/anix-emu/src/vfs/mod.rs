@@ -1127,6 +1127,17 @@ impl OpenFile {
         Ok(())
     }
 
+    /// Resizes the open file for `ftruncate`, preserving the file offset.
+    pub fn truncate(&mut self, len: u64) -> Result<(), VfsError> {
+        if self.read_only {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        let OpenBacking::Host(file) = &mut self.backing else {
+            return Err(VfsError::NotSupported);
+        };
+        file.set_len(len).map_err(io_to_vfs)
+    }
+
     /// Current length of the open file in bytes.
     pub fn size(&self) -> io::Result<u64> {
         match &self.backing {
