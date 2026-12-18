@@ -344,9 +344,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if (-not (Get-ScheduledTask -TaskName 'anix-wsl' -ErrorAction SilentlyContinue)) {
-            throw "the anix-wsl logon task is missing"
-          }
+          $task = Get-ScheduledTask -TaskName 'anix-wsl' -ErrorAction SilentlyContinue
+          if (-not $task) { throw "the anix-wsl logon task is missing" }
+          if ([string]$task.Principal.RunLevel -ne 'Highest') { throw "the anix-wsl logon task is not elevated" }
+          if ($task.State -eq 'Disabled') { throw "the anix-wsl logon task is disabled" }
           if (-not (Get-NetFirewallHyperVRule -Name 'WSL-nfsd-2049' -ErrorAction SilentlyContinue)) {
             throw "the WSL-nfsd-2049 firewall rule is missing"
           }
@@ -515,9 +516,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if (-not (Get-ScheduledTask -TaskName 'anix-wsl' -ErrorAction SilentlyContinue)) {
-            throw "the anix-wsl logon task is missing"
-          }
+          $task = Get-ScheduledTask -TaskName 'anix-wsl' -ErrorAction SilentlyContinue
+          if (-not $task) { throw "the anix-wsl logon task is missing" }
+          if ([string]$task.Principal.RunLevel -ne 'Highest') { throw "the anix-wsl logon task is not elevated" }
+          if ($task.State -eq 'Disabled') { throw "the anix-wsl logon task is disabled" }
           if (-not (Get-NetFirewallHyperVRule -Name 'WSL-nfsd-2049' -ErrorAction SilentlyContinue)) {
             throw "the WSL-nfsd-2049 firewall rule is missing"
           }

@@ -869,6 +869,10 @@ grep -Fq "$staging" "$repo_root/install.ps1" ||
   fail "install.ps1 does not stage the key inside the elevation guard"
 grep -Fq 'if ($stagedKey) { Remove-KeyFile $stagedKey }' "$repo_root/install.ps1" ||
   fail "install.ps1 does not remove the staged key after elevation"
+grep -Fq "New-ScheduledTaskPrincipal -UserId \$identity.User.Value -LogonType Interactive -RunLevel Highest" "$repo_root/install.ps1" ||
+  fail "install.ps1 KeepAlive task is not registered at highest run level"
+grep -Fq "Enable-ScheduledTask -TaskName 'anix-wsl'" "$repo_root/install.ps1" ||
+  fail "install.ps1 does not enable the anix-wsl logon task"
 grep -Fq "if (\$NoTailscale) { \$install += '--no-tailscale' }" "$repo_root/install.ps1" ||
   fail "install.ps1 drops -NoTailscale from the install command"
 grep -Fq '$installEnv += "ANIX_TAILSCALE_KEY_FILE=' "$repo_root/install.ps1" ||

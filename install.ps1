@@ -505,14 +505,17 @@ function Set-KeepAlive {
       -Argument "-d `"$Distro`" -u `"$User`" --exec /run/current-system/sw/bin/sleep infinity"
     $trigger = New-ScheduledTaskTrigger -AtLogOn
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-ScheduledTaskPrincipal -UserId $identity.User.Value -LogonType Interactive
+    # The logon task starts the distro with an elevated Windows token so every
+    # WSL session inherits elevation, including after a reboot.
+    $principal = New-ScheduledTaskPrincipal -UserId $identity.User.Value -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
       -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     Register-ScheduledTask -TaskName 'anix-wsl' -Action $taskAction -Trigger $trigger `
       -Principal $principal -Settings $settings -Force | Out-Null
+    Enable-ScheduledTask -TaskName 'anix-wsl' | Out-Null
     try { Start-ScheduledTask -TaskName 'anix-wsl' }
     catch { Write-Warning "could not start anix-wsl: $($_.Exception.Message)" }
-    Say 'registered the anix-wsl logon task'
+    Say 'registered the elevated anix-wsl logon task'
   } catch {
     Write-Warning "could not register anix-wsl: $($_.Exception.Message)"
   }
