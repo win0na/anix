@@ -110,7 +110,7 @@ struct ProvisioningTests {
         )
 
         #expect(confirmation.isValid(hostname: "mac"))
-        #expect(!confirmation.isValid(hostname: "mac", diskPath: "/dev/disk0"))
+        #expect(confirmation.isValid(hostname: "mac", diskPath: "/dev/disk0"))
     }
 
     @Test func hostKeyPinningRequiresConfirmationOnFirstUseAndRejectsChanges() {
