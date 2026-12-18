@@ -15,17 +15,24 @@ public struct LaunchOptions: Equatable, Sendable {
     public static let fixtureArgument = "-anixFixture"
     public static let skipBootstrapArgument = "-anixSkipBootstrap"
     public static let fixtureInventoryArgument = "-anixFixtureInventory"
+    public static let fixtureTerminalArgument = "-anixFixtureTerminal"
     public static let disableBiometricsArgument = "-anixDisableBiometrics"
     public static let disableNetworkArgument = "-anixDisableNetwork"
 
     public var fixture: Bool
     public var skipBootstrap: Bool
     public var fixtureInventory: Bool
+    public var fixtureTerminal: Bool
     public var disableBiometrics: Bool
     public var disableNetwork: Bool
 
     public var useFixtures: Bool {
-        fixture || skipBootstrap || fixtureInventory || disableBiometrics || disableNetwork
+        fixture
+            || skipBootstrap
+            || fixtureInventory
+            || fixtureTerminal
+            || disableBiometrics
+            || disableNetwork
     }
 
     public init(arguments: [String] = ProcessInfo.processInfo.arguments) {
@@ -33,6 +40,7 @@ public struct LaunchOptions: Equatable, Sendable {
         self.fixture = arguments.contains(Self.fixtureArgument)
         self.skipBootstrap = arguments.contains(Self.skipBootstrapArgument)
         self.fixtureInventory = arguments.contains(Self.fixtureInventoryArgument)
+        self.fixtureTerminal = arguments.contains(Self.fixtureTerminalArgument)
         self.disableBiometrics = arguments.contains(Self.disableBiometricsArgument)
         self.disableNetwork = arguments.contains(Self.disableNetworkArgument)
     }
@@ -507,6 +515,238 @@ public actor FixtureFileBrowserService: FileBrowserServicing {
     }
 }
 
+// MARK: - Terminal
+
+/// Error injection for fixture terminal sessions.
+public struct FixtureTerminalBehavior: Equatable, Sendable {
+    public var failsOpen: Bool
+    public var failsWrite: Bool
+    public var failsRead: Bool
+    public var failsResize: Bool
+    public var failsClose: Bool
+
+    public init(
+        failsOpen: Bool = false,
+        failsWrite: Bool = false,
+        failsRead: Bool = false,
+        failsResize: Bool = false,
+        failsClose: Bool = false
+    ) {
+        self.failsOpen = failsOpen
+        self.failsWrite = failsWrite
+        self.failsRead = failsRead
+        self.failsResize = failsResize
+        self.failsClose = failsClose
+    }
+}
+
+/// Deterministic in-memory terminal sessions for tests and debug runs.
+///
+/// The fixture emits fixed banners and prompts, answers a few shell commands,
+/// records every call, and never spawns a process or opens a socket.
+public actor FixtureTerminalService: TerminalSessionServicing {
+    public static let localPrompt = "guest@anix:~$ "
+    public static let localTranscript = "anix guest shell (fixture)\nguest@anix:~$ "
+
+    public static func sshPrompt(for target: String) -> String {
+        "\(target):~$ "
+    }
+
+    public static func sshTranscript(for target: String) -> String {
+        "Connected to \(target)\n\(sshPrompt(for: target))"
+    }
+
+    private struct Session: Sendable {
+        var kind: TerminalTabKind
+        var target: String?
+        var pendingOutput: String
+        var exitCode: Int32?
+        var columns: Int
+        var rows: Int
+    }
+
+    private let behavior: FixtureTerminalBehavior
+    private var sessions: [TerminalTabID: Session] = [:]
+
+    public private(set) var openedLocalIDs: [TerminalTabID] = []
+    public private(set) var openedSSHTargets: [TerminalTabID: String] = [:]
+    public private(set) var writtenInputs: [TerminalTabID: [String]] = [:]
+    public private(set) var resizedSizes: [TerminalTabID: [TerminalSize]] = [:]
+    public private(set) var closedIDs: [TerminalTabID] = []
+
+    public init(behavior: FixtureTerminalBehavior = FixtureTerminalBehavior()) {
+        self.behavior = behavior
+    }
+
+    public var openSessionCount: Int {
+        sessions.count
+    }
+
+    public func openLocalShell(id: TerminalTabID) async throws {
+        if behavior.failsOpen {
+            throw AnixServiceError("The fixture terminal could not open a local shell.")
+        }
+        guard sessions[id] == nil else {
+            throw AnixServiceError("A terminal session with this id is already open.")
+        }
+        sessions[id] = Session(
+            kind: .local,
+            target: nil,
+            pendingOutput: Self.localTranscript,
+            exitCode: nil,
+            columns: 80,
+            rows: 24
+        )
+        openedLocalIDs.append(id)
+    }
+
+    public func openSSH(id: TerminalTabID, target: String) async throws {
+        let normalized = try TerminalTarget.normalized(target)
+        if behavior.failsOpen {
+            throw AnixServiceError("The fixture terminal could not open an SSH session.")
+        }
+        guard sessions[id] == nil else {
+            throw AnixServiceError("A terminal session with this id is already open.")
+        }
+        sessions[id] = Session(
+            kind: .ssh,
+            target: normalized,
+            pendingOutput: Self.sshTranscript(for: normalized),
+            exitCode: nil,
+            columns: 80,
+            rows: 24
+        )
+        openedSSHTargets[id] = normalized
+    }
+
+    public func write(_ input: String, to id: TerminalTabID) async throws {
+        guard var session = sessions[id] else {
+            throw AnixServiceError("No terminal session is open.")
+        }
+        if behavior.failsWrite {
+            throw AnixServiceError("The fixture terminal could not write input.")
+        }
+        guard session.exitCode == nil else {
+            throw AnixServiceError("The terminal session has ended.")
+        }
+        writtenInputs[id, default: []].append(input)
+
+        let currentPrompt = prompt(for: session)
+        if input == TerminalKey.controlC.sequence {
+            session.pendingOutput += "^C\n" + currentPrompt
+        } else if input == TerminalKey.tab.sequence || input == TerminalKey.escape.sequence {
+            // Tab and Escape have no deterministic output in the fixture.
+        } else {
+            var line = input
+            while line.hasSuffix("\n") || line.hasSuffix("\r") {
+                line.removeLast()
+            }
+            respond(to: line, prompt: currentPrompt, session: &session)
+        }
+        sessions[id] = session
+    }
+
+    public func readOutput(from id: TerminalTabID) async throws -> TerminalSessionOutput {
+        guard var session = sessions[id] else {
+            throw AnixServiceError("No terminal session is open.")
+        }
+        if behavior.failsRead {
+            throw AnixServiceError("The fixture terminal could not read output.")
+        }
+        let output = session.pendingOutput
+        session.pendingOutput = ""
+        let exitCode = session.exitCode
+        sessions[id] = session
+        return TerminalSessionOutput(output: output, exitCode: exitCode)
+    }
+
+    public func resize(id: TerminalTabID, size: TerminalSize) async throws {
+        guard var session = sessions[id] else {
+            throw AnixServiceError("No terminal session is open.")
+        }
+        guard size.columns > 0, size.rows > 0 else {
+            throw AnixServiceError("Terminal size must be positive.")
+        }
+        if behavior.failsResize {
+            throw AnixServiceError("The fixture terminal could not resize.")
+        }
+        session.columns = size.columns
+        session.rows = size.rows
+        sessions[id] = session
+        resizedSizes[id, default: []].append(size)
+    }
+
+    public func close(id: TerminalTabID) async throws {
+        if behavior.failsClose {
+            throw AnixServiceError("The fixture terminal could not close the session.")
+        }
+        guard sessions.removeValue(forKey: id) != nil else { return }
+        closedIDs.append(id)
+    }
+
+    private func prompt(for session: Session) -> String {
+        switch session.kind {
+        case .local:
+            Self.localPrompt
+        case .ssh:
+            if let target = session.target {
+                Self.sshPrompt(for: target)
+            } else {
+                Self.localPrompt
+            }
+        }
+    }
+
+    private func respond(to line: String, prompt: String, session: inout Session) {
+        let command = line.trimmingCharacters(in: .whitespaces)
+        if command.isEmpty {
+            session.pendingOutput += prompt
+            return
+        }
+        if command == "exit" || command == "logout" {
+            session.pendingOutput += "logout\n"
+            session.exitCode = 0
+            return
+        }
+        if command.hasPrefix("exit "),
+           let code = Int32(
+               String(command.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+           )
+        {
+            session.pendingOutput += "logout\n"
+            session.exitCode = max(0, min(255, code))
+            return
+        }
+        switch command {
+        case "pwd":
+            session.pendingOutput += "/home/guest\n" + prompt
+        case "ls":
+            session.pendingOutput += "Documents  Downloads  README.md\n" + prompt
+        case "whoami":
+            let user = sshUser(in: session) ?? "guest"
+            session.pendingOutput += user + "\n" + prompt
+        case "echo":
+            session.pendingOutput += "\n" + prompt
+        default:
+            if command.hasPrefix("echo ") {
+                session.pendingOutput += String(command.dropFirst(5)) + "\n" + prompt
+            } else {
+                session.pendingOutput += "fixture: \(command): command not found\n" + prompt
+            }
+        }
+    }
+
+    private func sshUser(in session: Session) -> String? {
+        guard session.kind == .ssh,
+              let target = session.target,
+              target.contains("@")
+        else {
+            return nil
+        }
+        return target.split(separator: "@").first.map(String.init)
+    }
+}
+
 // MARK: - Container
 
 /// Wires fixture services from debug launch arguments.
@@ -521,6 +761,7 @@ public struct FixtureContainer {
     public let clock: FixtureClock
     public let biometrics: FixtureBiometricAuthorizer
     public let fileBrowser: FixtureFileBrowserService
+    public let terminal: FixtureTerminalService
 
     public init(
         arguments: [String] = ProcessInfo.processInfo.arguments,
@@ -547,9 +788,17 @@ public struct FixtureContainer {
         self.clock = clock
         self.biometrics = FixtureBiometricAuthorizer()
         self.fileBrowser = FixtureFileBrowserService()
+        self.terminal = FixtureTerminalService()
     }
 
     public func makeModel() -> AppModel {
+        let terminalService: any TerminalSessionServicing
+        if options.fixtureTerminal {
+            terminalService = terminal
+        } else {
+            terminalService = UnavailableTerminalService()
+        }
+
         let model = AppModel(
             runtime: runtime,
             bootstrap: bootstrap,
@@ -566,7 +815,8 @@ public struct FixtureContainer {
                 memoryLimitBytes: 8 * 1024 * 1024 * 1024
             ),
             biometricsEnabled: !options.disableBiometrics,
-            fileBrowser: fileBrowser
+            fileBrowser: fileBrowser,
+            terminal: terminalService
         )
 
         if options.skipBootstrap {

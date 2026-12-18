@@ -11,6 +11,7 @@ struct DesktopScene: View {
     @Binding var isQuickSettingsPresented: Bool
     @Binding var isHostManagerPresented: Bool
     @Binding var isFilesBrowserPresented: Bool
+    @Binding var isTerminalPresented: Bool
 
     private var sceneActions: SceneActions {
         SceneActions(openWindow: openWindow, dismissWindow: dismissWindow)
@@ -31,7 +32,10 @@ struct DesktopScene: View {
 
                 Group {
                     if isLauncherVisible {
-                        LauncherOverview(sceneActions: sceneActions)
+                        LauncherOverview(
+                            sceneActions: sceneActions,
+                            isTerminalPresented: $isTerminalPresented
+                        )
                             .transition(.opacity)
                     } else {
                         DesktopCanvas()
@@ -43,6 +47,7 @@ struct DesktopScene: View {
                     isLauncherVisible: $isLauncherVisible,
                     isHostManagerPresented: $isHostManagerPresented,
                     isFilesBrowserPresented: $isFilesBrowserPresented,
+                    isTerminalPresented: $isTerminalPresented,
                     sceneActions: sceneActions
                 )
                 .padding(.horizontal, 12)

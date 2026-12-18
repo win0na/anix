@@ -28,7 +28,8 @@ enum AppContainer {
             clock: SystemClock(),
             biometrics: UnlinkedBiometricAuthorizer(),
             deviceKind: UIDevice.current.userInterfaceIdiom == .phone ? .phone : .pad,
-            fileBrowser: UnavailableFileBrowserService()
+            fileBrowser: UnavailableFileBrowserService(),
+            terminal: UnavailableTerminalService()
         )
     }
 }

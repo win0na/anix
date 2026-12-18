@@ -9,6 +9,7 @@ struct Dock: View {
     @Binding var isLauncherVisible: Bool
     @Binding var isHostManagerPresented: Bool
     @Binding var isFilesBrowserPresented: Bool
+    @Binding var isTerminalPresented: Bool
     let sceneActions: SceneActions
 
     var body: some View {
@@ -32,9 +33,9 @@ struct Dock: View {
             DockButton(
                 title: "Terminal",
                 systemImage: "terminal",
-                isRunning: model.runningAppIDs.contains("terminal")
+                isRunning: isTerminalPresented || model.runningAppIDs.contains("terminal")
             ) {
-                launch(appID: "terminal", title: "Terminal")
+                isTerminalPresented = true
             }
 
             DockButton(

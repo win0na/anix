@@ -12,6 +12,7 @@ struct LauncherOverview: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     let sceneActions: SceneActions
+    @Binding var isTerminalPresented: Bool
 
     @State private var query = ""
     @State private var renamingWorkspaceID: WorkspaceID?
@@ -58,7 +59,19 @@ struct LauncherOverview: View {
 
     private var workspaceSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            sectionHeader("Workspaces", systemImage: "square.grid.2x2")
+            HStack(spacing: 12) {
+                sectionHeader("Workspaces", systemImage: "square.grid.2x2")
+                Spacer(minLength: 8)
+                Button {
+                    isTerminalPresented = true
+                } label: {
+                    Label("Terminal", systemImage: "terminal")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityLabel("Open terminal")
+                .accessibilityIdentifier("launcher.openTerminal")
+            }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {

@@ -148,6 +148,54 @@ public struct UnavailableFileBrowserService: FileBrowserServicing {
     }
 }
 
+// MARK: - Terminal
+
+/// Opens and drives local guest terminals and SSH sessions.
+///
+/// The real implementation will bridge guest PTYs and the SSH transport over
+/// `anix-ios`; `UnavailableTerminalService` reports the missing bridge and
+/// debug fixtures provide deterministic transcripts.
+public protocol TerminalSessionServicing: Sendable {
+    func openLocalShell(id: TerminalTabID) async throws
+    func openSSH(id: TerminalTabID, target: String) async throws
+    func write(_ input: String, to id: TerminalTabID) async throws
+    func readOutput(from id: TerminalTabID) async throws -> TerminalSessionOutput
+    func resize(id: TerminalTabID, size: TerminalSize) async throws
+    func close(id: TerminalTabID) async throws
+}
+
+/// A placeholder terminal service used until the `anix-ios` bridge exports
+/// PTY and SSH session control.
+public struct UnavailableTerminalService: TerminalSessionServicing {
+    private static let unavailableMessage = "The terminal service is not linked in this build."
+
+    public init() {}
+
+    public func openLocalShell(id: TerminalTabID) async throws {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func openSSH(id: TerminalTabID, target: String) async throws {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func write(_ input: String, to id: TerminalTabID) async throws {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func readOutput(from id: TerminalTabID) async throws -> TerminalSessionOutput {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func resize(id: TerminalTabID, size: TerminalSize) async throws {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func close(id: TerminalTabID) async throws {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+}
+
 // MARK: - Platform services
 
 /// A testable wall clock.

@@ -14,6 +14,7 @@ struct HubLauncher: View {
     @Binding var isQuickSettingsPresented: Bool
     @Binding var isHostManagerPresented: Bool
     @Binding var isFilesBrowserPresented: Bool
+    @Binding var isTerminalPresented: Bool
 
     var body: some View {
         NavigationStack {
@@ -27,7 +28,7 @@ struct HubLauncher: View {
             .toolbar {
                 ToolbarItemGroup(placement: .topBarLeading) {
                     Button("Terminal", systemImage: "terminal") {
-                        launch(appID: "terminal", title: "Terminal")
+                        isTerminalPresented = true
                     }
                     Button("Files", systemImage: "folder") {
                         isFilesBrowserPresented = true
@@ -165,12 +166,6 @@ struct HubLauncher: View {
             Button("Host Manager", systemImage: "server.rack") {
                 isHostManagerPresented = true
             }
-        }
-    }
-
-    private func launch(appID: String, title: String) {
-        if let window = model.launchWindow(appID: appID, title: title) {
-            openWindow(id: SceneID.guestWindow, value: window)
         }
     }
 

@@ -18,6 +18,7 @@ struct DesktopRoot: View {
     @State private var isQuickSettingsPresented = false
     @State private var isHostManagerPresented = false
     @State private var isFilesBrowserPresented = false
+    @State private var isTerminalPresented = false
 
     var body: some View {
         Group {
@@ -25,14 +26,16 @@ struct DesktopRoot: View {
                 HubLauncher(
                     isQuickSettingsPresented: $isQuickSettingsPresented,
                     isHostManagerPresented: $isHostManagerPresented,
-                    isFilesBrowserPresented: $isFilesBrowserPresented
+                    isFilesBrowserPresented: $isFilesBrowserPresented,
+                    isTerminalPresented: $isTerminalPresented
                 )
             } else {
                 DesktopScene(
                     isLauncherVisible: $isLauncherVisible,
                     isQuickSettingsPresented: $isQuickSettingsPresented,
                     isHostManagerPresented: $isHostManagerPresented,
-                    isFilesBrowserPresented: $isFilesBrowserPresented
+                    isFilesBrowserPresented: $isFilesBrowserPresented,
+                    isTerminalPresented: $isTerminalPresented
                 )
             }
         }
@@ -56,6 +59,9 @@ struct DesktopRoot: View {
         }
         .sheet(isPresented: $isFilesBrowserPresented) {
             FilesBrowserView(service: model.fileBrowser)
+        }
+        .sheet(isPresented: $isTerminalPresented) {
+            TerminalTabsView(service: model.terminal)
         }
     }
 
