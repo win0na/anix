@@ -13,6 +13,8 @@ struct DesktopRoot: View {
     @Environment(AppModel.self) private var model
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
 
     @State private var isLauncherVisible = true
     @State private var isQuickSettingsPresented = false
@@ -51,6 +53,7 @@ struct DesktopRoot: View {
                 await model.sceneDidDisconnect(SceneID.desktop)
             }
         }
+        .focusedSceneValue(\.shellCommandActions, shellCommandActions)
         .sheet(isPresented: $isQuickSettingsPresented) {
             QuickSettingsView()
                 .environment(model)
@@ -79,5 +82,37 @@ struct DesktopRoot: View {
 
     private var usesCompactHub: Bool {
         UIDevice.current.userInterfaceIdiom == .phone || horizontalSizeClass == .compact
+    }
+
+    private var sceneActions: SceneActions {
+        SceneActions(openWindow: openWindow, dismissWindow: dismissWindow)
+    }
+
+    private var shellCommandActions: ShellCommandActions {
+        ShellCommandActions(
+            showLauncher: { isLauncherVisible = true },
+            openFiles: { isFilesBrowserPresented = true },
+            openTerminal: { isTerminalPresented = true },
+            openHostHub: { isHostManagerPresented = true },
+            openQuickSettings: { isQuickSettingsPresented = true },
+            openCommandPalette: { isCommandPalettePresented = true },
+            newWorkspace: {
+                let id = model.createWorkspace(named: "Workspace \(model.workspaces.count + 1)")
+                sceneActions.apply(model.switchWorkspace(to: id))
+            },
+            nextWorkspace: { switchAdjacentWorkspace(offset: 1) },
+            previousWorkspace: { switchAdjacentWorkspace(offset: -1) }
+        )
+    }
+
+    private func switchAdjacentWorkspace(offset: Int) {
+        guard let id = WorkspaceNavigation.adjacentID(
+            in: model.workspaces,
+            activeID: model.activeWorkspaceID,
+            offset: offset
+        ) else {
+            return
+        }
+        sceneActions.apply(model.switchWorkspace(to: id))
     }
 }

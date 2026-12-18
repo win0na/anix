@@ -101,7 +101,6 @@ struct TopPanel: View {
                     .frame(width: 28, height: 28)
             }
             .buttonStyle(.plain)
-            .keyboardShortcut("k", modifiers: .command)
             .accessibilityLabel("Command palette")
             .accessibilityIdentifier("commandPaletteButton")
 

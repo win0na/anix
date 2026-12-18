@@ -10,6 +10,9 @@ struct AnixApp: App {
             ContentView()
                 .environment(model)
         }
+        .commands {
+            ShellCommands()
+        }
 
         WindowGroup(id: SceneID.guestWindow, for: GuestWindowID.self) { windowID in
             GuestWindowScene(windowID: windowID)
