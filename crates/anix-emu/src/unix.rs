@@ -365,6 +365,18 @@ impl StreamEnd {
             && (stream.side_ref(peer).read
                 || stream.incoming_ref(peer).len() < MAX_STREAM_BUFFER)
     }
+
+    /// True once the peer end has no open descriptors left.
+    pub fn peer_closed(&self) -> bool {
+        let stream = lock(&self.stream);
+        stream.side_ref(self.side.peer()).refs == 0
+    }
+
+    /// True once the peer shut down or closed its writing direction.
+    pub fn peer_shutdown_write(&self) -> bool {
+        let stream = lock(&self.stream);
+        stream.side_ref(self.side.peer()).write
+    }
 }
 
 /// A unix stream socket: unbound, bound (possibly listening), or connected.
@@ -539,6 +551,20 @@ impl StreamSocket {
     fn poll_writable(&self) -> bool {
         match &*lock(&self.0) {
             StreamSocketState::Connected(end) => end.poll_writable(),
+            _ => false,
+        }
+    }
+
+    fn peer_closed(&self) -> bool {
+        match &*lock(&self.0) {
+            StreamSocketState::Connected(end) => end.peer_closed(),
+            _ => false,
+        }
+    }
+
+    fn peer_shutdown_write(&self) -> bool {
+        match &*lock(&self.0) {
+            StreamSocketState::Connected(end) => end.peer_shutdown_write(),
             _ => false,
         }
     }
@@ -826,6 +852,22 @@ impl UnixSocket {
         match self {
             Self::Stream(socket) => socket.poll_writable(),
             Self::Datagram(_) => true,
+        }
+    }
+
+    /// True when the stream peer has closed completely.
+    pub fn peer_closed(&self) -> bool {
+        match self {
+            Self::Stream(socket) => socket.peer_closed(),
+            Self::Datagram(_) => false,
+        }
+    }
+
+    /// True when the stream peer shut down or closed its writing direction.
+    pub fn peer_shutdown_write(&self) -> bool {
+        match self {
+            Self::Stream(socket) => socket.peer_shutdown_write(),
+            Self::Datagram(_) => false,
         }
     }
 }

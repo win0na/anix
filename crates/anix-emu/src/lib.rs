@@ -19,6 +19,7 @@
 
 pub mod audio;
 pub mod cpu;
+pub mod event;
 pub mod gpu;
 pub mod host;
 pub mod jit;

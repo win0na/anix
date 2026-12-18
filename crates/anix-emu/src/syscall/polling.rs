@@ -10,6 +10,7 @@
 //! wait re-poll. Regular files are always ready; the terminal and pipes
 //! report what is buffered; sockets report whether I/O would make progress.
 
+use crate::event::EPOLLRDHUP;
 use crate::host::Host;
 use crate::process::{FileDescriptor, Process};
 
@@ -96,54 +97,84 @@ impl<H: Host> Kernel<H> {
         if fd < 0 {
             return 0;
         }
-        let Some(descriptor) = process.fds.get_mut(fd) else {
+        let Some(descriptor) = process.fds.get(fd) else {
             return POLLNVAL;
         };
-        let mut revents = 0;
-        match descriptor {
-            FileDescriptor::Stdin => {
-                if self.host.input_pending() > 0 {
-                    revents |= POLLIN;
-                }
-            }
-            FileDescriptor::Stdout | FileDescriptor::Stderr => revents |= POLLOUT,
-            // Regular files never block.
-            FileDescriptor::File(_) => revents |= POLLIN | POLLOUT,
-            FileDescriptor::PipeRead(end) => {
-                if end.is_readable() {
-                    revents |= POLLIN;
-                }
-                if end.peer_closed() {
-                    revents |= POLLHUP;
-                }
-            }
-            FileDescriptor::PipeWrite(end) => {
-                if end.is_writable() {
-                    revents |= POLLOUT;
-                }
-                if end.peer_closed() {
-                    revents |= POLLERR;
-                }
-            }
-            FileDescriptor::Socket(socket) => {
-                if socket.poll_readable() {
-                    revents |= POLLIN;
-                }
-                if socket.poll_writable() {
-                    revents |= POLLOUT;
-                }
-            }
-            FileDescriptor::Unix(socket) => {
-                if socket.poll_readable() {
-                    revents |= POLLIN;
-                }
-                if socket.poll_writable() {
-                    revents |= POLLOUT;
-                }
-            }
-        }
+        let revents = descriptor_ready(&mut self.host, descriptor) as i16;
         (revents & events) | (revents & (POLLERR | POLLHUP | POLLNVAL))
     }
+}
+
+/// Readiness bits for one open descriptor, using the shared `EPOLL*`/`POLL*`
+/// numeric layout. `POLLIN`, `POLLOUT`, `POLLERR` and `POLLHUP` have the same
+/// values in both interfaces.
+pub(super) fn descriptor_ready<H: Host>(host: &mut H, descriptor: &FileDescriptor) -> u32 {
+    let mut ready = 0u32;
+    match descriptor {
+        FileDescriptor::Stdin => {
+            if host.input_pending() > 0 {
+                ready |= POLLIN as u32;
+            }
+        }
+        FileDescriptor::Stdout | FileDescriptor::Stderr => ready |= POLLOUT as u32,
+        // Regular files never block.
+        FileDescriptor::File(_) => ready |= (POLLIN | POLLOUT) as u32,
+        FileDescriptor::PipeRead(end) => {
+            if end.is_readable() {
+                ready |= POLLIN as u32;
+            }
+            if end.peer_closed() {
+                ready |= POLLHUP as u32;
+            }
+        }
+        FileDescriptor::PipeWrite(end) => {
+            if end.is_writable() {
+                ready |= POLLOUT as u32;
+            }
+            if end.peer_closed() {
+                ready |= POLLERR as u32;
+            }
+        }
+        FileDescriptor::Socket(socket) => {
+            if socket.poll_readable() {
+                ready |= POLLIN as u32;
+            }
+            if socket.poll_writable() {
+                ready |= POLLOUT as u32;
+            }
+        }
+        FileDescriptor::Unix(socket) => {
+            if socket.poll_readable() {
+                ready |= POLLIN as u32;
+            }
+            if socket.poll_writable() {
+                ready |= POLLOUT as u32;
+            }
+            if socket.peer_shutdown_write() {
+                ready |= EPOLLRDHUP;
+            }
+            if socket.peer_closed() {
+                ready |= POLLHUP as u32;
+            }
+        }
+        FileDescriptor::EventFd(event) => {
+            if event.readable() {
+                ready |= POLLIN as u32;
+            }
+            if event.writable() {
+                ready |= POLLOUT as u32;
+            }
+        }
+        FileDescriptor::TimerFd(timer) => {
+            if timer.readable() {
+                ready |= POLLIN as u32;
+            }
+        }
+        // An epoll descriptor cannot be watched by another epoll instance;
+        // direct poll support is not part of the runtime's subset.
+        FileDescriptor::Epoll(_) => {}
+    }
+    ready
 }
 
 #[cfg(test)]

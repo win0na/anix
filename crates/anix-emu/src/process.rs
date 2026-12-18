@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::cpu::{self, CpuError, CpuState, Step};
+use crate::event::{EpollInstance, EventFd, TimerFd};
 use crate::host::Host;
 use crate::memory::{AddressSpace, MemoryError, Permissions, MMAP_BASE, PAGE_SIZE};
 use crate::net::GuestSocket;
@@ -204,6 +205,12 @@ pub enum FileDescriptor {
     Socket(GuestSocket),
     /// An AF_UNIX socket, stream or datagram.
     Unix(UnixSocket),
+    /// An eventfd counter.
+    EventFd(EventFd),
+    /// A timerfd timer.
+    TimerFd(TimerFd),
+    /// An epoll instance.
+    Epoll(EpollInstance),
 }
 
 /// A failed descriptor-table operation.
@@ -238,7 +245,7 @@ struct Slot {
 ///
 /// Descriptors are limited to [`MAX_OPEN_FILES`]; insertion past the limit
 /// fails with [`DescriptorError::TableFull`] instead of growing without bound.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct FileTable {
     entries: Vec<Slot>,
 }
@@ -355,6 +362,9 @@ impl FileTable {
                 cloexec: false,
             });
         }
+        if self.entries[newfd as usize].descriptor.is_some() {
+            self.remove_epoll_watches(newfd);
+        }
         self.entries[newfd as usize] = Slot {
             descriptor: Some(descriptor),
             cloexec: false,
@@ -402,13 +412,26 @@ impl FileTable {
         if fd < 0 {
             return false;
         }
-        match self.entries.get_mut(fd as usize) {
-            Some(slot) if slot.descriptor.is_some() => {
-                slot.descriptor = None;
-                slot.cloexec = false;
-                true
+        if !matches!(
+            self.entries.get(fd as usize),
+            Some(slot) if slot.descriptor.is_some()
+        ) {
+            return false;
+        }
+        self.remove_epoll_watches(fd);
+        if let Some(slot) = self.entries.get_mut(fd as usize) {
+            slot.descriptor = None;
+            slot.cloexec = false;
+        }
+        true
+    }
+
+    /// Removes `fd` from every epoll instance in this table.
+    fn remove_epoll_watches(&self, fd: i32) {
+        for slot in &self.entries {
+            if let Some(FileDescriptor::Epoll(instance)) = &slot.descriptor {
+                instance.remove_watch(fd);
             }
-            _ => false,
         }
     }
 
@@ -425,8 +448,16 @@ impl FileTable {
 
     /// Closes every descriptor marked `FD_CLOEXEC`, for `execve`.
     pub fn close_cloexec(&mut self) {
-        for slot in &mut self.entries {
-            if slot.cloexec {
+        let closing: Vec<i32> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.cloexec && slot.descriptor.is_some())
+            .map(|(index, _)| index as i32)
+            .collect();
+        for fd in closing {
+            self.remove_epoll_watches(fd);
+            if let Some(slot) = self.entries.get_mut(fd as usize) {
                 slot.descriptor = None;
                 slot.cloexec = false;
             }
@@ -437,6 +468,28 @@ impl FileTable {
 impl Default for FileTable {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Clone for FileTable {
+    /// Clones a descriptor table for `fork`: ordinary open file descriptions
+    /// stay shared, but epoll watch lists are copied per process so close
+    /// cleanup in a child does not disturb the parent.
+    fn clone(&self) -> Self {
+        let entries = self
+            .entries
+            .iter()
+            .map(|slot| Slot {
+                descriptor: slot.descriptor.as_ref().map(|descriptor| match descriptor {
+                    FileDescriptor::Epoll(instance) => {
+                        FileDescriptor::Epoll(instance.fork_copy())
+                    }
+                    other => other.clone(),
+                }),
+                cloexec: slot.cloexec,
+            })
+            .collect();
+        Self { entries }
     }
 }
 
@@ -1095,6 +1148,14 @@ impl Process {
         self.threads[index].cpu = restored;
         self.signals.set_mask(read_u64(&bytes, SIGFRAME_MASK));
         Ok(())
+    }
+
+    /// True when an unblocked pending signal is waiting for delivery.
+    ///
+    /// Interruptible waits use this to report `EINTR` instead of blocking
+    /// while the signal is queued.
+    pub fn has_pending_deliverable_signal(&self) -> bool {
+        self.next_deliverable_signal().is_some()
     }
 
     /// Lowest pending signal the current thread may receive.

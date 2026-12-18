@@ -27,6 +27,7 @@ use crate::vfs::{
     XattrFlags, MAX_XATTR_NAME, MAX_XATTR_VALUE,
 };
 
+mod events;
 mod files;
 pub mod mman;
 mod polling;
@@ -327,6 +328,12 @@ pub mod nr {
     pub const EXIT: u64 = 93;
     /// `exit_group`.
     pub const EXIT_GROUP: u64 = 94;
+    /// `timerfd_create`.
+    pub const TIMERFD_CREATE: u64 = 85;
+    /// `timerfd_settime`.
+    pub const TIMERFD_SETTIME: u64 = 86;
+    /// `timerfd_gettime`.
+    pub const TIMERFD_GETTIME: u64 = 87;
     /// `futex`.
     pub const FUTEX: u64 = 98;
     /// `nanosleep`.
@@ -407,6 +414,14 @@ pub mod nr {
     pub const STATX: u64 = 291;
     /// `faccessat2`.
     pub const FACESSAT2: u64 = 439;
+    /// `eventfd2`.
+    pub const EVENTFD2: u64 = 19;
+    /// `epoll_create1`.
+    pub const EPOLL_CREATE1: u64 = 20;
+    /// `epoll_ctl`.
+    pub const EPOLL_CTL: u64 = 21;
+    /// `epoll_pwait` (aarch64's `epoll_wait` entry point).
+    pub const EPOLL_PWAIT: u64 = 22;
     /// `getcwd`.
     pub const GETCWD: u64 = 17;
     /// `ioctl`.
@@ -463,6 +478,8 @@ pub mod nr {
     pub const SOCKETPAIR: u64 = 199;
     /// `prlimit64`.
     pub const PRLIMIT64: u64 = 261;
+    /// `eventfd` (legacy spelling; aarch64 routes it to `eventfd2`).
+    pub const EVENTFD: u64 = EVENTFD2;
     /// `rseq`.
     pub const RSEQ: u64 = 293;
 }
@@ -703,6 +720,37 @@ impl<H: Host> Kernel<H> {
                 args[3],
                 args[4],
             ),
+            nr::EVENTFD2 => self.sys_eventfd2(process, args[0], args[1] as i32),
+            nr::EPOLL_CREATE1 => self.sys_epoll_create1(process, args[0] as i32),
+            nr::EPOLL_CTL => self.sys_epoll_ctl(
+                process,
+                args[0] as i32,
+                args[1] as i32,
+                args[2] as i32,
+                args[3],
+            ),
+            nr::EPOLL_PWAIT => self.sys_epoll_pwait(
+                process,
+                args[0] as i32,
+                args[1],
+                args[2] as i32,
+                args[3] as i32,
+                args[4],
+                args[5],
+            ),
+            nr::TIMERFD_CREATE => {
+                self.sys_timerfd_create(process, args[0] as i32, args[1] as i32)
+            }
+            nr::TIMERFD_SETTIME => self.sys_timerfd_settime(
+                process,
+                args[0] as i32,
+                args[1] as i32,
+                args[2],
+                args[3],
+            ),
+            nr::TIMERFD_GETTIME => {
+                self.sys_timerfd_gettime(process, args[0] as i32, args[1])
+            }
             nr::SOCKET => {
                 self.sys_socket(process, args[0] as i32, args[1] as i32, args[2] as i32)
             }
@@ -977,6 +1025,10 @@ impl<H: Host> Kernel<H> {
             Some(FileDescriptor::PipeWrite(end)) => end.write(&data),
             Some(FileDescriptor::Socket(socket)) => socket.write(&data),
             Some(FileDescriptor::Unix(socket)) => socket.write(&data, &self.unix),
+            Some(FileDescriptor::EventFd(event)) => event.write(&data),
+            Some(FileDescriptor::TimerFd(_)) | Some(FileDescriptor::Epoll(_)) => {
+                Err(io::Error::from(io::ErrorKind::InvalidInput))
+            }
             Some(FileDescriptor::Stdin)
             | Some(FileDescriptor::PipeRead(_))
             | None => Err(io::Error::from_raw_os_error(errno::EBADF)),
@@ -998,6 +1050,11 @@ impl<H: Host> Kernel<H> {
             Some(FileDescriptor::PipeRead(end)) => end.read(&mut data),
             Some(FileDescriptor::Socket(socket)) => socket.read(&mut data),
             Some(FileDescriptor::Unix(socket)) => socket.read(&mut data),
+            Some(FileDescriptor::EventFd(event)) => event.read_into(&mut data),
+            Some(FileDescriptor::TimerFd(timer)) => timer.read_into(&mut data),
+            Some(FileDescriptor::Epoll(_)) => {
+                Err(io::Error::from(io::ErrorKind::InvalidInput))
+            }
             Some(FileDescriptor::Stdout)
             | Some(FileDescriptor::Stderr)
             | Some(FileDescriptor::PipeWrite(_))
@@ -1442,6 +1499,13 @@ impl<H: Host> Kernel<H> {
                 | Some(FileDescriptor::Stderr)
                 | Some(FileDescriptor::PipeWrite(_)) => 1,
                 Some(FileDescriptor::Socket(_)) | Some(FileDescriptor::Unix(_)) => 2,
+                Some(FileDescriptor::EventFd(event)) => {
+                    (2 | if event.nonblocking() { crate::event::O_NONBLOCK } else { 0 }) as i64
+                }
+                Some(FileDescriptor::TimerFd(timer)) => {
+                    (2 | if timer.nonblocking() { crate::event::O_NONBLOCK } else { 0 }) as i64
+                }
+                Some(FileDescriptor::Epoll(_)) => 2,
                 None => -(errno::EBADF) as i64,
             },
             F_SETFL => match process.fds.get(fd) {
@@ -1884,6 +1948,9 @@ fn fd_metadata(process: &Process, fd: i32) -> Result<GuestMetadata, i32> {
         Some(FileDescriptor::Socket(_)) | Some(FileDescriptor::Unix(_)) => {
             Ok(socket_metadata())
         }
+        Some(FileDescriptor::EventFd(_))
+        | Some(FileDescriptor::TimerFd(_))
+        | Some(FileDescriptor::Epoll(_)) => Ok(anonymous_metadata()),
         None => Err(errno::EBADF),
     }
 }
@@ -1891,6 +1958,13 @@ fn fd_metadata(process: &Process, fd: i32) -> Result<GuestMetadata, i32> {
 fn pipe_metadata() -> GuestMetadata {
     GuestMetadata {
         mode: 0o010666, // FIFO
+        ..standard_stream_metadata()
+    }
+}
+
+fn anonymous_metadata() -> GuestMetadata {
+    GuestMetadata {
+        mode: 0o100600, // anonymous inode
         ..standard_stream_metadata()
     }
 }
