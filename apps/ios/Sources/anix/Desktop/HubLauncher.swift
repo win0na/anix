@@ -15,6 +15,7 @@ struct HubLauncher: View {
     @Binding var isHostManagerPresented: Bool
     @Binding var isFilesBrowserPresented: Bool
     @Binding var isTerminalPresented: Bool
+    @Binding var isCommandPalettePresented: Bool
 
     var body: some View {
         NavigationStack {
@@ -34,7 +35,15 @@ struct HubLauncher: View {
                         isFilesBrowserPresented = true
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        isCommandPalettePresented = true
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                    }
+                    .accessibilityLabel("Command palette")
+                    .accessibilityIdentifier("commandPaletteButton")
+
                     Menu {
                         Button("Quick Settings", systemImage: "gearshape") {
                             isQuickSettingsPresented = true

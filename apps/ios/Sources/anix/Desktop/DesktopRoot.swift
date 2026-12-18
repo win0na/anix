@@ -30,7 +30,8 @@ struct DesktopRoot: View {
                     isQuickSettingsPresented: $isQuickSettingsPresented,
                     isHostManagerPresented: $isHostManagerPresented,
                     isFilesBrowserPresented: $isFilesBrowserPresented,
-                    isTerminalPresented: $isTerminalPresented
+                    isTerminalPresented: $isTerminalPresented,
+                    isCommandPalettePresented: $isCommandPalettePresented
                 )
             } else {
                 DesktopScene(
