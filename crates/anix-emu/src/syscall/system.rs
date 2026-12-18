@@ -14,8 +14,8 @@ use crate::process::{FileDescriptor, Process, RLIMIT_COUNT};
 use crate::vfs;
 
 use super::{
-    base_for, errno, io_errno, lock_file, path_bytes, put_i64, put_u16, put_u32, put_u64, read_path,
-    Kernel, AT_FDCWD, CLOCK_MONOTONIC, CLOCK_REALTIME,
+    base_for, clock_supported, errno, io_errno, lock_file, path_bytes, put_i64, put_u16, put_u32,
+    put_u64, read_path, Kernel, AT_FDCWD,
 };
 
 /// `PR_SET_PDEATHSIG`.
@@ -58,6 +58,8 @@ const STATFS_SIZE: usize = 120;
 const RLIMIT_SIZE: usize = 16;
 /// Size of a guest `struct new_utsname`.
 const UTSNAME_SIZE: usize = 390;
+/// Size of a guest asm-generic 64-bit `struct sysinfo`.
+const SYSINFO_SIZE: usize = 112;
 /// Bytes in one `struct new_utsname` field.
 const UTS_FIELD: usize = 65;
 
@@ -212,6 +214,27 @@ impl<H: Host> Kernel<H> {
             buffer[start..start + copy].copy_from_slice(&bytes[..copy]);
         }
         if process.memory.write(addr, &buffer).is_err() {
+            return -(errno::EFAULT) as i64;
+        }
+        0
+    }
+
+    /// `sysinfo`: guest uptime, memory and process counts.
+    ///
+    /// Values come from runtime state rather than the host: total and free
+    /// memory are the guest address-space cap and its unmapped remainder,
+    /// uptime starts at kernel boot, and `procs` counts guest processes.
+    pub(super) fn sys_sysinfo(&self, process: &mut Process, info: u64) -> i64 {
+        let (total, free) = self.guest_memory_bytes(process);
+        let mut buffer = [0u8; SYSINFO_SIZE];
+        let uptime = self.boot.elapsed().as_secs().min(i64::MAX as u64) as i64;
+        put_i64(&mut buffer, 0, uptime);
+        put_u64(&mut buffer, 32, total);
+        put_u64(&mut buffer, 40, free);
+        let procs = self.guest_process_count(process).min(u16::MAX as u32) as u16;
+        put_u16(&mut buffer, 80, procs);
+        put_u32(&mut buffer, 104, 1);
+        if process.memory.write(info, &buffer).is_err() {
             return -(errno::EFAULT) as i64;
         }
         0
@@ -572,7 +595,7 @@ impl<H: Host> Kernel<H> {
 
     /// `clock_getres`.
     pub(super) fn sys_clock_getres(&mut self, process: &mut Process, clock: i32, res: u64) -> i64 {
-        if clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC {
+        if !clock_supported(clock) {
             return -(errno::EINVAL) as i64;
         }
         if res == 0 {
@@ -620,11 +643,16 @@ fn statfs_bytes() -> [u8; STATFS_SIZE] {
 mod tests {
     use super::super::nr;
     use super::super::test_support::{call, setup, write_path};
+    use super::super::{
+        CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW,
+        CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID,
+    };
     use super::*;
+    use std::io::Read;
     use std::path::Path;
 
     use crate::host::HeadlessHost;
-    use crate::memory::{AddressSpace, PAGE_SIZE};
+    use crate::memory::{AddressSpace, MAX_MAPPED_PAGES, PAGE_SIZE};
     use crate::process::{RunOutcome, FD_CLOEXEC};
     use crate::test_image::TempDir;
     use crate::vfs::{Vfs, GUEST_GID, GUEST_UID};
@@ -1720,8 +1748,83 @@ mod tests {
     }
 
     #[test]
+    fn sysinfo_reports_guest_runtime_state() {
+        let (_temp, mut kernel, mut process) = setup("system-sysinfo");
+        process.memory.write(0x1200, &[0xffu8; SYSINFO_SIZE]).unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::SYSINFO, [0x1200, 0, 0, 0, 0, 0]),
+            0
+        );
+        let total = (MAX_MAPPED_PAGES as u64) * PAGE_SIZE;
+        let free = total - 4 * PAGE_SIZE;
+        let uptime = read_u64(&process, 0x1200) as i64;
+        assert!((0..60).contains(&uptime));
+        for offset in [8, 16, 24, 48, 56, 64, 72, 88, 96] {
+            assert_eq!(read_u64(&process, 0x1200 + offset), 0, "offset {offset}");
+        }
+        assert_eq!(read_u64(&process, 0x1200 + 32), total);
+        assert_eq!(read_u64(&process, 0x1200 + 40), free);
+        assert_eq!(read_u16(&process, 0x1200 + 80), 1);
+        assert_eq!(read_u32(&process, 0x1200 + 104), 1);
+
+        // Dispatch refreshed the synthetic global proc files from the same
+        // guest state, without leaking host values.
+        let mut meminfo = String::new();
+        kernel
+            .vfs
+            .open(Path::new("/"), Path::new("/proc/meminfo"), 0)
+            .unwrap()
+            .read_to_string(&mut meminfo)
+            .unwrap();
+        assert!(meminfo
+            .lines()
+            .any(|line| line.starts_with("MemTotal:") && line.ends_with("131072 kB")));
+        assert!(meminfo
+            .lines()
+            .any(|line| line.starts_with("MemFree:") && line.ends_with("131056 kB")));
+        let mut stat = String::new();
+        kernel
+            .vfs
+            .open(Path::new("/"), Path::new("/proc/stat"), 0)
+            .unwrap()
+            .read_to_string(&mut stat)
+            .unwrap();
+        assert!(stat.contains("processes 1\n"));
+        assert!(stat.contains("btime "));
+        let mut mounts = String::new();
+        kernel
+            .vfs
+            .open(Path::new("/"), Path::new("/proc/mounts"), 0)
+            .unwrap()
+            .read_to_string(&mut mounts)
+            .unwrap();
+        assert_eq!(mounts, "rootfs / rootfs rw 0 0\nproc /proc proc ro 0 0\n");
+
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::SYSINFO, [0xDEAD_0000, 0, 0, 0, 0, 0]),
+            -(errno::EFAULT) as i64
+        );
+    }
+
+    #[test]
     fn clock_getres_reports_nanosecond_resolution() {
         let (_temp, mut kernel, mut process) = setup("system-clockres");
+        for clock in [
+            CLOCK_REALTIME,
+            CLOCK_MONOTONIC,
+            CLOCK_PROCESS_CPUTIME_ID,
+            CLOCK_THREAD_CPUTIME_ID,
+            CLOCK_MONOTONIC_RAW,
+            CLOCK_REALTIME_COARSE,
+            CLOCK_MONOTONIC_COARSE,
+            CLOCK_BOOTTIME,
+        ] {
+            assert_eq!(
+                call(&mut kernel, &mut process, nr::CLOCK_GETRES, [clock as u64, 0, 0, 0, 0, 0]),
+                0,
+                "clock {clock}"
+            );
+        }
         for clock in [CLOCK_REALTIME as u64, CLOCK_MONOTONIC as u64] {
             process.memory.write(0x1000, &[0xffu8; 16]).unwrap();
             assert_eq!(

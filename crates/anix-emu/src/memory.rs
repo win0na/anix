@@ -20,9 +20,12 @@ pub const PAGE_SHIFT: u32 = 12;
 pub const MAX_GUEST_ADDR: u64 = 1 << 48;
 /// Most guest pages one address space may map at once.
 ///
-/// Pages are backed by host heap allocations, so this is the per-process
-/// memory limit: 32768 pages is 128 MiB. `mmap`, the loader and heap growth
-/// all go through [`AddressSpace::map`], which enforces it.
+/// Pages are eagerly backed by host heap allocations, so this is an
+/// intentional per-process host memory safety cap: 32768 pages is 128 MiB.
+/// `mmap`, `mremap`, the loader and heap growth all go through
+/// [`AddressSpace::map`], which enforces it. Requests past the cap fail with
+/// `ENOMEM`, including `MAP_NORESERVE` requests: the runtime does not lazily
+/// reserve address space, so it cannot accept a mapping it cannot back.
 pub const MAX_MAPPED_PAGES: usize = 1 << 15;
 /// First address automatic `mmap` placement considers.
 pub const MMAP_BASE: u64 = 0x2000_0000;
@@ -182,7 +185,7 @@ impl fmt::Display for MemoryError {
                 write!(f, "guest address {addr:#x} is not page aligned")
             }
             Self::AddressSpaceFull { limit } => {
-                write!(f, "guest address space already maps {limit} pages")
+                write!(f, "guest address space page limit reached ({limit} pages)")
             }
             Self::BackingFailed { addr } => {
                 write!(f, "file backing of the page at {addr:#x} failed")
@@ -541,6 +544,186 @@ impl AddressSpace {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// Resizes or moves a mapped range, matching `mremap` semantics.
+    ///
+    /// Every page of the old range must be mapped. A shrink unmaps the tail.
+    /// A grow extends in place when the following address space is free;
+    /// otherwise, with `may_move`, the existing pages move to `new_addr` when
+    /// given or to an address chosen by [`AddressSpace::find_free_range`].
+    /// Moving preserves page contents, permissions, file backing and dirty
+    /// state; new pages are anonymous and inherit the last page's permissions.
+    /// A fixed target replaces any existing pages there, like `MAP_FIXED`.
+    pub fn remap(
+        &mut self,
+        old_addr: u64,
+        old_len: u64,
+        new_len: u64,
+        new_addr: Option<u64>,
+        may_move: bool,
+    ) -> Result<u64, MemoryError> {
+        let (first, last) = checked_page_range(old_addr, old_len)?;
+        if new_len == 0 {
+            return Err(MemoryError::InvalidRange {
+                addr: old_addr,
+                len: new_len,
+            });
+        }
+        let new_bytes = new_len
+            .checked_add(PAGE_SIZE - 1)
+            .map(|value| value & !(PAGE_SIZE - 1))
+            .ok_or(MemoryError::InvalidRange {
+                addr: old_addr,
+                len: new_len,
+            })?;
+        if new_bytes == 0 || new_bytes > MAX_GUEST_ADDR {
+            return Err(MemoryError::OutOfRange {
+                addr: old_addr,
+                len: new_len,
+            });
+        }
+        let old_bytes = (last - first) + PAGE_SIZE;
+        let old_count = (old_bytes / PAGE_SIZE) as usize;
+        let new_count = (new_bytes / PAGE_SIZE) as usize;
+        for page in pages(first, last) {
+            if !self.pages.contains_key(&page) {
+                return Err(MemoryError::Unmapped { addr: page });
+            }
+        }
+        let extension_perms = self
+            .pages
+            .get(&last)
+            .map(|page| page.perms)
+            .unwrap_or(Permissions::NONE);
+        let old_end = old_addr + old_bytes;
+
+        let Some(target) = new_addr else {
+            if new_count <= old_count {
+                if new_count < old_count {
+                    self.unmap_loose(old_addr + new_bytes, old_bytes - new_bytes)?;
+                }
+                return Ok(old_addr);
+            }
+            let new_end = old_addr.checked_add(new_bytes).ok_or(MemoryError::OutOfRange {
+                addr: old_addr,
+                len: new_len,
+            })?;
+            if new_end > MAX_GUEST_ADDR {
+                return Err(MemoryError::OutOfRange {
+                    addr: old_addr,
+                    len: new_len,
+                });
+            }
+            let extra = new_count - old_count;
+            if self.pages.range(old_end..new_end).next().is_none() {
+                if self.pages.len().saturating_add(extra) > MAX_MAPPED_PAGES {
+                    return Err(MemoryError::AddressSpaceFull {
+                        limit: MAX_MAPPED_PAGES,
+                    });
+                }
+                self.map(old_end, new_bytes - old_bytes, extension_perms)?;
+                return Ok(old_addr);
+            }
+            if !may_move {
+                let conflict = self
+                    .pages
+                    .range(old_end..new_end)
+                    .next()
+                    .map(|(&page, _)| page)
+                    .unwrap_or(old_end);
+                return Err(MemoryError::AlreadyMapped { addr: conflict });
+            }
+            if self.pages.len().saturating_add(extra) > MAX_MAPPED_PAGES {
+                return Err(MemoryError::AddressSpaceFull {
+                    limit: MAX_MAPPED_PAGES,
+                });
+            }
+            let destination = self.find_free_range(0, new_bytes)?;
+            let mut moved = Vec::with_capacity(old_count);
+            for page in pages(first, last) {
+                moved.push(
+                    self.pages
+                        .remove(&page)
+                        .ok_or(MemoryError::Unmapped { addr: page })?,
+                );
+            }
+            for (index, entry) in moved.into_iter().enumerate() {
+                self.pages
+                    .insert(destination + index as u64 * PAGE_SIZE, entry);
+            }
+            for index in old_count..new_count {
+                self.pages.insert(
+                    destination + index as u64 * PAGE_SIZE,
+                    Page::new(extension_perms),
+                );
+            }
+            return Ok(destination);
+        };
+
+        if !may_move {
+            return Err(MemoryError::InvalidRange {
+                addr: target,
+                len: new_bytes,
+            });
+        }
+        if target % PAGE_SIZE != 0 {
+            return Err(MemoryError::Misaligned { addr: target });
+        }
+        if target < PAGE_SIZE {
+            return Err(MemoryError::OutOfRange {
+                addr: target,
+                len: new_bytes,
+            });
+        }
+        let (_, target_last) = checked_page_range(target, new_bytes)?;
+        let target_end = target_last + PAGE_SIZE;
+        if target < old_end && old_addr < target_end {
+            return Err(MemoryError::InvalidRange {
+                addr: target,
+                len: new_bytes,
+            });
+        }
+        let target_mapped = self.pages.range(target..target_end).count();
+        let remaining_pages = self
+            .pages
+            .len()
+            .saturating_sub(old_count)
+            .saturating_sub(target_mapped);
+        if remaining_pages.saturating_add(new_count) > MAX_MAPPED_PAGES {
+            return Err(MemoryError::AddressSpaceFull {
+                limit: MAX_MAPPED_PAGES,
+            });
+        }
+        if target_mapped > 0 {
+            self.unmap_loose(target, new_bytes)?;
+        }
+        if new_count < old_count {
+            self.unmap_loose(old_addr + new_bytes, old_bytes - new_bytes)?;
+        }
+        let moved_count = old_count.min(new_count);
+        let mut moved = Vec::with_capacity(moved_count);
+        if moved_count > 0 {
+            let last_moved = old_addr + (moved_count as u64 - 1) * PAGE_SIZE;
+            for page in pages(old_addr, last_moved) {
+                moved.push(
+                    self.pages
+                        .remove(&page)
+                        .ok_or(MemoryError::Unmapped { addr: page })?,
+                );
+            }
+        }
+        for (index, entry) in moved.into_iter().enumerate() {
+            self.pages
+                .insert(target + index as u64 * PAGE_SIZE, entry);
+        }
+        for index in moved_count..new_count {
+            self.pages.insert(
+                target + index as u64 * PAGE_SIZE,
+                Page::new(extension_perms),
+            );
+        }
+        Ok(target)
     }
 
     /// Drops mapped pages in the range without changing their permissions.
@@ -923,6 +1106,13 @@ mod tests {
                 limit: MAX_MAPPED_PAGES
             })
         );
+        // A remap that needs an extra page is held to the same budget.
+        assert_eq!(
+            space.remap(MMAP_BASE, PAGE_SIZE, PAGE_SIZE * 2, None, true),
+            Err(MemoryError::AddressSpaceFull {
+                limit: MAX_MAPPED_PAGES
+            })
+        );
     }
 
     #[test]
@@ -975,6 +1165,113 @@ mod tests {
         assert_eq!(
             space.discard(0x2000, PAGE_SIZE),
             Err(MemoryError::Unmapped { addr: 0x2000 })
+        );
+    }
+
+    #[test]
+    fn remap_resizes_in_place_and_relocates_preserving_pages() {
+        let mut space = AddressSpace::new();
+        space
+            .map(0x1000, PAGE_SIZE, Permissions::READ_WRITE)
+            .unwrap();
+        space.write(0x1000, b"hello").unwrap();
+
+        // Growing into free address space stays in place.
+        assert_eq!(
+            space.remap(0x1000, PAGE_SIZE, PAGE_SIZE * 2, None, false),
+            Ok(0x1000)
+        );
+        assert_eq!(space.mapped_pages(), 2);
+        assert_eq!(space.permissions(0x2000), Some(Permissions::READ_WRITE));
+        let mut data = [0u8; 8];
+        space.read(0x1000, &mut data).unwrap();
+        assert_eq!(&data[..5], b"hello");
+        space.read(0x2000, &mut data).unwrap();
+        assert_eq!(data, [0u8; 8]);
+
+        // A page right after the mapping blocks in-place growth.
+        space.map(0x3000, PAGE_SIZE, Permissions::READ).unwrap();
+        assert_eq!(
+            space.remap(0x1000, PAGE_SIZE * 2, PAGE_SIZE * 3, None, false),
+            Err(MemoryError::AlreadyMapped { addr: 0x3000 })
+        );
+
+        // MREMAP_MAYMOVE copies the pages and their permissions elsewhere.
+        let moved = space
+            .remap(0x1000, PAGE_SIZE * 2, PAGE_SIZE * 3, None, true)
+            .unwrap();
+        assert_ne!(moved, 0x1000);
+        assert!(!space.is_mapped(0x1000));
+        assert!(!space.is_mapped(0x2000));
+        assert!(space.is_mapped(0x3000));
+        assert_eq!(space.permissions(moved), Some(Permissions::READ_WRITE));
+        assert_eq!(
+            space.permissions(moved + PAGE_SIZE * 2),
+            Some(Permissions::READ_WRITE)
+        );
+        let mut data = [0u8; 5];
+        space.read(moved, &mut data).unwrap();
+        assert_eq!(&data, b"hello");
+
+        // Shrinking drops the tail pages in place.
+        assert_eq!(
+            space.remap(moved, PAGE_SIZE * 3, PAGE_SIZE, None, false),
+            Ok(moved)
+        );
+        assert_eq!(space.mapped_pages(), 2);
+        assert!(!space.is_mapped(moved + PAGE_SIZE));
+        assert!(space.is_mapped(moved));
+        assert!(space.is_mapped(0x3000));
+    }
+
+    #[test]
+    fn remap_fixed_replaces_target_and_reports_errors() {
+        let mut space = AddressSpace::new();
+        space
+            .map(0x1000, PAGE_SIZE, Permissions::READ_WRITE)
+            .unwrap();
+        space.write(0x1000, b"abc").unwrap();
+        space
+            .map(0x3000, PAGE_SIZE * 2, Permissions::READ_WRITE)
+            .unwrap();
+        space.write(0x3000, b"old").unwrap();
+
+        assert_eq!(
+            space.remap(0x1000, PAGE_SIZE, PAGE_SIZE * 2, Some(0x3000), true),
+            Ok(0x3000)
+        );
+        assert!(!space.is_mapped(0x1000));
+        assert_eq!(space.mapped_pages(), 2);
+        assert_eq!(space.permissions(0x4000), Some(Permissions::READ_WRITE));
+        let mut data = [0u8; 3];
+        space.read(0x3000, &mut data).unwrap();
+        assert_eq!(&data, b"abc");
+        let mut buffer = [1u8; 8];
+        space.read(0x4000, &mut buffer).unwrap();
+        assert_eq!(buffer, [0u8; 8]);
+
+        space.map(0x5000, PAGE_SIZE, Permissions::READ).unwrap();
+        assert_eq!(
+            space.remap(0x5000, PAGE_SIZE, PAGE_SIZE, Some(0x5000), true),
+            Err(MemoryError::InvalidRange {
+                addr: 0x5000,
+                len: PAGE_SIZE
+            })
+        );
+        assert_eq!(
+            space.remap(0x5000, PAGE_SIZE, PAGE_SIZE, Some(0x6000), false),
+            Err(MemoryError::InvalidRange {
+                addr: 0x6000,
+                len: PAGE_SIZE
+            })
+        );
+        assert_eq!(
+            space.remap(0x7000, PAGE_SIZE, PAGE_SIZE, None, false),
+            Err(MemoryError::Unmapped { addr: 0x7000 })
+        );
+        assert_eq!(
+            space.remap(0x5001, PAGE_SIZE, PAGE_SIZE, None, false),
+            Err(MemoryError::Misaligned { addr: 0x5001 })
         );
     }
 
@@ -1049,6 +1346,49 @@ mod tests {
         space
             .map_file(addr, len, perms, backing, offset, shared)
             .unwrap();
+    }
+
+    #[test]
+    fn remap_preserves_file_backing_and_shrink_writeback() {
+        let mut space = AddressSpace::new();
+        let file = MemoryFile::new(b"file contents");
+        map_memory_file(
+            &mut space,
+            &file,
+            0x1000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            0,
+            true,
+        );
+        space.write(0x1000, b"HELLO").unwrap();
+        let moved = space
+            .remap(0x1000, PAGE_SIZE, PAGE_SIZE * 2, Some(0x3000), true)
+            .unwrap();
+        assert_eq!(moved, 0x3000);
+        assert_eq!(space.permissions(0x4000), Some(Permissions::READ_WRITE));
+        space.unmap_loose(0x3000, PAGE_SIZE * 2).unwrap();
+        assert_eq!(file.contents(), b"HELLOcontents".to_vec());
+
+        let data = vec![b'a'; PAGE_SIZE as usize * 2];
+        let two_pages = MemoryFile::new(&data);
+        map_memory_file(
+            &mut space,
+            &two_pages,
+            0x8000,
+            PAGE_SIZE * 2,
+            Permissions::READ_WRITE,
+            0,
+            true,
+        );
+        space.write(0x9000, b"TAIL").unwrap();
+        assert_eq!(
+            space.remap(0x8000, PAGE_SIZE * 2, PAGE_SIZE, None, false),
+            Ok(0x8000)
+        );
+        assert!(!space.is_mapped(0x9000));
+        let contents = two_pages.contents();
+        assert_eq!(&contents[PAGE_SIZE as usize..PAGE_SIZE as usize + 4], b"TAIL");
     }
 
     #[test]

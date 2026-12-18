@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use super::{
     GuestDirEntry, GuestMetadata, GuestTimestamp, DT_DIR, DT_LNK, DT_REG, GUEST_GID, GUEST_UID,
 };
+use crate::memory::{MAX_MAPPED_PAGES, PAGE_SIZE};
 
 /// Device number reported for every synthesized proc entry.
 const PROC_DEVICE: u64 = 0x5052_4f43; // "PROC"
@@ -76,11 +77,47 @@ impl Default for ProcSnapshot {
     }
 }
 
+/// Guest-wide values shown by the synthetic global `/proc` files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProcSystem {
+    pub mem_total_bytes: u64,
+    pub mem_free_bytes: u64,
+    pub mem_available_bytes: u64,
+    pub uptime_secs: u64,
+    pub boot_epoch_secs: u64,
+    pub processes: u32,
+}
+
+impl Default for ProcSystem {
+    fn default() -> Self {
+        let total = (MAX_MAPPED_PAGES as u64).saturating_mul(PAGE_SIZE);
+        Self {
+            mem_total_bytes: total,
+            mem_free_bytes: total,
+            mem_available_bytes: total,
+            uptime_secs: 0,
+            boot_epoch_secs: 0,
+            processes: 1,
+        }
+    }
+}
+
+/// One entry in the guest-visible `/proc/mounts` table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProcMount {
+    pub guest: PathBuf,
+    pub read_only: bool,
+}
+
 /// Synthetic `/proc` entries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ProcNode {
     Root,
     SelfLink,
+    Stat,
+    CpuInfo,
+    MemInfo,
+    Mounts,
     PidDir(u32),
     Cmdline(u32),
     Comm(u32),
@@ -109,7 +146,11 @@ impl ProcNode {
     pub(crate) fn is_file(&self) -> bool {
         matches!(
             self,
-            Self::Cmdline(_)
+            Self::Stat
+                | Self::CpuInfo
+                | Self::MemInfo
+                | Self::Mounts
+                | Self::Cmdline(_)
                 | Self::Comm(_)
                 | Self::Maps(_)
                 | Self::Status(_)
@@ -135,6 +176,10 @@ impl ProcNode {
         match self {
             Self::Root => 1,
             Self::SelfLink => 2,
+            Self::Stat => 3,
+            Self::CpuInfo => 4,
+            Self::MemInfo => 5,
+            Self::Mounts => 6,
             Self::PidDir(pid) => 0x1000 + u64::from(*pid) * 0x100,
             Self::FdDir(pid) => 0x1000 + u64::from(*pid) * 0x100 + 0x50,
             Self::Fd(pid, fd) => {
@@ -163,6 +208,8 @@ impl ProcNode {
 pub(crate) struct ProcState {
     processes: BTreeMap<u32, ProcSnapshot>,
     current: Option<u32>,
+    system: ProcSystem,
+    mounts: Vec<ProcMount>,
 }
 
 impl ProcState {
@@ -191,6 +238,17 @@ impl ProcState {
         self.current = Some(pid);
     }
 
+    /// Updates the guest-wide values shown by `/proc/stat` and `/proc/meminfo`.
+    pub(crate) fn update_system(&mut self, system: ProcSystem) {
+        self.system = system;
+    }
+
+    /// Replaces the guest mount table shown by `/proc/mounts`.
+    pub(crate) fn set_mounts(&mut self, mut mounts: Vec<ProcMount>) {
+        mounts.sort_by(|a, b| a.guest.cmp(&b.guest));
+        self.mounts = mounts;
+    }
+
     fn entry(&self, pid: u32) -> Option<&ProcSnapshot> {
         self.processes.get(&pid)
     }
@@ -210,6 +268,10 @@ impl ProcState {
             relative.components().map(|component| component.as_os_str()).collect();
         match components.as_slice() {
             [] => Some(ProcNode::Root),
+            [name] if *name == "stat" => Some(ProcNode::Stat),
+            [name] if *name == "cpuinfo" => Some(ProcNode::CpuInfo),
+            [name] if *name == "meminfo" => Some(ProcNode::MemInfo),
+            [name] if *name == "mounts" => Some(ProcNode::Mounts),
             [name] if *name == "self" => {
                 let pid = self.current?;
                 self.entry(pid)?;
@@ -274,6 +336,10 @@ impl ProcState {
     /// Synthesized contents of a proc file.
     pub(crate) fn contents(&self, node: &ProcNode) -> Option<Vec<u8>> {
         match node {
+            ProcNode::Stat => Some(self.stat_text().into_bytes()),
+            ProcNode::CpuInfo => Some(CPUINFO_TEXT.as_bytes().to_vec()),
+            ProcNode::MemInfo => Some(self.meminfo_text().into_bytes()),
+            ProcNode::Mounts => Some(self.mounts_text().into_bytes()),
             ProcNode::Cmdline(pid) => {
                 let entry = self.entry(*pid)?;
                 let mut out = Vec::new();
@@ -334,6 +400,42 @@ impl ProcState {
         }
     }
 
+    fn stat_text(&self) -> String {
+        let system = &self.system;
+        format!(
+            "cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime {}\nprocesses {}\nprocs_running 1\nprocs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0\n",
+            system.boot_epoch_secs, system.processes
+        )
+    }
+
+    fn meminfo_text(&self) -> String {
+        let total = self.system.mem_total_bytes / 1024;
+        let free = self.system.mem_free_bytes / 1024;
+        let available = self.system.mem_available_bytes / 1024;
+        format!(
+            "MemTotal:       {total:8} kB\nMemFree:        {free:8} kB\nMemAvailable:   {available:8} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapCached:            0 kB\nActive:                0 kB\nInactive:              0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n"
+        )
+    }
+
+    fn mounts_text(&self) -> String {
+        let mut out = String::new();
+        for mount in &self.mounts {
+            if mount.guest == Path::new("/proc") || mount.guest.starts_with(Path::new("/proc")) {
+                continue;
+            }
+            let guest = escape_mount_field(&mount.guest.to_string_lossy());
+            let (source, fs_type) = if mount.guest == Path::new("/") {
+                ("rootfs", "rootfs")
+            } else {
+                ("anix", "anix")
+            };
+            let options = if mount.read_only { "ro" } else { "rw" };
+            out.push_str(&format!("{source} {guest} {fs_type} {options} 0 0\n"));
+        }
+        out.push_str("proc /proc proc ro 0 0\n");
+        out
+    }
+
     /// Metadata for a proc node, including symlink size.
     pub(crate) fn metadata(&self, node: &ProcNode) -> Option<GuestMetadata> {
         let (mode, size) = if node.is_directory() {
@@ -377,6 +479,18 @@ impl ProcState {
                     kind: DT_LNK,
                     name: b"thread-self".to_vec(),
                 });
+                for (name, node, kind) in [
+                    ("cpuinfo", ProcNode::CpuInfo, DT_REG),
+                    ("meminfo", ProcNode::MemInfo, DT_REG),
+                    ("mounts", ProcNode::Mounts, DT_REG),
+                    ("stat", ProcNode::Stat, DT_REG),
+                ] {
+                    entries.push(GuestDirEntry {
+                        inode: node.inode(),
+                        kind,
+                        name: name.as_bytes().to_vec(),
+                    });
+                }
                 for pid in self.processes.keys() {
                     entries.push(GuestDirEntry {
                         inode: ProcNode::PidDir(*pid).inode(),
@@ -420,6 +534,22 @@ impl ProcState {
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Some(entries)
     }
+}
+
+const CPUINFO_TEXT: &str = "processor\t: 0\nBogoMIPS\t: 100.00\nFeatures\t: fp asimd\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd0c\nCPU revision\t: 1\n\nHardware\t: anix aarch64\n";
+
+fn escape_mount_field(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            ' ' => out.push_str("\\040"),
+            '\t' => out.push_str("\\011"),
+            '\n' => out.push_str("\\012"),
+            '\\' => out.push_str("\\134"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Returns true for `/proc` and anything under it.

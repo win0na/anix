@@ -21,6 +21,7 @@ use std::sync::{MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::host::Host;
+use crate::memory::{MAX_MAPPED_PAGES, PAGE_SIZE};
 use crate::process::{FileDescriptor, Pid, Process, ProcessTable, SharedFile};
 use crate::vfs::{
     self, GuestMetadata, GuestTimestamp, LockKind, LockSpec, OpenFile, RenameFlags, SetTime, Vfs,
@@ -366,6 +367,8 @@ pub mod nr {
     pub const GETPID: u64 = 172;
     /// `gettid`.
     pub const GETTID: u64 = 178;
+    /// `sysinfo`.
+    pub const SYSINFO: u64 = 179;
     /// `socket`.
     pub const SOCKET: u64 = 198;
     /// `bind`.
@@ -398,6 +401,8 @@ pub mod nr {
     pub const BRK: u64 = 214;
     /// `munmap`.
     pub const MUNMAP: u64 = 215;
+    /// `mremap`.
+    pub const MREMAP: u64 = 216;
     /// `clone`.
     pub const CLONE: u64 = 220;
     /// `mmap`.
@@ -538,6 +543,33 @@ pub const MAX_PATH_LEN: usize = 4096;
 pub const CLOCK_REALTIME: i32 = 0;
 /// `CLOCK_MONOTONIC`.
 pub const CLOCK_MONOTONIC: i32 = 1;
+/// `CLOCK_PROCESS_CPUTIME_ID`.
+pub const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+/// `CLOCK_THREAD_CPUTIME_ID`.
+pub const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+/// `CLOCK_MONOTONIC_RAW`.
+pub const CLOCK_MONOTONIC_RAW: i32 = 4;
+/// `CLOCK_REALTIME_COARSE`.
+pub const CLOCK_REALTIME_COARSE: i32 = 5;
+/// `CLOCK_MONOTONIC_COARSE`.
+pub const CLOCK_MONOTONIC_COARSE: i32 = 6;
+/// `CLOCK_BOOTTIME`.
+pub const CLOCK_BOOTTIME: i32 = 7;
+
+/// Clock IDs accepted by `clock_gettime` and `clock_getres`.
+pub(super) fn clock_supported(clock: i32) -> bool {
+    matches!(
+        clock,
+        CLOCK_REALTIME
+            | CLOCK_MONOTONIC
+            | CLOCK_PROCESS_CPUTIME_ID
+            | CLOCK_THREAD_CPUTIME_ID
+            | CLOCK_MONOTONIC_RAW
+            | CLOCK_REALTIME_COARSE
+            | CLOCK_MONOTONIC_COARSE
+            | CLOCK_BOOTTIME
+    )
+}
 
 /// The per-guest kernel services behind the syscall layer.
 pub struct Kernel<H: Host> {
@@ -556,11 +588,16 @@ pub struct Kernel<H: Host> {
     /// Round-robin cursor for the process table scheduler.
     schedule_cursor: Pid,
     boot: Instant,
+    boot_epoch: u64,
 }
 
 impl<H: Host> Kernel<H> {
     /// Creates a kernel over `vfs` and `host`.
     pub fn new(vfs: Vfs, host: H) -> Self {
+        let boot_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
         Self {
             vfs,
             host,
@@ -570,6 +607,7 @@ impl<H: Host> Kernel<H> {
             active_externals: BTreeSet::new(),
             schedule_cursor: 0,
             boot: Instant::now(),
+            boot_epoch,
         }
     }
 
@@ -581,6 +619,25 @@ impl<H: Host> Kernel<H> {
     /// Number of processes created by clone/fork, zombies included.
     pub fn process_count(&self) -> usize {
         self.processes.len()
+    }
+
+    /// Total guest memory and free bytes from the eager page cap and live pages.
+    pub(super) fn guest_memory_bytes(&self, process: &Process) -> (u64, u64) {
+        let total = (MAX_MAPPED_PAGES as u64).saturating_mul(PAGE_SIZE);
+        let mut used_pages = process.memory.mapped_pages();
+        for (pid, child) in self.processes.iter() {
+            if pid != process.pid() {
+                used_pages = used_pages.saturating_add(child.memory.mapped_pages());
+            }
+        }
+        let used = (used_pages as u64).saturating_mul(PAGE_SIZE).min(total);
+        (total, total - used)
+    }
+
+    /// Number of live guest processes, counting the current process once.
+    pub(super) fn guest_process_count(&self, process: &Process) -> u32 {
+        let count = self.processes.len() + usize::from(!self.processes.contains_key(process.pid()));
+        count.min(u32::MAX as usize) as u32
     }
 
     /// Refreshes the synthetic `/proc` view from guest process state.
@@ -595,6 +652,15 @@ impl<H: Host> Kernel<H> {
             self.vfs.update_proc(snapshot);
         }
         self.vfs.set_proc_current(process.pid());
+        let (total, free) = self.guest_memory_bytes(process);
+        self.vfs.update_proc_system(vfs::ProcSystem {
+            mem_total_bytes: total,
+            mem_free_bytes: free,
+            mem_available_bytes: free,
+            uptime_secs: self.boot.elapsed().as_secs(),
+            boot_epoch_secs: self.boot_epoch,
+            processes: self.guest_process_count(process),
+        });
     }
 
     /// Executes the syscall described by the current thread's registers.
@@ -709,6 +775,14 @@ impl<H: Host> Kernel<H> {
                 args[5],
             ),
             nr::MUNMAP => self.sys_munmap(process, args[0], args[1]),
+            nr::MREMAP => self.sys_mremap(
+                process,
+                args[0],
+                args[1],
+                args[2],
+                args[3] as i32,
+                args[4],
+            ),
             nr::MPROTECT => self.sys_mprotect(process, args[0], args[1], args[2] as i32),
             nr::MSYNC => self.sys_msync(process, args[0], args[1], args[2] as i32),
             nr::MADVISE => self.sys_madvise(process, args[0], args[1], args[2] as i32),
@@ -990,6 +1064,7 @@ impl<H: Host> Kernel<H> {
             ),
             nr::UMASK => self.sys_umask(process, args[0] as u32),
             nr::UNAME => self.sys_uname(process, args[0]),
+            nr::SYSINFO => self.sys_sysinfo(process, args[0]),
             nr::PRCTL => self.sys_prctl(
                 process,
                 args[0] as i32,
@@ -1216,14 +1291,24 @@ impl<H: Host> Kernel<H> {
     }
 
     fn sys_clock_gettime(&self, process: &mut Process, clock: i32, timespec: u64) -> i64 {
+        if !clock_supported(clock) {
+            return -(errno::EINVAL) as i64;
+        }
         let (seconds, nanos) = match clock {
-            CLOCK_REALTIME => match SystemTime::now().duration_since(UNIX_EPOCH) {
-                Ok(duration) => (duration.as_secs() as i64, duration.subsec_nanos() as i64),
-                Err(_) => return -(errno::EINVAL) as i64,
-            },
-            CLOCK_MONOTONIC => {
+            CLOCK_REALTIME | CLOCK_REALTIME_COARSE => {
+                match SystemTime::now().duration_since(UNIX_EPOCH) {
+                    Ok(duration) => (duration.as_secs() as i64, i64::from(duration.subsec_nanos())),
+                    Err(_) => return -(errno::EINVAL) as i64,
+                }
+            }
+            CLOCK_MONOTONIC
+            | CLOCK_MONOTONIC_RAW
+            | CLOCK_MONOTONIC_COARSE
+            | CLOCK_BOOTTIME
+            | CLOCK_PROCESS_CPUTIME_ID
+            | CLOCK_THREAD_CPUTIME_ID => {
                 let duration = self.boot.elapsed();
-                (duration.as_secs() as i64, duration.subsec_nanos() as i64)
+                (duration.as_secs() as i64, i64::from(duration.subsec_nanos()))
             }
             _ => return -(errno::EINVAL) as i64,
         };
@@ -2705,6 +2790,61 @@ mod tests {
         );
         let nanos = process.memory.read_u64(0x1008).unwrap();
         assert!(nanos < 1_000_000_000);
+    }
+
+    #[test]
+    fn clock_gettime_accepts_all_guest_clocks() {
+        let (_temp, mut kernel, mut process) = setup();
+        let clocks = [
+            CLOCK_REALTIME,
+            CLOCK_MONOTONIC,
+            CLOCK_PROCESS_CPUTIME_ID,
+            CLOCK_THREAD_CPUTIME_ID,
+            CLOCK_MONOTONIC_RAW,
+            CLOCK_REALTIME_COARSE,
+            CLOCK_MONOTONIC_COARSE,
+            CLOCK_BOOTTIME,
+        ];
+        for clock in clocks {
+            process.memory.write(0x1000, &[0xffu8; 16]).unwrap();
+            assert_eq!(
+                call(
+                    &mut kernel,
+                    &mut process,
+                    nr::CLOCK_GETTIME,
+                    [clock as u64, 0x1000, 0, 0, 0, 0]
+                ),
+                0,
+                "clock {clock}"
+            );
+            let seconds = process.memory.read_u64(0x1000).unwrap() as i64;
+            let nanos = process.memory.read_u64(0x1008).unwrap();
+            assert!(seconds >= 0, "clock {clock}");
+            assert!(nanos < 1_000_000_000, "clock {clock}");
+            if matches!(clock, CLOCK_REALTIME | CLOCK_REALTIME_COARSE) {
+                assert!(seconds > 1_000_000_000, "clock {clock}");
+            } else {
+                assert!(seconds < 60, "clock {clock}");
+            }
+        }
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::CLOCK_GETTIME,
+                [99, 0x1000, 0, 0, 0, 0]
+            ),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::CLOCK_GETTIME,
+                [CLOCK_MONOTONIC as u64, 0xDEAD_0000, 0, 0, 0, 0]
+            ),
+            -(errno::EFAULT) as i64
+        );
     }
 
     #[test]

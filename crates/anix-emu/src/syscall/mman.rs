@@ -5,13 +5,19 @@
 //! contents and never writes back; a shared file mapping writes changed pages
 //! back to the file on `msync` and unmap. There is no shared page cache, so a
 //! mapping does not observe later writes to the file and separate mappings of
-//! one file do not share pages. Shared anonymous mappings and `mremap` fail
-//! with a typed errno instead of pretending.
+//! one file do not share pages. `mremap` supports in-place resizing and
+//! `MREMAP_MAYMOVE` relocation; `MREMAP_DONTUNMAP` is not implemented. Shared
+//! anonymous mappings fail with a typed errno instead of pretending.
 //!
 //! Every mapping is page aligned, bounded by
 //! [`crate::memory::MAX_MAPPED_PAGES`], and never writable and executable at
 //! the same time: the runtime's W^X policy (see [`crate::jit`]) rejects
 //! `PROT_WRITE | PROT_EXEC` for both `mmap` and `mprotect` with `EACCES`.
+//!
+//! The page bound is an intentional eager-host-memory limit: pages are
+//! allocated when mapped, not on first fault. `MAP_NORESERVE` therefore does
+//! not exempt a request from the limit; requests larger than the remaining
+//! budget still fail with `ENOMEM`.
 //!
 //! `msync` writes dirty shared pages back through the VFS; `MS_SYNC`,
 //! `MS_ASYNC` and `MS_INVALIDATE` behave the same because there is no page
@@ -23,7 +29,9 @@ use std::io;
 use std::sync::{Arc, MutexGuard};
 
 use crate::host::Host;
-use crate::memory::{FileBacking, MemoryError, Permissions, MAX_MAPPED_PAGES, PAGE_SIZE};
+use crate::memory::{
+    FileBacking, MemoryError, Permissions, MAX_GUEST_ADDR, MAX_MAPPED_PAGES, PAGE_SIZE,
+};
 use crate::process::{FileDescriptor, Process, SharedFile};
 use crate::vfs::OpenFile;
 
@@ -54,6 +62,13 @@ pub const MAP_POPULATE: i32 = 0x8000;
 pub const MAP_STACK: i32 = 0x20000;
 /// `MAP_FIXED_NOREPLACE`.
 pub const MAP_FIXED_NOREPLACE: i32 = 0x100000;
+
+/// `MREMAP_MAYMOVE`: the mapping may move to a new address.
+pub const MREMAP_MAYMOVE: i32 = 1;
+/// `MREMAP_FIXED`: move the mapping to the requested new address.
+pub const MREMAP_FIXED: i32 = 2;
+/// `MREMAP_DONTUNMAP`: leave the old mapping in place (unsupported).
+pub const MREMAP_DONTUNMAP: i32 = 4;
 
 /// `MADV_NORMAL`.
 pub const MADV_NORMAL: i32 = 0;
@@ -98,6 +113,77 @@ impl<H: Host> Kernel<H> {
         match map_region(self, process, addr, len, prot, flags, fd, offset) {
             Ok(mapped) => mapped as i64,
             Err(errno) => -(errno) as i64,
+        }
+    }
+
+    /// `mremap(old_addr, old_len, new_len, flags, new_addr)`.
+    ///
+    /// Resizes a mapping in place or relocates it when `MREMAP_MAYMOVE` is
+    /// set, preserving contents, permissions and file backing. `MREMAP_FIXED`
+    /// moves to `new_addr` and replaces mappings there. `MREMAP_DONTUNMAP`
+    /// is not supported and returns `ENOTSUP`.
+    pub(super) fn sys_mremap(
+        &mut self,
+        process: &mut Process,
+        old_addr: u64,
+        old_size: u64,
+        new_size: u64,
+        flags: i32,
+        new_addr: u64,
+    ) -> i64 {
+        let known = MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP;
+        if flags & !known != 0 {
+            return -(errno::EINVAL) as i64;
+        }
+        let fixed = flags & MREMAP_FIXED != 0;
+        let may_move = flags & MREMAP_MAYMOVE != 0;
+        if flags & MREMAP_DONTUNMAP != 0 {
+            return if fixed {
+                -(errno::EINVAL) as i64
+            } else {
+                -(errno::ENOTSUP) as i64
+            };
+        }
+        if old_addr % PAGE_SIZE != 0 || old_size == 0 || new_size == 0 {
+            return -(errno::EINVAL) as i64;
+        }
+        if fixed && !may_move {
+            return -(errno::EINVAL) as i64;
+        }
+        let Some(old_len) = round_up(old_size) else {
+            return -(errno::EINVAL) as i64;
+        };
+        let Some(new_len) = round_up(new_size) else {
+            return -(errno::EINVAL) as i64;
+        };
+        let old_end = match old_addr.checked_add(old_len) {
+            Some(end) if end <= MAX_GUEST_ADDR => end,
+            _ => return -(errno::EFAULT) as i64,
+        };
+        let target = if fixed {
+            if new_addr % PAGE_SIZE != 0 {
+                return -(errno::EINVAL) as i64;
+            }
+            if new_addr < PAGE_SIZE {
+                return -(errno::EPERM) as i64;
+            }
+            let target_end = match new_addr.checked_add(new_len) {
+                Some(end) if end <= MAX_GUEST_ADDR => end,
+                _ => return -(errno::ENOMEM) as i64,
+            };
+            if old_addr < target_end && new_addr < old_end {
+                return -(errno::EINVAL) as i64;
+            }
+            Some(new_addr)
+        } else {
+            None
+        };
+        match process
+            .memory
+            .remap(old_addr, old_len, new_len, target, may_move)
+        {
+            Ok(addr) => addr as i64,
+            Err(err) => -(remap_errno(&err)) as i64,
         }
     }
 
@@ -294,6 +380,7 @@ fn map_region<H: Host>(
     };
 
     // Check the page budget before choosing an address or allocating.
+    // Pages are eagerly host-backed, so MAP_NORESERVE does not bypass this.
     let pages = len / PAGE_SIZE;
     let available = MAX_MAPPED_PAGES.saturating_sub(process.memory.mapped_pages()) as u64;
     if pages > available {
@@ -406,6 +493,20 @@ fn round_up(len: u64) -> Option<u64> {
         .map(|value| value & !(PAGE_SIZE - 1))
 }
 
+fn remap_errno(err: &MemoryError) -> i32 {
+    match err {
+        MemoryError::Misaligned { .. } | MemoryError::InvalidRange { .. } => errno::EINVAL,
+        MemoryError::Unmapped { .. } => errno::EFAULT,
+        MemoryError::OutOfRange { .. }
+        | MemoryError::AlreadyMapped { .. }
+        | MemoryError::AddressSpaceFull { .. } => errno::ENOMEM,
+        MemoryError::BackingFailed { .. } => errno::EIO,
+        MemoryError::PermissionDenied { .. } | MemoryError::BackingNotWritable { .. } => {
+            errno::EACCES
+        }
+    }
+}
+
 fn memory_errno(err: &MemoryError) -> i32 {
     match err {
         MemoryError::AlreadyMapped { .. } => errno::EEXIST,
@@ -461,6 +562,23 @@ mod tests {
             process,
             super::super::nr::MUNMAP,
             [addr, len, 0, 0, 0, 0],
+        )
+    }
+
+    fn mremap(
+        kernel: &mut Kernel<crate::host::HeadlessHost>,
+        process: &mut Process,
+        old_addr: u64,
+        old_len: u64,
+        new_len: u64,
+        flags: i32,
+        new_addr: u64,
+    ) -> i64 {
+        call(
+            kernel,
+            process,
+            super::super::nr::MREMAP,
+            [old_addr, old_len, new_len, flags as u64, new_addr, 0],
         )
     }
 
@@ -1166,6 +1284,269 @@ mod tests {
             msync(&mut kernel, &mut process, addr, PAGE_SIZE, 8),
             -(errno::EINVAL) as i64
         );
+    }
+
+    #[test]
+    fn mremap_resizes_relocates_and_validates() {
+        let (_temp, mut kernel, mut process) = setup("mremap");
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+        let addr = mmap(
+            &mut kernel,
+            &mut process,
+            0,
+            PAGE_SIZE * 2,
+            PROT_READ | PROT_WRITE,
+            anon,
+            -1,
+            0,
+        ) as u64;
+        assert!(addr > 0);
+        process.memory.write(addr, b"hello").unwrap();
+
+        // Free space follows the mapping, so a plain grow stays in place.
+        assert_eq!(
+            mremap(&mut kernel, &mut process, addr, PAGE_SIZE * 2, PAGE_SIZE * 3, 0, 0),
+            addr as i64
+        );
+        assert_eq!(
+            process.memory.permissions(addr + PAGE_SIZE * 2),
+            Some(Permissions::READ_WRITE)
+        );
+        let mut data = [0u8; 5];
+        process.memory.read(addr, &mut data).unwrap();
+        assert_eq!(&data, b"hello");
+        let mut zero = [1u8; 8];
+        process.memory.read(addr + PAGE_SIZE * 2, &mut zero).unwrap();
+        assert_eq!(zero, [0u8; 8]);
+
+        // A fixed mapping right after it blocks growth without moving.
+        let blocker = addr + PAGE_SIZE * 3;
+        assert_eq!(
+            mmap(
+                &mut kernel,
+                &mut process,
+                blocker,
+                PAGE_SIZE,
+                PROT_READ,
+                anon | MAP_FIXED,
+                -1,
+                0,
+            ) as u64,
+            blocker
+        );
+        assert_eq!(
+            mremap(&mut kernel, &mut process, addr, PAGE_SIZE * 3, PAGE_SIZE * 4, 0, 0),
+            -(errno::ENOMEM) as i64
+        );
+        let moved = mremap(
+            &mut kernel,
+            &mut process,
+            addr,
+            PAGE_SIZE * 3,
+            PAGE_SIZE * 4,
+            MREMAP_MAYMOVE,
+            0,
+        ) as u64;
+        assert!(moved > 0 && moved != addr);
+        assert!(!process.memory.is_mapped(addr));
+        assert!(process.memory.is_mapped(blocker));
+        let mut data = [0u8; 5];
+        process.memory.read(moved, &mut data).unwrap();
+        assert_eq!(&data, b"hello");
+        assert_eq!(
+            process.memory.permissions(moved + PAGE_SIZE * 3),
+            Some(Permissions::READ_WRITE)
+        );
+
+        // Shrinking drops the tail in place.
+        assert_eq!(
+            mremap(&mut kernel, &mut process, moved, PAGE_SIZE * 4, PAGE_SIZE, 0, 0),
+            moved as i64
+        );
+        assert!(process.memory.is_mapped(moved));
+        assert!(!process.memory.is_mapped(moved + PAGE_SIZE));
+
+        assert_eq!(
+            mremap(&mut kernel, &mut process, moved + 1, PAGE_SIZE, PAGE_SIZE, 0, 0),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            mremap(&mut kernel, &mut process, moved, 0, PAGE_SIZE, 0, 0),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            mremap(&mut kernel, &mut process, moved, PAGE_SIZE, 0, 0, 0),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            mremap(&mut kernel, &mut process, moved, PAGE_SIZE, PAGE_SIZE, 8, 0),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            mremap(
+                &mut kernel,
+                &mut process,
+                moved,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                MREMAP_DONTUNMAP,
+                0
+            ),
+            -(errno::ENOTSUP) as i64
+        );
+        assert_eq!(
+            mremap(
+                &mut kernel,
+                &mut process,
+                moved,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                MREMAP_DONTUNMAP | MREMAP_FIXED,
+                0x3000_0000
+            ),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            mremap(
+                &mut kernel,
+                &mut process,
+                moved,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                MREMAP_FIXED,
+                0x3000_0000
+            ),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            mremap(
+                &mut kernel,
+                &mut process,
+                moved,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                MREMAP_FIXED | MREMAP_MAYMOVE,
+                0x3000_0001
+            ),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            mremap(
+                &mut kernel,
+                &mut process,
+                moved,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                MREMAP_FIXED | MREMAP_MAYMOVE,
+                0
+            ),
+            -(errno::EPERM) as i64
+        );
+        assert_eq!(
+            mremap(
+                &mut kernel,
+                &mut process,
+                moved,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                MREMAP_FIXED | MREMAP_MAYMOVE,
+                MAX_GUEST_ADDR
+            ),
+            -(errno::ENOMEM) as i64
+        );
+        assert_eq!(
+            mremap(
+                &mut kernel,
+                &mut process,
+                moved,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                MREMAP_FIXED | MREMAP_MAYMOVE,
+                moved
+            ),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(
+            mremap(&mut kernel, &mut process, 0x3000_0000, PAGE_SIZE, PAGE_SIZE, 0, 0),
+            -(errno::EFAULT) as i64
+        );
+        assert_eq!(
+            mremap(&mut kernel, &mut process, MAX_GUEST_ADDR, PAGE_SIZE, PAGE_SIZE, 0, 0),
+            -(errno::EFAULT) as i64
+        );
+
+        // MREMAP_FIXED moves to the target and replaces what was there.
+        let target = 0x3000_0000u64;
+        assert_eq!(
+            mmap(
+                &mut kernel,
+                &mut process,
+                target,
+                PAGE_SIZE * 2,
+                PROT_READ | PROT_WRITE,
+                anon | MAP_FIXED,
+                -1,
+                0,
+            ) as u64,
+            target
+        );
+        assert_eq!(
+            mremap(
+                &mut kernel,
+                &mut process,
+                moved,
+                PAGE_SIZE,
+                PAGE_SIZE * 2,
+                MREMAP_FIXED | MREMAP_MAYMOVE,
+                target
+            ),
+            target as i64
+        );
+        assert!(!process.memory.is_mapped(moved));
+        let mut data = [0u8; 5];
+        process.memory.read(target, &mut data).unwrap();
+        assert_eq!(&data, b"hello");
+        assert_eq!(
+            process.memory.permissions(target + PAGE_SIZE),
+            Some(Permissions::READ_WRITE)
+        );
+    }
+
+    #[test]
+    fn oversized_noreverse_mappings_fail_with_enomem() {
+        let (_temp, mut kernel, mut process) = setup("mmap-noreverse");
+        let before = process.memory.mapped_pages();
+        let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+        let over_budget = (MAX_MAPPED_PAGES as u64 + 1) * PAGE_SIZE;
+        assert_eq!(
+            mmap(
+                &mut kernel,
+                &mut process,
+                0,
+                over_budget,
+                PROT_READ | PROT_WRITE,
+                flags,
+                -1,
+                0,
+            ),
+            -(errno::ENOMEM) as i64
+        );
+        // Nix's Boehm GC probes gigabyte-scale MAP_NORESERVE mappings; the
+        // eager host-page cap rejects them without allocating anything.
+        assert_eq!(
+            mmap(
+                &mut kernel,
+                &mut process,
+                0,
+                0x4000_0000,
+                PROT_READ | PROT_WRITE,
+                flags,
+                -1,
+                0,
+            ),
+            -(errno::ENOMEM) as i64
+        );
+        assert_eq!(process.memory.mapped_pages(), before);
     }
 
     #[test]

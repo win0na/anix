@@ -33,7 +33,7 @@ use crate::syscall::errno;
 
 pub use metadata::{LockKind, LockRange, GUEST_GID, GUEST_UID, MAX_XATTR_NAME, MAX_XATTR_VALUE};
 use metadata::{InodeKey, LockError, Metadata, XattrError};
-pub(crate) use procfs::{ProcFdTarget, ProcSnapshot};
+pub(crate) use procfs::{ProcFdTarget, ProcMount, ProcSnapshot, ProcSystem};
 use procfs::{is_proc_path, ProcState};
 
 /// Maximum number of symlinks followed while resolving one path.
@@ -97,7 +97,7 @@ impl Vfs {
         let root = root.into();
         fs::create_dir_all(&root)?;
         let root = fs::canonicalize(root)?;
-        Ok(Self {
+        let vfs = Self {
             root: root.clone(),
             mounts: vec![Mount {
                 guest: PathBuf::from("/"),
@@ -106,7 +106,9 @@ impl Vfs {
             }],
             shared: Arc::new(Mutex::new(Metadata::default())),
             proc: Mutex::new(ProcState::default()),
-        })
+        };
+        vfs.sync_proc_mounts();
+        Ok(vfs)
     }
 
     /// Records one process snapshot for the synthetic `/proc`.
@@ -122,6 +124,24 @@ impl Vfs {
     /// Refreshes the synthetic `/proc/<pid>/maps` text for one process.
     pub(crate) fn update_proc_maps(&self, pid: u32, maps: String) {
         self.proc().update_maps(pid, maps);
+    }
+
+    /// Refreshes the synthetic guest-wide `/proc` system values.
+    pub(crate) fn update_proc_system(&self, system: ProcSystem) {
+        self.proc().update_system(system);
+    }
+
+    /// Mirrors the VFS mount table into the synthetic `/proc/mounts`.
+    fn sync_proc_mounts(&self) {
+        let mounts = self
+            .mounts
+            .iter()
+            .map(|mount| ProcMount {
+                guest: mount.guest.clone(),
+                read_only: mount.read_only,
+            })
+            .collect();
+        self.proc().set_mounts(mounts);
     }
 
     /// Forgets a process after the kernel reaps it.
@@ -162,6 +182,7 @@ impl Vfs {
         });
         self.mounts
             .sort_by_key(|mount| std::cmp::Reverse(mount.guest.components().count()));
+        self.sync_proc_mounts();
         Ok(())
     }
 
@@ -2737,6 +2758,83 @@ mod tests {
                 .errno(),
             errno::ENOENT
         );
+    }
+
+    #[test]
+    fn proc_global_files_are_deterministic_guest_views() {
+        let mut fixture = fixture();
+        let extra = fixture._temp.path().join("extra-ro");
+        fs::create_dir_all(&extra).unwrap();
+        fixture
+            .vfs
+            .mount("/mnt/with space", &extra, true)
+            .unwrap();
+        fixture.vfs.update_proc(proc_snapshot(1, "/nix/bin/nix"));
+        fixture.vfs.set_proc_current(1);
+        fixture.vfs.update_proc_system(ProcSystem {
+            mem_total_bytes: 64 * 1024 * 1024,
+            mem_free_bytes: 48 * 1024 * 1024,
+            mem_available_bytes: 56 * 1024 * 1024,
+            uptime_secs: 42,
+            boot_epoch_secs: 1_700_000_000,
+            processes: 3,
+        });
+
+        let stat = String::from_utf8(read_all(&fixture.vfs, "/proc/stat").unwrap()).unwrap();
+        assert!(stat.contains("cpu  0 0 0 0 0 0 0 0 0 0\n"));
+        assert!(stat.contains("cpu0 0 0 0 0 0 0 0 0 0 0\n"));
+        assert!(stat.contains("ctxt 0\n"));
+        assert!(stat.contains("btime 1700000000\n"));
+        assert!(stat.contains("processes 3\n"));
+        assert!(stat.contains("procs_running 1\n"));
+
+        let cpuinfo = String::from_utf8(read_all(&fixture.vfs, "/proc/cpuinfo").unwrap()).unwrap();
+        assert!(cpuinfo.contains("processor\t: 0\n"));
+        assert!(cpuinfo.contains("Features\t: fp asimd\n"));
+        assert!(cpuinfo.contains("CPU architecture: 8\n"));
+        assert!(cpuinfo.contains("Hardware\t: anix aarch64\n"));
+
+        let meminfo = String::from_utf8(read_all(&fixture.vfs, "/proc/meminfo").unwrap()).unwrap();
+        assert!(meminfo
+            .lines()
+            .any(|line| line.starts_with("MemTotal:") && line.ends_with("65536 kB")));
+        assert!(meminfo
+            .lines()
+            .any(|line| line.starts_with("MemFree:") && line.ends_with("49152 kB")));
+        assert!(meminfo
+            .lines()
+            .any(|line| line.starts_with("MemAvailable:") && line.ends_with("57344 kB")));
+        assert!(meminfo
+            .lines()
+            .any(|line| line.starts_with("SwapTotal:") && line.ends_with("0 kB")));
+
+        let mounts = String::from_utf8(read_all(&fixture.vfs, "/proc/mounts").unwrap()).unwrap();
+        assert_eq!(
+            mounts,
+            "rootfs / rootfs rw 0 0\nanix /mnt/with\\040space anix ro 0 0\nproc /proc proc ro 0 0\n"
+        );
+        assert!(!mounts.contains(fixture.vfs.root().to_str().unwrap()));
+
+        for path in ["/proc/stat", "/proc/cpuinfo", "/proc/meminfo", "/proc/mounts"] {
+            let err = fixture
+                .vfs
+                .open(Path::new("/"), Path::new(path), O_WRONLY)
+                .unwrap_err();
+            assert_eq!(err.errno(), errno::EROFS, "{path}");
+        }
+        let mut root = fixture
+            .vfs
+            .open(Path::new("/"), Path::new("/proc"), O_RDONLY)
+            .unwrap();
+        let entries = root.read_directory(4096).unwrap();
+        for name in [
+            b"cpuinfo\0".as_slice(),
+            b"meminfo\0",
+            b"mounts\0",
+            b"stat\0",
+        ] {
+            assert!(entries.windows(name.len()).any(|window| window == name));
+        }
     }
 
     #[test]
