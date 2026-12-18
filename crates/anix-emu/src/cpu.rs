@@ -832,8 +832,10 @@ fn execute(
         return execute_simd_shift_left_long(state, pc, word);
     }
 
-    // Advanced SIMD two-register miscellaneous (scalar and vector CMEQ #0, ABS, NEG, ...)
-    if word & 0x8F3E_0C00 == 0x0E20_0800 {
+    // Advanced SIMD two-register miscellaneous (scalar and vector CMEQ #0, ABS, NEG, ...).
+    // The selector leaves Q (bit 30) and the scalar bit (bit 28) open; Q=0 with
+    // scalar=1 is not an Advanced SIMD encoding and belongs to scalar FP.
+    if word & 0x8F3E_0C00 == 0x0E20_0800 && word & 0x5000_0000 != 0x1000_0000 {
         return execute_simd_two_register_misc(state, pc, word);
     }
 
@@ -5264,7 +5266,9 @@ mod tests {
         assert_eq!(state.v[31], u128::from(i64::MIN as u64));
 
         assert_unsupported(enc(false, 0x08, 2, 30, 31)); // scalar size != 3
-        assert_unsupported(enc(false, 0x08, 3, 30, 31) & !(1 << 30)); // scalar q must be 1
+        // Clearing Q leaves the Advanced SIMD encoding space for scalar FP
+        // two-source; an unsupported ftype there must still fault.
+        assert_unsupported(enc(false, 0x08, 2, 30, 31) & !(1 << 30));
         assert_unsupported(enc(false, 0x0C, 3, 30, 31)); // scalar opcode not supported
         assert_unsupported(enc(true, 0x0A, 3, 30, 31)); // reserved U=1 opcode 0x0A
     }
@@ -6670,6 +6674,26 @@ mod tests {
             }
         }
 
+        // Scalar FP two-source with Rm 0 or 1 must reach the scalar FP
+        // decoder instead of the Advanced SIMD two-register miscellaneous
+        // selector (exact fault: fdiv s0, s0, s1).
+        assert_eq!(enc(0, 0x06, 1, 0, 0), 0x1E21_1800);
+        let (state, _) = run_mem(&[0x1E21_1800], |state, _| {
+            state.v[0] = u128::from(0x40F0_0000u64);
+            state.v[1] = u128::from(0x4020_0000u64);
+        });
+        assert_eq!(state.v[0], u128::from(0x4040_0000u64));
+        let (state, _) = run_mem(&[enc(0, 0x06, 0, 2, 3)], |state, _| {
+            state.v[2] = u128::from(0x40F0_0000u64);
+            state.v[0] = u128::from(0x4020_0000u64);
+        });
+        assert_eq!(state.v[3], u128::from(0x4040_0000u64));
+        let (state, _) = run_mem(&[enc(1, 0x0A, 1, 2, 3)], |state, _| {
+            state.v[2] = u128::from(0x401E_0000_0000_0000u64);
+            state.v[1] = u128::from(0x4004_0000_0000_0000u64);
+        });
+        assert_eq!(state.v[3], u128::from(0x4024_0000_0000_0000u64));
+
         // Division by zero and FNMUL negative-zero behavior.
         check(enc(0, 0x06, 2, 1, 3), 0x3F80_0000, 0, 0x7F80_0000);
         check(enc(1, 0x06, 2, 1, 3), 0x3FF0_0000_0000_0000, 0, 0x7FF0_0000_0000_0000);
@@ -6688,6 +6712,7 @@ mod tests {
 
         assert_unsupported(enc(2, 0x06, 2, 1, 3));
         assert_unsupported(enc(1, 0x2A, 2, 1, 3));
+        assert_unsupported(enc(0, 0x2A, 1, 1, 3));
     }
 
     #[test]
