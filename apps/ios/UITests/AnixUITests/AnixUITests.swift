@@ -39,4 +39,42 @@ final class AnixUITests: XCTestCase {
         attachment.lifetime = .keepAlways
         add(attachment)
     }
+
+    func testManagementSidebar() throws {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-anixFixture",
+            "-anixSkipBootstrap",
+            "-anixFixtureInventory",
+        ]
+        app.launch()
+
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the shell did not appear"
+        )
+
+        let button = app.buttons["managementSidebarButton"]
+        if button.waitForExistence(timeout: 3) {
+            button.tap()
+        } else {
+            let more = app.buttons["More"]
+            XCTAssertTrue(
+                more.waitForExistence(timeout: 10),
+                "the compact more menu did not appear"
+            )
+            more.tap()
+            let management = app.buttons["Management"]
+            XCTAssertTrue(
+                management.waitForExistence(timeout: 10),
+                "the compact management item did not appear"
+            )
+            management.tap()
+        }
+
+        XCTAssertTrue(
+            app.staticTexts["Config Repository"].waitForExistence(timeout: 10),
+            "the management sidebar did not appear"
+        )
+    }
 }

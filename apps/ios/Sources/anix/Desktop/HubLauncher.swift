@@ -16,6 +16,7 @@ struct HubLauncher: View {
     @Binding var isFilesBrowserPresented: Bool
     @Binding var isTerminalPresented: Bool
     @Binding var isCommandPalettePresented: Bool
+    @Binding var isManagementSidebarPresented: Bool
 
     var body: some View {
         NavigationStack {
@@ -45,6 +46,9 @@ struct HubLauncher: View {
                     .accessibilityIdentifier("commandPaletteButton")
 
                     Menu {
+                        Button("Management", systemImage: "sidebar.right") {
+                            isManagementSidebarPresented = true
+                        }
                         Button("Quick Settings", systemImage: "gearshape") {
                             isQuickSettingsPresented = true
                         }

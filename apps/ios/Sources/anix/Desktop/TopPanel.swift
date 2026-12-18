@@ -13,6 +13,7 @@ struct TopPanel: View {
 
     @Binding var isQuickSettingsPresented: Bool
     @Binding var isCommandPalettePresented: Bool
+    @Binding var isManagementSidebarPresented: Bool
 
     private var sceneActions: SceneActions {
         SceneActions(openWindow: openWindow, dismissWindow: dismissWindow)
@@ -72,11 +73,19 @@ struct TopPanel: View {
 
     private var rightCluster: some View {
         HStack(spacing: 10) {
-            StatusChip(
-                systemImage: "desktopcomputer",
-                text: model.activeHost?.name ?? "Local",
-                accessibilityLabel: "Host"
-            )
+            Button {
+                isManagementSidebarPresented = true
+            } label: {
+                StatusChip(
+                    systemImage: "desktopcomputer",
+                    text: model.activeHost?.name ?? "Local",
+                    accessibilityLabel: "Host"
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Management")
+            .accessibilityValue(model.activeHost?.name ?? "Local")
+            .accessibilityIdentifier("managementSidebarButton")
             StatusChip(
                 systemImage: model.systemStatus.networkAvailable ? "wifi" : "wifi.slash",
                 text: model.systemStatus.networkAvailable ? "Online" : "Offline",

@@ -23,6 +23,7 @@ struct DesktopRoot: View {
     @State private var isTerminalPresented = false
     @State private var isCommandPalettePresented = false
     @State private var isSecretsPresented = false
+    @State private var isManagementSidebarPresented = false
 
     var body: some View {
         Group {
@@ -32,7 +33,8 @@ struct DesktopRoot: View {
                     isHostManagerPresented: $isHostManagerPresented,
                     isFilesBrowserPresented: $isFilesBrowserPresented,
                     isTerminalPresented: $isTerminalPresented,
-                    isCommandPalettePresented: $isCommandPalettePresented
+                    isCommandPalettePresented: $isCommandPalettePresented,
+                    isManagementSidebarPresented: $isManagementSidebarPresented
                 )
             } else {
                 DesktopScene(
@@ -41,7 +43,8 @@ struct DesktopRoot: View {
                     isHostManagerPresented: $isHostManagerPresented,
                     isFilesBrowserPresented: $isFilesBrowserPresented,
                     isTerminalPresented: $isTerminalPresented,
-                    isCommandPalettePresented: $isCommandPalettePresented
+                    isCommandPalettePresented: $isCommandPalettePresented,
+                    isManagementSidebarPresented: $isManagementSidebarPresented
                 )
             }
         }
@@ -56,6 +59,14 @@ struct DesktopRoot: View {
             }
         }
         .focusedSceneValue(\.shellCommandActions, shellCommandActions)
+        .inspector(isPresented: $isManagementSidebarPresented) {
+            ManagementSidebar(
+                isHostManagerPresented: $isHostManagerPresented,
+                isQuickSettingsPresented: $isQuickSettingsPresented
+            )
+            .environment(model)
+        }
+        .inspectorColumnWidth(min: 280, ideal: 320, max: 380)
         .sheet(isPresented: $isQuickSettingsPresented) {
             QuickSettingsView()
                 .environment(model)
