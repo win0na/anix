@@ -52,6 +52,10 @@ struct UnlinkedConfigRepositoryStore: ConfigRepoStoring {
         nil
     }
 
+    func repositories() async -> [ConfigRepositorySummary] {
+        []
+    }
+
     func createRepository(displayName: String) async throws -> ConfigRepositorySummary {
         throw AnixServiceError("The config repository store is not linked in this build.")
     }

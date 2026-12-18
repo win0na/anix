@@ -164,6 +164,14 @@ public actor FixtureConfigRepositoryStore: ConfigRepoStoring {
         active
     }
 
+    public func repositories() async -> [ConfigRepositorySummary] {
+        var result = created + cloned
+        if let active, !result.contains(where: { $0.id == active.id }) {
+            result.insert(active, at: 0)
+        }
+        return result
+    }
+
     public func createRepository(displayName: String) async throws -> ConfigRepositorySummary {
         let repository = ConfigRepositorySummary(
             displayName: displayName,

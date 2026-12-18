@@ -81,6 +81,7 @@ public protocol SecretsBrokering: Sendable {
 /// own namespace for overrides, guest data, and caches.
 public protocol ConfigRepoStoring: Sendable {
     func activeRepository() async -> ConfigRepositorySummary?
+    func repositories() async -> [ConfigRepositorySummary]
     func createRepository(displayName: String) async throws -> ConfigRepositorySummary
     func cloneRepository(remote: String) async throws -> ConfigRepositorySummary
     func selectRepository(id: String) async throws

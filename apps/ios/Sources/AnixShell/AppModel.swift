@@ -16,7 +16,7 @@ public final class AppModel {
     private let runtime: any RuntimeControlling
     private let bootstrap: any BootstrapServicing
     private let secrets: any SecretsBrokering
-    private let configRepositories: any ConfigRepoStoring
+    private let configRepositoryStore: any ConfigRepoStoring
     private let inventory: any HostInventoryLoading
     private let clock: any Clock
     private let biometrics: any BiometricAuthorizing
@@ -31,9 +31,11 @@ public final class AppModel {
     public private(set) var launchPhase: LaunchPhase = .launching
     public private(set) var wizardState: WizardState = .active(.configRepository)
     public private(set) var wizardError: String?
+    public private(set) var configRepositoryError: String?
     public private(set) var hostNameError: String?
     public private(set) var bootstrapState: BootstrapState = .idle
     public private(set) var activeRepository: ConfigRepositorySummary?
+    public private(set) var configRepositories: [ConfigRepositorySummary] = []
     public private(set) var hasDeviceAgeKey = false
     public private(set) var recoveryCode: RecoveryCode?
 
@@ -89,7 +91,7 @@ public final class AppModel {
         self.runtime = runtime
         self.bootstrap = bootstrap
         self.secrets = secrets
-        self.configRepositories = configRepository
+        self.configRepositoryStore = configRepository
         self.inventory = inventory
         self.clock = clock
         self.biometrics = biometrics
@@ -151,7 +153,8 @@ public final class AppModel {
         case .launching:
             await prepare()
         case .desktop:
-            activeRepository = await configRepositories.activeRepository()
+            activeRepository = await configRepositoryStore.activeRepository()
+            configRepositories = await configRepositoryStore.repositories()
             hasDeviceAgeKey = await secrets.deviceAgeKeyState() == .present
             await refreshHosts()
             await refreshRuntimeStatus()
@@ -163,7 +166,8 @@ public final class AppModel {
     /// Resumes the wizard at the first incomplete step.
     public func prepare() async {
         guard launchPhase == .launching else { return }
-        activeRepository = await configRepositories.activeRepository()
+        activeRepository = await configRepositoryStore.activeRepository()
+        configRepositories = await configRepositoryStore.repositories()
         hasDeviceAgeKey = await secrets.deviceAgeKeyState() == .present
         launchPhase = .wizard
 
@@ -186,7 +190,7 @@ public final class AppModel {
             return
         }
         await chooseRepository {
-            try await self.configRepositories.createRepository(displayName: trimmed)
+            try await self.configRepositoryStore.createRepository(displayName: trimmed)
         }
     }
 
@@ -197,18 +201,63 @@ public final class AppModel {
             return
         }
         await chooseRepository {
-            try await self.configRepositories.cloneRepository(remote: trimmed)
+            try await self.configRepositoryStore.cloneRepository(remote: trimmed)
         }
     }
 
     /// Switches the active config repository outside the wizard.
     public func selectConfigRepository(_ repository: ConfigRepositorySummary) async {
         do {
-            try await configRepositories.selectRepository(id: repository.id)
+            try await configRepositoryStore.selectRepository(id: repository.id)
             activeRepository = repository
             wizardError = nil
+            configRepositoryError = nil
         } catch {
             wizardError = error.localizedDescription
+            configRepositoryError = error.localizedDescription
+        }
+    }
+
+    /// Reloads the checkouts available for switching in Settings.
+    public func refreshConfigRepositories() async {
+        configRepositories = await configRepositoryStore.repositories()
+    }
+
+    /// Creates a new config repository from Settings without advancing the wizard.
+    public func createAdditionalConfigRepository(displayName: String) async {
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            configRepositoryError = "Enter a repository name."
+            return
+        }
+        await addConfigRepository {
+            try await self.configRepositoryStore.createRepository(displayName: trimmed)
+        }
+    }
+
+    /// Clones a config repository from Settings without advancing the wizard.
+    public func cloneAdditionalConfigRepository(remote: String) async {
+        let trimmed = remote.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            configRepositoryError = "Enter a repository URL."
+            return
+        }
+        await addConfigRepository {
+            try await self.configRepositoryStore.cloneRepository(remote: trimmed)
+        }
+    }
+
+    private func addConfigRepository(
+        _ operation: () async throws -> ConfigRepositorySummary
+    ) async {
+        configRepositoryError = nil
+        do {
+            let repository = try await operation()
+            try await configRepositoryStore.selectRepository(id: repository.id)
+            activeRepository = repository
+            configRepositories = await configRepositoryStore.repositories()
+        } catch {
+            configRepositoryError = error.localizedDescription
         }
     }
 
@@ -218,8 +267,9 @@ public final class AppModel {
         wizardError = nil
         do {
             let repository = try await operation()
-            try await configRepositories.selectRepository(id: repository.id)
+            try await configRepositoryStore.selectRepository(id: repository.id)
             activeRepository = repository
+            configRepositories = await configRepositoryStore.repositories()
             wizardState = .active(.deviceHostName)
         } catch {
             wizardError = error.localizedDescription

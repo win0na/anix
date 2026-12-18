@@ -112,6 +112,12 @@ struct QuickSettingsView: View {
                 Text("No active config repository.")
                     .foregroundStyle(.secondary)
             }
+            NavigationLink {
+                ConfigRepositorySettingsView()
+            } label: {
+                Label("Manage Repositories", systemImage: "folder.badge.gearshape")
+            }
+            .accessibilityIdentifier("config-repositories-link")
         }
     }
 }
