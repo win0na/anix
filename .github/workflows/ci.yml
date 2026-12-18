@@ -135,11 +135,13 @@ jobs:
         run: |
           set -euo pipefail
           cd dist/bootstrap
-          echo "$(jq -r .archive_sha256 manifest.json)  bootstrap.tar.gz" | sha256sum -c -
           tmp=$(mktemp -d)
-          tar -xzf bootstrap.tar.gz -C "$tmp"
+          gzip -dc bootstrap.tar.gz > "$tmp/bootstrap.tar"
+          echo "$(jq -r .archive_sha256 manifest.json)  $tmp/bootstrap.tar" | sha256sum -c -
+          mkdir -p "$tmp/extract"
+          tar -xf "$tmp/bootstrap.tar" -C "$tmp/extract"
           jq -r '.files[].path' manifest.json | while IFS= read -r file; do
-            test -e "$tmp/$file" || { echo "missing $file" >&2; exit 1; }
+            test -e "$tmp/extract/$file" || { echo "missing $file" >&2; exit 1; }
           done
           echo "bootstrap archive matches its manifest"
       - name: Push the bootstrap to Cachix
@@ -161,19 +163,23 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Select Xcode 27
+      - name: Select Xcode
         run: |
-          # The hosted image moves; prefer 27.2 and fall back to the newest 27.x.
-          xcode=$(compgen -G "/Applications/Xcode_27*.app" | sort -V | tail -1)
+          # Prefer Xcode 27 when the hosted image has it, otherwise use the
+          # newest installed Xcode; the project targets iOS 26.
+          xcode=$(compgen -G "/Applications/Xcode_27*.app" | sort -V | tail -1 || true)
+          if [ -z "$xcode" ]; then
+            xcode=$(compgen -G "/Applications/Xcode_*.app" | sort -V | tail -1 || true)
+          fi
           if [ -z "$xcode" ]; then
             compgen -G "/Applications/Xcode*.app" >&2 || true
-            echo "no Xcode 27 image is installed" >&2
+            echo "no Xcode image is installed" >&2
             exit 1
           fi
           echo "selecting $xcode"
           sudo xcode-select -s "$xcode"
           xcodebuild -version | tee "$RUNNER_TEMP/xcode.txt"
-          grep -q '^Xcode 27\.' "$RUNNER_TEMP/xcode.txt"
+          grep -Eq '^Xcode (26|27)\.' "$RUNNER_TEMP/xcode.txt"
       - name: Install XcodeGen
         run: |
           curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
@@ -369,19 +375,23 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Select Xcode 27
+      - name: Select Xcode
         run: |
-          # The hosted image moves; prefer 27.2 and fall back to the newest 27.x.
-          xcode=$(compgen -G "/Applications/Xcode_27*.app" | sort -V | tail -1)
+          # Prefer Xcode 27 when the hosted image has it, otherwise use the
+          # newest installed Xcode; the project targets iOS 26.
+          xcode=$(compgen -G "/Applications/Xcode_27*.app" | sort -V | tail -1 || true)
+          if [ -z "$xcode" ]; then
+            xcode=$(compgen -G "/Applications/Xcode_*.app" | sort -V | tail -1 || true)
+          fi
           if [ -z "$xcode" ]; then
             compgen -G "/Applications/Xcode*.app" >&2 || true
-            echo "no Xcode 27 image is installed" >&2
+            echo "no Xcode image is installed" >&2
             exit 1
           fi
           echo "selecting $xcode"
           sudo xcode-select -s "$xcode"
           xcodebuild -version | tee "$RUNNER_TEMP/xcode.txt"
-          grep -q '^Xcode 27\.' "$RUNNER_TEMP/xcode.txt"
+          grep -Eq '^Xcode (26|27)\.' "$RUNNER_TEMP/xcode.txt"
       - name: Install XcodeGen
         run: |
           curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
@@ -406,7 +416,10 @@ jobs:
           install -d apps/ios/Resources/Bootstrap
           install -m 0644 dist/bootstrap/bootstrap.tar.gz dist/bootstrap/manifest.json apps/ios/Resources/Bootstrap/
           install -m 0644 dist/bootstrap/BootstrapManifest.generated.swift apps/ios/Sources/AnixCore/Generated/
-          echo "$(jq -r .archive_sha256 dist/bootstrap/manifest.json)  apps/ios/Resources/Bootstrap/bootstrap.tar.gz" | shasum -a 256 -c -
+          tarfile=$(mktemp)
+          gzip -dc apps/ios/Resources/Bootstrap/bootstrap.tar.gz > "$tarfile"
+          echo "$(jq -r .archive_sha256 dist/bootstrap/manifest.json)  $tarfile" | shasum -a 256 -c -
+          rm -f "$tarfile"
           grep -F "archiveSHA256 = \"$(jq -r .archive_sha256 dist/bootstrap/manifest.json)\"" apps/ios/Sources/AnixCore/Generated/BootstrapManifest.generated.swift
       - name: Generate the project
         run: xcodegen generate --spec apps/ios/project.yml

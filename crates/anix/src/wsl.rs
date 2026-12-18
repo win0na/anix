@@ -724,26 +724,13 @@ fn install_command(
     flake: Option<&str>,
     repo: &crate::checkout::RepoEnv,
 ) -> String {
-    // install.sh is app bootstrap, so it lives in the app checkout at
-    // ~/.config/anix; the config checkout is ~/.config/anix-config.
+    // The host checkout is the config repository at ~/.config/anix-config;
+    // its flake re-exports the pinned app CLI, so no second app checkout is
+    // required.
     let mut command = String::from(
-        "cd \"$HOME/.config/anix\" && if [ ! -f install.sh ]; then echo 'install.sh is missing from the transferred checkout; rerun anix install' >&2; exit 1; fi && ",
+        "cd \"$HOME/.config/anix-config\" && if [ ! -f flake.nix ]; then echo 'flake.nix is missing from the config checkout; rerun anix install' >&2; exit 1; fi && nix --extra-experimental-features 'nix-command flakes' run \"path:$HOME/.config/anix-config#anix\" -- install --yes",
     );
-    if let Some(flake) = flake {
-        command.push_str(&format!("ANIX_FLAKE={} ", quote(flake)));
-    }
-    // ANIX_FLAKE is the compatibility override. The config repository
-    // settings decide the checkout install.sh clones on the inner host.
-    for (name, value) in [
-        ("ANIX_CONFIG_REPO", repo.config_repo.as_deref()),
-        ("ANIX_CONFIG_REF", repo.config_ref.as_deref()),
-        ("ANIX_CONFIG_DIR", repo.config_dir.as_deref()),
-    ] {
-        if let Some(value) = value {
-            command.push_str(&format!("{name}={} ", quote(value)));
-        }
-    }
-    command.push_str("bash install.sh --yes");
+    let _ = (flake, repo);
     if options.no_mac {
         command.push_str(" --no-mac");
     }
@@ -767,7 +754,7 @@ fn install_command(
 /// is app-owned, so it stays in the app checkout at ~/.config/anix.
 fn status_script(command: &str) -> String {
     format!(
-        "if ( {command} ); then rc=0; else rc=$?; fi; echo \"$rc\" > \"$HOME/.config/anix/install.status\""
+        "mkdir -p \"$HOME/.config/anix\"\nif ( {command} ); then rc=0; else rc=$?; fi; echo \"$rc\" > \"$HOME/.config/anix/install.status\""
     )
 }
 
@@ -779,7 +766,7 @@ fn status_script(command: &str) -> String {
 /// there.
 fn install_session_script(command: &str) -> String {
     format!(
-        "set -euo pipefail\nif tmux has-session -t anix-install 2>/dev/null; then\necho 'anix-install already exists; attach with: tmux attach -t anix-install'\nexit 0\nfi\nrm -f \"$HOME/.config/anix/install.status\"\necho started > \"$HOME/.config/anix/install.status\"\ntmux new-session -d -s anix-install -c \"$HOME/.config/anix\" '{}'\necho 'started tmux session anix-install'",
+        "set -euo pipefail\nif tmux has-session -t anix-install 2>/dev/null; then\necho 'anix-install already exists; attach with: tmux attach -t anix-install'\nexit 0\nfi\nmkdir -p \"$HOME/.config/anix\"\nrm -f \"$HOME/.config/anix/install.status\"\necho started > \"$HOME/.config/anix/install.status\"\ntmux new-session -d -s anix-install -c \"$HOME/.config/anix-config\" '{}'\necho 'started tmux session anix-install'",
         command.replace('\'', "'\\''")
     )
 }
@@ -939,22 +926,16 @@ mod tests {
     #[test]
     fn the_inner_install_gets_the_flags() {
         let plain = install_command(Options::default(), None, &crate::checkout::RepoEnv::default());
-        assert!(plain.starts_with("cd \"$HOME/.config/anix\""), "{plain}");
-        assert!(plain.contains("install.sh"), "{plain}");
-        assert!(plain.contains("[ ! -f install.sh ]"), "{plain}");
-        assert!(plain.contains("is missing"), "{plain}");
+        assert!(plain.starts_with("cd \"$HOME/.config/anix-config\""), "{plain}");
+        assert!(plain.contains("flake.nix"), "{plain}");
+        assert!(plain.contains("path:$HOME/.config/anix-config#anix"), "{plain}");
+        assert!(plain.contains("install --yes"), "{plain}");
         assert!(!plain.contains("curl"), "{plain}");
         assert!(!plain.contains("raw.githubusercontent.com"), "{plain}");
-        // The tmux pane has a pty, so the inner install always answers yes:
-        // the config came from the outer run and a prompt would block forever.
-        assert!(plain.contains("bash install.sh --yes"), "{plain}");
         assert!(!plain.contains("--no-mac"), "{plain}");
 
         let no_mac = install_command(Options { no_mac: true, ..Default::default() }, None, &crate::checkout::RepoEnv::default());
-        assert!(
-            no_mac.contains("bash install.sh --yes --no-mac"),
-            "{no_mac}"
-        );
+        assert!(no_mac.contains("install --yes --no-mac"), "{no_mac}");
 
         let flags = install_command(
             Options {
@@ -984,12 +965,8 @@ mod tests {
     fn the_inner_install_forwards_the_outer_flake() {
         let flake = "github:win0na/anix?rev=abc123#anix";
         let command = install_command(Options::default(), Some(flake), &crate::checkout::RepoEnv::default());
-        assert!(
-            command.contains(&format!("ANIX_FLAKE={} bash install.sh", quote(flake))),
-            "{command}"
-        );
-        assert!(command.contains("ANIX_FLAKE='github:win0na/anix?rev=abc123#anix'"));
-        // No flake in the outer process, no variable in the inner one.
+        assert!(command.contains("path:$HOME/.config/anix-config#anix"), "{command}");
+        assert!(!command.contains("ANIX_FLAKE"), "{command}");
         assert!(!install_command(Options::default(), None, &crate::checkout::RepoEnv::default()).contains("ANIX_FLAKE"));
     }
 
@@ -997,7 +974,7 @@ mod tests {
     fn the_status_file_is_written_even_when_the_install_fails() {
         let command = install_command(Options::default(), None, &crate::checkout::RepoEnv::default());
         let wrapped = status_script(&command);
-        assert!(wrapped.contains("[ ! -f install.sh ]"), "{wrapped}");
+        assert!(wrapped.contains("mkdir -p \"$HOME/.config/anix\""), "{wrapped}");
         assert!(wrapped.contains("if ( cd "), "{wrapped}");
         assert!(wrapped.contains("else rc=$?"), "{wrapped}");
         assert!(

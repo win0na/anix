@@ -95,9 +95,9 @@ $ProgressPreference = 'SilentlyContinue'
 $env:WSL_UTF8 = '1'
 function Say([string]$Message) { Write-Host "==> $Message" }
 function Fail([string]$Message) { Write-Host "error: $Message" -ForegroundColor Red; exit 1 }
-# Tailscale, Firewall, and KeepAlive only touch the Windows side; the other
-# actions run the config flake's CLI.
-if (-not $Flake -and $Action -notin @('Tailscale', 'Firewall', 'KeepAlive')) {
+# Only Install runs the config flake's CLI; Import, Interop, Tailscale,
+# Firewall, KeepAlive, and Tssh touch only the Windows side.
+if (-not $Flake -and $Action -eq 'Install') {
   Fail 'no config repository: pass -ConfigRepo or set ANIX_CONFIG_REPO (or -Flake/ANIX_FLAKE for an existing checkout)'
 }
 if ($NoTailscale -and $Action -eq 'Tailscale') {
