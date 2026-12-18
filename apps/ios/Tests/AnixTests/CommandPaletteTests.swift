@@ -57,8 +57,8 @@ struct CommandPaletteTests {
 
     @Test func everyTokenMustMatchAndOrderIsStable() {
         let entries = entries
-        let filtered = CommandPalette.filter("switch work", entries: entries)
-        #expect(filtered.map(\.action) == [.switchWorkspace(work.id)])
+        let filtered = CommandPalette.filter("switch main", entries: entries)
+        #expect(filtered.map(\.action) == [.switchWorkspace(main.id)])
         #expect(CommandPalette.filter("files terminal", entries: entries).isEmpty)
     }
 
