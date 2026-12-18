@@ -784,6 +784,7 @@ function Get-AnixLoginState([string]$Name, [string]$Login) {
   'Unknown'
 }
 function Invoke-Install {
+  $nixConfig = "experimental-features = nix-command flakes`nextra-substituters = https://anix.cachix.org`nextra-trusted-public-keys = anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k="
   $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'; & wsl.exe --update | Out-Host
   if ($LASTEXITCODE -ne 0) { Write-Warning 'wsl --update failed; continuing with the installed WSL' }
   $ErrorActionPreference = $saved
@@ -880,7 +881,7 @@ function Invoke-Install {
     $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     & wsl.exe -d $Distro -u root -- /run/current-system/sw/bin/rm -rf /root/.config/anix /root/.config/anix-config 2>$null | Out-Null
     $ErrorActionPreference = $saved
-    $provisionEnv = @("ANIX_FLAKE=$Flake")
+    $provisionEnv = @("ANIX_FLAKE=$Flake", "NIX_CONFIG=$nixConfig")
     if ($ConfigRepo) { $provisionEnv += "ANIX_CONFIG_REPO=$ConfigRepo" }
     if ($ConfigRef) { $provisionEnv += "ANIX_CONFIG_REF=$ConfigRef" }
     $provision = @('-d', $Distro, '-u', 'root', '--', '/run/current-system/sw/bin/env') + $provisionEnv + @(
@@ -908,7 +909,7 @@ function Invoke-Install {
     if ($LASTEXITCODE -ne 0) { $runAs = $anixUser }
   }
   Say "running anix install as $runAs"
-  $installEnv = @("ANIX_FLAKE=$Flake")
+  $installEnv = @("ANIX_FLAKE=$Flake", "NIX_CONFIG=$nixConfig")
   if ($ConfigRepo) { $installEnv += "ANIX_CONFIG_REPO=$ConfigRepo" }
   if ($ConfigRef) { $installEnv += "ANIX_CONFIG_REF=$ConfigRef" }
   if ($ConfigDir) { $installEnv += "ANIX_CONFIG_DIR=$ConfigDir" }

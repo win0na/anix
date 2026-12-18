@@ -27,7 +27,7 @@ struct UnlinkedRuntimeController: RuntimeControlling {
 }
 
 struct UnlinkedBootstrapService: BootstrapServicing {
-    func run(progress: @escaping @Sendable (BootstrapProgress) async -> Void) async throws {
+    func run(progress: @escaping @concurrent @Sendable (BootstrapProgress) async -> Void) async throws {
         await progress(BootstrapProgress(fraction: 0, message: "Waiting for the anix runtime bridge"))
         throw AnixServiceError("The embedded bootstrap is not linked in this build.")
     }

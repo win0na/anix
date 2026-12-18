@@ -1613,22 +1613,23 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
         bail!("could not create /var/lib/anix-build for the Nix build directory");
     }
     let log = crate::commands::state_log("install.log");
-    let ran = ui.run_log_label(
-        "sudo",
-        &[
-            "env",
-            "TMPDIR=/var/lib/anix-tmp",
-            "nixos-rebuild",
-            "switch",
-            "--flake",
-            &flake,
-            "--option",
-            "build-dir",
-            "/var/lib/anix-build",
-        ],
-        &log,
-        "rebuilding anix",
-    )?;
+    let mut args = vec!["env".to_string(), "TMPDIR=/var/lib/anix-tmp".to_string()];
+    if let Ok(config) = env::var("NIX_CONFIG") {
+        if !config.trim().is_empty() {
+            args.push(format!("NIX_CONFIG={config}"));
+        }
+    }
+    args.extend([
+        "nixos-rebuild".to_string(),
+        "switch".to_string(),
+        "--flake".to_string(),
+        flake.clone(),
+        "--option".to_string(),
+        "build-dir".to_string(),
+        "/var/lib/anix-build".to_string(),
+    ]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let ran = ui.run_log_label("sudo", &arg_refs, &log, "rebuilding anix")?;
     drop(staged);
     match ran.code() {
         Some(0) => {}

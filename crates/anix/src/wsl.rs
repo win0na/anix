@@ -28,6 +28,15 @@ const IMAGE_URL: &str =
     "https://github.com/nix-community/NixOS-WSL/releases/download/2605.7.2/nixos.wsl";
 const IMAGE_SHA: &str = "e7180ad555fdcb8e1e057e2ef056de467603a5e502ff8531053738371be3f6b9";
 
+const CACHE_URL: &str = "https://anix.cachix.org";
+const CACHE_KEY: &str = "anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k=";
+
+fn nix_config() -> String {
+    format!(
+        "experimental-features = nix-command flakes\nextra-substituters = {CACHE_URL}\nextra-trusted-public-keys = {CACHE_KEY}"
+    )
+}
+
 /// The image to import. `install.ps1` defaults to the same pin, and the import
 /// below passes the resolved URL and digest explicitly, so the script and this
 /// crate cannot drift apart. A blank value falls back to the constant.
@@ -414,7 +423,8 @@ fn first_switch_script(stage: &str) -> String {
     // `/var/tmp`. TMPDIR covers nixos-rebuild's own Python temporaries, which
     // would otherwise still land on the tmpfs `/tmp`.
     format!(
-        "set -euo pipefail\nrm -rf {stage} && install -d -m 700 {stage}\ntrap 'rm -rf {stage}' EXIT\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo install -d -m 700 /var/lib/anix-tmp && sudo install -d -m 755 /var/lib/anix-build && sudo env \"PATH=/nix/var/nix/profiles/default/bin:$PATH\" TMPDIR=/var/lib/anix-tmp NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:{stage}#anix --option build-dir /var/lib/anix-build"
+        "set -euo pipefail\nrm -rf {stage} && install -d -m 700 {stage}\ntrap 'rm -rf {stage}' EXIT\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo install -d -m 700 /var/lib/anix-tmp && sudo install -d -m 755 /var/lib/anix-build && sudo env \"PATH=/nix/var/nix/profiles/default/bin:$PATH\" TMPDIR=/var/lib/anix-tmp NIX_CONFIG='{config}' nixos-rebuild boot --flake path:{stage}#anix --option build-dir /var/lib/anix-build",
+        config = nix_config()
     )
 }
 
@@ -727,8 +737,9 @@ fn install_command(
     // The host checkout is the config repository at ~/.config/anix-config;
     // its flake re-exports the pinned app CLI, so no second app checkout is
     // required.
-    let mut command = String::from(
-        "cd \"$HOME/.config/anix-config\" && if [ ! -f flake.nix ]; then echo 'flake.nix is missing from the config checkout; rerun anix install' >&2; exit 1; fi && nix --extra-experimental-features 'nix-command flakes' run \"path:$HOME/.config/anix-config#anix\" -- install --yes",
+    let mut command = format!(
+        "cd \"$HOME/.config/anix-config\" && if [ ! -f flake.nix ]; then echo 'flake.nix is missing from the config checkout; rerun anix install' >&2; exit 1; fi && NIX_CONFIG=\"{config}\" nix --extra-experimental-features 'nix-command flakes' run \"path:$HOME/.config/anix-config#anix\" -- install --yes",
+        config = nix_config()
     );
     let _ = (flake, repo);
     if options.no_mac {

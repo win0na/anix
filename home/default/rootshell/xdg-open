@@ -89,7 +89,8 @@ fallback() {
   for candidate in /run/current-system/sw/bin/xdg-open /usr/bin/xdg-open /usr/local/bin/xdg-open; do
     [[ -x $candidate ]] || continue
     [[ $(canonical "$candidate") == "$self" ]] && continue
-    exec "$candidate" "$1"
+    "$candidate" "$1"
+    exit $?
   done
   if command -v open >/dev/null 2>&1; then
     exec open "$1"
