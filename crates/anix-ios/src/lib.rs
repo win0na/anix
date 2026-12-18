@@ -13,6 +13,7 @@
 //! panic aborts the process rather than being caught.
 
 pub mod abi;
+pub mod capabilities;
 mod ffi;
 mod host;
 mod session;
@@ -21,6 +22,11 @@ mod session;
 mod test_image;
 
 pub use abi::{AnixRunOutcome, AnixStatus};
+pub use capabilities::{
+    probe, CapabilityReason, CapabilityReport, CapabilityStatus, Distribution, Entitlement,
+    EntitlementKeyError, Fallback, Feature, HardwareLimits, MemoryTier, Permission,
+    PermissionState, ProvisioningProfile, RuntimeProbe,
+};
 pub use ffi::{
     anix_session_create, anix_session_destroy, anix_session_exit_status,
     anix_session_read_output, anix_session_request_exit, anix_session_run,
