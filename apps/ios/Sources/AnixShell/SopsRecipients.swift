@@ -119,7 +119,9 @@ public struct SopsRecipientRoster: Equatable, Sendable {
     }
 
     private static func validatedHostName(_ hostName: String) throws -> String {
-        let host = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = hostName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
         guard !host.isEmpty else { throw SopsRecipientError.emptyHostName }
         return host
     }

@@ -53,6 +53,7 @@ struct SopsRecipientsTests {
         }
 
         let rotated = try roster.rotate(hostName: "APHONE", publicKey: keyP)
+        #expect(rotated.hostName == "aphone")
         #expect(rotated.publicKey == keyP)
         #expect(roster.recipients.count == 1)
         #expect(roster.recipient(forHost: "aphone")?.publicKey == keyP)
