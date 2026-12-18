@@ -12,6 +12,7 @@ struct TopPanel: View {
     @Environment(\.dismissWindow) private var dismissWindow
 
     @Binding var isQuickSettingsPresented: Bool
+    @Binding var isCommandPalettePresented: Bool
 
     private var sceneActions: SceneActions {
         SceneActions(openWindow: openWindow, dismissWindow: dismissWindow)
@@ -91,6 +92,18 @@ struct TopPanel: View {
                 text: memoryText,
                 accessibilityLabel: "Memory"
             )
+
+            Button {
+                isCommandPalettePresented = true
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut("k", modifiers: .command)
+            .accessibilityLabel("Command palette")
+            .accessibilityIdentifier("commandPaletteButton")
 
             Button {
                 isQuickSettingsPresented = true

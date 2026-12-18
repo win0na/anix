@@ -12,6 +12,7 @@ struct DesktopScene: View {
     @Binding var isHostManagerPresented: Bool
     @Binding var isFilesBrowserPresented: Bool
     @Binding var isTerminalPresented: Bool
+    @Binding var isCommandPalettePresented: Bool
 
     private var sceneActions: SceneActions {
         SceneActions(openWindow: openWindow, dismissWindow: dismissWindow)
@@ -23,7 +24,8 @@ struct DesktopScene: View {
 
             VStack(spacing: 0) {
                 TopPanel(
-                    isQuickSettingsPresented: $isQuickSettingsPresented
+                    isQuickSettingsPresented: $isQuickSettingsPresented,
+                    isCommandPalettePresented: $isCommandPalettePresented
                 )
                 .padding(.horizontal, 12)
                 .padding(.top, 8)

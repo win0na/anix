@@ -23,6 +23,17 @@ final class AnixUITests: XCTestCase {
             "the dock terminal button did not appear"
         )
 
+        let paletteButton = app.buttons["Command palette"]
+        XCTAssertTrue(
+            paletteButton.waitForExistence(timeout: 10),
+            "the command palette button did not appear"
+        )
+        paletteButton.tap()
+        XCTAssertTrue(
+            app.staticTexts["Open Launcher"].waitForExistence(timeout: 10),
+            "the command palette did not list commands"
+        )
+
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = "launch"
         attachment.lifetime = .keepAlways

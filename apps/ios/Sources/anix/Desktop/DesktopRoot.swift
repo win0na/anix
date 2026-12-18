@@ -19,6 +19,7 @@ struct DesktopRoot: View {
     @State private var isHostManagerPresented = false
     @State private var isFilesBrowserPresented = false
     @State private var isTerminalPresented = false
+    @State private var isCommandPalettePresented = false
 
     var body: some View {
         Group {
@@ -35,7 +36,8 @@ struct DesktopRoot: View {
                     isQuickSettingsPresented: $isQuickSettingsPresented,
                     isHostManagerPresented: $isHostManagerPresented,
                     isFilesBrowserPresented: $isFilesBrowserPresented,
-                    isTerminalPresented: $isTerminalPresented
+                    isTerminalPresented: $isTerminalPresented,
+                    isCommandPalettePresented: $isCommandPalettePresented
                 )
             }
         }
@@ -62,6 +64,16 @@ struct DesktopRoot: View {
         }
         .sheet(isPresented: $isTerminalPresented) {
             TerminalTabsView(service: model.terminal)
+        }
+        .sheet(isPresented: $isCommandPalettePresented) {
+            CommandPaletteView(
+                isLauncherVisible: $isLauncherVisible,
+                isQuickSettingsPresented: $isQuickSettingsPresented,
+                isHostManagerPresented: $isHostManagerPresented,
+                isFilesBrowserPresented: $isFilesBrowserPresented,
+                isTerminalPresented: $isTerminalPresented
+            )
+            .environment(model)
         }
     }
 
