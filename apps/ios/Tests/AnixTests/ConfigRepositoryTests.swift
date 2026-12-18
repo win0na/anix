@@ -91,5 +91,3 @@ struct ConfigRepositoryTests {
     }
 }
 #endif
-PY
-git status --short; rg -n 'configRepositories\.' apps/ios/Sources/AnixShell/AppModel.swift apps/ios/Sources | head -40
