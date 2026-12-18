@@ -1504,7 +1504,7 @@ impl VfsError {
             Self::NotSupported => errno::ENOTSUP,
             Self::PermissionDenied => errno::EPERM,
             Self::WouldBlock => errno::EAGAIN,
-            Self::Io(err) => err.raw_os_error().unwrap_or(errno::EIO),
+            Self::Io(err) => err.raw_os_error().map(errno::from_host).unwrap_or(errno::EIO),
         }
     }
 }

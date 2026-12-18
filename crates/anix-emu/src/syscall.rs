@@ -164,6 +164,77 @@ pub mod errno {
     pub const EALREADY: i32 = 114;
     /// Operation now in progress.
     pub const EINPROGRESS: i32 = 115;
+
+    /// Translate a host errno value into the aarch64 Linux guest errno.
+    ///
+    /// On Linux both numbers are already the same. On Darwin the numeric
+    /// values differ, so guest-visible errors must be translated or a macOS
+    /// host returns Darwin numbers to Linux programs.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub fn from_host(code: i32) -> i32 {
+        if code == libc::EPERM { return EPERM; }
+        if code == libc::ENOENT { return ENOENT; }
+        if code == libc::ESRCH { return ESRCH; }
+        if code == libc::EINTR { return EINTR; }
+        if code == libc::EIO { return EIO; }
+        if code == libc::ENXIO { return ENXIO; }
+        if code == libc::E2BIG { return E2BIG; }
+        if code == libc::ENOEXEC { return ENOEXEC; }
+        if code == libc::EBADF { return EBADF; }
+        if code == libc::ECHILD { return ECHILD; }
+        if code == libc::EAGAIN { return EAGAIN; }
+        if code == libc::ENOMEM { return ENOMEM; }
+        if code == libc::EACCES { return EACCES; }
+        if code == libc::EFAULT { return EFAULT; }
+        if code == libc::EEXIST { return EEXIST; }
+        if code == libc::EXDEV { return EXDEV; }
+        if code == libc::ENODEV { return ENODEV; }
+        if code == libc::ENOTDIR { return ENOTDIR; }
+        if code == libc::EISDIR { return EISDIR; }
+        if code == libc::EINVAL { return EINVAL; }
+        if code == libc::EMFILE { return EMFILE; }
+        if code == libc::ENOTTY { return ENOTTY; }
+        if code == libc::EFBIG { return EFBIG; }
+        if code == libc::ENOSPC { return ENOSPC; }
+        if code == libc::ESPIPE { return ESPIPE; }
+        if code == libc::EROFS { return EROFS; }
+        if code == libc::EPIPE { return EPIPE; }
+        if code == libc::ERANGE { return ERANGE; }
+        if code == libc::ENOSYS { return ENOSYS; }
+        if code == libc::ENOTEMPTY { return ENOTEMPTY; }
+        if code == libc::ELOOP { return ELOOP; }
+        if code == libc::ENODATA { return ENODATA; }
+        if code == libc::ENOTSOCK { return ENOTSOCK; }
+        if code == libc::EDESTADDRREQ { return EDESTADDRREQ; }
+        if code == libc::EMSGSIZE { return EMSGSIZE; }
+        if code == libc::EPROTOTYPE { return EPROTOTYPE; }
+        if code == libc::ENOPROTOOPT { return ENOPROTOOPT; }
+        if code == libc::EPROTONOSUPPORT { return EPROTONOSUPPORT; }
+        if code == libc::ESOCKTNOSUPPORT { return ESOCKTNOSUPPORT; }
+        if code == libc::ENOTSUP || code == libc::EOPNOTSUPP { return ENOTSUP; }
+        if code == libc::EAFNOSUPPORT { return EAFNOSUPPORT; }
+        if code == libc::EADDRINUSE { return EADDRINUSE; }
+        if code == libc::EADDRNOTAVAIL { return EADDRNOTAVAIL; }
+        if code == libc::ENETDOWN { return ENETDOWN; }
+        if code == libc::ENETUNREACH { return ENETUNREACH; }
+        if code == libc::ECONNABORTED { return ECONNABORTED; }
+        if code == libc::ECONNRESET { return ECONNRESET; }
+        if code == libc::ENOBUFS { return ENOBUFS; }
+        if code == libc::EISCONN { return EISCONN; }
+        if code == libc::ENOTCONN { return ENOTCONN; }
+        if code == libc::ETIMEDOUT { return ETIMEDOUT; }
+        if code == libc::ECONNREFUSED { return ECONNREFUSED; }
+        if code == libc::EHOSTUNREACH { return EHOSTUNREACH; }
+        if code == libc::EALREADY { return EALREADY; }
+        if code == libc::EINPROGRESS { return EINPROGRESS; }
+        EIO
+    }
+
+    /// Host errno passthrough on Linux, where guest and host values match.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    pub fn from_host(code: i32) -> i32 {
+        code
+    }
 }
 
 /// aarch64 Linux system call numbers implemented by the runtime.
@@ -1643,7 +1714,7 @@ fn sys_brk(process: &mut Process, requested: u64) -> i64 {
 
 fn io_errno(err: &io::Error) -> i32 {
     if let Some(code) = err.raw_os_error() {
-        return code;
+        return errno::from_host(code);
     }
     match err.kind() {
         io::ErrorKind::WouldBlock => errno::EAGAIN,
