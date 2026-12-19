@@ -153,4 +153,119 @@ final class AnixUITests: XCTestCase {
             "the created host did not appear in the host list"
         )
     }
+
+    func testProvisionHostFlow() throws {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-anixFixture",
+            "-anixSkipBootstrap",
+            "-anixFixtureInventory",
+        ]
+        app.launch()
+
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the shell did not appear"
+        )
+
+        let managementButton = app.buttons["managementSidebarButton"]
+        if managementButton.waitForExistence(timeout: 3) {
+            managementButton.tap()
+        } else {
+            let more = app.buttons["More"]
+            XCTAssertTrue(
+                more.waitForExistence(timeout: 10),
+                "the compact more menu did not appear"
+            )
+            more.tap()
+            let management = app.buttons["Management"]
+            XCTAssertTrue(
+                management.waitForExistence(timeout: 10),
+                "the compact management item did not appear"
+            )
+            management.tap()
+        }
+
+        let hostManager = app.buttons["management-host-manager"]
+        XCTAssertTrue(
+            hostManager.waitForExistence(timeout: 10),
+            "the host manager link did not appear"
+        )
+        hostManager.tap()
+
+        let provision = app.buttons["provision-host"]
+        XCTAssertTrue(
+            provision.waitForExistence(timeout: 10),
+            "the provision host button did not appear"
+        )
+        provision.tap()
+
+        func reveal(_ element: XCUIElement, swipingUp: Bool = true) {
+            if !element.waitForExistence(timeout: 3) {
+                if swipingUp { app.swipeUp() } else { app.swipeDown() }
+            }
+            XCTAssertTrue(element.waitForExistence(timeout: 10), "field did not appear")
+            if !element.isHittable {
+                if swipingUp { app.swipeUp() } else { app.swipeDown() }
+            }
+            XCTAssertTrue(element.isHittable, "field stayed offscreen")
+        }
+
+        func waitUntilEnabled(_ element: XCUIElement) {
+            let enabled = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "isEnabled == true"),
+                object: element
+            )
+            XCTAssertEqual(
+                XCTWaiter().wait(for: [enabled], timeout: 10),
+                .completed,
+                "the button stayed disabled"
+            )
+        }
+
+        let hostName = app.textFields["provisioning-hostname"]
+        reveal(hostName, swipingUp: false)
+        hostName.tap()
+        hostName.typeText("aprovhost")
+
+        let diskPath = app.textFields["provisioning-disk-path"]
+        reveal(diskPath)
+        diskPath.tap()
+        diskPath.typeText("/dev/disk0")
+
+        let preflight = app.buttons["provisioning-preflight"]
+        reveal(preflight)
+        waitUntilEnabled(preflight)
+        preflight.tap()
+
+        let trustKey = app.buttons["provisioning-trust-key"]
+        reveal(trustKey, swipingUp: false)
+        trustKey.tap()
+
+        let confirmHost = app.textFields["provisioning-confirm-host"]
+        reveal(confirmHost, swipingUp: false)
+        confirmHost.tap()
+        confirmHost.typeText("aprovhost")
+
+        let confirmDisk = app.textFields["provisioning-confirm-disk"]
+        reveal(confirmDisk)
+        confirmDisk.tap()
+        confirmDisk.typeText("/dev/disk0")
+
+        let start = app.buttons["provisioning-start"]
+        reveal(start)
+        waitUntilEnabled(start)
+        start.tap()
+
+        XCTAssertTrue(
+            app.staticTexts["Provisioning complete"].waitForExistence(timeout: 15),
+            "the provisioning flow did not complete"
+        )
+        XCTAssertTrue(
+            app.staticTexts.matching(
+                NSPredicate(format: "label CONTAINS 'anix-installer.sh'")
+            ).firstMatch.waitForExistence(timeout: 10),
+            "the verified installer was not shown"
+        )
+    }
 }
