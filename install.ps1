@@ -16,6 +16,15 @@ param(
   [string]$ImageUrl = 'https://github.com/nix-community/NixOS-WSL/releases/download/2605.7.2/nixos.wsl',
   [string]$ImageSha256 = 'e7180ad555fdcb8e1e057e2ef056de467603a5e502ff8531053738371be3f6b9',
   [string]$User = $env:USERNAME,
+  # The config repository the install clones. The environment variables mirror
+  # the flags, as they do for install.sh.
+  [string]$ConfigRepo = $env:ANIX_CONFIG_REPO,
+  [string]$ConfigRef = $env:ANIX_CONFIG_REF,
+  [string]$ConfigDir = $env:ANIX_CONFIG_DIR,
+  [Alias('Host')]
+  [string]$HostName = $env:ANIX_HOST,
+  [switch]$DryRun,
+  # Compatibility override for a checkout or flake ref.
   [string]$Flake = $env:ANIX_FLAKE,
   [string]$SelfUrl = 'https://raw.githubusercontent.com/win0na/anix/main/install.ps1',
   # Set by Invoke-Elevated: the Windows account that asked for elevation.
@@ -35,7 +44,20 @@ $existing = @($env:PSModulePath -split ';' | Where-Object {
     $_ -and -not $_.StartsWith('/') -and (Test-Path -LiteralPath $_)
 })
 $env:PSModulePath = (@($builtin) + $existing | Select-Object -Unique) -join ';'
-if (-not $Flake) { $Flake = 'github:win0na/anix' }
+# No repository is compiled in. A github repository (or path) can be turned
+# into a flake ref nix fetches directly; other URLs need -Flake.
+if ($ConfigRepo) {
+  $repo = $ConfigRepo
+  if ($repo -match '^https?://github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$') {
+    $repo = "github:$($matches[1])/$($matches[2])"
+  } elseif ($repo -match '^git@github\.com:([^/]+)/([^/]+?)(?:\.git)?$') {
+    $repo = "github:$($matches[1])/$($matches[2])"
+  }
+  if ($repo -match '^(github|path):') {
+    $Flake = $repo
+    if ($ConfigRef -and $Flake -match '^github:[^/]+/[^/]+$') { $Flake = "$Flake/$ConfigRef" }
+  }
+}
 $Flake = $Flake -replace '#.*$', ''
 # Elevation re-downloads install.ps1 when there is no script path, so a pinned
 # -Flake with the default -SelfUrl must fetch that ref, not main. A custom
@@ -73,8 +95,22 @@ $ProgressPreference = 'SilentlyContinue'
 $env:WSL_UTF8 = '1'
 function Say([string]$Message) { Write-Host "==> $Message" }
 function Fail([string]$Message) { Write-Host "error: $Message" -ForegroundColor Red; exit 1 }
+# Only Install runs the config flake's CLI; Import, Interop, Tailscale,
+# Firewall, KeepAlive, and Tssh touch only the Windows side.
+if (-not $Flake -and $Action -eq 'Install') {
+  Fail 'no config repository: pass -ConfigRepo or set ANIX_CONFIG_REPO (or -Flake/ANIX_FLAKE for an existing checkout)'
+}
 if ($NoTailscale -and $Action -eq 'Tailscale') {
   Fail '-NoTailscale cannot be combined with -Action Tailscale'
+}
+if ($DryRun) {
+  Say 'dry run: no WSL or file changes'
+  if ($ConfigRepo) { Say "config repository: $ConfigRepo" } else { Say 'config repository: (none)' }
+  if ($ConfigRef) { Say "config ref: $ConfigRef" }
+  if ($ConfigDir) { Say "config dir: $ConfigDir" } else { Say 'config dir: default (~/.config/anix-config)' }
+  if ($HostName) { Say "host: $HostName" }
+  Say "flake to run: $Flake"
+  exit 0
 }
 # A service or constrained token can report a null User. Without a SID the
 # temp-key ACL would be malformed, so stop with a clear message instead.
@@ -337,8 +373,13 @@ or install gsudo, cache one elevation with 'gsudo cache on', and rerun from SSH.
   }
   $forward = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath,
     '-Action', $Action, '-Distro', $Distro, '-Destination', $Destination,
-    '-ImageUrl', $ImageUrl, '-ImageSha256', $ImageSha256, '-User', $User, '-Flake', $Flake,
+    '-ImageUrl', $ImageUrl, '-ImageSha256', $ImageSha256, '-User', $User,
     '-SelfUrl', $SelfUrl, '-ExpectedSid', $sid)
+  if ($Flake) { $forward += @('-Flake', $Flake) }
+  if ($ConfigRepo) { $forward += @('-ConfigRepo', $ConfigRepo) }
+  if ($ConfigRef) { $forward += @('-ConfigRef', $ConfigRef) }
+  if ($ConfigDir) { $forward += @('-ConfigDir', $ConfigDir) }
+  if ($HostName) { $forward += @('-HostName', $HostName) }
   if ($AuthKeyFile -and -not $NoTailscale) { $forward += @('-AuthKeyFile', $AuthKeyFile) }
   if ($scriptSha) { $forward += @('-StagedSha256', $scriptSha) }
   if ($Yes) { $forward += '-Yes' }
@@ -746,6 +787,7 @@ function Get-AnixLoginState([string]$Name, [string]$Login) {
   'Unknown'
 }
 function Invoke-Install {
+  $nixConfig = "experimental-features = nix-command flakes`nextra-substituters = https://anix.cachix.org`nextra-trusted-public-keys = anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k="
   $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'; & wsl.exe --update | Out-Host
   if ($LASTEXITCODE -ne 0) { Write-Warning 'wsl --update failed; continuing with the installed WSL' }
   $ErrorActionPreference = $saved
@@ -836,13 +878,16 @@ function Invoke-Install {
   $runAs = $User
   if ($needsProvision) {
     Say "provisioning $anixUser in $Distro"
-    # A failed provision leaves /root/.config/anix behind; the next install with
+    # A failed provision leaves the root checkout behind; the next install with
     # a different -User would then hit "configures X, not Y". The checkout is
     # disposable: clear it before the run, and again after a success.
     $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    & wsl.exe -d $Distro -u root -- /run/current-system/sw/bin/rm -rf /root/.config/anix 2>$null | Out-Null
+    & wsl.exe -d $Distro -u root -- /run/current-system/sw/bin/rm -rf /root/.config/anix /root/.config/anix-config 2>$null | Out-Null
     $ErrorActionPreference = $saved
-    $provision = @('-d', $Distro, '-u', 'root', '--', '/run/current-system/sw/bin/env', "ANIX_FLAKE=$Flake",
+    $provisionEnv = @("ANIX_FLAKE=$Flake", "NIX_CONFIG=$nixConfig")
+    if ($ConfigRepo) { $provisionEnv += "ANIX_CONFIG_REPO=$ConfigRepo" }
+    if ($ConfigRef) { $provisionEnv += "ANIX_CONFIG_REF=$ConfigRef" }
+    $provision = @('-d', $Distro, '-u', 'root', '--', '/run/current-system/sw/bin/env') + $provisionEnv + @(
       '/run/current-system/sw/bin/nix',
       '--extra-experimental-features', 'nix-command flakes', 'run',
       "$Flake#anix", '--', 'install', '--provision-user', $anixUser, '--yes')
@@ -853,10 +898,10 @@ function Invoke-Install {
       $lines | Select-Object -Last 15 | ForEach-Object { Write-Host $_ }
       Fail "provisioning $anixUser failed; see the output above"
     }
-    # The root provision builds /root/.config/anix; a second Windows user on
-    # this distro would inherit that checkout. Remove only that path.
+    # The root provision builds a checkout under /root; a second Windows user on
+    # this distro would inherit it. Remove only those paths.
     $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    & wsl.exe -d $Distro -u root -- /run/current-system/sw/bin/rm -rf /root/.config/anix 2>$null | Out-Null
+    & wsl.exe -d $Distro -u root -- /run/current-system/sw/bin/rm -rf /root/.config/anix /root/.config/anix-config 2>$null | Out-Null
     $ErrorActionPreference = $saved
     & wsl.exe --terminate $Distro | Out-Null
     $runAs = $anixUser
@@ -867,7 +912,11 @@ function Invoke-Install {
     if ($LASTEXITCODE -ne 0) { $runAs = $anixUser }
   }
   Say "running anix install as $runAs"
-  $installEnv = @("ANIX_FLAKE=$Flake")
+  $installEnv = @("ANIX_FLAKE=$Flake", "NIX_CONFIG=$nixConfig")
+  if ($ConfigRepo) { $installEnv += "ANIX_CONFIG_REPO=$ConfigRepo" }
+  if ($ConfigRef) { $installEnv += "ANIX_CONFIG_REF=$ConfigRef" }
+  if ($ConfigDir) { $installEnv += "ANIX_CONFIG_DIR=$ConfigDir" }
+  if ($HostName) { $installEnv += "ANIX_HOST=$HostName" }
   if ($AuthKeyFile -and -not $NoTailscale) {
     if (-not (Test-Path -LiteralPath $AuthKeyFile -PathType Leaf)) {
       Fail "-AuthKeyFile $AuthKeyFile does not exist or is not a file"
@@ -895,6 +944,7 @@ function Invoke-Install {
   if ($Yes) { $install += '--yes' }
   if ($NoMac) { $install += '--no-mac' }
   if ($NoTailscale) { $install += '--no-tailscale' }
+  if ($HostName) { $install += @('--host', $HostName) }
   # Windows PowerShell 5.1 turns native stderr into ErrorRecords under
   # $ErrorActionPreference='Stop'; one nix warning would abort the install.
   # An interactive run must inherit stdio: piping through ForEach-Object waits

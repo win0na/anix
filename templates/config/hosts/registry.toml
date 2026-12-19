@@ -1,0 +1,9 @@
+# The roles and modules hosts/inventory.toml may reference. A module maps its
+# name to a path relative to the config repository.
+roles = ["dev", "desktop", "wsl", "ios-userland", "tailscale-endpoint"]
+
+[modules]
+base = "modules/base"
+desktop = "modules/desktop"
+dev = "modules/dev"
+ios-userland = "modules/ios-userland"

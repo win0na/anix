@@ -37,9 +37,10 @@ behavior belongs. A how-to links to it instead of explaining it.
 | `reference.md` | generated | - |
 
 `./scripts/check.sh` fails a page over its ceiling. `reference.md` and this page
-are exempt. A line ceiling tracks structure and a word ceiling tracks content,
-so a page with more headings and lists can grow in lines without growing in
-words.
+are exempt. `ios-rescope-plan.md` is an active working plan and has no line or
+word ceiling; the Vale voice gate and typo checks still apply to it. A line
+ceiling tracks structure and a word ceiling tracks content, so a page with more
+headings and lists can grow in lines without growing in words.
 
 ## Enforcement
 

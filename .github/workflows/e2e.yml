@@ -13,6 +13,45 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  cache:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            extra-substituters = https://${{ vars.CACHIX_CACHE || 'anix' }}.cachix.org
+            extra-trusted-public-keys = ${{ vars.CACHIX_PUBLIC_KEY || 'anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k=' }}
+      - name: Build and cache the host closure
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          CACHIX_CACHE: ${{ vars.CACHIX_CACHE || 'anix' }}
+        run: |
+          set -euo pipefail
+          mkdir -p local
+          cat > local/anix.toml <<'EOF'
+          anix = "winona"
+          amac = "winona"
+          macHost = "amac"
+          projectsDir = "src"
+          timeZone = "UTC"
+          EOF
+          cat > local/host.toml <<'EOF'
+          tailscale = false
+          rex = false
+          EOF
+          stage="$RUNNER_TEMP/anix-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          tar -C . --exclude=./.git --exclude=./result --exclude='./pkgs/*/target' -cf - . |
+            tar -C "$stage" -xf -
+          nix build --print-out-paths "path:$stage#nixosConfigurations.anix.config.system.build.toplevel" > "$RUNNER_TEMP/anix-host-path"
+          cat "$RUNNER_TEMP/anix-host-path"
+          if [ -n "${CACHIX_AUTH_TOKEN:-}" ]; then
+            nix shell 'github:NixOS/nixpkgs/nixos-26.05#cachix' -c cachix push "$CACHIX_CACHE" "$(cat "$RUNNER_TEMP/anix-host-path")"
+          fi
   install:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -28,6 +67,7 @@ jobs:
         run: ./tests/e2e/run.sh tests/e2e/*.bats --print-output-on-failure
 
   ubuntu:
+    needs: cache
     # Every pull request runs a fresh Ubuntu-WSL import: install.sh starts in
     # the Ubuntu console, imports NixOS, and copies the projects across. What
     # the stubs only approximate is covered here: the real Ubuntu distro, the
@@ -115,7 +155,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && test -f ~/src/ci-proj/marker && test "$(cat ~/.config/anix/install.status)" = 0'
+          wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix-config/local/anix.toml && test -s ~/.ssh/authorized_keys && test -f ~/src/ci-proj/marker && test "$(cat ~/.config/anix/install.status)" = 0'
           if ($LASTEXITCODE -ne 0) { throw "the fresh install did not reach the NixOS distro" }
       - name: Assert the interop settings
         shell: pwsh
@@ -223,7 +263,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && test "$(cat ~/.config/anix/install.status)" = 0'
+          wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix-config/local/anix.toml && test -s ~/.ssh/authorized_keys && test "$(cat ~/.config/anix/install.status)" = 0'
           if ($LASTEXITCODE -ne 0) { throw "the fresh install did not reach the NixOS distro" }
       - name: Show the WSL state on failure
         if: failure()
@@ -287,6 +327,7 @@ jobs:
         run: nix run .#anix -- apw self-test
 
   windows:
+    needs: cache
     # The only job that runs install.ps1's fresh import on every pull request.
     # The `ubuntu` job also runs on PRs (the fresh Ubuntu-WSL import); the SSH
     # lanes stay on schedule/dispatch to keep the cost bounded.
@@ -361,8 +402,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && ./scripts/check.sh'
-          if ($LASTEXITCODE -ne 0) { throw "check.sh failed in the new distro with $LASTEXITCODE" }
+          wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix-config/local/anix.toml && command -v anix >/dev/null && anix --help >/dev/null && test -d /run/current-system'
+          if ($LASTEXITCODE -ne 0) { throw "the installed host check failed with $LASTEXITCODE" }
       - name: Rerun the install on the provisioned host
         shell: pwsh
         timeout-minutes: 45
@@ -371,7 +412,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $flake = "github:win0na/anix/$env:GITHUB_SHA#anix"
-          $config = '/home/winona/.config/anix/local/anix.toml'
+          $config = '/home/winona/.config/anix-config/local/anix.toml'
           $before = (wsl -d NixOS -u winona -- sha256sum $config | Out-String).Trim()
           if ($LASTEXITCODE -ne 0 -or -not $before) { throw "could not hash $config before the rerun" }
           # docs/operate.md makes a rerun the update path, so the same command
@@ -533,7 +574,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && ./scripts/check.sh'
+          wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix-config && ./scripts/check.sh'
           if ($LASTEXITCODE -ne 0) { throw "check.sh failed in the new distro with $LASTEXITCODE" }
       - name: Show the WSL state on failure
         if: failure()

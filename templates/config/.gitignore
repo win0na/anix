@@ -1,0 +1,6 @@
+# Host overrides and secrets live here; never commit them.
+local/
+
+# Nix build output.
+result
+result-*

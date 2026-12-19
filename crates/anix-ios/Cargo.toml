@@ -1,0 +1,13 @@
+[package]
+name = "anix-ios"
+version = "0.1.0"
+edition = "2021"
+description = "iOS FFI and Swift bindings"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "anix_ios"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+anix-emu = { path = "../anix-emu" }
