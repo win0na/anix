@@ -698,11 +698,21 @@ public final class AppModel {
     public func migrateLegacySecrets(_ request: SecretMigrationRequest) async -> Bool {
         secretMigrationError = nil
         do {
-            secretMigrationReceipt = try await secretMigration.migrate(request)
+            let receipt = try await secretMigration.migrate(request)
+            secretMigrationReceipt = receipt
+            recordAudit(
+                .secretsMigrated,
+                details: [
+                    "hosts": receipt.verifiedHosts.sorted().joined(separator: ","),
+                    "files": "\(receipt.writtenFiles.count)",
+                ]
+            )
             return true
         } catch {
-            secretMigrationError = (error as? LocalizedError)?.errorDescription
+            let message = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
+            secretMigrationError = message
+            recordAudit(.secretsMigrationFailed, details: ["reason": message])
             return false
         }
     }

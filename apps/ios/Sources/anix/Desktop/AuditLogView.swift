@@ -76,6 +76,8 @@ struct AuditLogView: View {
         case .secretRevealed: "eye"
         case .deviceKeyCreated: "key"
         case .repositorySwitched: "folder.badge.gearshape"
+        case .secretsMigrated: "arrow.triangle.branch"
+        case .secretsMigrationFailed: "exclamationmark.triangle"
         }
     }
 }

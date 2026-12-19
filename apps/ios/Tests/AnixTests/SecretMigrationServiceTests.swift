@@ -82,6 +82,11 @@ struct SecretMigrationServiceTests {
         )
         let requests = await service.requests
         #expect(requests == [request])
+        #expect(model.auditTrail.events.count == 1)
+        let event = model.auditTrail.events[0]
+        #expect(event.action == .secretsMigrated)
+        #expect(event.details["hosts"] == "amac,awsl")
+        #expect(event.details["files"] == "2")
     }
 
     @Test func invalidPlanReportsLocalizedErrorAndNoReceipt() async {
@@ -105,6 +110,11 @@ struct SecretMigrationServiceTests {
         )
         let requests = await service.requests
         #expect(requests == [invalid])
+        #expect(model.auditTrail.events.last?.action == .secretsMigrationFailed)
+        #expect(
+            model.auditTrail.events.last?.details["reason"]
+                == "The secret hcli-api-key names unknown host ghost."
+        )
     }
 
     @Test func backendFailurePreservesReceiptAndReportsError() async {

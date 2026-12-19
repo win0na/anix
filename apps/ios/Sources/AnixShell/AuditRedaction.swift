@@ -11,6 +11,8 @@ public enum AuditAction: String, CaseIterable, Codable, Sendable {
     case secretRevealed
     case deviceKeyCreated
     case repositorySwitched
+    case secretsMigrated
+    case secretsMigrationFailed
 
     public var label: String {
         switch self {
@@ -23,6 +25,8 @@ public enum AuditAction: String, CaseIterable, Codable, Sendable {
         case .secretRevealed: "Secret revealed"
         case .deviceKeyCreated: "Device age key created"
         case .repositorySwitched: "Config repository switched"
+        case .secretsMigrated: "Legacy secrets migrated"
+        case .secretsMigrationFailed: "Legacy secret migration failed"
         }
     }
 }
