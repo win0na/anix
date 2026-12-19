@@ -373,4 +373,74 @@ final class AnixUITests: XCTestCase {
             "Quick Settings did not open from the compact hub"
         )
     }
+
+    func testSecretBrokerApprovalFlow() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-anixFixture", "-anixSkipBootstrap", "-anixFixtureInventory"]
+        app.launch()
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the shell did not appear"
+        )
+
+        let managementButton = app.buttons["managementSidebarButton"]
+        if managementButton.waitForExistence(timeout: 3) {
+            managementButton.tap()
+        } else {
+            let more = app.buttons["More"]
+            XCTAssertTrue(more.waitForExistence(timeout: 10), "the compact more menu did not appear")
+            more.tap()
+            let management = app.buttons["Management"]
+            XCTAssertTrue(
+                management.waitForExistence(timeout: 10),
+                "the compact management item did not appear"
+            )
+            management.tap()
+        }
+
+        func scrollPanelUp() {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.72))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.32))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+
+        func revealInPanel(_ element: XCUIElement, message: String) {
+            var swipes = 0
+            while !element.exists && swipes < 6 {
+                scrollPanelUp()
+                swipes += 1
+                _ = element.waitForExistence(timeout: 2)
+            }
+            XCTAssertTrue(element.waitForExistence(timeout: 10), message)
+            while !element.isHittable && swipes < 10 {
+                scrollPanelUp()
+                swipes += 1
+            }
+            XCTAssertTrue(element.isHittable, "\(message) (stayed offscreen)")
+        }
+
+        let brokerLink = app.buttons["management-secret-broker"]
+        revealInPanel(brokerLink, message: "the secret broker link did not appear")
+        brokerLink.tap()
+        XCTAssertTrue(
+            app.navigationBars["Secret Broker"].waitForExistence(timeout: 15),
+            "the secret broker did not open"
+        )
+
+        let approve = app.buttons["broker-approve"]
+        revealInPanel(approve, message: "the approve button did not appear")
+        approve.tap()
+
+        let token = app.staticTexts["broker-capability-token"]
+        revealInPanel(token, message: "the issued capability token did not appear")
+        XCTAssertTrue(token.exists)
+
+        let redeem = app.buttons["broker-redeem"]
+        revealInPanel(redeem, message: "the redeem button did not appear")
+        redeem.tap()
+
+        let redemption = app.staticTexts["broker-redemption"]
+        revealInPanel(redemption, message: "the redemption result did not appear")
+        XCTAssertEqual(redemption.label, "Authorized. The capability is consumed.")
+    }
 }
