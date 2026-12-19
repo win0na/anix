@@ -11,6 +11,7 @@ struct QuickSettingsView: View {
         NavigationStack {
             Form {
                 runtimeSection
+                defaultsSection
                 bootstrapSection
                 deviceSection
                 secretsSection
@@ -57,6 +58,17 @@ struct QuickSettingsView: View {
                 Label("Runtime Settings", systemImage: "slider.horizontal.3")
             }
             .accessibilityIdentifier("runtime-settings-link")
+        }
+    }
+
+    private var defaultsSection: some View {
+        Section("Account Defaults") {
+            NavigationLink {
+                AccountDefaultsView(store: model.accountDefaults)
+            } label: {
+                Label("Account Defaults", systemImage: "person.text.rectangle")
+            }
+            .accessibilityIdentifier("account-defaults-link")
         }
     }
 

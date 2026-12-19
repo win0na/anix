@@ -1566,6 +1566,82 @@ public actor FixtureSopsRecipientService: SopsRecipientServicing {
     }
 }
 
+// MARK: - Account defaults
+
+public struct FixtureAccountDefaultsBehavior: Equatable, Sendable {
+    public var failsLoad: Bool
+    public var failsSave: Bool
+    public var failsSync: Bool
+
+    public init(failsLoad: Bool = false, failsSave: Bool = false, failsSync: Bool = false) {
+        self.failsLoad = failsLoad
+        self.failsSave = failsSave
+        self.failsSync = failsSync
+    }
+}
+
+/// Deterministic account defaults store for tests and debug builds.
+public actor FixtureAccountDefaultsStore: AccountDefaultsStoring {
+    private var document: AccountDefaultsDocument
+    private let remote: AccountDefaultsDocument
+    private let availability: AccountDefaultsSyncAvailability
+    private let behavior: FixtureAccountDefaultsBehavior
+
+    public private(set) var loadCount = 0
+    public private(set) var saveRequests: [AccountDefaultsDocument] = []
+    public private(set) var syncRequests: [AccountDefaultsDocument] = []
+
+    public init(
+        document: AccountDefaultsDocument = AccountDefaultsDocument(),
+        remote: AccountDefaultsDocument = AccountDefaultsDocument(),
+        availability: AccountDefaultsSyncAvailability = .localOnly(
+            reason: AccountDefaultsSync.localOnlyReason
+        ),
+        behavior: FixtureAccountDefaultsBehavior = FixtureAccountDefaultsBehavior()
+    ) {
+        self.document = document
+        self.remote = remote
+        self.availability = availability
+        self.behavior = behavior
+    }
+
+    public var currentDocument: AccountDefaultsDocument {
+        document
+    }
+
+    public func load() async throws -> AccountDefaultsDocument {
+        loadCount += 1
+        if behavior.failsLoad {
+            throw AnixServiceError("The fixture account defaults could not be loaded.")
+        }
+        return document
+    }
+
+    public func save(_ document: AccountDefaultsDocument) async throws {
+        saveRequests.append(document)
+        if behavior.failsSave {
+            throw AnixServiceError("The fixture account defaults could not be saved.")
+        }
+        self.document = document
+    }
+
+    public func syncAvailability() async -> AccountDefaultsSyncAvailability {
+        availability
+    }
+
+    public func sync(local: AccountDefaultsDocument) async throws -> AccountDefaultsSyncResult {
+        syncRequests.append(local)
+        if behavior.failsSync {
+            throw AnixServiceError("The fixture account defaults could not be synced.")
+        }
+        return try AccountDefaultsSync.reconcile(
+            local: local,
+            remote: remote,
+            iCloudEntitled: availability.isAvailable
+        )
+    }
+}
+
 // MARK: - Container
 
 /// Wires fixture services from debug launch arguments.
@@ -1586,6 +1662,7 @@ public struct FixtureContainer {
     public let sopsRecipients: FixtureSopsRecipientService
     public let runtimeSettings: FixtureRuntimeSettingsService
     public let capabilities: FixtureCapabilityProbe
+    public let accountDefaults: FixtureAccountDefaultsStore
 
     public init(
         arguments: [String] = ProcessInfo.processInfo.arguments,
@@ -1622,6 +1699,14 @@ public struct FixtureContainer {
         self.capabilities = FixtureCapabilityProbe(
             profile: options.fixtureDeveloperSigned ? .developerSigned : .freeSideload
         )
+        self.accountDefaults = FixtureAccountDefaultsStore(
+            document: options.skipBootstrap
+                ? Self.makeAccountDefaults(at: clock.now)
+                : AccountDefaultsDocument(),
+            availability: AccountDefaultsSync.availability(
+                iCloudEntitled: options.fixtureDeveloperSigned
+            )
+        )
     }
 
     public func makeModel() -> AppModel {
@@ -1654,7 +1739,8 @@ public struct FixtureContainer {
             hostProvisioning: hostProvisioning,
             sopsRecipients: sopsRecipients,
             runtimeSettings: runtimeSettings,
-            capabilities: capabilities
+            capabilities: capabilities,
+            accountDefaults: accountDefaults
         )
 
         if options.skipBootstrap {
@@ -1663,6 +1749,21 @@ public struct FixtureContainer {
         }
 
         return model
+    }
+
+    private static func makeAccountDefaults(at date: Date) -> AccountDefaultsDocument {
+        var document = AccountDefaultsDocument()
+        document.set(.string("wi"), for: .linuxLogin, at: date)
+        document.set(.string("wi"), for: .macLogin, at: date)
+        document.set(.string("~/projects"), for: .projectsDir, at: date)
+        document.set(.string("UTC"), for: .timeZone, at: date)
+        document.set(.strings(["desktop"]), for: .modules, at: date)
+        document.set(
+            .stringMap(["home": "secrets/aphone.yaml"]),
+            for: .secretReferences,
+            at: date
+        )
+        return document
     }
 
     private static func makeHosts(networkAvailable: Bool) -> [HostSummary] {

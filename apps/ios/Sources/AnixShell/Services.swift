@@ -341,6 +341,43 @@ public struct UnavailableSopsRecipientService: SopsRecipientServicing {
     }
 }
 
+// MARK: - Account defaults
+
+/// Loads, saves, and syncs the account defaults document.
+///
+/// The real implementation stores defaults in local app settings and syncs
+/// through iCloud only when the signed app has the entitlement.
+public protocol AccountDefaultsStoring: Sendable {
+    func load() async throws -> AccountDefaultsDocument
+    func save(_ document: AccountDefaultsDocument) async throws
+    func syncAvailability() async -> AccountDefaultsSyncAvailability
+    func sync(local: AccountDefaultsDocument) async throws -> AccountDefaultsSyncResult
+}
+
+/// A placeholder account defaults store used until the app services are linked.
+public struct UnavailableAccountDefaultsStore: AccountDefaultsStoring {
+    private static let unavailableMessage =
+        "The account defaults service is not linked in this build."
+
+    public init() {}
+
+    public func load() async throws -> AccountDefaultsDocument {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func save(_ document: AccountDefaultsDocument) async throws {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func syncAvailability() async -> AccountDefaultsSyncAvailability {
+        AccountDefaultsSync.availability(iCloudEntitled: false)
+    }
+
+    public func sync(local: AccountDefaultsDocument) async throws -> AccountDefaultsSyncResult {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+}
+
 // MARK: - Platform services
 
 /// A testable wall clock.

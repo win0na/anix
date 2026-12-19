@@ -27,6 +27,7 @@ public final class AppModel {
     public let sopsRecipients: any SopsRecipientServicing
     public let runtimeSettings: any RuntimeSettingsServicing
     public let capabilities: any CapabilityProbing
+    public let accountDefaults: any AccountDefaultsStoring
 
     // MARK: Launch and first-run state
 
@@ -94,7 +95,8 @@ public final class AppModel {
         hostProvisioning: any HostProvisioningServicing = UnavailableHostProvisioningService(),
         sopsRecipients: any SopsRecipientServicing = UnavailableSopsRecipientService(),
         runtimeSettings: any RuntimeSettingsServicing = UnavailableRuntimeSettingsService(),
-        capabilities: any CapabilityProbing = UnavailableCapabilityProbe()
+        capabilities: any CapabilityProbing = UnavailableCapabilityProbe(),
+        accountDefaults: any AccountDefaultsStoring = UnavailableAccountDefaultsStore()
     ) {
         self.runtime = runtime
         self.bootstrap = bootstrap
@@ -110,6 +112,7 @@ public final class AppModel {
         self.sopsRecipients = sopsRecipients
         self.runtimeSettings = runtimeSettings
         self.capabilities = capabilities
+        self.accountDefaults = accountDefaults
         self.deviceKind = deviceKind
         self.biometricsEnabled = biometricsEnabled
         self.deviceHostName = deviceKind.defaultHostName

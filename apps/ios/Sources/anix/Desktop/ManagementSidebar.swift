@@ -13,6 +13,7 @@ struct ManagementSidebar: View {
             List {
                 hostsSection
                 repositorySection
+                defaultsSection
                 secretsSection
                 runtimeSection
             }
@@ -65,6 +66,17 @@ struct ManagementSidebar: View {
                 Label("Manage Repositories", systemImage: "folder.badge.gearshape")
             }
             .accessibilityIdentifier("management-repositories")
+        }
+    }
+
+    private var defaultsSection: some View {
+        Section("Account Defaults") {
+            NavigationLink {
+                AccountDefaultsView(store: model.accountDefaults)
+            } label: {
+                Label("Account Defaults", systemImage: "person.text.rectangle")
+            }
+            .accessibilityIdentifier("management-account-defaults")
         }
     }
 
