@@ -116,6 +116,10 @@ final class AnixUITests: XCTestCase {
             "the host manager link did not appear"
         )
         hostManager.tap()
+        XCTAssertTrue(
+            app.navigationBars["Hosts"].waitForExistence(timeout: 20),
+            "the host manager sheet did not appear"
+        )
 
         let newHost = app.buttons["new-host"]
         XCTAssertTrue(
@@ -192,6 +196,10 @@ final class AnixUITests: XCTestCase {
             "the host manager link did not appear"
         )
         hostManager.tap()
+        XCTAssertTrue(
+            app.navigationBars["Hosts"].waitForExistence(timeout: 20),
+            "the host manager sheet did not appear"
+        )
 
         let provision = app.buttons["provision-host"]
         XCTAssertTrue(
@@ -296,6 +304,10 @@ final class AnixUITests: XCTestCase {
         let hostManager = app.buttons["management-host-manager"]
         XCTAssertTrue(hostManager.waitForExistence(timeout: 10), "the host manager link did not appear")
         hostManager.tap()
+        XCTAssertTrue(
+            app.navigationBars["Hosts"].waitForExistence(timeout: 20),
+            "the host manager sheet did not appear"
+        )
 
         let enroll = app.buttons["enroll-host"]
         XCTAssertTrue(enroll.waitForExistence(timeout: 10), "the enroll host button did not appear")
