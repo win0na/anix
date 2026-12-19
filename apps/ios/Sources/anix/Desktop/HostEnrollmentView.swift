@@ -113,6 +113,7 @@ struct HostEnrollmentView: View {
                     .font(.caption.monospaced())
                     .textSelection(.enabled)
                     .privacySensitive()
+                    .accessibilityIdentifier("enrollment-join-token")
             }
         }
     }

@@ -268,4 +268,67 @@ final class AnixUITests: XCTestCase {
             "the verified installer was not shown"
         )
     }
+
+    func testHostEnrollmentFlow() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-anixFixture", "-anixSkipBootstrap", "-anixFixtureInventory"]
+        app.launch()
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the shell did not appear"
+        )
+
+        let managementButton = app.buttons["managementSidebarButton"]
+        if managementButton.waitForExistence(timeout: 3) {
+            managementButton.tap()
+        } else {
+            let more = app.buttons["More"]
+            XCTAssertTrue(more.waitForExistence(timeout: 10), "the compact more menu did not appear")
+            more.tap()
+            let management = app.buttons["Management"]
+            XCTAssertTrue(
+                management.waitForExistence(timeout: 10),
+                "the compact management item did not appear"
+            )
+            management.tap()
+        }
+
+        let hostManager = app.buttons["management-host-manager"]
+        XCTAssertTrue(hostManager.waitForExistence(timeout: 10), "the host manager link did not appear")
+        hostManager.tap()
+
+        let enroll = app.buttons["enroll-host"]
+        XCTAssertTrue(enroll.waitForExistence(timeout: 10), "the enroll host button did not appear")
+        enroll.tap()
+
+        func reveal(_ element: XCUIElement) {
+            if !element.waitForExistence(timeout: 3) {
+                app.swipeUp()
+            }
+            XCTAssertTrue(element.waitForExistence(timeout: 10), "field did not appear")
+            if !element.isHittable {
+                app.swipeUp()
+            }
+            XCTAssertTrue(element.isHittable, "field stayed offscreen")
+        }
+
+        let sshKey = app.textFields["enrollment-ssh-key"]
+        reveal(sshKey)
+        sshKey.tap()
+        sshKey.typeText("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA")
+
+        let ageKey = app.textFields["enrollment-age-key"]
+        reveal(ageKey)
+        ageKey.tap()
+        ageKey.typeText("age1" + String(repeating: "q", count: 58))
+
+        let issue = app.buttons["enrollment-issue"]
+        reveal(issue)
+        issue.tap()
+
+        XCTAssertTrue(
+            app.staticTexts["enrollment-join-token"].waitForExistence(timeout: 10),
+            "the generated join token did not appear"
+        )
+    }
 }
