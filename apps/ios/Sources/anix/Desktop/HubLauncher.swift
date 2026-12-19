@@ -54,6 +54,7 @@ struct HubLauncher: View {
                             Button("Quick Settings", systemImage: "gearshape") {
                                 isQuickSettingsPresented = true
                             }
+                            .accessibilityIdentifier("compactMenuQuickSettings")
                             Button("Host Manager", systemImage: "server.rack") {
                                 isHostManagerPresented = true
                             }

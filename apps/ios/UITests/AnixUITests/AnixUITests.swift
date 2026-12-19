@@ -362,7 +362,7 @@ final class AnixUITests: XCTestCase {
         )
 
         more.tap()
-        let quickSettings = app.buttons["Quick Settings"]
+        let quickSettings = app.buttons["compactMenuQuickSettings"]
         XCTAssertTrue(
             quickSettings.waitForExistence(timeout: 10),
             "the compact quick settings item did not appear"
