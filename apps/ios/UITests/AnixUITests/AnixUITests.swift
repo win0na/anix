@@ -300,14 +300,22 @@ final class AnixUITests: XCTestCase {
         let enroll = app.buttons["enroll-host"]
         XCTAssertTrue(enroll.waitForExistence(timeout: 10), "the enroll host button did not appear")
         enroll.tap()
+        XCTAssertTrue(
+            app.navigationBars["Enroll Host"].waitForExistence(timeout: 20),
+            "the enrollment sheet did not appear"
+        )
 
         func reveal(_ element: XCUIElement) {
-            if !element.waitForExistence(timeout: 3) {
+            var swipes = 0
+            while !element.exists && swipes < 4 {
                 app.swipeUp()
+                swipes += 1
+                _ = element.waitForExistence(timeout: 3)
             }
             XCTAssertTrue(element.waitForExistence(timeout: 10), "field did not appear")
-            if !element.isHittable {
+            while !element.isHittable && swipes < 6 {
                 app.swipeUp()
+                swipes += 1
             }
             XCTAssertTrue(element.isHittable, "field stayed offscreen")
         }
