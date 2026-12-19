@@ -219,3 +219,20 @@ public enum SecretMigrationPlanner {
         return secrets.sorted()
     }
 }
+
+/// What the backend wrote and verified while applying a migration plan.
+public struct SecretMigrationReceipt: Equatable, Sendable {
+    public let plan: SecretMigrationPlan
+    public let writtenFiles: [String]
+    public let verifiedHosts: [String]
+
+    public init(
+        plan: SecretMigrationPlan,
+        writtenFiles: [String],
+        verifiedHosts: [String]
+    ) {
+        self.plan = plan
+        self.writtenFiles = writtenFiles
+        self.verifiedHosts = verifiedHosts
+    }
+}

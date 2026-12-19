@@ -25,6 +25,7 @@ public final class AppModel {
     public let hostHub: any HostHubServicing
     public let hostProvisioning: any HostProvisioningServicing
     public let hostCreation: any HostCreationServicing
+    public let secretMigration: any SecretMigrationServicing
     public let sopsRecipients: any SopsRecipientServicing
     public let runtimeSettings: any RuntimeSettingsServicing
     public let capabilities: any CapabilityProbing
@@ -62,6 +63,8 @@ public final class AppModel {
     public private(set) var hosts: [HostSummary] = []
     public private(set) var hostsState: LoadState = .idle
     public private(set) var hostCreationError: String?
+    public private(set) var secretMigrationReceipt: SecretMigrationReceipt?
+    public private(set) var secretMigrationError: String?
     public var activeHostID: HostSummary.ID?
     public private(set) var systemStatus: SystemStatus
     public private(set) var currentTime: Date
@@ -99,6 +102,7 @@ public final class AppModel {
         hostHub: any HostHubServicing = UnavailableHostHubService(),
         hostProvisioning: any HostProvisioningServicing = UnavailableHostProvisioningService(),
         hostCreation: any HostCreationServicing = UnavailableHostCreationService(),
+        secretMigration: any SecretMigrationServicing = UnavailableSecretMigrationService(),
         sopsRecipients: any SopsRecipientServicing = UnavailableSopsRecipientService(),
         runtimeSettings: any RuntimeSettingsServicing = UnavailableRuntimeSettingsService(),
         capabilities: any CapabilityProbing = UnavailableCapabilityProbe(),
@@ -116,6 +120,7 @@ public final class AppModel {
         self.hostHub = hostHub
         self.hostProvisioning = hostProvisioning
         self.hostCreation = hostCreation
+        self.secretMigration = secretMigration
         self.sopsRecipients = sopsRecipients
         self.runtimeSettings = runtimeSettings
         self.capabilities = capabilities
@@ -682,6 +687,21 @@ public final class AppModel {
             return true
         } catch {
             hostCreationError = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+            return false
+        }
+    }
+
+    /// Runs the legacy shared-secret migration and keeps the backend's
+    /// per-host write and verification receipt for review.
+    @discardableResult
+    public func migrateLegacySecrets(_ request: SecretMigrationRequest) async -> Bool {
+        secretMigrationError = nil
+        do {
+            secretMigrationReceipt = try await secretMigration.migrate(request)
+            return true
+        } catch {
+            secretMigrationError = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
             return false
         }

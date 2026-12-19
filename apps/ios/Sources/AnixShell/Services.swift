@@ -110,6 +110,19 @@ public struct UnavailableHostCreationService: HostCreationServicing {
     }
 }
 
+/// Moves legacy shared secrets into fresh per-host SOPS files.
+public protocol SecretMigrationServicing: Sendable {
+    func migrate(_ request: SecretMigrationRequest) async throws -> SecretMigrationReceipt
+}
+
+public struct UnavailableSecretMigrationService: SecretMigrationServicing {
+    public init() {}
+
+    public func migrate(_ request: SecretMigrationRequest) async throws -> SecretMigrationReceipt {
+        throw AnixServiceError("The secret migration service is not linked in this build.")
+    }
+}
+
 // MARK: - Files
 
 /// Lists and mutates files for the unified native file browser.
