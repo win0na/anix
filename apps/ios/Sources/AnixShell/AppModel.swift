@@ -24,6 +24,7 @@ public final class AppModel {
     public let terminal: any TerminalSessionServicing
     public let hostHub: any HostHubServicing
     public let hostProvisioning: any HostProvisioningServicing
+    public let hostCreation: any HostCreationServicing
     public let sopsRecipients: any SopsRecipientServicing
     public let runtimeSettings: any RuntimeSettingsServicing
     public let capabilities: any CapabilityProbing
@@ -58,6 +59,7 @@ public final class AppModel {
     public private(set) var runtimeState: RuntimeState = .unavailable
     public private(set) var hosts: [HostSummary] = []
     public private(set) var hostsState: LoadState = .idle
+    public private(set) var hostCreationError: String?
     public var activeHostID: HostSummary.ID?
     public private(set) var systemStatus: SystemStatus
     public private(set) var currentTime: Date
@@ -94,6 +96,7 @@ public final class AppModel {
         terminal: any TerminalSessionServicing = UnavailableTerminalService(),
         hostHub: any HostHubServicing = UnavailableHostHubService(),
         hostProvisioning: any HostProvisioningServicing = UnavailableHostProvisioningService(),
+        hostCreation: any HostCreationServicing = UnavailableHostCreationService(),
         sopsRecipients: any SopsRecipientServicing = UnavailableSopsRecipientService(),
         runtimeSettings: any RuntimeSettingsServicing = UnavailableRuntimeSettingsService(),
         capabilities: any CapabilityProbing = UnavailableCapabilityProbe(),
@@ -110,6 +113,7 @@ public final class AppModel {
         self.terminal = terminal
         self.hostHub = hostHub
         self.hostProvisioning = hostProvisioning
+        self.hostCreation = hostCreation
         self.sopsRecipients = sopsRecipients
         self.runtimeSettings = runtimeSettings
         self.capabilities = capabilities
@@ -571,6 +575,37 @@ public final class AppModel {
             }
         } catch {
             hostsState = .failed(error.localizedDescription)
+        }
+    }
+
+    /// Creates a host from a reviewed seed, validating the host name and
+    /// filling inventory-derived defaults without rewriting existing entries.
+    public func createHost(
+        defaults: HostCreationDefaults,
+        hostName: String,
+        kind: HostKind
+    ) async -> Bool {
+        hostCreationError = nil
+        do {
+            let seed = try HostCreationSeeder.seed(
+                defaults: defaults,
+                hostName: hostName,
+                kind: kind,
+                existingHostNames: hosts.map(\.name)
+            )
+            let created = try await hostCreation.createHost(seed)
+            if let index = hosts.firstIndex(where: { $0.id == created.id }) {
+                hosts[index] = created
+            } else {
+                hosts.append(created)
+            }
+            activeHostID = created.id
+            hostsState = .loaded
+            return true
+        } catch {
+            hostCreationError = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+            return false
         }
     }
 

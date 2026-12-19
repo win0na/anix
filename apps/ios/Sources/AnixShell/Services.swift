@@ -97,6 +97,19 @@ public protocol HostInventoryLoading: Sendable {
     func loadHosts() async throws -> [HostSummary]
 }
 
+/// Adds a new host entry and its seeded local preferences.
+public protocol HostCreationServicing: Sendable {
+    func createHost(_ seed: HostCreationSeed) async throws -> HostSummary
+}
+
+public struct UnavailableHostCreationService: HostCreationServicing {
+    public init() {}
+
+    public func createHost(_ seed: HostCreationSeed) async throws -> HostSummary {
+        throw AnixServiceError("The host creation service is not linked in this build.")
+    }
+}
+
 // MARK: - Files
 
 /// Lists and mutates files for the unified native file browser.

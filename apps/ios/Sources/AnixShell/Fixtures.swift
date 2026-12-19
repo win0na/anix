@@ -227,6 +227,23 @@ public struct FixtureHostInventory: HostInventoryLoading {
     }
 }
 
+public actor FixtureHostCreationService: HostCreationServicing {
+    public private(set) var seeds: [HostCreationSeed] = []
+    private let failureMessage: String?
+
+    public init(failureMessage: String? = nil) {
+        self.failureMessage = failureMessage
+    }
+
+    public func createHost(_ seed: HostCreationSeed) async throws -> HostSummary {
+        if let failureMessage {
+            throw AnixServiceError(failureMessage)
+        }
+        seeds.append(seed)
+        return HostSummary(name: seed.hostName, kind: seed.kind, status: .unknown)
+    }
+}
+
 public actor FixtureBiometricAuthorizer: BiometricAuthorizing {
     public private(set) var requests: [String] = []
     private let allows: Bool
@@ -1659,6 +1676,7 @@ public struct FixtureContainer {
     public let terminal: FixtureTerminalService
     public let hostHub: FixtureHostHubService
     public let hostProvisioning: FixtureHostProvisioningService
+    public let hostCreation: FixtureHostCreationService
     public let sopsRecipients: FixtureSopsRecipientService
     public let runtimeSettings: FixtureRuntimeSettingsService
     public let capabilities: FixtureCapabilityProbe
@@ -1692,6 +1710,7 @@ public struct FixtureContainer {
         self.terminal = FixtureTerminalService()
         self.hostHub = FixtureHostHubService(networkAvailable: !options.disableNetwork)
         self.hostProvisioning = FixtureHostProvisioningService()
+        self.hostCreation = FixtureHostCreationService()
         self.sopsRecipients = FixtureSopsRecipientService(
             recipients: options.skipBootstrap ? Self.makeSopsRecipients() : []
         )
@@ -1737,6 +1756,7 @@ public struct FixtureContainer {
             terminal: terminalService,
             hostHub: hostHub,
             hostProvisioning: hostProvisioning,
+            hostCreation: hostCreation,
             sopsRecipients: sopsRecipients,
             runtimeSettings: runtimeSettings,
             capabilities: capabilities,

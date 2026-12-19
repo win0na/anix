@@ -16,6 +16,7 @@ struct HostManagerView: View {
     @State private var isRebuildConfirmationPresented = false
     @State private var isProvisioningPresented = false
     @State private var isEnrollmentPresented = false
+    @State private var isHostCreationPresented = false
 
     init(service: any HostHubServicing) {
         _hub = State(initialValue: HostHubModel(service: service))
@@ -86,6 +87,10 @@ struct HostManagerView: View {
             )
                 .environment(model)
         }
+        .sheet(isPresented: $isHostCreationPresented) {
+            HostCreationView(accountDefaults: model.accountDefaults)
+                .environment(model)
+        }
         .sheet(isPresented: $isEnrollmentPresented) {
             HostEnrollmentView(
                 clock: SystemClock(),
@@ -110,6 +115,13 @@ struct HostManagerView: View {
         .accessibilityIdentifier("Hosts")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    isHostCreationPresented = true
+                } label: {
+                    Label("New Host", systemImage: "plus.square")
+                }
+                .accessibilityLabel("New host")
+                .accessibilityIdentifier("new-host")
                 Button {
                     isProvisioningPresented = true
                 } label: {
