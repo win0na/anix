@@ -326,9 +326,8 @@ final class AnixUITests: XCTestCase {
         reveal(issue)
         issue.tap()
 
-        XCTAssertTrue(
-            app.staticTexts["enrollment-join-token"].waitForExistence(timeout: 10),
-            "the generated join token did not appear"
-        )
+        let joinToken = app.staticTexts["enrollment-join-token"]
+        reveal(joinToken)
+        XCTAssertTrue(joinToken.exists, "the generated join token did not appear")
     }
 }
