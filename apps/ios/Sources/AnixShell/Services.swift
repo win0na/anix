@@ -123,6 +123,19 @@ public struct UnavailableSecretMigrationService: SecretMigrationServicing {
     }
 }
 
+/// Applies per-host recipient changes and rewraps affected secret files.
+public protocol SecretLifecycleServicing: Sendable {
+    func apply(_ plan: SecretLifecyclePlan) async throws -> SecretLifecycleReceipt
+}
+
+public struct UnavailableSecretLifecycleService: SecretLifecycleServicing {
+    public init() {}
+
+    public func apply(_ plan: SecretLifecyclePlan) async throws -> SecretLifecycleReceipt {
+        throw AnixServiceError("The secret lifecycle service is not linked in this build.")
+    }
+}
+
 // MARK: - Files
 
 /// Lists and mutates files for the unified native file browser.

@@ -45,6 +45,17 @@ public enum SecretLifecycleError: LocalizedError, Equatable, Sendable {
     }
 }
 
+/// Result of applying a recipient change to the secret repository.
+public struct SecretLifecycleReceipt: Equatable, Sendable {
+    public let plan: SecretLifecyclePlan
+    public let rewrittenFiles: [String]
+
+    public init(plan: SecretLifecyclePlan, rewrittenFiles: [String]) {
+        self.plan = plan
+        self.rewrittenFiles = rewrittenFiles
+    }
+}
+
 /// Plans recipient enrollment, rotation, and revocation with the file paths
 /// that must be created, rewrapped, or removed.
 public enum SecretLifecyclePlanner {

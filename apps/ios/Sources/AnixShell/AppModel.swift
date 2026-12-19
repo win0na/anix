@@ -26,6 +26,7 @@ public final class AppModel {
     public let hostProvisioning: any HostProvisioningServicing
     public let hostCreation: any HostCreationServicing
     public let secretMigration: any SecretMigrationServicing
+    public let secretLifecycle: any SecretLifecycleServicing
     public let sopsRecipients: any SopsRecipientServicing
     public let runtimeSettings: any RuntimeSettingsServicing
     public let capabilities: any CapabilityProbing
@@ -65,6 +66,9 @@ public final class AppModel {
     public private(set) var hostCreationError: String?
     public private(set) var secretMigrationReceipt: SecretMigrationReceipt?
     public private(set) var secretMigrationError: String?
+    public private(set) var secretLifecyclePlan: SecretLifecyclePlan?
+    public private(set) var secretLifecycleReceipt: SecretLifecycleReceipt?
+    public private(set) var secretLifecycleError: String?
     public var activeHostID: HostSummary.ID?
     public private(set) var systemStatus: SystemStatus
     public private(set) var currentTime: Date
@@ -103,6 +107,7 @@ public final class AppModel {
         hostProvisioning: any HostProvisioningServicing = UnavailableHostProvisioningService(),
         hostCreation: any HostCreationServicing = UnavailableHostCreationService(),
         secretMigration: any SecretMigrationServicing = UnavailableSecretMigrationService(),
+        secretLifecycle: any SecretLifecycleServicing = UnavailableSecretLifecycleService(),
         sopsRecipients: any SopsRecipientServicing = UnavailableSopsRecipientService(),
         runtimeSettings: any RuntimeSettingsServicing = UnavailableRuntimeSettingsService(),
         capabilities: any CapabilityProbing = UnavailableCapabilityProbe(),
@@ -121,6 +126,7 @@ public final class AppModel {
         self.hostProvisioning = hostProvisioning
         self.hostCreation = hostCreation
         self.secretMigration = secretMigration
+        self.secretLifecycle = secretLifecycle
         self.sopsRecipients = sopsRecipients
         self.runtimeSettings = runtimeSettings
         self.capabilities = capabilities
@@ -713,6 +719,26 @@ public final class AppModel {
                 ?? error.localizedDescription
             secretMigrationError = message
             recordAudit(.secretsMigrationFailed, details: ["reason": message])
+            return false
+        }
+    }
+
+    /// Applies a planned recipient enrollment, rotation, or revocation and
+    /// keeps the backend's receipt for the rewritten repository files.
+    @discardableResult
+    public func applySecretLifecycle(_ plan: SecretLifecyclePlan) async -> Bool {
+        secretLifecycleError = nil
+        do {
+            let receipt = try await secretLifecycle.apply(plan)
+            secretLifecyclePlan = plan
+            secretLifecycleReceipt = receipt
+            return true
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+            secretLifecycleError = message
+            secretLifecyclePlan = nil
+            secretLifecycleReceipt = nil
             return false
         }
     }
