@@ -13,7 +13,7 @@ struct SecretMigrationTests {
         [
             SecretMigrationHost(hostName: "awsl", recipientPublicKey: key("w")),
             SecretMigrationHost(hostName: "amac", recipientPublicKey: key("m")),
-            SecretMigrationHost(hostName: "amac-intel", recipientPublicKey: key("i")),
+            SecretMigrationHost(hostName: "amac-intel", recipientPublicKey: key("z")),
         ]
     }
 
