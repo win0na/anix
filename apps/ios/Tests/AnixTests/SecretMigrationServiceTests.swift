@@ -33,7 +33,7 @@ struct SecretMigrationServiceTests {
             legacySharedRecipient: key("q"),
             hosts: [
                 SecretMigrationHost(hostName: "awsl", recipientPublicKey: key("a")),
-                SecretMigrationHost(hostName: "amac", recipientPublicKey: key("b")),
+                SecretMigrationHost(hostName: "amac", recipientPublicKey: key("z")),
             ],
             legacySecrets: ["hcli-api-key", "tailscale-authkey"],
             usage: [
