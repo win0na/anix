@@ -45,6 +45,7 @@ public final class AppModel {
     public private(set) var isRecoveryCodeRevealed = false
     public private(set) var sopsRecipientList: [SopsRecipient] = []
     public private(set) var sopsRecipientError: String?
+    public private(set) var auditTrail = AuditTrail()
 
     /// The local device host name being edited in the wizard.
     public var deviceHostName: String
@@ -158,6 +159,24 @@ public final class AppModel {
         workspaces.flatMap(\.windows).first { $0.id == id }
     }
 
+    // MARK: Audit
+
+    /// Records one redacted action in the bounded local audit trail.
+    public func recordAudit(
+        _ action: AuditAction,
+        hostName: String = "",
+        details: [String: String] = [:]
+    ) {
+        auditTrail.record(
+            AuditEvent(
+                timestamp: clock.now,
+                action: action,
+                hostName: hostName,
+                details: details
+            )
+        )
+    }
+
     // MARK: Launch
 
     /// Runs once when the root view appears.
@@ -226,6 +245,13 @@ public final class AppModel {
             activeRepository = repository
             wizardError = nil
             configRepositoryError = nil
+            recordAudit(
+                .repositorySwitched,
+                details: [
+                    "repository": repository.displayName,
+                    "location": repository.location,
+                ]
+            )
         } catch {
             wizardError = error.localizedDescription
             configRepositoryError = error.localizedDescription
@@ -356,6 +382,11 @@ public final class AppModel {
             recoveryCode = try await secrets.generateDeviceAgeKey()
             hasDeviceAgeKey = await secrets.deviceAgeKeyState() == .present
             isRecoveryCodeRevealed = true
+            recordAudit(
+                .deviceKeyCreated,
+                hostName: deviceHostName,
+                details: ["biometrics": biometricsEnabled ? "enabled" : "disabled"]
+            )
         } catch {
             secretsError = error.localizedDescription
         }
@@ -379,6 +410,11 @@ public final class AppModel {
         do {
             recoveryCode = try await secrets.recoveryCode()
             isRecoveryCodeRevealed = true
+            recordAudit(
+                .secretRevealed,
+                hostName: deviceHostName,
+                details: ["purpose": "device age recovery code"]
+            )
         } catch {
             recoveryCode = nil
             isRecoveryCodeRevealed = false
@@ -406,7 +442,15 @@ public final class AppModel {
     public func addSopsRecipient(hostName: String, publicKey: String) async {
         sopsRecipientError = nil
         do {
-            _ = try await sopsRecipients.addRecipient(hostName: hostName, publicKey: publicKey)
+            let recipient = try await sopsRecipients.addRecipient(
+                hostName: hostName,
+                publicKey: publicKey
+            )
+            recordAudit(
+                .sopsRecipientChanged,
+                hostName: recipient.hostName,
+                details: ["operation": "add", "publicKey": recipient.publicKey]
+            )
             sopsRecipientList = try await sopsRecipients.recipients()
         } catch {
             sopsRecipientError = error.localizedDescription
@@ -416,7 +460,15 @@ public final class AppModel {
     public func rotateSopsRecipient(hostName: String, publicKey: String) async {
         sopsRecipientError = nil
         do {
-            _ = try await sopsRecipients.rotateRecipient(hostName: hostName, publicKey: publicKey)
+            let recipient = try await sopsRecipients.rotateRecipient(
+                hostName: hostName,
+                publicKey: publicKey
+            )
+            recordAudit(
+                .sopsRecipientChanged,
+                hostName: recipient.hostName,
+                details: ["operation": "rotate", "publicKey": recipient.publicKey]
+            )
             sopsRecipientList = try await sopsRecipients.recipients()
         } catch {
             sopsRecipientError = error.localizedDescription
@@ -427,6 +479,12 @@ public final class AppModel {
         sopsRecipientError = nil
         do {
             try await sopsRecipients.removeRecipient(hostName: hostName)
+            let canonical = hostName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            recordAudit(
+                .sopsRecipientChanged,
+                hostName: canonical,
+                details: ["operation": "remove"]
+            )
             sopsRecipientList = try await sopsRecipients.recipients()
         } catch {
             sopsRecipientError = error.localizedDescription

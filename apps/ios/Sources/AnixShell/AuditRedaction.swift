@@ -72,6 +72,9 @@ public enum AuditRedactor {
     }
 }
 
+/// Receives redacted audit actions from onboarding flows.
+public typealias AuditHandler = @MainActor (AuditAction, String, [String: String]) -> Void
+
 /// One redacted audit record.
 public struct AuditEvent: Codable, Equatable, Sendable, Identifiable {
     public let id: UUID

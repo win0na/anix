@@ -19,6 +19,7 @@ public final class HostEnrollmentModel {
     public private(set) var errorMessage: String?
 
     private let clock: any Clock
+    private let onAudit: AuditHandler?
 
     public init(
         clock: any Clock,
@@ -26,7 +27,8 @@ public final class HostEnrollmentModel {
         repositoryURL: String = "",
         repositoryRef: String = "main",
         sshPublicKey: String = "",
-        agePublicKey: String = ""
+        agePublicKey: String = "",
+        onAudit: AuditHandler? = nil
     ) {
         self.clock = clock
         self.hostName = hostName
@@ -34,6 +36,7 @@ public final class HostEnrollmentModel {
         self.repositoryRef = repositoryRef
         self.sshPublicKey = sshPublicKey
         self.agePublicKey = agePublicKey
+        self.onAudit = onAudit
     }
 
     public var sessions: [EnrollmentSession] {
@@ -63,6 +66,15 @@ public final class HostEnrollmentModel {
                 token: token
             )
             bundle = issued
+            onAudit?(
+                .bundleIssued,
+                issued.hostName,
+                [
+                    "repositoryURL": issued.configRepositoryURL,
+                    "repositoryRef": issued.configRepositoryRef,
+                    "joinToken": issued.joinToken,
+                ]
+            )
             return issued
         } catch {
             bundle = nil
@@ -81,6 +93,8 @@ public final class HostEnrollmentModel {
         let decision = ledger.consume(receipt, at: date ?? clock.now)
         lastDecision = decision
         if decision == .accepted {
+            let enrolledHost = receipt.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+            onAudit?(.hostEnrolled, enrolledHost, ["decision": "accepted"])
             receiptHostName = ""
             receiptTokenHash = ""
             errorMessage = nil

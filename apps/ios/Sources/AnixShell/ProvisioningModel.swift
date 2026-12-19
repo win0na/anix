@@ -54,13 +54,16 @@ public final class ProvisioningModel {
     public var confirmationDiskPath: String = ""
 
     private let service: any HostProvisioningServicing
+    private let onAudit: AuditHandler?
 
     public init(
         service: any HostProvisioningServicing,
-        pinnedHostKey: String? = nil
+        pinnedHostKey: String? = nil,
+        onAudit: AuditHandler? = nil
     ) {
         self.service = service
         self.pinnedHostKey = pinnedHostKey
+        self.onAudit = onAudit
     }
 
     // MARK: Derived state
@@ -211,6 +214,8 @@ public final class ProvisioningModel {
         logs = []
         installerArtifact = nil
         stage = .running
+        let targetDetails = auditDetails(for: target)
+        onAudit?(.provisioningStarted, target.expectedHostname, targetDetails)
         do {
             let artifact = try await service.installerArtifact(for: target)
             guard stage == .running else { return false }
@@ -221,6 +226,11 @@ public final class ProvisioningModel {
                 let message = issues.map(\.message).joined(separator: " ")
                 errorMessage = message
                 stage = .failed(message)
+                onAudit?(
+                    .provisioningFailed,
+                    target.expectedHostname,
+                    targetDetails.merging(["reason": message]) { $1 }
+                )
                 return false
             }
             installerArtifact = artifact
@@ -229,12 +239,22 @@ public final class ProvisioningModel {
             }
             guard stage == .running else { return false }
             stage = .succeeded
+            onAudit?(
+                .provisioningSucceeded,
+                target.expectedHostname,
+                targetDetails.merging(["logLines": "\(logs.count)"]) { $1 }
+            )
             return true
         } catch {
             guard stage == .running else { return false }
             let message = error.localizedDescription
             errorMessage = message
             stage = .failed(message)
+            onAudit?(
+                .provisioningFailed,
+                target.expectedHostname,
+                targetDetails.merging(["reason": message]) { $1 }
+            )
             return false
         }
     }
@@ -249,6 +269,17 @@ public final class ProvisioningModel {
         confirmationHostname = ""
         confirmationDiskPath = ""
         stage = .editing
+    }
+
+    private func auditDetails(for target: ProvisioningTarget) -> [String: String] {
+        var details = [
+            "kind": target.kind.rawValue,
+            "architecture": target.expectedArchitecture,
+        ]
+        if let diskPath = target.diskPath, !diskPath.isEmpty {
+            details["disk"] = diskPath
+        }
+        return details
     }
 
     private func receiveLog(_ line: HostLogLine) {

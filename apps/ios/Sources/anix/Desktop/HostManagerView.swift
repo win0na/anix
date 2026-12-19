@@ -78,14 +78,22 @@ struct HostManagerView: View {
             )
         }
         .sheet(isPresented: $isProvisioningPresented) {
-            ProvisioningView(service: model.hostProvisioning)
+            ProvisioningView(
+                service: model.hostProvisioning,
+                audit: { action, hostName, details in
+                    model.recordAudit(action, hostName: hostName, details: details)
+                }
+            )
                 .environment(model)
         }
         .sheet(isPresented: $isEnrollmentPresented) {
             HostEnrollmentView(
                 clock: SystemClock(),
                 activeRepository: model.activeRepository,
-                initialHostName: model.activeHost?.name ?? ""
+                initialHostName: model.activeHost?.name ?? "",
+                audit: { action, hostName, details in
+                    model.recordAudit(action, hostName: hostName, details: details)
+                }
             )
         }
     }

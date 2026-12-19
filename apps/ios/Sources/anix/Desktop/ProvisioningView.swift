@@ -7,9 +7,17 @@ struct ProvisioningView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var model: ProvisioningModel
 
-    init(service: any HostProvisioningServicing, pinnedHostKey: String? = nil) {
+    init(
+        service: any HostProvisioningServicing,
+        pinnedHostKey: String? = nil,
+        audit: AuditHandler? = nil
+    ) {
         _model = State(
-            initialValue: ProvisioningModel(service: service, pinnedHostKey: pinnedHostKey)
+            initialValue: ProvisioningModel(
+                service: service,
+                pinnedHostKey: pinnedHostKey,
+                onAudit: audit
+            )
         )
     }
 

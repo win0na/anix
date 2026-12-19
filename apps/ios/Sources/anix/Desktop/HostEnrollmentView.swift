@@ -9,7 +9,8 @@ struct HostEnrollmentView: View {
     init(
         clock: any Clock,
         activeRepository: ConfigRepositorySummary? = nil,
-        initialHostName: String = ""
+        initialHostName: String = "",
+        audit: AuditHandler? = nil
     ) {
         let repositoryURL = activeRepository?.remote ?? activeRepository?.location ?? ""
         _model = State(
@@ -17,7 +18,8 @@ struct HostEnrollmentView: View {
                 clock: clock,
                 hostName: initialHostName,
                 repositoryURL: repositoryURL,
-                repositoryRef: "main"
+                repositoryRef: "main",
+                onAudit: audit
             )
         )
     }

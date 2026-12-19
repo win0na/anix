@@ -16,6 +16,7 @@ struct ManagementSidebar: View {
                 defaultsSection
                 secretsSection
                 runtimeSection
+                auditSection
             }
             .navigationTitle("Management")
             .navigationBarTitleDisplayMode(.inline)
@@ -113,6 +114,19 @@ struct ManagementSidebar: View {
                 isQuickSettingsPresented = true
             }
             .accessibilityIdentifier("management-quick-settings")
+        }
+    }
+
+    private var auditSection: some View {
+        Section("Audit") {
+            LabeledContent("Events", value: "\(model.auditTrail.events.count)")
+
+            NavigationLink {
+                AuditLogView()
+            } label: {
+                Label("Audit Log", systemImage: "list.bullet.rectangle")
+            }
+            .accessibilityIdentifier("management-audit-log")
         }
     }
 }
