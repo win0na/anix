@@ -1192,21 +1192,33 @@ public struct FixtureHostProvisioningBehavior: Equatable, Sendable {
     public var failsPreflight: Bool
     public var failsHostKey: Bool
     public var failsRun: Bool
+    public var failsInstallerMetadata: Bool
+    public var failsInstallerDownload: Bool
     public var presentedKey: String
     public var preflightOverride: ProvisioningPreflight?
+    public var installerArtifactOverride: InstallerArtifact?
+    public var installerPayload: Data?
 
     public init(
         failsPreflight: Bool = false,
         failsHostKey: Bool = false,
         failsRun: Bool = false,
+        failsInstallerMetadata: Bool = false,
+        failsInstallerDownload: Bool = false,
         presentedKey: String = "SHA256:fixture-host-key",
-        preflightOverride: ProvisioningPreflight? = nil
+        preflightOverride: ProvisioningPreflight? = nil,
+        installerArtifactOverride: InstallerArtifact? = nil,
+        installerPayload: Data? = nil
     ) {
         self.failsPreflight = failsPreflight
         self.failsHostKey = failsHostKey
         self.failsRun = failsRun
+        self.failsInstallerMetadata = failsInstallerMetadata
+        self.failsInstallerDownload = failsInstallerDownload
         self.presentedKey = presentedKey
         self.preflightOverride = preflightOverride
+        self.installerArtifactOverride = installerArtifactOverride
+        self.installerPayload = installerPayload
     }
 }
 
@@ -1225,8 +1237,12 @@ public struct FixtureProvisioningRun: Equatable, Sendable {
 public actor FixtureHostProvisioningService: HostProvisioningServicing {
     private let behavior: FixtureHostProvisioningBehavior
 
+    private static let defaultInstallerPayload = Data("anix-installer-fixture".utf8)
+
     public private(set) var preflightRequests: [ProvisioningTarget] = []
     public private(set) var hostKeyRequests: [ProvisioningTarget] = []
+    public private(set) var installerArtifactRequests: [ProvisioningTarget] = []
+    public private(set) var installerDownloadRequests: [InstallerArtifact] = []
     public private(set) var runRequests: [FixtureProvisioningRun] = []
 
     public init(behavior: FixtureHostProvisioningBehavior = FixtureHostProvisioningBehavior()) {
@@ -1272,6 +1288,36 @@ public actor FixtureHostProvisioningService: HostProvisioningServicing {
             )
         }
         return behavior.presentedKey
+    }
+
+    public func installerArtifact(for target: ProvisioningTarget) async throws -> InstallerArtifact {
+        installerArtifactRequests.append(target)
+        if behavior.failsInstallerMetadata {
+            throw AnixServiceError(
+                "The fixture installer metadata failed for \(target.expectedHostname)."
+            )
+        }
+        if let override = behavior.installerArtifactOverride {
+            return override
+        }
+        return InstallerArtifact(
+            name: "anix-installer.sh",
+            version: "1.0.0-fixture",
+            sha256: InstallerVerifier.sha256Hex(of: Self.defaultInstallerPayload),
+            sizeBytes: Int64(Self.defaultInstallerPayload.count),
+            sourceURL: URL(string: "https://example.invalid/anix-installer.sh")
+                ?? URL(fileURLWithPath: "/anix-installer.sh")
+        )
+    }
+
+    public func downloadInstaller(_ artifact: InstallerArtifact) async throws -> Data {
+        installerDownloadRequests.append(artifact)
+        if behavior.failsInstallerDownload {
+            throw AnixServiceError(
+                "The fixture installer download failed for \(artifact.name)."
+            )
+        }
+        return behavior.installerPayload ?? Self.defaultInstallerPayload
     }
 
     public func run(

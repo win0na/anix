@@ -48,6 +48,7 @@ public final class ProvisioningModel {
     public private(set) var stage: Stage = .editing
     public private(set) var preflight: ProvisioningPreflight?
     public private(set) var logs: [HostLogLine] = []
+    public private(set) var installerArtifact: InstallerArtifact?
     public private(set) var errorMessage: String?
     public var confirmationHostname: String = ""
     public var confirmationDiskPath: String = ""
@@ -208,8 +209,21 @@ public final class ProvisioningModel {
         }
         errorMessage = nil
         logs = []
+        installerArtifact = nil
         stage = .running
         do {
+            let artifact = try await service.installerArtifact(for: target)
+            guard stage == .running else { return false }
+            let data = try await service.downloadInstaller(artifact)
+            guard stage == .running else { return false }
+            let issues = InstallerVerifier.verify(artifact, data: data)
+            guard issues.isEmpty else {
+                let message = issues.map(\.message).joined(separator: " ")
+                errorMessage = message
+                stage = .failed(message)
+                return false
+            }
+            installerArtifact = artifact
             try await service.run(target: target, hostKey: key) { [weak self] line in
                 await self?.receiveLog(line)
             }
@@ -231,6 +245,7 @@ public final class ProvisioningModel {
         errorMessage = nil
         preflight = nil
         logs = []
+        installerArtifact = nil
         confirmationHostname = ""
         confirmationDiskPath = ""
         stage = .editing

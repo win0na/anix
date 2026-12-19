@@ -262,6 +262,8 @@ public struct UnavailableHostHubService: HostHubServicing {
 public protocol HostProvisioningServicing: Sendable {
     func preflight(for target: ProvisioningTarget) async throws -> ProvisioningPreflight
     func hostKey(for target: ProvisioningTarget) async throws -> String
+    func installerArtifact(for target: ProvisioningTarget) async throws -> InstallerArtifact
+    func downloadInstaller(_ artifact: InstallerArtifact) async throws -> Data
     func run(
         target: ProvisioningTarget,
         hostKey: String,
@@ -281,6 +283,14 @@ public struct UnavailableHostProvisioningService: HostProvisioningServicing {
     }
 
     public func hostKey(for target: ProvisioningTarget) async throws -> String {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func installerArtifact(for target: ProvisioningTarget) async throws -> InstallerArtifact {
+        throw AnixServiceError(Self.unavailableMessage)
+    }
+
+    public func downloadInstaller(_ artifact: InstallerArtifact) async throws -> Data {
         throw AnixServiceError(Self.unavailableMessage)
     }
 

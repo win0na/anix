@@ -63,12 +63,17 @@ struct ProvisioningModelTests {
         #expect(model.stage == .succeeded)
         #expect(model.logs.count == 4)
         #expect(model.logs.last?.message == "installer: complete")
+        #expect(model.installerArtifact?.name == "anix-installer.sh")
 
         let runs = await service.runRequests
         #expect(runs.count == 1)
         #expect(runs.first?.hostKey == key)
         #expect(runs.first?.target.expectedHostname == "anix-host")
         #expect(runs.first?.target.diskPath == diskPath)
+        let artifactRequests = await service.installerArtifactRequests
+        #expect(artifactRequests.count == 1)
+        let downloadRequests = await service.installerDownloadRequests
+        #expect(downloadRequests.count == 1)
     }
 
     @Test func matchingPinnedKeySkipsTrustApproval() async {
@@ -198,6 +203,82 @@ struct ProvisioningModelTests {
         #expect(await model.confirm())
         let finalRuns = await service.runRequests
         #expect(finalRuns.count == 1)
+    }
+
+    @Test func installerDigestMismatchBlocksTheRun() async throws {
+        let payload = Data("tampered-installer".utf8)
+        let artifact = InstallerArtifact(
+            name: "anix-installer.sh",
+            version: "1.0.0-fixture",
+            sha256: String(repeating: "0", count: 64),
+            sizeBytes: Int64(payload.count),
+            sourceURL: try #require(URL(string: "https://example.invalid/anix-installer.sh"))
+        )
+        let service = FixtureHostProvisioningService(
+            behavior: FixtureHostProvisioningBehavior(
+                installerArtifactOverride: artifact,
+                installerPayload: payload
+            )
+        )
+        let model = makeModel(service: service)
+        prepareDiskTarget(model)
+
+        #expect(await model.runPreflight())
+        model.approveHostKey()
+        model.confirmationHostname = "anix-host"
+        model.confirmationDiskPath = diskPath
+        #expect(!(await model.confirm()))
+        guard case .failed(let message) = model.stage else {
+            Issue.record("Expected verification to fail the flow")
+            return
+        }
+        #expect(message.contains("does not match the pinned"))
+        #expect(model.installerArtifact == nil)
+        let runs = await service.runRequests
+        #expect(runs.isEmpty)
+        let downloads = await service.installerDownloadRequests
+        #expect(downloads.count == 1)
+        model.reset()
+        #expect(model.stage == .editing)
+    }
+
+    @Test func installerMetadataAndDownloadFailuresBlockTheRun() async {
+        let metadataService = FixtureHostProvisioningService(
+            behavior: FixtureHostProvisioningBehavior(failsInstallerMetadata: true)
+        )
+        let metadataModel = makeModel(service: metadataService)
+        prepareDiskTarget(metadataModel)
+        #expect(await metadataModel.runPreflight())
+        metadataModel.approveHostKey()
+        metadataModel.confirmationHostname = "anix-host"
+        metadataModel.confirmationDiskPath = diskPath
+        #expect(!(await metadataModel.confirm()))
+        #expect(
+            metadataModel.errorMessage == "The fixture installer metadata failed for anix-host."
+        )
+        let metadataRuns = await metadataService.runRequests
+        let metadataDownloads = await metadataService.installerDownloadRequests
+        #expect(metadataRuns.isEmpty)
+        #expect(metadataDownloads.isEmpty)
+
+        let downloadService = FixtureHostProvisioningService(
+            behavior: FixtureHostProvisioningBehavior(failsInstallerDownload: true)
+        )
+        let downloadModel = makeModel(service: downloadService)
+        prepareDiskTarget(downloadModel)
+        #expect(await downloadModel.runPreflight())
+        downloadModel.approveHostKey()
+        downloadModel.confirmationHostname = "anix-host"
+        downloadModel.confirmationDiskPath = diskPath
+        #expect(!(await downloadModel.confirm()))
+        #expect(
+            downloadModel.errorMessage
+                == "The fixture installer download failed for anix-installer.sh."
+        )
+        let downloadRuns = await downloadService.runRequests
+        let downloads = await downloadService.installerDownloadRequests
+        #expect(downloadRuns.isEmpty)
+        #expect(downloads.count == 1)
     }
 
     @Test func preflightAndInstallerFailuresRespectReset() async {

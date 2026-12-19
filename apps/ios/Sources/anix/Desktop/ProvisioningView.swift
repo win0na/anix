@@ -40,6 +40,9 @@ struct ProvisioningView: View {
                     statusSection
                     logsSection
                 }
+                if let installer = model.installerArtifact {
+                    installerSection(installer)
+                }
             }
             .navigationTitle("Provision Host")
             .navigationBarTitleDisplayMode(.inline)
@@ -248,6 +251,21 @@ struct ProvisioningView: View {
     }
 
     // MARK: Status and logs
+
+    @ViewBuilder
+    private func installerSection(_ installer: InstallerArtifact) -> some View {
+        Section("Verified Installer") {
+            LabeledContent("File", value: installer.name)
+                .accessibilityIdentifier("provisioning-installer-name")
+            LabeledContent("Version", value: installer.version)
+            LabeledContent("SHA-256") {
+                Text(InstallerVerifier.normalizeDigest(installer.sha256))
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+            }
+            .accessibilityIdentifier("provisioning-installer-digest")
+        }
+    }
 
     @ViewBuilder
     private var statusSection: some View {
