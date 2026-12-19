@@ -47,6 +47,7 @@ public final class AppModel {
     public private(set) var sopsRecipientList: [SopsRecipient] = []
     public private(set) var sopsRecipientError: String?
     public private(set) var auditTrail = AuditTrail()
+    public private(set) var brokerAuthorizer = SecretBrokerAuthorizer()
 
     /// The local device host name being edited in the wizard.
     public var deviceHostName: String
@@ -430,6 +431,46 @@ public final class AppModel {
     public func hideRecoveryCode() {
         isRecoveryCodeRevealed = false
         recoveryCode = nil
+    }
+
+    // MARK: Secret broker
+
+    /// Issues a native capability only when the presented approval matches the
+    /// request, the caller is trusted, and the build allows broker access.
+    public func authorizeBrokerRequest(
+        _ request: BrokerAuthorizationRequest,
+        approval: BrokerApproval,
+        at date: Date? = nil,
+        untrustedBuild: Bool = false
+    ) -> Result<BrokerCapability, BrokerAuthorizationError> {
+        do {
+            let capability = try brokerAuthorizer.authorize(
+                request,
+                approval: approval,
+                at: date ?? clock.now,
+                token: BrokerToken.generate(),
+                untrustedBuild: untrustedBuild
+            )
+            return .success(capability)
+        } catch let error as BrokerAuthorizationError {
+            return .failure(error)
+        } catch {
+            return .failure(.brokerDisabled)
+        }
+    }
+
+    /// Consumes a capability for the exact request it was bound to.
+    @discardableResult
+    public func redeemBrokerCapability(
+        _ token: String,
+        for request: BrokerAuthorizationRequest,
+        at date: Date? = nil
+    ) -> BrokerRedemption {
+        brokerAuthorizer.redeem(token, for: request, at: date ?? clock.now)
+    }
+
+    public func revokeBrokerCapability(_ token: String) {
+        brokerAuthorizer.revoke(token)
     }
 
     // MARK: SOPS recipients
