@@ -77,4 +77,80 @@ final class AnixUITests: XCTestCase {
             "the management sidebar did not appear"
         )
     }
+
+    func testNewHostFromAccountDefaults() throws {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-anixFixture",
+            "-anixSkipBootstrap",
+            "-anixFixtureInventory",
+        ]
+        app.launch()
+
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the shell did not appear"
+        )
+
+        let managementButton = app.buttons["managementSidebarButton"]
+        if managementButton.waitForExistence(timeout: 3) {
+            managementButton.tap()
+        } else {
+            let more = app.buttons["More"]
+            XCTAssertTrue(
+                more.waitForExistence(timeout: 10),
+                "the compact more menu did not appear"
+            )
+            more.tap()
+            let management = app.buttons["Management"]
+            XCTAssertTrue(
+                management.waitForExistence(timeout: 10),
+                "the compact management item did not appear"
+            )
+            management.tap()
+        }
+
+        let hostManager = app.buttons["management-host-manager"]
+        XCTAssertTrue(
+            hostManager.waitForExistence(timeout: 10),
+            "the host manager link did not appear"
+        )
+        hostManager.tap()
+
+        let newHost = app.buttons["new-host"]
+        XCTAssertTrue(
+            newHost.waitForExistence(timeout: 10),
+            "the new host button did not appear"
+        )
+        newHost.tap()
+
+        let name = app.textFields["host-creation-name"]
+        XCTAssertTrue(
+            name.waitForExistence(timeout: 10),
+            "the host name field did not appear"
+        )
+        name.tap()
+        name.typeText("anewhost")
+
+        let create = app.buttons["host-creation-create"]
+        XCTAssertTrue(
+            create.waitForExistence(timeout: 10),
+            "the create host button did not appear"
+        )
+        let enabled = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "isEnabled == true"),
+            object: create
+        )
+        XCTAssertEqual(
+            XCTWaiter().wait(for: [enabled], timeout: 10),
+            .completed,
+            "the create host button stayed disabled"
+        )
+        create.tap()
+
+        XCTAssertTrue(
+            app.staticTexts["anewhost"].waitForExistence(timeout: 10),
+            "the created host did not appear in the host list"
+        )
+    }
 }
