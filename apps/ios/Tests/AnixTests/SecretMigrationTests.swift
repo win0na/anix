@@ -59,7 +59,11 @@ struct SecretMigrationTests {
             "tailscale-authkey",
         ])
         #expect(plan.files[1].secretNames == ["mac-builder-key", "mac-login-password"])
-        #expect(plan.files[2].secretNames == ["hcli-api-key", "mac-builder-key"])
+        #expect(plan.files[2].secretNames == [
+            "hcli-api-key",
+            "mac-builder-key",
+            "tailscale-authkey",
+        ])
     }
 
     @Test func rejectsEmptyHostsAndInvalidLegacyRecipient() {
