@@ -167,34 +167,35 @@ public enum AccountDefaultsSync {
         merged.schemaVersion = max(local.schemaVersion, remote.schemaVersion)
         var conflictCopyKeys: [String] = []
 
-        let keys = Set(local.entries.keys)
-            .union(remote.entries.keys)
-            .sorted()
+        let localKeys = Set(local.entries.keys)
+        let remoteKeys = Set(remote.entries.keys)
 
-        for key in keys {
-            switch (local.entries[key], remote.entries[key]) {
-            case (let localEntry?, nil):
-                merged.entries[key] = localEntry
-            case (nil, let remoteEntry?):
+        // Insert remote-only keys first so conflict copy names see every
+        // existing key before they allocate a suffix.
+        for key in remoteKeys.subtracting(localKeys) {
+            merged.entries[key] = remote.entries[key]
+        }
+
+        for key in localKeys.intersection(remoteKeys).sorted() {
+            guard let localEntry = local.entries[key],
+                  let remoteEntry = remote.entries[key]
+            else {
+                continue
+            }
+            if localEntry.value == remoteEntry.value {
+                merged.entries[key] = remoteEntry.updatedAt > localEntry.updatedAt
+                    ? remoteEntry
+                    : localEntry
+            } else if remoteEntry.updatedAt >= localEntry.updatedAt {
                 merged.entries[key] = remoteEntry
-            case (let localEntry?, let remoteEntry?):
-                if localEntry.value == remoteEntry.value {
-                    merged.entries[key] = remoteEntry.updatedAt > localEntry.updatedAt
-                        ? remoteEntry
-                        : localEntry
-                } else if remoteEntry.updatedAt >= localEntry.updatedAt {
-                    merged.entries[key] = remoteEntry
-                    let copyKey = uniqueConflictKey(for: key, in: merged.entries)
-                    merged.entries[copyKey] = localEntry
-                    conflictCopyKeys.append(copyKey)
-                } else {
-                    merged.entries[key] = localEntry
-                    let copyKey = uniqueConflictKey(for: key, in: merged.entries)
-                    merged.entries[copyKey] = remoteEntry
-                    conflictCopyKeys.append(copyKey)
-                }
-            case (nil, nil):
-                break
+                let copyKey = uniqueConflictKey(for: key, in: merged.entries)
+                merged.entries[copyKey] = localEntry
+                conflictCopyKeys.append(copyKey)
+            } else {
+                merged.entries[key] = localEntry
+                let copyKey = uniqueConflictKey(for: key, in: merged.entries)
+                merged.entries[copyKey] = remoteEntry
+                conflictCopyKeys.append(copyKey)
             }
         }
 
