@@ -338,4 +338,39 @@ final class AnixUITests: XCTestCase {
         reveal(joinToken)
         XCTAssertTrue(joinToken.exists, "the generated join token did not appear")
     }
+
+    func testCompactHubOpensQuickSettings() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-anixFixture", "-anixSkipBootstrap", "-anixFixtureInventory"]
+        app.launch()
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the shell did not appear"
+        )
+
+        let more = app.buttons["More"]
+        guard more.waitForExistence(timeout: 5) else {
+            throw XCTSkip("the compact hub layout only runs on iPhone")
+        }
+        XCTAssertTrue(
+            app.navigationBars["anix"].waitForExistence(timeout: 10),
+            "the compact hub navigation title did not appear"
+        )
+        XCTAssertTrue(
+            app.buttons["commandPaletteButton"].exists,
+            "the compact hub command palette button is missing"
+        )
+
+        more.tap()
+        let quickSettings = app.buttons["Quick Settings"]
+        XCTAssertTrue(
+            quickSettings.waitForExistence(timeout: 10),
+            "the compact quick settings item did not appear"
+        )
+        quickSettings.tap()
+        XCTAssertTrue(
+            app.navigationBars["Quick Settings"].waitForExistence(timeout: 10),
+            "Quick Settings did not open from the compact hub"
+        )
+    }
 }
