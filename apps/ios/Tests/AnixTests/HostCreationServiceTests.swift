@@ -42,23 +42,24 @@ struct HostCreationServiceTests {
     @Test func createHostUsesSeedAppendsHostAndActivatesIt() async throws {
         let service = FixtureHostCreationService()
         let model = makeModel(hostCreation: service)
+        await model.handleAppear()
         let defaults = try defaults()
         let expected = try HostCreationSeeder.seed(
             defaults: defaults,
-            hostName: "newbox",
+            hostName: "anewbox",
             kind: .nixos,
             existingHostNames: ["aphone"]
         )
 
         let created = await model.createHost(
             defaults: defaults,
-            hostName: " newbox ",
+            hostName: " anewbox ",
             kind: .nixos
         )
 
         #expect(created)
-        #expect(model.hosts.map(\.name) == ["aphone", "newbox"])
-        #expect(model.activeHostID == "newbox")
+        #expect(model.hosts.map(\.name) == ["aphone", "anewbox"])
+        #expect(model.activeHostID == "anewbox")
         #expect(model.hostCreationError == nil)
         let seeds = await service.seeds
         #expect(seeds == [expected])
@@ -71,6 +72,7 @@ struct HostCreationServiceTests {
     @Test func createHostRejectsExistingAndReservedNamesBeforeCallingService() async throws {
         let service = FixtureHostCreationService()
         let model = makeModel(hostCreation: service)
+        await model.handleAppear()
 
         let duplicate = await model.createHost(
             defaults: HostCreationDefaults(),
@@ -96,10 +98,11 @@ struct HostCreationServiceTests {
     @Test func createHostSurfacesServiceFailureWithoutChangingHosts() async throws {
         let service = FixtureHostCreationService(failureMessage: "The fixture failed.")
         let model = makeModel(hostCreation: service)
+        await model.handleAppear()
 
         let created = await model.createHost(
             defaults: HostCreationDefaults(),
-            hostName: "newbox",
+            hostName: "anewbox",
             kind: .nixos
         )
 
@@ -112,10 +115,11 @@ struct HostCreationServiceTests {
     @Test func darwinSeedUsesMacLogin() async throws {
         let service = FixtureHostCreationService()
         let model = makeModel(hostCreation: service)
+        await model.handleAppear()
 
         let created = await model.createHost(
             defaults: try defaults(),
-            hostName: "studio",
+            hostName: "astudio",
             kind: .darwin
         )
 
