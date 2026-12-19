@@ -10,6 +10,7 @@ struct HubLauncher: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @Binding var isQuickSettingsPresented: Bool
     @Binding var isHostManagerPresented: Bool
@@ -74,7 +75,10 @@ struct HubLauncher: View {
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
-        .animation(.snappy, value: isManagementSidebarPresented)
+        .animation(
+            reduceMotion ? nil : .snappy,
+            value: isManagementSidebarPresented
+        )
     }
 
     private var workspaceSection: some View {
