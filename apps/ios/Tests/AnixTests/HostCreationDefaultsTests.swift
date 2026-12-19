@@ -11,7 +11,7 @@ struct HostCreationDefaultsTests {
         var document = AccountDefaultsDocument()
         let date = Date(timeIntervalSince1970: 1_000)
         for (field, value) in entries {
-            document.set(value, field: field, date: date)
+            document.set(value, for: field, at: date)
         }
         return document
     }
@@ -204,7 +204,7 @@ struct HostCreationDefaultsTests {
             existingHostNames: []
         )
 
-        accountDefaults.set(.string("changed"), field: .linuxLogin, date: Date(timeIntervalSince1970: 2_000))
+        accountDefaults.set(.string("changed"), for: .linuxLogin, at: Date(timeIntervalSince1970: 2_000))
         let second = try HostCreationSeeder.seed(
             defaults: HostCreationDefaults(accountDefaults: accountDefaults),
             hostName: "asecond",
