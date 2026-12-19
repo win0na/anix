@@ -15,6 +15,7 @@ struct QuickSettingsView: View {
                 bootstrapSection
                 deviceSection
                 secretsSection
+                brokerSection
                 repositorySection
             }
             .navigationTitle("Quick Settings")
@@ -122,6 +123,17 @@ struct QuickSettingsView: View {
                 Label("Secrets", systemImage: "key")
             }
             .accessibilityIdentifier("secrets-link")
+        }
+    }
+
+    private var brokerSection: some View {
+        Section("Secret Broker") {
+            NavigationLink {
+                SecretBrokerView()
+            } label: {
+                Label("Secret Broker", systemImage: "key.radiowaves.forward")
+            }
+            .accessibilityIdentifier("secret-broker-link")
         }
     }
 

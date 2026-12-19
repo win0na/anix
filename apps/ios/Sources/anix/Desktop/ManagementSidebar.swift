@@ -93,6 +93,13 @@ struct ManagementSidebar: View {
                 Label("Secrets", systemImage: "key")
             }
             .accessibilityIdentifier("management-secrets")
+
+            NavigationLink {
+                SecretBrokerView()
+            } label: {
+                Label("Secret Broker", systemImage: "key.radiowaves.forward")
+            }
+            .accessibilityIdentifier("management-secret-broker")
         }
     }
 

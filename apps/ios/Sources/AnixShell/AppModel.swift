@@ -48,6 +48,7 @@ public final class AppModel {
     public private(set) var sopsRecipientError: String?
     public private(set) var auditTrail = AuditTrail()
     public private(set) var brokerAuthorizer = SecretBrokerAuthorizer()
+    public private(set) var brokerApprovalError: String?
 
     /// The local device host name being edited in the wizard.
     public var deviceHostName: String
@@ -456,6 +457,42 @@ public final class AppModel {
             return .failure(error)
         } catch {
             return .failure(.brokerDisabled)
+        }
+    }
+
+    /// Presents a request to the user, requiring biometric approval when enabled,
+    /// and issues a capability for the approved operation.
+    public func approveBrokerRequest(
+        _ request: BrokerAuthorizationRequest,
+        untrustedBuild: Bool = false
+    ) async -> BrokerCapability? {
+        brokerApprovalError = nil
+        if biometricsEnabled {
+            let host = request.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let authorized = await biometrics.authorize(
+                reason: "Approve \(request.action.displayName) for \(host)"
+            )
+            guard authorized else {
+                brokerApprovalError =
+                    "Biometric authorization is required to approve \(request.action.displayName)."
+                return nil
+            }
+        }
+
+        let approval = BrokerApproval(
+            requestID: request.id,
+            approved: true,
+            action: request.action,
+            hostName: request.hostName,
+            reason: request.reason,
+            approvedAt: clock.now
+        )
+        switch authorizeBrokerRequest(request, approval: approval, untrustedBuild: untrustedBuild) {
+        case .success(let capability):
+            return capability
+        case .failure(let error):
+            brokerApprovalError = error.errorDescription ?? "The broker request was not approved."
+            return nil
         }
     }
 
