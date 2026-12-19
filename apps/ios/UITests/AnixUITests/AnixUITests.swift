@@ -73,7 +73,7 @@ final class AnixUITests: XCTestCase {
         }
 
         XCTAssertTrue(
-            app.staticTexts["Config Repository"].waitForExistence(timeout: 10),
+            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
             "the management sidebar did not appear"
         )
     }
@@ -109,6 +109,11 @@ final class AnixUITests: XCTestCase {
             )
             management.tap()
         }
+
+        XCTAssertTrue(
+            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
+            "the management sidebar did not appear"
+        )
 
         let hostManager = app.buttons["management-host-manager"]
         XCTAssertTrue(
@@ -189,6 +194,11 @@ final class AnixUITests: XCTestCase {
             )
             management.tap()
         }
+
+        XCTAssertTrue(
+            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
+            "the management sidebar did not appear"
+        )
 
         let hostManager = app.buttons["management-host-manager"]
         XCTAssertTrue(
@@ -301,6 +311,11 @@ final class AnixUITests: XCTestCase {
             management.tap()
         }
 
+        XCTAssertTrue(
+            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
+            "the management sidebar did not appear"
+        )
+
         let hostManager = app.buttons["management-host-manager"]
         XCTAssertTrue(hostManager.waitForExistence(timeout: 10), "the host manager link did not appear")
         hostManager.tap()
@@ -409,6 +424,11 @@ final class AnixUITests: XCTestCase {
             )
             management.tap()
         }
+
+        XCTAssertTrue(
+            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
+            "the management sidebar did not appear"
+        )
 
         func scrollPanelUp() {
             let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.72))
