@@ -157,9 +157,10 @@ public final class ClipboardModel {
     private let service: any ClipboardServicing
 
     public init(service: any ClipboardServicing = UnavailableClipboardService()) {
+        let initialText = service.clipboardText()
         self.service = service
-        self.clipboardText = service.clipboardText()
-        self.draftText = clipboardText ?? ""
+        self.clipboardText = initialText
+        self.draftText = initialText ?? ""
         refresh()
     }
 
