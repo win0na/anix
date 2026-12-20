@@ -638,6 +638,91 @@ final class AnixUITests: XCTestCase {
         XCTAssertEqual(hosts.label, "Verified Hosts: aphone, awsl")
     }
 
+    func testBackupFlow() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-anixFixture", "-anixSkipBootstrap", "-anixFixtureInventory"]
+        app.launch()
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the shell did not appear"
+        )
+
+        let managementButton = app.buttons["managementSidebarButton"]
+        if managementButton.waitForExistence(timeout: 3) {
+            managementButton.tap()
+        } else {
+            let more = app.buttons["More"]
+            XCTAssertTrue(more.waitForExistence(timeout: 10), "the compact more menu did not appear")
+            more.tap()
+            let management = app.buttons["Management"]
+            XCTAssertTrue(
+                management.waitForExistence(timeout: 10),
+                "the compact management item did not appear"
+            )
+            management.tap()
+        }
+
+        XCTAssertTrue(
+            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
+            "the management sidebar did not appear"
+        )
+
+        func scrollPanelUp() {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.55))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.22))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+
+        func revealInPanel(_ element: XCUIElement, message: String) {
+            var swipes = 0
+            while !element.exists && swipes < 8 {
+                scrollPanelUp()
+                swipes += 1
+                _ = element.waitForExistence(timeout: 2)
+            }
+            XCTAssertTrue(element.exists, message)
+            while !element.isHittable && swipes < 12 {
+                scrollPanelUp()
+                swipes += 1
+            }
+            XCTAssertTrue(element.isHittable, "\(message) (stayed offscreen)")
+        }
+
+        let backupLink = app.buttons["management-backup"]
+        revealInPanel(backupLink, message: "the backup link did not appear")
+        backupLink.tap()
+        XCTAssertTrue(
+            app.navigationBars["Backup"].waitForExistence(timeout: 20),
+            "the backup view did not open"
+        )
+
+        let create = app.buttons["create-backup"]
+        revealInPanel(create, message: "the backup button did not appear")
+        create.tap()
+
+        let destination = app.staticTexts["backup-destination"]
+        XCTAssertTrue(
+            destination.waitForExistence(timeout: 20),
+            "the backup receipt did not appear"
+        )
+        XCTAssertEqual(destination.label, "Destination: Local")
+
+        let file = app.staticTexts["backup-file"]
+        XCTAssertTrue(file.exists, "the backup file name did not appear")
+        XCTAssertTrue(file.label.hasPrefix("File: anix-backup-"), file.label)
+        XCTAssertTrue(file.label.hasSuffix(".json"), file.label)
+
+        let count = app.staticTexts["backup-file-count"]
+        XCTAssertEqual(count.label, "Files: 13")
+
+        let fallback = app.staticTexts["backup-icloud-fallback"]
+        XCTAssertTrue(fallback.exists, "the iCloud fallback explanation did not appear")
+        XCTAssertTrue(
+            fallback.label.contains("Local backup remains available."),
+            fallback.label
+        )
+    }
+
     func testCapabilityFallbackStates() throws {
         let app = XCUIApplication()
         app.launchArguments = [

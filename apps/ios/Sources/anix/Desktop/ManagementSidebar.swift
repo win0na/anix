@@ -16,6 +16,7 @@ struct ManagementSidebar: View {
                 defaultsSection
                 secretsSection
                 runtimeSection
+                backupSection
                 auditSection
             }
             .navigationTitle("Management")
@@ -138,6 +139,19 @@ struct ManagementSidebar: View {
                 isQuickSettingsPresented = true
             }
             .accessibilityIdentifier("management-quick-settings")
+        }
+    }
+
+    private var backupSection: some View {
+        Section("Backup") {
+            LabeledContent("Snapshots", value: "\(model.backupReceipts.count)")
+
+            NavigationLink {
+                BackupView()
+            } label: {
+                Label("Guest Home Backup", systemImage: "icloud.and.arrow.up")
+            }
+            .accessibilityIdentifier("management-backup")
         }
     }
 

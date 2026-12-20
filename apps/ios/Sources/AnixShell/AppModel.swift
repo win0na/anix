@@ -31,6 +31,7 @@ public final class AppModel {
     public let runtimeSettings: any RuntimeSettingsServicing
     public let capabilities: any CapabilityProbing
     public let accountDefaults: any AccountDefaultsStoring
+    public let backups: any BackupServicing
 
     // MARK: Launch and first-run state
 
@@ -71,6 +72,10 @@ public final class AppModel {
     public private(set) var secretLifecyclePlan: SecretLifecyclePlan?
     public private(set) var secretLifecycleReceipt: SecretLifecycleReceipt?
     public private(set) var secretLifecycleError: String?
+    public private(set) var backupReceipts: [BackupReceipt] = []
+    public private(set) var latestBackupReceipt: BackupReceipt?
+    public private(set) var backupError: String?
+    public private(set) var isBackingUp = false
     public var activeHostID: HostSummary.ID?
     public var pendingHostManagerHostID: HostSummary.ID?
     public private(set) var systemStatus: SystemStatus
@@ -114,7 +119,8 @@ public final class AppModel {
         sopsRecipients: any SopsRecipientServicing = UnavailableSopsRecipientService(),
         runtimeSettings: any RuntimeSettingsServicing = UnavailableRuntimeSettingsService(),
         capabilities: any CapabilityProbing = UnavailableCapabilityProbe(),
-        accountDefaults: any AccountDefaultsStoring = UnavailableAccountDefaultsStore()
+        accountDefaults: any AccountDefaultsStoring = UnavailableAccountDefaultsStore(),
+        backups: any BackupServicing = UnavailableBackupService()
     ) {
         self.runtime = runtime
         self.bootstrap = bootstrap
@@ -134,6 +140,7 @@ public final class AppModel {
         self.runtimeSettings = runtimeSettings
         self.capabilities = capabilities
         self.accountDefaults = accountDefaults
+        self.backups = backups
         self.deviceKind = deviceKind
         self.biometricsEnabled = biometricsEnabled
         self.deviceHostName = deviceKind.defaultHostName
@@ -737,6 +744,42 @@ public final class AppModel {
                 ?? error.localizedDescription
             secretMigrationError = message
             recordAudit(.secretsMigrationFailed, details: ["reason": message])
+            return false
+        }
+    }
+
+    /// Collects guest home files, records config and settings metadata, and
+    /// stores a versioned backup in iCloud or local storage.
+    @discardableResult
+    public func createGuestHomeBackup() async -> Bool {
+        guard !isBackingUp else { return false }
+        isBackingUp = true
+        backupError = nil
+        defer { isBackingUp = false }
+        do {
+            let entries = try await BackupHarvester.collectGuestHomeFiles(
+                using: fileBrowser
+            )
+            let settings = try await runtimeSettings.loadSettings()
+            let manifest = try BackupPlanner.plan(
+                entries: entries,
+                configRepositoryLocation: activeRepository?.location,
+                runtimeSettings: settings,
+                createdAt: clock.now
+            )
+            let statuses = await capabilities.probe()
+            let iCloudStatus = statuses[.iCloudBackup]
+                ?? .unavailable(reason: "iCloud backup capability was not reported.")
+            let receipt = try await backups.store(
+                manifest,
+                iCloudStatus: iCloudStatus
+            )
+            backupReceipts.append(receipt)
+            latestBackupReceipt = receipt
+            return true
+        } catch {
+            backupError = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
             return false
         }
     }

@@ -424,6 +424,31 @@ public struct UnavailableAccountDefaultsStore: AccountDefaultsStoring {
     }
 }
 
+// MARK: - Backup
+
+/// Stores config, settings, and selected guest home backup snapshots.
+///
+/// The real implementation writes to the iCloud container when entitled and
+/// keeps local backups otherwise.
+public protocol BackupServicing: Sendable {
+    func store(
+        _ manifest: BackupManifest,
+        iCloudStatus: CapabilityStatus
+    ) async throws -> BackupReceipt
+}
+
+/// A placeholder backup service used until the app services are linked.
+public struct UnavailableBackupService: BackupServicing {
+    public init() {}
+
+    public func store(
+        _ manifest: BackupManifest,
+        iCloudStatus: CapabilityStatus
+    ) async throws -> BackupReceipt {
+        throw AnixServiceError("The backup service is not linked in this build.")
+    }
+}
+
 // MARK: - Platform services
 
 /// A testable wall clock.

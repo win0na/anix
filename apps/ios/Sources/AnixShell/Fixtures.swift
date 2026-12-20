@@ -1654,6 +1654,51 @@ public actor FixtureSecretMigrationService: SecretMigrationServicing {
     }
 }
 
+/// Deterministic backup store that applies iCloud fallback, quota, and
+/// conflict-copy naming rules.
+public actor FixtureBackupService: BackupServicing {
+    private let quotaBytes: Int64?
+    public private(set) var receipts: [BackupReceipt] = []
+
+    public init(quotaBytes: Int64? = nil) {
+        self.quotaBytes = quotaBytes
+    }
+
+    public func store(
+        _ manifest: BackupManifest,
+        iCloudStatus: CapabilityStatus
+    ) async throws -> BackupReceipt {
+        guard manifest.schemaVersion == BackupManifest.currentSchemaVersion else {
+            throw BackupError.unsupportedSchemaVersion(manifest.schemaVersion)
+        }
+        let requestedBytes = receipts.reduce(0) { $0 + $1.totalBytes } + manifest.totalBytes
+        if let quotaBytes, requestedBytes > quotaBytes {
+            throw BackupError.quotaExceeded(
+                limitBytes: quotaBytes,
+                requestedBytes: requestedBytes
+            )
+        }
+
+        let baseName = "anix-backup-\(Int(manifest.createdAt.timeIntervalSince1970)).json"
+        let fileName = BackupNameResolver.availableName(
+            baseName: baseName,
+            existing: receipts.map(\.fileName)
+        )
+        let receipt = BackupReceipt(
+            manifest: manifest,
+            destination: iCloudStatus.isAvailable ? .iCloud : .local,
+            fileName: fileName,
+            isConflictCopy: fileName != baseName,
+            iCloudUnavailableReason: iCloudStatus.isAvailable
+                ? nil
+                : iCloudStatus.detailText,
+            totalBytes: manifest.totalBytes
+        )
+        receipts.append(receipt)
+        return receipt
+    }
+}
+
 // MARK: - Account defaults
 
 public struct FixtureAccountDefaultsBehavior: Equatable, Sendable {
@@ -1752,6 +1797,7 @@ public struct FixtureContainer {
     public let secretLifecycle: FixtureSecretLifecycleService
     public let secretMigration: FixtureSecretMigrationService
     public let runtimeSettings: FixtureRuntimeSettingsService
+    public let backups: FixtureBackupService
     public let capabilities: FixtureCapabilityProbe
     public let accountDefaults: FixtureAccountDefaultsStore
 
@@ -1793,6 +1839,7 @@ public struct FixtureContainer {
             pendingRequest: options.skipBootstrap ? Self.makeSecretMigrationRequest() : nil
         )
         self.runtimeSettings = FixtureRuntimeSettingsService()
+        self.backups = FixtureBackupService()
         self.capabilities = FixtureCapabilityProbe(
             profile: options.fixtureDeveloperSigned ? .developerSigned : .freeSideload
         )
@@ -1840,7 +1887,8 @@ public struct FixtureContainer {
             sopsRecipients: sopsRecipients,
             runtimeSettings: runtimeSettings,
             capabilities: capabilities,
-            accountDefaults: accountDefaults
+            accountDefaults: accountDefaults,
+            backups: backups
         )
 
         if options.skipBootstrap {
