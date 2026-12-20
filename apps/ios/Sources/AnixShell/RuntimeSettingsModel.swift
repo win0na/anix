@@ -106,6 +106,16 @@ public enum CapabilityKind: String, CaseIterable, Codable, Identifiable, Hashabl
     case iCloudBackup
     case notifications
     case externalDisplay
+    case localNetwork
+    case faceID
+    case appIntentsShortcuts
+    case widgets
+    case liveActivities
+    case urlQRHandling
+    case cloudKit
+    case appGroups
+    case fileProvider
+    case associatedDomains
 
     public var id: String { rawValue }
 
@@ -119,6 +129,16 @@ public enum CapabilityKind: String, CaseIterable, Codable, Identifiable, Hashabl
         case .iCloudBackup: "iCloud Backup"
         case .notifications: "Notifications"
         case .externalDisplay: "External Display"
+        case .localNetwork: "Local Network"
+        case .faceID: "Face ID and Biometrics"
+        case .appIntentsShortcuts: "App Intents and Shortcuts"
+        case .widgets: "Widgets"
+        case .liveActivities: "Live Activities"
+        case .urlQRHandling: "URL and QR Actions"
+        case .cloudKit: "CloudKit Sync"
+        case .appGroups: "App Groups"
+        case .fileProvider: "FileProvider"
+        case .associatedDomains: "Associated Domains"
         }
     }
 
@@ -132,6 +152,16 @@ public enum CapabilityKind: String, CaseIterable, Codable, Identifiable, Hashabl
         case .iCloudBackup: "icloud"
         case .notifications: "bell.fill"
         case .externalDisplay: "display"
+        case .localNetwork: "network"
+        case .faceID: "faceid"
+        case .appIntentsShortcuts: "square.stack.3d.up"
+        case .widgets: "rectangle.3.group"
+        case .liveActivities: "waveform.path.ecg.rectangle"
+        case .urlQRHandling: "qrcode.viewfinder"
+        case .cloudKit: "icloud.and.arrow.up"
+        case .appGroups: "square.grid.2x2"
+        case .fileProvider: "folder.badge.person.crop"
+        case .associatedDomains: "link"
         }
     }
 }

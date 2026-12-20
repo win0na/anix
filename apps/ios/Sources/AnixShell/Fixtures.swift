@@ -1448,6 +1448,18 @@ public struct FixtureCapabilityProbe: CapabilityProbing {
         ),
         .notifications: .available,
         .externalDisplay: .degraded(fallback: "Mirrored display only"),
+        .localNetwork: .available,
+        .faceID: .available,
+        .appIntentsShortcuts: .available,
+        .widgets: .available,
+        .liveActivities: .available,
+        .urlQRHandling: .available,
+        .cloudKit: .unavailable(
+            reason: "CloudKit requires a paid developer profile. Local storage remains available."
+        ),
+        .appGroups: .degraded(fallback: "App container only"),
+        .fileProvider: .degraded(fallback: "Document picker bookmarks"),
+        .associatedDomains: .degraded(fallback: "Manual URL entry"),
     ]
 
     private static let developerSignedStatuses: [CapabilityKind: CapabilityStatus] = [
@@ -1459,6 +1471,16 @@ public struct FixtureCapabilityProbe: CapabilityProbing {
         .iCloudBackup: .available,
         .notifications: .available,
         .externalDisplay: .available,
+        .localNetwork: .available,
+        .faceID: .available,
+        .appIntentsShortcuts: .available,
+        .widgets: .available,
+        .liveActivities: .available,
+        .urlQRHandling: .available,
+        .cloudKit: .available,
+        .appGroups: .available,
+        .fileProvider: .available,
+        .associatedDomains: .available,
     ]
 }
 

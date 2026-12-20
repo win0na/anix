@@ -66,7 +66,7 @@ struct RuntimeSettingsTests {
             .optInAudio,
             .allowedBackground,
         ])
-        #expect(CapabilityKind.allCases.count == 8)
+        #expect(CapabilityKind.allCases.count == 18)
     }
 
     @Test func startsIdleWithoutLoadingOrResetting() async {
@@ -592,7 +592,22 @@ struct RuntimeSettingsTests {
         #expect(backupReason.localizedCaseInsensitiveContains("local backup"))
         #expect(freeA[.backgroundKeepAlive]?.isDegraded == true)
         #expect(freeA[.microphoneCapture]?.isUnavailable == true)
+        #expect(freeA[.localNetwork] == .available)
+        #expect(freeA[.faceID] == .available)
+        #expect(freeA[.appIntentsShortcuts] == .available)
+        #expect(freeA[.widgets] == .available)
+        #expect(freeA[.liveActivities] == .available)
+        #expect(freeA[.urlQRHandling] == .available)
+        #expect(freeA[.cloudKit]?.isUnavailable == true)
+        let cloudKitReason = freeA[.cloudKit]?.unavailableReason ?? ""
+        #expect(cloudKitReason.localizedCaseInsensitiveContains("local storage"))
+        #expect(freeA[.appGroups]?.fallback == "App container only")
+        #expect(freeA[.fileProvider]?.fallback == "Document picker bookmarks")
+        #expect(freeA[.associatedDomains]?.fallback == "Manual URL entry")
         #expect(signed[.jit] == .available)
+        #expect(signed[.cloudKit] == .available)
+        #expect(signed[.appGroups] == .available)
+        #expect(signed[.associatedDomains] == .available)
     }
 
     @Test func fixtureSettingsServiceRecordsSavesAndResets() async throws {
