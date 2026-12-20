@@ -916,6 +916,100 @@ final class AnixUITests: XCTestCase {
         XCTAssertEqual(source.label, "Host clipboard")
     }
 
+    func testNotificationsFlow() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-anixFixture", "-anixSkipBootstrap", "-anixFixtureInventory"]
+        app.launch()
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the shell did not appear"
+        )
+
+        let managementButton = app.buttons["managementSidebarButton"]
+        if managementButton.waitForExistence(timeout: 3) {
+            managementButton.tap()
+        } else {
+            let more = app.buttons["More"]
+            XCTAssertTrue(more.waitForExistence(timeout: 10), "the compact more menu did not appear")
+            more.tap()
+            let management = app.buttons["Management"]
+            XCTAssertTrue(
+                management.waitForExistence(timeout: 10),
+                "the compact management item did not appear"
+            )
+            management.tap()
+        }
+
+        XCTAssertTrue(
+            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
+            "the management sidebar did not appear"
+        )
+
+        func scrollPanelUp() {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.55))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.22))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+
+        func revealInPanel(_ element: XCUIElement, message: String) {
+            var swipes = 0
+            while !element.exists && swipes < 10 {
+                scrollPanelUp()
+                swipes += 1
+                _ = element.waitForExistence(timeout: 2)
+            }
+            XCTAssertTrue(element.exists, message)
+            while !element.isHittable && swipes < 14 {
+                scrollPanelUp()
+                swipes += 1
+            }
+            XCTAssertTrue(element.isHittable, "\(message) (stayed offscreen)")
+        }
+
+        let notificationsLink = app.buttons["management-notifications"]
+        revealInPanel(notificationsLink, message: "the notifications link did not appear")
+        notificationsLink.tap()
+        XCTAssertTrue(
+            app.navigationBars["Notifications"].waitForExistence(timeout: 20),
+            "the notifications view did not open"
+        )
+
+        let authorization = app.staticTexts["notification-authorization"]
+        XCTAssertTrue(
+            authorization.waitForExistence(timeout: 20),
+            "the notification authorization status did not appear"
+        )
+        XCTAssertEqual(authorization.label, "Authorization: Not Determined")
+
+        app.buttons["request-notifications"].tap()
+        let authorized = NSPredicate(format: "label == 'Authorization: Authorized'")
+        let authorizedExpectation = expectation(for: authorized, evaluatedWith: authorization)
+        wait(for: [authorizedExpectation], timeout: 20)
+
+        app.buttons["send-notification"].tap()
+        let entry = app.staticTexts["notification-entry-0"]
+        XCTAssertTrue(
+            entry.waitForExistence(timeout: 20),
+            "the delivered notification did not appear"
+        )
+        XCTAssertEqual(entry.label, "anix")
+        XCTAssertEqual(
+            app.staticTexts["notification-entry-body-0"].label,
+            "Bootstrap finished."
+        )
+
+        let clear = app.buttons["clear-notifications"]
+        if !clear.exists {
+            scrollPanelUp()
+        }
+        XCTAssertTrue(clear.waitForExistence(timeout: 10), "the clear button did not appear")
+        clear.tap()
+        XCTAssertTrue(
+            app.staticTexts["notifications-empty"].waitForExistence(timeout: 20),
+            "the delivered notification was not cleared"
+        )
+    }
+
     func testCapabilityFallbackStates() throws {
         let app = XCUIApplication()
         app.launchArguments = [

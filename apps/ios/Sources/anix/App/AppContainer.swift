@@ -33,7 +33,8 @@ enum AppContainer {
             hostHub: UnavailableHostHubService(),
             runtimeSettings: UnavailableRuntimeSettingsService(),
             capabilities: UnavailableCapabilityProbe(),
-            clipboard: SystemClipboardService()
+            clipboard: SystemClipboardService(),
+            notifications: SystemNotificationService()
         )
     }
 }

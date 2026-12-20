@@ -19,6 +19,7 @@ struct ManagementSidebar: View {
                 backupSection
                 filesSection
                 clipboardSection
+                notificationsSection
                 auditSection
             }
             .navigationTitle("Management")
@@ -178,6 +179,17 @@ struct ManagementSidebar: View {
                 Label("Shared Clipboard", systemImage: "doc.on.clipboard")
             }
             .accessibilityIdentifier("management-clipboard")
+        }
+    }
+
+    private var notificationsSection: some View {
+        Section("Notifications") {
+            NavigationLink {
+                NotificationsView(service: model.notifications)
+            } label: {
+                Label("Notifications", systemImage: "bell")
+            }
+            .accessibilityIdentifier("management-notifications")
         }
     }
 

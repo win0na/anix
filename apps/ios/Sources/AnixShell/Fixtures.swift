@@ -1872,6 +1872,55 @@ public final class FixtureClipboardService: ClipboardServicing {
     }
 }
 
+/// Deterministic local notification permission and delivery store.
+@MainActor
+public final class FixtureNotificationService: NotificationServicing {
+    private var status: NotificationAuthorization
+    private var items: [AppNotification] = []
+
+    public init(authorization: NotificationAuthorization = .notDetermined) {
+        self.status = authorization
+    }
+
+    public func authorization() async -> NotificationAuthorization {
+        status
+    }
+
+    public func requestAuthorization() async throws -> NotificationAuthorization {
+        if status == .notDetermined {
+            status = .authorized
+        }
+        return status
+    }
+
+    public func history() -> [AppNotification] {
+        items
+    }
+
+    @discardableResult
+    public func send(
+        title: String,
+        body: String,
+        at date: Date
+    ) async throws -> AppNotification {
+        let validated = try NotificationPolicy.validate(title: title, body: body)
+        let notification = AppNotification(
+            title: validated.title,
+            body: validated.body,
+            createdAt: date
+        )
+        items.insert(notification, at: 0)
+        if items.count > NotificationPolicy.maxHistoryEntries {
+            items.removeLast(items.count - NotificationPolicy.maxHistoryEntries)
+        }
+        return notification
+    }
+
+    public func clearHistory() {
+        items.removeAll()
+    }
+}
+
 // MARK: - Container
 
 /// Wires fixture services from debug launch arguments.
@@ -1897,6 +1946,7 @@ public struct FixtureContainer {
     public let backups: FixtureBackupService
     public let driveBookmarks: FixtureDriveBookmarkService
     public let clipboard: FixtureClipboardService
+    public let notifications: FixtureNotificationService
     public let capabilities: FixtureCapabilityProbe
     public let accountDefaults: FixtureAccountDefaultsStore
 
@@ -1955,6 +2005,7 @@ public struct FixtureContainer {
             ]
         )
         self.clipboard = FixtureClipboardService()
+        self.notifications = FixtureNotificationService()
         self.capabilities = FixtureCapabilityProbe(
             profile: options.fixtureDeveloperSigned ? .developerSigned : .freeSideload
         )
@@ -2005,7 +2056,8 @@ public struct FixtureContainer {
             accountDefaults: accountDefaults,
             backups: backups,
             driveBookmarks: driveBookmarks,
-            clipboard: clipboard
+            clipboard: clipboard,
+            notifications: notifications
         )
 
         if options.skipBootstrap {
