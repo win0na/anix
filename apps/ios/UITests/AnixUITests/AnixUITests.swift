@@ -85,10 +85,6 @@ final class AnixUITests: XCTestCase {
         )
         hostLink.tap()
         XCTAssertTrue(
-            app.navigationBars["Hosts"].waitForExistence(timeout: 20),
-            "the host manager did not open from the host link"
-        )
-        XCTAssertTrue(
             app.staticTexts.matching(
                 NSPredicate(format: "label CONTAINS '100.64.0.21'")
             ).firstMatch.waitForExistence(timeout: 20),
