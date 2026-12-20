@@ -48,14 +48,21 @@ struct HostManagerView: View {
             }
         }
         .task {
+            if model.hostsState == .idle {
+                await model.refreshHosts()
+            }
+            if let pendingName = model.pendingHostManagerHostName {
+                model.pendingHostManagerHostName = nil
+                if let host = model.hosts.first(where: { $0.name == pendingName }) {
+                    model.activeHostID = host.id
+                    model.pendingHostManagerHostID = host.id
+                }
+            }
             if horizontalSizeClass == .compact,
                path.isEmpty,
                let pending = model.pendingHostManagerHostID {
                 path = [pending]
                 model.pendingHostManagerHostID = nil
-            }
-            if model.hostsState == .idle {
-                await model.refreshHosts()
             }
             await syncHosts()
         }

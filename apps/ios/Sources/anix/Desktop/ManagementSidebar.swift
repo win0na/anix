@@ -37,6 +37,7 @@ struct ManagementSidebar: View {
                     Button {
                         model.activeHostID = host.id
                         model.pendingHostManagerHostID = host.id
+                        model.pendingHostManagerHostName = nil
                         isHostManagerPresented = true
                     } label: {
                         HStack(spacing: 10) {
@@ -66,6 +67,7 @@ struct ManagementSidebar: View {
 
             Button("Host Manager", systemImage: "server.rack") {
                 model.pendingHostManagerHostID = nil
+                model.pendingHostManagerHostName = nil
                 isHostManagerPresented = true
             }
             .accessibilityIdentifier("management-host-manager")

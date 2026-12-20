@@ -24,6 +24,7 @@ struct DesktopRoot: View {
     @State private var isCommandPalettePresented = false
     @State private var isSecretsPresented = false
     @State private var isManagementSidebarPresented = false
+    @State private var intentRouter = AppIntentRouter.shared
 
     var body: some View {
         Group {
@@ -48,6 +49,12 @@ struct DesktopRoot: View {
                 )
             }
         }
+        .task {
+            applyPendingIntentIfNeeded()
+        }
+        .onChange(of: intentRouter.pendingRequest) { _, _ in
+            applyPendingIntentIfNeeded()
+        }
         .onChange(of: scenePhase) { _, phase in
             Task {
                 await model.updateScenePhase(AppLifecyclePhase(phase), for: SceneID.desktop)
@@ -65,7 +72,10 @@ struct DesktopRoot: View {
         }
         .sheet(
             isPresented: $isHostManagerPresented,
-            onDismiss: { model.pendingHostManagerHostID = nil }
+            onDismiss: {
+                model.pendingHostManagerHostID = nil
+                model.pendingHostManagerHostName = nil
+            }
         ) {
             HostManagerView(service: model.hostHub)
                 .environment(model)
@@ -92,6 +102,30 @@ struct DesktopRoot: View {
                 isSecretsPresented: $isSecretsPresented
             )
             .environment(model)
+        }
+    }
+
+    private func applyPendingIntentIfNeeded() {
+        guard let request = intentRouter.consume() else { return }
+        switch request {
+        case .openHost(let name):
+            model.pendingHostManagerHostID = nil
+            model.pendingHostManagerHostName = name
+            isHostManagerPresented = true
+        case .openHosts:
+            model.pendingHostManagerHostID = nil
+            model.pendingHostManagerHostName = nil
+            isHostManagerPresented = true
+        case .openFiles:
+            isFilesBrowserPresented = true
+        case .openTerminal:
+            isTerminalPresented = true
+        case .openSecrets:
+            isSecretsPresented = true
+        case .openQuickSettings:
+            isQuickSettingsPresented = true
+        case .openCommandPalette:
+            isCommandPalettePresented = true
         }
     }
 

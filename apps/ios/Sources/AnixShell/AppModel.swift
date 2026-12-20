@@ -81,6 +81,7 @@ public final class AppModel {
     public private(set) var isBackingUp = false
     public var activeHostID: HostSummary.ID?
     public var pendingHostManagerHostID: HostSummary.ID?
+    public var pendingHostManagerHostName: String?
     public private(set) var systemStatus: SystemStatus
     public private(set) var currentTime: Date
     public private(set) var lastCheckpointAt: Date?
