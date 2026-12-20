@@ -566,4 +566,110 @@ final class AnixUITests: XCTestCase {
         revealInPanel(applied, message: "the secret lifecycle receipt did not appear")
         XCTAssertEqual(applied.label, "Enrolled apc")
     }
+
+    func testCapabilityFallbackStates() throws {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-anixFixture",
+            "-anixSkipBootstrap",
+            "-anixFixtureInventory",
+        ]
+        app.launch()
+
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the shell did not appear"
+        )
+
+        let managementButton = app.buttons["managementSidebarButton"]
+        if managementButton.waitForExistence(timeout: 3) {
+            managementButton.tap()
+        } else {
+            let more = app.buttons["More"]
+            XCTAssertTrue(
+                more.waitForExistence(timeout: 10),
+                "the compact more menu did not appear"
+            )
+            more.tap()
+            let management = app.buttons["Management"]
+            XCTAssertTrue(
+                management.waitForExistence(timeout: 10),
+                "the compact management item did not appear"
+            )
+            management.tap()
+        }
+
+        XCTAssertTrue(
+            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
+            "the management sidebar did not appear"
+        )
+
+        func scrollPanelUp() {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.58))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.22))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+
+        func revealInPanel(_ element: XCUIElement, message: String) {
+            var swipes = 0
+            while !element.exists && swipes < 8 {
+                scrollPanelUp()
+                swipes += 1
+                _ = element.waitForExistence(timeout: 2)
+            }
+            XCTAssertTrue(element.exists, message)
+            while !element.isHittable && swipes < 12 {
+                scrollPanelUp()
+                swipes += 1
+            }
+            XCTAssertTrue(element.isHittable, "\(message) (stayed offscreen)")
+        }
+
+        let runtimeLink = app.buttons["management-runtime-settings"]
+        revealInPanel(runtimeLink, message: "the runtime settings link did not appear")
+        runtimeLink.tap()
+        XCTAssertTrue(
+            app.navigationBars["Runtime Settings"].waitForExistence(timeout: 20),
+            "the runtime settings view did not open"
+        )
+
+        func scrollSettingsUp() {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.78))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.25))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+
+        func revealCapability(_ identifier: String, message: String) -> XCUIElement {
+            let element = app.descendants(matching: .any)
+                .matching(identifier: identifier)
+                .firstMatch
+            var swipes = 0
+            while !element.exists && swipes < 16 {
+                scrollSettingsUp()
+                swipes += 1
+                _ = element.waitForExistence(timeout: 1)
+            }
+            XCTAssertTrue(element.exists, message)
+            while !element.isHittable && swipes < 20 {
+                scrollSettingsUp()
+                swipes += 1
+            }
+            XCTAssertTrue(element.isHittable, "\(message) (stayed offscreen)")
+            return element
+        }
+
+        let cloudKit = revealCapability(
+            "capability-cloudKit",
+            message: "the CloudKit capability row did not appear"
+        )
+        XCTAssertTrue(cloudKit.label.contains("Unavailable"))
+        XCTAssertTrue(cloudKit.label.contains("paid developer profile"))
+
+        let appGroups = revealCapability(
+            "capability-appGroups",
+            message: "the App Groups capability row did not appear"
+        )
+        XCTAssertTrue(appGroups.label.contains("Degraded"))
+        XCTAssertTrue(appGroups.label.contains("App container only"))
+    }
 }
