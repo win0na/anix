@@ -64,6 +64,11 @@ struct SecretLifecycleServiceTests {
         #expect(model.secretLifecycleReceipt?.plan == plan)
         #expect(model.secretLifecycleReceipt?.rewrittenFiles == ["secrets/aphone.yaml"])
         #expect(plans == [plan])
+        #expect(model.auditTrail.events.count == 1)
+        #expect(model.auditTrail.events.last?.action == .secretLifecycleApplied)
+        #expect(model.auditTrail.events.last?.hostName == "aphone")
+        #expect(model.auditTrail.events.last?.details["operation"] == "enrolled")
+        #expect(model.auditTrail.events.last?.details["files"] == "1")
     }
 
     @Test func failureReportsLocalizedErrorAndKeepsNoReceipt() async throws {
@@ -79,6 +84,11 @@ struct SecretLifecycleServiceTests {
         #expect(model.secretLifecyclePlan == nil)
         #expect(model.secretLifecycleReceipt == nil)
         #expect(requests.count == 1)
+        #expect(model.auditTrail.events.last?.action == .secretLifecycleFailed)
+        #expect(
+            model.auditTrail.events.last?.details["reason"]
+                == "The fixture could not rewrite the secret file."
+        )
     }
 
     @Test func unavailableServiceReportsLinkError() async throws {

@@ -732,6 +732,28 @@ public final class AppModel {
             let receipt = try await secretLifecycle.apply(plan)
             secretLifecyclePlan = plan
             secretLifecycleReceipt = receipt
+            let change = receipt.plan.change
+            let hostName: String
+            let operation: String
+            switch change {
+            case .enrolled(let host, _):
+                hostName = host
+                operation = "enrolled"
+            case .rotated(let host, _, _):
+                hostName = host
+                operation = "rotated"
+            case .revoked(let host, _):
+                hostName = host
+                operation = "revoked"
+            }
+            recordAudit(
+                .secretLifecycleApplied,
+                hostName: hostName,
+                details: [
+                    "operation": operation,
+                    "files": "\(receipt.rewrittenFiles.count)",
+                ]
+            )
             return true
         } catch {
             let message = (error as? LocalizedError)?.errorDescription
@@ -739,6 +761,7 @@ public final class AppModel {
             secretLifecycleError = message
             secretLifecyclePlan = nil
             secretLifecycleReceipt = nil
+            recordAudit(.secretLifecycleFailed, details: ["reason": message])
             return false
         }
     }

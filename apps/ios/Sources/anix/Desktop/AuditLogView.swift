@@ -78,6 +78,8 @@ struct AuditLogView: View {
         case .repositorySwitched: "folder.badge.gearshape"
         case .secretsMigrated: "arrow.triangle.branch"
         case .secretsMigrationFailed: "exclamationmark.triangle"
+        case .secretLifecycleApplied: "arrow.triangle.2.circlepath"
+        case .secretLifecycleFailed: "exclamationmark.triangle"
         }
     }
 }
