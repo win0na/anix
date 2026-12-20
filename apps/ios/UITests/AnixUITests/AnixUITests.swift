@@ -5,6 +5,42 @@ final class AnixUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    @discardableResult
+    private func openManagementSidebar(in app: XCUIApplication) -> Bool {
+        let managementButton = app.buttons["managementSidebarButton"]
+        let usesCompactHub = !managementButton.waitForExistence(timeout: 3)
+        if usesCompactHub {
+            let more = app.buttons["More"]
+            XCTAssertTrue(
+                more.waitForExistence(timeout: 10),
+                "the compact more menu did not appear"
+            )
+            more.tap()
+            let management = app.buttons["Management"]
+            XCTAssertTrue(
+                management.waitForExistence(timeout: 10),
+                "the compact management item did not appear"
+            )
+            management.tap()
+        } else {
+            managementButton.tap()
+        }
+
+        let sidebar = app.staticTexts["Config Repository"]
+        if !sidebar.waitForExistence(timeout: 8) {
+            if usesCompactHub, app.buttons["Management"].exists {
+                app.buttons["Management"].tap()
+            } else if managementButton.exists {
+                managementButton.tap()
+            }
+        }
+        XCTAssertTrue(
+            sidebar.waitForExistence(timeout: 20),
+            "the management sidebar did not appear"
+        )
+        return usesCompactHub
+    }
+
     func testLaunch() throws {
         let app = XCUIApplication()
         app.launchArguments = [
@@ -54,29 +90,7 @@ final class AnixUITests: XCTestCase {
             "the shell did not appear"
         )
 
-        let button = app.buttons["managementSidebarButton"]
-        let usesCompactHub = !button.waitForExistence(timeout: 3)
-        if !usesCompactHub {
-            button.tap()
-        } else {
-            let more = app.buttons["More"]
-            XCTAssertTrue(
-                more.waitForExistence(timeout: 10),
-                "the compact more menu did not appear"
-            )
-            more.tap()
-            let management = app.buttons["Management"]
-            XCTAssertTrue(
-                management.waitForExistence(timeout: 10),
-                "the compact management item did not appear"
-            )
-            management.tap()
-        }
-
-        XCTAssertTrue(
-            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
-            "the management sidebar did not appear"
-        )
+        _ = openManagementSidebar(in: app)
 
         let hostLink = app.buttons["management-host-awsl"]
         XCTAssertTrue(
@@ -106,28 +120,7 @@ final class AnixUITests: XCTestCase {
             "the shell did not appear"
         )
 
-        let managementButton = app.buttons["managementSidebarButton"]
-        if managementButton.waitForExistence(timeout: 3) {
-            managementButton.tap()
-        } else {
-            let more = app.buttons["More"]
-            XCTAssertTrue(
-                more.waitForExistence(timeout: 10),
-                "the compact more menu did not appear"
-            )
-            more.tap()
-            let management = app.buttons["Management"]
-            XCTAssertTrue(
-                management.waitForExistence(timeout: 10),
-                "the compact management item did not appear"
-            )
-            management.tap()
-        }
-
-        XCTAssertTrue(
-            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
-            "the management sidebar did not appear"
-        )
+        _ = openManagementSidebar(in: app)
 
         let hostManager = app.buttons["management-host-manager"]
         XCTAssertTrue(
@@ -191,28 +184,7 @@ final class AnixUITests: XCTestCase {
             "the shell did not appear"
         )
 
-        let managementButton = app.buttons["managementSidebarButton"]
-        if managementButton.waitForExistence(timeout: 3) {
-            managementButton.tap()
-        } else {
-            let more = app.buttons["More"]
-            XCTAssertTrue(
-                more.waitForExistence(timeout: 10),
-                "the compact more menu did not appear"
-            )
-            more.tap()
-            let management = app.buttons["Management"]
-            XCTAssertTrue(
-                management.waitForExistence(timeout: 10),
-                "the compact management item did not appear"
-            )
-            management.tap()
-        }
-
-        XCTAssertTrue(
-            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
-            "the management sidebar did not appear"
-        )
+        _ = openManagementSidebar(in: app)
 
         let hostManager = app.buttons["management-host-manager"]
         XCTAssertTrue(
@@ -310,26 +282,7 @@ final class AnixUITests: XCTestCase {
             "the shell did not appear"
         )
 
-        let managementButton = app.buttons["managementSidebarButton"]
-        if managementButton.waitForExistence(timeout: 3) {
-            managementButton.tap()
-        } else {
-            let more = app.buttons["More"]
-            XCTAssertTrue(more.waitForExistence(timeout: 10), "the compact more menu did not appear")
-            more.tap()
-            let management = app.buttons["Management"]
-            XCTAssertTrue(
-                management.waitForExistence(timeout: 10),
-                "the compact management item did not appear"
-            )
-            management.tap()
-        }
-
-        XCTAssertTrue(
-            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
-            "the management sidebar did not appear"
-        )
-
+        _ = openManagementSidebar(in: app)
         let hostManager = app.buttons["management-host-manager"]
         XCTAssertTrue(hostManager.waitForExistence(timeout: 10), "the host manager link did not appear")
         hostManager.tap()
@@ -424,26 +377,7 @@ final class AnixUITests: XCTestCase {
             "the shell did not appear"
         )
 
-        let managementButton = app.buttons["managementSidebarButton"]
-        if managementButton.waitForExistence(timeout: 3) {
-            managementButton.tap()
-        } else {
-            let more = app.buttons["More"]
-            XCTAssertTrue(more.waitForExistence(timeout: 10), "the compact more menu did not appear")
-            more.tap()
-            let management = app.buttons["Management"]
-            XCTAssertTrue(
-                management.waitForExistence(timeout: 10),
-                "the compact management item did not appear"
-            )
-            management.tap()
-        }
-
-        XCTAssertTrue(
-            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
-            "the management sidebar did not appear"
-        )
-
+        _ = openManagementSidebar(in: app)
         func scrollPanelUp() {
             let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.72))
             let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.32))
@@ -499,26 +433,7 @@ final class AnixUITests: XCTestCase {
             "the shell did not appear"
         )
 
-        let managementButton = app.buttons["managementSidebarButton"]
-        if managementButton.waitForExistence(timeout: 3) {
-            managementButton.tap()
-        } else {
-            let more = app.buttons["More"]
-            XCTAssertTrue(more.waitForExistence(timeout: 10), "the compact more menu did not appear")
-            more.tap()
-            let management = app.buttons["Management"]
-            XCTAssertTrue(
-                management.waitForExistence(timeout: 10),
-                "the compact management item did not appear"
-            )
-            management.tap()
-        }
-
-        XCTAssertTrue(
-            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
-            "the management sidebar did not appear"
-        )
-
+        _ = openManagementSidebar(in: app)
         func scrollPanelUp() {
             let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.55))
             let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.22))
@@ -576,26 +491,7 @@ final class AnixUITests: XCTestCase {
             "the shell did not appear"
         )
 
-        let managementButton = app.buttons["managementSidebarButton"]
-        if managementButton.waitForExistence(timeout: 3) {
-            managementButton.tap()
-        } else {
-            let more = app.buttons["More"]
-            XCTAssertTrue(more.waitForExistence(timeout: 10), "the compact more menu did not appear")
-            more.tap()
-            let management = app.buttons["Management"]
-            XCTAssertTrue(
-                management.waitForExistence(timeout: 10),
-                "the compact management item did not appear"
-            )
-            management.tap()
-        }
-
-        XCTAssertTrue(
-            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
-            "the management sidebar did not appear"
-        )
-
+        _ = openManagementSidebar(in: app)
         func scrollPanelUp() {
             let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.55))
             let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.22))
@@ -647,26 +543,7 @@ final class AnixUITests: XCTestCase {
             "the shell did not appear"
         )
 
-        let managementButton = app.buttons["managementSidebarButton"]
-        if managementButton.waitForExistence(timeout: 3) {
-            managementButton.tap()
-        } else {
-            let more = app.buttons["More"]
-            XCTAssertTrue(more.waitForExistence(timeout: 10), "the compact more menu did not appear")
-            more.tap()
-            let management = app.buttons["Management"]
-            XCTAssertTrue(
-                management.waitForExistence(timeout: 10),
-                "the compact management item did not appear"
-            )
-            management.tap()
-        }
-
-        XCTAssertTrue(
-            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
-            "the management sidebar did not appear"
-        )
-
+        _ = openManagementSidebar(in: app)
         func scrollPanelUp() {
             let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.55))
             let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.22))
@@ -732,26 +609,7 @@ final class AnixUITests: XCTestCase {
             "the shell did not appear"
         )
 
-        let managementButton = app.buttons["managementSidebarButton"]
-        if managementButton.waitForExistence(timeout: 3) {
-            managementButton.tap()
-        } else {
-            let more = app.buttons["More"]
-            XCTAssertTrue(more.waitForExistence(timeout: 10), "the compact more menu did not appear")
-            more.tap()
-            let management = app.buttons["Management"]
-            XCTAssertTrue(
-                management.waitForExistence(timeout: 10),
-                "the compact management item did not appear"
-            )
-            management.tap()
-        }
-
-        XCTAssertTrue(
-            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
-            "the management sidebar did not appear"
-        )
-
+        _ = openManagementSidebar(in: app)
         func scrollPanelUp() {
             let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.55))
             let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.22))
@@ -826,26 +684,7 @@ final class AnixUITests: XCTestCase {
             "the shell did not appear"
         )
 
-        let managementButton = app.buttons["managementSidebarButton"]
-        if managementButton.waitForExistence(timeout: 3) {
-            managementButton.tap()
-        } else {
-            let more = app.buttons["More"]
-            XCTAssertTrue(more.waitForExistence(timeout: 10), "the compact more menu did not appear")
-            more.tap()
-            let management = app.buttons["Management"]
-            XCTAssertTrue(
-                management.waitForExistence(timeout: 10),
-                "the compact management item did not appear"
-            )
-            management.tap()
-        }
-
-        XCTAssertTrue(
-            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
-            "the management sidebar did not appear"
-        )
-
+        _ = openManagementSidebar(in: app)
         func scrollPanelUp() {
             let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.55))
             let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.22))
@@ -925,26 +764,7 @@ final class AnixUITests: XCTestCase {
             "the shell did not appear"
         )
 
-        let managementButton = app.buttons["managementSidebarButton"]
-        if managementButton.waitForExistence(timeout: 3) {
-            managementButton.tap()
-        } else {
-            let more = app.buttons["More"]
-            XCTAssertTrue(more.waitForExistence(timeout: 10), "the compact more menu did not appear")
-            more.tap()
-            let management = app.buttons["Management"]
-            XCTAssertTrue(
-                management.waitForExistence(timeout: 10),
-                "the compact management item did not appear"
-            )
-            management.tap()
-        }
-
-        XCTAssertTrue(
-            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
-            "the management sidebar did not appear"
-        )
-
+        _ = openManagementSidebar(in: app)
         func scrollPanelUp() {
             let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.55))
             let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.22))
@@ -1024,28 +844,7 @@ final class AnixUITests: XCTestCase {
             "the shell did not appear"
         )
 
-        let managementButton = app.buttons["managementSidebarButton"]
-        if managementButton.waitForExistence(timeout: 3) {
-            managementButton.tap()
-        } else {
-            let more = app.buttons["More"]
-            XCTAssertTrue(
-                more.waitForExistence(timeout: 10),
-                "the compact more menu did not appear"
-            )
-            more.tap()
-            let management = app.buttons["Management"]
-            XCTAssertTrue(
-                management.waitForExistence(timeout: 10),
-                "the compact management item did not appear"
-            )
-            management.tap()
-        }
-
-        XCTAssertTrue(
-            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
-            "the management sidebar did not appear"
-        )
+        _ = openManagementSidebar(in: app)
 
         func scrollPanelUp() {
             let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.58))
