@@ -31,6 +31,7 @@ public final class AppIntentRouter {
     public static let shared = AppIntentRouter()
 
     public private(set) var pendingRequest: AppIntentRequest?
+    public private(set) var urlError: String?
 
     public init() {}
 
@@ -50,6 +51,23 @@ public final class AppIntentRouter {
             throw AppIntentRequestError.invalidHostName(reason)
         }
         request(.openHost(normalized))
+    }
+
+    @discardableResult
+    public func openURL(_ url: URL) -> Bool {
+        do {
+            request(try AnixURLRoute.request(for: url))
+            urlError = nil
+            return true
+        } catch {
+            urlError = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+            return false
+        }
+    }
+
+    public func dismissURLError() {
+        urlError = nil
     }
 
     public func consume() -> AppIntentRequest? {

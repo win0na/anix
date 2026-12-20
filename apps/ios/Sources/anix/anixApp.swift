@@ -9,6 +9,9 @@ struct AnixApp: App {
         WindowGroup(id: SceneID.desktop) {
             ContentView()
                 .environment(model)
+                .onOpenURL { url in
+                    _ = AppIntentRouter.shared.openURL(url)
+                }
         }
         .commands {
             ShellCommands()

@@ -55,6 +55,23 @@ struct DesktopRoot: View {
         .onChange(of: intentRouter.pendingRequest) { _, _ in
             applyPendingIntentIfNeeded()
         }
+        .alert(
+            "Link Not Supported",
+            isPresented: Binding(
+                get: { intentRouter.urlError != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        intentRouter.dismissURLError()
+                    }
+                }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                intentRouter.dismissURLError()
+            }
+        } message: {
+            Text(intentRouter.urlError ?? "")
+        }
         .onChange(of: scenePhase) { _, phase in
             Task {
                 await model.updateScenePhase(AppLifecyclePhase(phase), for: SceneID.desktop)
