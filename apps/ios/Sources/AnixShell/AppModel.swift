@@ -33,6 +33,7 @@ public final class AppModel {
     public let accountDefaults: any AccountDefaultsStoring
     public let backups: any BackupServicing
     public let driveBookmarks: any DriveBookmarkServicing
+    public let clipboard: any ClipboardServicing
 
     // MARK: Launch and first-run state
 
@@ -122,7 +123,8 @@ public final class AppModel {
         capabilities: any CapabilityProbing = UnavailableCapabilityProbe(),
         accountDefaults: any AccountDefaultsStoring = UnavailableAccountDefaultsStore(),
         backups: any BackupServicing = UnavailableBackupService(),
-        driveBookmarks: any DriveBookmarkServicing = UnavailableDriveBookmarkService()
+        driveBookmarks: any DriveBookmarkServicing = UnavailableDriveBookmarkService(),
+        clipboard: any ClipboardServicing = UnavailableClipboardService()
     ) {
         self.runtime = runtime
         self.bootstrap = bootstrap
@@ -144,6 +146,7 @@ public final class AppModel {
         self.accountDefaults = accountDefaults
         self.backups = backups
         self.driveBookmarks = driveBookmarks
+        self.clipboard = clipboard
         self.deviceKind = deviceKind
         self.biometricsEnabled = biometricsEnabled
         self.deviceHostName = deviceKind.defaultHostName

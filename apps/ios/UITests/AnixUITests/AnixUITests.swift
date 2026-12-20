@@ -817,6 +817,105 @@ final class AnixUITests: XCTestCase {
         )
     }
 
+    func testClipboardFlow() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-anixFixture", "-anixSkipBootstrap", "-anixFixtureInventory"]
+        app.launch()
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the shell did not appear"
+        )
+
+        let managementButton = app.buttons["managementSidebarButton"]
+        if managementButton.waitForExistence(timeout: 3) {
+            managementButton.tap()
+        } else {
+            let more = app.buttons["More"]
+            XCTAssertTrue(more.waitForExistence(timeout: 10), "the compact more menu did not appear")
+            more.tap()
+            let management = app.buttons["Management"]
+            XCTAssertTrue(
+                management.waitForExistence(timeout: 10),
+                "the compact management item did not appear"
+            )
+            management.tap()
+        }
+
+        XCTAssertTrue(
+            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
+            "the management sidebar did not appear"
+        )
+
+        func scrollPanelUp() {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.55))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.22))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+
+        func revealInPanel(_ element: XCUIElement, message: String) {
+            var swipes = 0
+            while !element.exists && swipes < 10 {
+                scrollPanelUp()
+                swipes += 1
+                _ = element.waitForExistence(timeout: 2)
+            }
+            XCTAssertTrue(element.exists, message)
+            while !element.isHittable && swipes < 12 {
+                scrollPanelUp()
+                swipes += 1
+            }
+            XCTAssertTrue(element.isHittable, "\(message) (stayed offscreen)")
+        }
+
+        let clipboardLink = app.buttons["management-clipboard"]
+        revealInPanel(clipboardLink, message: "the clipboard link did not appear")
+        clipboardLink.tap()
+        XCTAssertTrue(
+            app.navigationBars["Clipboard"].waitForExistence(timeout: 20),
+            "the clipboard view did not open"
+        )
+
+        let current = app.staticTexts["clipboard-current"]
+        XCTAssertTrue(
+            current.waitForExistence(timeout: 20),
+            "the shared clipboard text did not appear"
+        )
+        XCTAssertEqual(current.label, "Shared clipboard: anix fixture clipboard")
+
+        let copyDraft = app.buttons["copy-draft"]
+        XCTAssertTrue(copyDraft.waitForExistence(timeout: 10), "copy draft did not appear")
+        copyDraft.tap()
+
+        let clearClipboard = app.buttons["clear-clipboard"]
+        XCTAssertTrue(
+            clearClipboard.waitForExistence(timeout: 10),
+            "clear clipboard did not appear"
+        )
+        clearClipboard.tap()
+
+        let empty = app.staticTexts.matching(
+            NSPredicate(format: "label == 'Shared clipboard is empty'")
+        ).firstMatch
+        XCTAssertTrue(
+            empty.waitForExistence(timeout: 20),
+            "clearing the shared clipboard was not reflected"
+        )
+
+        let entry = app.staticTexts["clipboard-entry-0"]
+        var swipes = 0
+        while !entry.exists && swipes < 8 {
+            scrollPanelUp()
+            swipes += 1
+            _ = entry.waitForExistence(timeout: 2)
+        }
+        XCTAssertTrue(entry.exists, "the copied clipboard history entry did not appear")
+        XCTAssertEqual(entry.label, "anix fixture clipboard")
+
+        let source = app.staticTexts["clipboard-source-0"]
+        XCTAssertTrue(source.exists, "the clipboard history source did not appear")
+        XCTAssertEqual(source.label, "Host clipboard")
+    }
+
     func testCapabilityFallbackStates() throws {
         let app = XCUIApplication()
         app.launchArguments = [

@@ -1830,6 +1830,48 @@ public actor FixtureDriveBookmarkService: DriveBookmarkServicing {
     }
 }
 
+/// Deterministic clipboard with bounded history for debug and tests.
+@MainActor
+public final class FixtureClipboardService: ClipboardServicing {
+    private var history = ClipboardHistory()
+    private var currentText: String?
+
+    public init(initialText: String? = "anix fixture clipboard") {
+        self.currentText = initialText
+    }
+
+    public func entries() -> [ClipboardEntry] {
+        history.entries
+    }
+
+    public func clipboardText() -> String? {
+        currentText
+    }
+
+    @discardableResult
+    public func writeText(
+        _ text: String,
+        source: ClipboardSource,
+        at date: Date
+    ) throws -> ClipboardEntry {
+        let validated = try ClipboardPolicy.validate(text)
+        currentText = validated
+        return history.record(validated, source: source, at: date)
+    }
+
+    public func clearClipboard() {
+        currentText = nil
+    }
+
+    public func removeEntry(id: UUID) {
+        history.remove(id: id)
+    }
+
+    public func clearHistory() {
+        history.removeAll()
+    }
+}
+
 // MARK: - Container
 
 /// Wires fixture services from debug launch arguments.
@@ -1854,6 +1896,7 @@ public struct FixtureContainer {
     public let runtimeSettings: FixtureRuntimeSettingsService
     public let backups: FixtureBackupService
     public let driveBookmarks: FixtureDriveBookmarkService
+    public let clipboard: FixtureClipboardService
     public let capabilities: FixtureCapabilityProbe
     public let accountDefaults: FixtureAccountDefaultsStore
 
@@ -1911,6 +1954,7 @@ public struct FixtureContainer {
                 ),
             ]
         )
+        self.clipboard = FixtureClipboardService()
         self.capabilities = FixtureCapabilityProbe(
             profile: options.fixtureDeveloperSigned ? .developerSigned : .freeSideload
         )
@@ -1960,7 +2004,8 @@ public struct FixtureContainer {
             capabilities: capabilities,
             accountDefaults: accountDefaults,
             backups: backups,
-            driveBookmarks: driveBookmarks
+            driveBookmarks: driveBookmarks,
+            clipboard: clipboard
         )
 
         if options.skipBootstrap {

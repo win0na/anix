@@ -31,6 +31,7 @@ enum AppContainer {
             fileBrowser: UnavailableFileBrowserService(),
             terminal: UnavailableTerminalService(),
             hostHub: UnavailableHostHubService(),
+            clipboard: SystemClipboardService(),
             runtimeSettings: UnavailableRuntimeSettingsService(),
             capabilities: UnavailableCapabilityProbe()
         )

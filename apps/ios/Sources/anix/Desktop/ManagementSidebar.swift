@@ -18,6 +18,7 @@ struct ManagementSidebar: View {
                 runtimeSection
                 backupSection
                 filesSection
+                clipboardSection
                 auditSection
             }
             .navigationTitle("Management")
@@ -166,6 +167,17 @@ struct ManagementSidebar: View {
                 Label("Drive Mounts", systemImage: "externaldrive.connected.to.line.below")
             }
             .accessibilityIdentifier("management-drive-bookmarks")
+        }
+    }
+
+    private var clipboardSection: some View {
+        Section("Clipboard") {
+            NavigationLink {
+                ClipboardView(service: model.clipboard)
+            } label: {
+                Label("Shared Clipboard", systemImage: "doc.on.clipboard")
+            }
+            .accessibilityIdentifier("management-clipboard")
         }
     }
 
