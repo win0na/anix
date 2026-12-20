@@ -1775,6 +1775,61 @@ public actor FixtureAccountDefaultsStore: AccountDefaultsStoring {
     }
 }
 
+/// Deterministic security-scoped bookmark store for Drive mount tests.
+public actor FixtureDriveBookmarkService: DriveBookmarkServicing {
+    private var stored: [DriveBookmarkMount]
+    private var nextID = 1
+
+    public init(mounts: [DriveBookmarkMount] = []) {
+        self.stored = mounts
+    }
+
+    public func mounts() async throws -> [DriveBookmarkMount] {
+        stored
+    }
+
+    public func add(
+        displayName: String,
+        bookmarkData: Data
+    ) async throws -> DriveBookmarkMount {
+        let name = try DriveBookmarkValidator.name(displayName)
+        guard !stored.contains(where: {
+            $0.displayName.caseInsensitiveCompare(name) == .orderedSame
+        }) else {
+            throw DriveBookmarkError.duplicateName(name)
+        }
+        let data = try DriveBookmarkValidator.bookmarkData(bookmarkData)
+        var id = "drive-bookmark-\(nextID)"
+        while stored.contains(where: { $0.id == id }) {
+            nextID += 1
+            id = "drive-bookmark-\(nextID)"
+        }
+        nextID += 1
+        let mount = DriveBookmarkMount(
+            id: id,
+            displayName: name,
+            bookmarkData: data
+        )
+        stored.append(mount)
+        return mount
+    }
+
+    public func remove(id: String) async throws {
+        guard let index = stored.firstIndex(where: { $0.id == id }) else {
+            throw DriveBookmarkError.notFound(id)
+        }
+        stored.remove(at: index)
+    }
+
+    public func refresh(id: String) async throws -> DriveBookmarkMount {
+        guard let index = stored.firstIndex(where: { $0.id == id }) else {
+            throw DriveBookmarkError.notFound(id)
+        }
+        stored[index].isStale = false
+        return stored[index]
+    }
+}
+
 // MARK: - Container
 
 /// Wires fixture services from debug launch arguments.
@@ -1798,6 +1853,7 @@ public struct FixtureContainer {
     public let secretMigration: FixtureSecretMigrationService
     public let runtimeSettings: FixtureRuntimeSettingsService
     public let backups: FixtureBackupService
+    public let driveBookmarks: FixtureDriveBookmarkService
     public let capabilities: FixtureCapabilityProbe
     public let accountDefaults: FixtureAccountDefaultsStore
 
@@ -1840,6 +1896,21 @@ public struct FixtureContainer {
         )
         self.runtimeSettings = FixtureRuntimeSettingsService()
         self.backups = FixtureBackupService()
+        self.driveBookmarks = FixtureDriveBookmarkService(
+            mounts: [
+                DriveBookmarkMount(
+                    id: "drive-documents",
+                    displayName: "Drive Documents",
+                    bookmarkData: Data("fixture-bookmark-documents".utf8)
+                ),
+                DriveBookmarkMount(
+                    id: "drive-shared",
+                    displayName: "Shared Review",
+                    bookmarkData: Data("fixture-bookmark-shared".utf8),
+                    isStale: true
+                ),
+            ]
+        )
         self.capabilities = FixtureCapabilityProbe(
             profile: options.fixtureDeveloperSigned ? .developerSigned : .freeSideload
         )
@@ -1888,7 +1959,8 @@ public struct FixtureContainer {
             runtimeSettings: runtimeSettings,
             capabilities: capabilities,
             accountDefaults: accountDefaults,
-            backups: backups
+            backups: backups,
+            driveBookmarks: driveBookmarks
         )
 
         if options.skipBootstrap {

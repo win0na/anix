@@ -17,6 +17,7 @@ struct ManagementSidebar: View {
                 secretsSection
                 runtimeSection
                 backupSection
+                filesSection
                 auditSection
             }
             .navigationTitle("Management")
@@ -152,6 +153,19 @@ struct ManagementSidebar: View {
                 Label("Guest Home Backup", systemImage: "icloud.and.arrow.up")
             }
             .accessibilityIdentifier("management-backup")
+        }
+    }
+
+    private var filesSection: some View {
+        Section("Files") {
+            LabeledContent("iCloud Drive", value: "Bookmarks only")
+
+            NavigationLink {
+                DriveBookmarksView(service: model.driveBookmarks)
+            } label: {
+                Label("Drive Mounts", systemImage: "externaldrive.connected.to.line.below")
+            }
+            .accessibilityIdentifier("management-drive-bookmarks")
         }
     }
 

@@ -723,6 +723,100 @@ final class AnixUITests: XCTestCase {
         )
     }
 
+    func testDriveBookmarkMountFlow() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-anixFixture", "-anixSkipBootstrap", "-anixFixtureInventory"]
+        app.launch()
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the shell did not appear"
+        )
+
+        let managementButton = app.buttons["managementSidebarButton"]
+        if managementButton.waitForExistence(timeout: 3) {
+            managementButton.tap()
+        } else {
+            let more = app.buttons["More"]
+            XCTAssertTrue(more.waitForExistence(timeout: 10), "the compact more menu did not appear")
+            more.tap()
+            let management = app.buttons["Management"]
+            XCTAssertTrue(
+                management.waitForExistence(timeout: 10),
+                "the compact management item did not appear"
+            )
+            management.tap()
+        }
+
+        XCTAssertTrue(
+            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
+            "the management sidebar did not appear"
+        )
+
+        func scrollPanelUp() {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.55))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.22))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+
+        func revealInPanel(_ element: XCUIElement, message: String) {
+            var swipes = 0
+            while !element.exists && swipes < 8 {
+                scrollPanelUp()
+                swipes += 1
+                _ = element.waitForExistence(timeout: 2)
+            }
+            XCTAssertTrue(element.exists, message)
+            while !element.isHittable && swipes < 12 {
+                scrollPanelUp()
+                swipes += 1
+            }
+            XCTAssertTrue(element.isHittable, "\(message) (stayed offscreen)")
+        }
+
+        let driveLink = app.buttons["management-drive-bookmarks"]
+        revealInPanel(driveLink, message: "the drive mounts link did not appear")
+        driveLink.tap()
+        XCTAssertTrue(
+            app.navigationBars["Drive Mounts"].waitForExistence(timeout: 20),
+            "the drive mounts view did not open"
+        )
+        XCTAssertTrue(
+            app.buttons["add-drive-bookmark"].waitForExistence(timeout: 10),
+            "the folder bookmark button did not appear"
+        )
+
+        let documentMount = app.staticTexts["drive-mount-drive-documents"]
+        XCTAssertTrue(
+            documentMount.waitForExistence(timeout: 20),
+            "the seeded Drive bookmark did not appear"
+        )
+        XCTAssertEqual(documentMount.label, "Drive Documents")
+
+        let staleStatus = app.staticTexts["drive-status-drive-shared"]
+        XCTAssertTrue(
+            staleStatus.waitForExistence(timeout: 10),
+            "the stale bookmark status did not appear"
+        )
+        XCTAssertEqual(staleStatus.label, "Bookmark is stale — refresh access.")
+
+        let refresh = app.buttons["refresh-drive-drive-shared"]
+        XCTAssertTrue(
+            refresh.waitForExistence(timeout: 10),
+            "the bookmark refresh button did not appear"
+        )
+        refresh.tap()
+
+        let readyStatus = app.staticTexts.matching(
+            NSPredicate(
+                format: "identifier == 'drive-status-drive-shared' AND label == 'Security-scoped access ready'"
+            )
+        ).firstMatch
+        XCTAssertTrue(
+            readyStatus.waitForExistence(timeout: 20),
+            "refreshing the bookmark did not clear its stale state"
+        )
+    }
+
     func testCapabilityFallbackStates() throws {
         let app = XCUIApplication()
         app.launchArguments = [
