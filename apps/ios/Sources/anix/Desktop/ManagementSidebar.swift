@@ -6,7 +6,6 @@ import SwiftUI
 struct ManagementSidebar: View {
     @Environment(AppModel.self) private var model
     @Binding var isHostManagerPresented: Bool
-    @Binding var hostManagerInitialHostID: HostSummary.ID?
     @Binding var isQuickSettingsPresented: Bool
 
     var body: some View {
@@ -33,7 +32,7 @@ struct ManagementSidebar: View {
                 ForEach(model.hosts.prefix(4)) { host in
                     Button {
                         model.activeHostID = host.id
-                        hostManagerInitialHostID = host.id
+                        model.pendingHostManagerHostID = host.id
                         isHostManagerPresented = true
                     } label: {
                         HStack(spacing: 10) {
@@ -62,7 +61,7 @@ struct ManagementSidebar: View {
             }
 
             Button("Host Manager", systemImage: "server.rack") {
-                hostManagerInitialHostID = nil
+                model.pendingHostManagerHostID = nil
                 isHostManagerPresented = true
             }
             .accessibilityIdentifier("management-host-manager")
@@ -161,7 +160,6 @@ struct ManagementSidebar: View {
 struct ManagementSidebarOverlay: View {
     @Binding var isPresented: Bool
     @Binding var isHostManagerPresented: Bool
-    @Binding var hostManagerInitialHostID: HostSummary.ID?
     @Binding var isQuickSettingsPresented: Bool
     var width: CGFloat = 340
 
@@ -177,7 +175,6 @@ struct ManagementSidebarOverlay: View {
 
             ManagementSidebar(
                 isHostManagerPresented: $isHostManagerPresented,
-                hostManagerInitialHostID: $hostManagerInitialHostID,
                 isQuickSettingsPresented: $isQuickSettingsPresented
             )
             .frame(width: width)
@@ -203,7 +200,6 @@ struct ManagementSidebarOverlay: View {
     )
     ManagementSidebar(
         isHostManagerPresented: .constant(false),
-        hostManagerInitialHostID: .constant(nil),
         isQuickSettingsPresented: .constant(false)
     )
     .environment(fixtures.makeModel())

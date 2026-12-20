@@ -10,7 +10,6 @@ struct DesktopScene: View {
     @Binding var isLauncherVisible: Bool
     @Binding var isQuickSettingsPresented: Bool
     @Binding var isHostManagerPresented: Bool
-    @Binding var hostManagerInitialHostID: HostSummary.ID?
     @Binding var isFilesBrowserPresented: Bool
     @Binding var isTerminalPresented: Bool
     @Binding var isCommandPalettePresented: Bool
@@ -53,7 +52,6 @@ struct DesktopScene: View {
                         ManagementSidebarOverlay(
                             isPresented: $isManagementSidebarPresented,
                             isHostManagerPresented: $isHostManagerPresented,
-                            hostManagerInitialHostID: $hostManagerInitialHostID,
                             isQuickSettingsPresented: $isQuickSettingsPresented
                         )
                         .transition(.move(edge: .trailing).combined(with: .opacity))

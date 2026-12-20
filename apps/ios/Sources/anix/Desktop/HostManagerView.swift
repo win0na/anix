@@ -19,17 +19,14 @@ struct HostManagerView: View {
     @State private var isEnrollmentPresented = false
     @State private var isHostCreationPresented = false
 
-    init(
-        service: any HostHubServicing,
-        initialHostID: HostSummary.ID? = nil
-    ) {
+    init(service: any HostHubServicing) {
         _hub = State(initialValue: HostHubModel(service: service))
-        _path = State(initialValue: initialHostID.map { [$0] } ?? [])
+        _path = State(initialValue: [])
     }
 
-    init(model: HostHubModel, initialHostID: HostSummary.ID? = nil) {
+    init(model: HostHubModel) {
         _hub = State(initialValue: model)
-        _path = State(initialValue: initialHostID.map { [$0] } ?? [])
+        _path = State(initialValue: [])
     }
 
     var body: some View {
@@ -51,6 +48,12 @@ struct HostManagerView: View {
             }
         }
         .task {
+            if horizontalSizeClass == .compact,
+               path.isEmpty,
+               let pending = model.pendingHostManagerHostID {
+                path = [pending]
+                model.pendingHostManagerHostID = nil
+            }
             if model.hostsState == .idle {
                 await model.refreshHosts()
             }

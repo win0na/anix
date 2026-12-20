@@ -70,6 +70,7 @@ public final class AppModel {
     public private(set) var secretLifecycleReceipt: SecretLifecycleReceipt?
     public private(set) var secretLifecycleError: String?
     public var activeHostID: HostSummary.ID?
+    public var pendingHostManagerHostID: HostSummary.ID?
     public private(set) var systemStatus: SystemStatus
     public private(set) var currentTime: Date
     public private(set) var lastCheckpointAt: Date?
