@@ -40,6 +40,7 @@ targets:
     platform: iOS
     sources:
       - path: Sources/AnixShell
+      - path: Shared
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: moe.winona.anix.shell
@@ -57,6 +58,8 @@ targets:
     dependencies:
       - target: AnixCore
       - target: AnixShell
+      - target: AnixWidgets
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: moe.winona.anix
@@ -72,6 +75,34 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_APPROACHABLE_CONCURRENCY: YES
         SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+  AnixWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Widgets
+        excludes:
+          - Info.plist
+      - path: Shared
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+    info:
+      path: Widgets/Info.plist
+      properties:
+        CFBundleDisplayName: anix Status
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: moe.winona.anix.widgets
+        PRODUCT_NAME: AnixWidgets
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
   AnixTests:
     type: bundle.unit-test
     platform: iOS

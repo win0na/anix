@@ -463,3 +463,33 @@ public protocol Clock: Sendable {
 public protocol BiometricAuthorizing: Sendable {
     func authorize(reason: String) async -> Bool
 }
+
+// MARK: - Widgets
+
+/// A no-op snapshot store used by tests and builds without an app group.
+public struct UnavailableWidgetSnapshotStore: WidgetSnapshotStoring {
+    public init() {}
+
+    public func save(_ snapshot: WidgetSnapshot) throws {}
+
+    public func load() -> WidgetSnapshot? {
+        nil
+    }
+}
+
+/// Asks WidgetKit to reload the status widget after the snapshot changes.
+///
+/// The real implementation lives in the app target over WidgetKit; fixtures
+/// record reloads without touching WidgetCenter.
+@MainActor
+public protocol WidgetTimelineReloading: Sendable {
+    func reload()
+}
+
+/// A no-op reloader used when the widget extension is unavailable.
+@MainActor
+public final class UnavailableWidgetTimelineReloader: WidgetTimelineReloading {
+    public init() {}
+
+    public func reload() {}
+}

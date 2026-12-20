@@ -35,6 +35,8 @@ public final class AppModel {
     public let driveBookmarks: any DriveBookmarkServicing
     public let clipboard: any ClipboardServicing
     public let notifications: any NotificationServicing
+    private let widgetSnapshots: any WidgetSnapshotStoring
+    private let widgetTimelineReloader: any WidgetTimelineReloading
 
     // MARK: Launch and first-run state
 
@@ -127,7 +129,9 @@ public final class AppModel {
         backups: any BackupServicing = UnavailableBackupService(),
         driveBookmarks: any DriveBookmarkServicing = UnavailableDriveBookmarkService(),
         clipboard: any ClipboardServicing = UnavailableClipboardService(),
-        notifications: any NotificationServicing = UnavailableNotificationService()
+        notifications: any NotificationServicing = UnavailableNotificationService(),
+        widgetSnapshots: any WidgetSnapshotStoring = UnavailableWidgetSnapshotStore(),
+        widgetTimelineReloader: any WidgetTimelineReloading = UnavailableWidgetTimelineReloader()
     ) {
         self.runtime = runtime
         self.bootstrap = bootstrap
@@ -151,6 +155,8 @@ public final class AppModel {
         self.driveBookmarks = driveBookmarks
         self.clipboard = clipboard
         self.notifications = notifications
+        self.widgetSnapshots = widgetSnapshots
+        self.widgetTimelineReloader = widgetTimelineReloader
         self.deviceKind = deviceKind
         self.biometricsEnabled = biometricsEnabled
         self.deviceHostName = deviceKind.defaultHostName
@@ -249,6 +255,7 @@ public final class AppModel {
         } else {
             wizardState = .active(.configRepository)
         }
+        publishWidgetSnapshot()
     }
 
     // MARK: Wizard: config repository
@@ -289,6 +296,7 @@ public final class AppModel {
                     "location": repository.location,
                 ]
             )
+            publishWidgetSnapshot()
         } catch {
             wizardError = error.localizedDescription
             configRepositoryError = error.localizedDescription
@@ -333,6 +341,7 @@ public final class AppModel {
             try await configRepositoryStore.selectRepository(id: repository.id)
             activeRepository = repository
             configRepositories = await configRepositoryStore.repositories()
+            publishWidgetSnapshot()
         } catch {
             configRepositoryError = error.localizedDescription
         }
@@ -348,6 +357,7 @@ public final class AppModel {
             activeRepository = repository
             configRepositories = await configRepositoryStore.repositories()
             wizardState = .active(.deviceHostName)
+            publishWidgetSnapshot()
         } catch {
             wizardError = error.localizedDescription
         }
@@ -627,6 +637,7 @@ public final class AppModel {
 
     public func refreshRuntimeStatus() async {
         runtimeState = await runtime.status()
+        publishWidgetSnapshot()
     }
 
     public func startRuntime() async {
@@ -634,6 +645,7 @@ public final class AppModel {
             try await runtime.start()
         } catch {
             runtimeState = .failed(error.localizedDescription)
+            publishWidgetSnapshot()
             return
         }
         await refreshRuntimeStatus()
@@ -644,6 +656,7 @@ public final class AppModel {
             try await runtime.stop()
         } catch {
             runtimeState = .failed(error.localizedDescription)
+            publishWidgetSnapshot()
             return
         }
         await refreshRuntimeStatus()
@@ -656,6 +669,7 @@ public final class AppModel {
             try await runtime.reset()
         } catch {
             runtimeState = .failed(error.localizedDescription)
+            publishWidgetSnapshot()
             return []
         }
         await refreshRuntimeStatus()
@@ -685,6 +699,7 @@ public final class AppModel {
         } catch {
             hostsState = .failed(error.localizedDescription)
         }
+        publishWidgetSnapshot()
     }
 
     /// Creates a host from a reviewed seed, validating the host name and
@@ -710,6 +725,7 @@ public final class AppModel {
             }
             activeHostID = created.id
             hostsState = .loaded
+            publishWidgetSnapshot()
             return true
         } catch {
             hostCreationError = (error as? LocalizedError)?.errorDescription
@@ -839,6 +855,39 @@ public final class AppModel {
         }
     }
 
+    // MARK: Widgets
+
+    public private(set) var widgetSnapshotError: String?
+
+    /// Builds a status snapshot from the current app state, persists it for the
+    /// widget extension, and asks WidgetKit to reload its timelines.
+    ///
+    /// A failed save is recorded in `widgetSnapshotError`; the reloader still
+    /// runs so the widget re-reads whatever snapshot is currently stored.
+    public func publishWidgetSnapshot() {
+        let widgetRuntimeName: String
+        if case .failed = runtimeState {
+            widgetRuntimeName = "Failed"
+        } else {
+            widgetRuntimeName = runtimeState.displayName
+        }
+        let snapshot = WidgetSnapshot(
+            generatedAt: clock.now,
+            hostCount: hosts.count,
+            onlineHostCount: hosts.filter { $0.status == .online }.count,
+            runtimeStateName: widgetRuntimeName,
+            activeRepositoryName: activeRepository?.displayName,
+            activeWorkspaceName: activeWorkspace?.name
+        )
+        do {
+            try widgetSnapshots.save(snapshot)
+            widgetSnapshotError = nil
+        } catch {
+            widgetSnapshotError = error.localizedDescription
+        }
+        widgetTimelineReloader.reload()
+    }
+
     // MARK: Clock
 
     public func refreshClock() {
@@ -935,6 +984,7 @@ public final class AppModel {
             activation.open.append(workspaces[targetIndex].windows[windowIndex].id)
         }
         activeWorkspaceID = id
+        publishWidgetSnapshot()
         return activation
     }
 
@@ -956,6 +1006,9 @@ public final class AppModel {
             return
         }
         workspaces[index].name = trimmed
+        if id == activeWorkspaceID {
+            publishWidgetSnapshot()
+        }
     }
 
     /// Deletes a workspace unless it is the last one.
@@ -983,6 +1036,7 @@ public final class AppModel {
                 workspaces[0].windows[windowIndex].isActive = true
                 activation.open.append(workspaces[0].windows[windowIndex].id)
             }
+            publishWidgetSnapshot()
         }
         return activation
     }

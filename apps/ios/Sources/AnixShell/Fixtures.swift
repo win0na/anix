@@ -2057,7 +2057,9 @@ public struct FixtureContainer {
             backups: backups,
             driveBookmarks: driveBookmarks,
             clipboard: clipboard,
-            notifications: notifications
+            notifications: notifications,
+            widgetSnapshots: UnavailableWidgetSnapshotStore(),
+            widgetTimelineReloader: UnavailableWidgetTimelineReloader()
         )
 
         if options.skipBootstrap {

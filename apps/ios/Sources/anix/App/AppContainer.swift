@@ -34,7 +34,9 @@ enum AppContainer {
             runtimeSettings: UnavailableRuntimeSettingsService(),
             capabilities: UnavailableCapabilityProbe(),
             clipboard: SystemClipboardService(),
-            notifications: SystemNotificationService()
+            notifications: SystemNotificationService(),
+            widgetSnapshots: WidgetSnapshotStore(),
+            widgetTimelineReloader: SystemWidgetTimelineReloader()
         )
     }
 }
