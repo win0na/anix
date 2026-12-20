@@ -19,6 +19,7 @@ struct DesktopRoot: View {
     @State private var isLauncherVisible = true
     @State private var isQuickSettingsPresented = false
     @State private var isHostManagerPresented = false
+    @State private var hostManagerInitialHostID: HostSummary.ID?
     @State private var isFilesBrowserPresented = false
     @State private var isTerminalPresented = false
     @State private var isCommandPalettePresented = false
@@ -31,6 +32,7 @@ struct DesktopRoot: View {
                 HubLauncher(
                     isQuickSettingsPresented: $isQuickSettingsPresented,
                     isHostManagerPresented: $isHostManagerPresented,
+                    hostManagerInitialHostID: $hostManagerInitialHostID,
                     isFilesBrowserPresented: $isFilesBrowserPresented,
                     isTerminalPresented: $isTerminalPresented,
                     isCommandPalettePresented: $isCommandPalettePresented,
@@ -41,6 +43,7 @@ struct DesktopRoot: View {
                     isLauncherVisible: $isLauncherVisible,
                     isQuickSettingsPresented: $isQuickSettingsPresented,
                     isHostManagerPresented: $isHostManagerPresented,
+                    hostManagerInitialHostID: $hostManagerInitialHostID,
                     isFilesBrowserPresented: $isFilesBrowserPresented,
                     isTerminalPresented: $isTerminalPresented,
                     isCommandPalettePresented: $isCommandPalettePresented,
@@ -63,9 +66,15 @@ struct DesktopRoot: View {
             QuickSettingsView()
                 .environment(model)
         }
-        .sheet(isPresented: $isHostManagerPresented) {
-            HostManagerView(service: model.hostHub)
-                .environment(model)
+        .sheet(
+            isPresented: $isHostManagerPresented,
+            onDismiss: { hostManagerInitialHostID = nil }
+        ) {
+            HostManagerView(
+                service: model.hostHub,
+                initialHostID: hostManagerInitialHostID
+            )
+            .environment(model)
         }
         .sheet(isPresented: $isFilesBrowserPresented) {
             FilesBrowserView(service: model.fileBrowser)

@@ -13,23 +13,29 @@ struct HostManagerView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var hub: HostHubModel
+    @State private var path: [String]
     @State private var isRebuildConfirmationPresented = false
     @State private var isProvisioningPresented = false
     @State private var isEnrollmentPresented = false
     @State private var isHostCreationPresented = false
 
-    init(service: any HostHubServicing) {
+    init(
+        service: any HostHubServicing,
+        initialHostID: HostSummary.ID? = nil
+    ) {
         _hub = State(initialValue: HostHubModel(service: service))
+        _path = State(initialValue: initialHostID.map { [$0] } ?? [])
     }
 
-    init(model: HostHubModel) {
+    init(model: HostHubModel, initialHostID: HostSummary.ID? = nil) {
         _hub = State(initialValue: model)
+        _path = State(initialValue: initialHostID.map { [$0] } ?? [])
     }
 
     var body: some View {
         Group {
             if horizontalSizeClass == .compact {
-                NavigationStack {
+                NavigationStack(path: $path) {
                     sidebar
                         .navigationDestination(for: String.self) { hostID in
                             detailView(hostID: hostID)

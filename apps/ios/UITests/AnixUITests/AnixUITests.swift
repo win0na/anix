@@ -88,12 +88,12 @@ final class AnixUITests: XCTestCase {
             app.navigationBars["Hosts"].waitForExistence(timeout: 20),
             "the host manager did not open from the host link"
         )
-        if !usesCompactHub {
-            XCTAssertTrue(
-                app.navigationBars["awsl"].waitForExistence(timeout: 20),
-                "the host manager did not select the linked host"
-            )
-        }
+        XCTAssertTrue(
+            app.staticTexts.matching(
+                NSPredicate(format: "label CONTAINS '100.64.0.21'")
+            ).firstMatch.waitForExistence(timeout: 20),
+            "the host manager did not select the linked host"
+        )
     }
 
     func testNewHostFromAccountDefaults() throws {
