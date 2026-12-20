@@ -30,17 +30,32 @@ struct ManagementSidebar: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(model.hosts.prefix(4)) { host in
-                    HStack(spacing: 10) {
-                        Circle()
-                            .fill(host.status.indicatorColor)
-                            .frame(width: 8, height: 8)
-                        Text(host.name)
-                            .lineLimit(1)
-                        Spacer(minLength: 8)
-                        Text(host.status.displayName)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    Button {
+                        model.activeHostID = host.id
+                        isHostManagerPresented = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            Circle()
+                                .fill(host.status.indicatorColor)
+                                .frame(width: 8, height: 8)
+                                .accessibilityHidden(true)
+                            Text(host.name)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text(host.status.displayName)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "gearshape")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
+                        }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(host.name) host settings")
+                    .accessibilityValue(host.status.displayName)
+                    .accessibilityIdentifier("management-host-\(host.id)")
                 }
             }
 

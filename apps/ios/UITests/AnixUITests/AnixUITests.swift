@@ -55,7 +55,8 @@ final class AnixUITests: XCTestCase {
         )
 
         let button = app.buttons["managementSidebarButton"]
-        if button.waitForExistence(timeout: 3) {
+        let usesCompactHub = !button.waitForExistence(timeout: 3)
+        if !usesCompactHub {
             button.tap()
         } else {
             let more = app.buttons["More"]
@@ -76,6 +77,23 @@ final class AnixUITests: XCTestCase {
             app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
             "the management sidebar did not appear"
         )
+
+        let hostLink = app.buttons["management-host-awsl"]
+        XCTAssertTrue(
+            hostLink.waitForExistence(timeout: 10),
+            "the host settings link did not appear"
+        )
+        hostLink.tap()
+        XCTAssertTrue(
+            app.navigationBars["Hosts"].waitForExistence(timeout: 20),
+            "the host manager did not open from the host link"
+        )
+        if !usesCompactHub {
+            XCTAssertTrue(
+                app.navigationBars["awsl"].waitForExistence(timeout: 20),
+                "the host manager did not select the linked host"
+            )
+        }
     }
 
     func testNewHostFromAccountDefaults() throws {
