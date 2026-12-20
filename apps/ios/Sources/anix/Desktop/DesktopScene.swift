@@ -72,8 +72,12 @@ struct DesktopScene: View {
             }
         }
         .animation(
-            reduceMotion ? nil : .snappy,
+            reduceMotion ? nil : .snappy(duration: 0.28, extraBounce: 0),
             value: isManagementSidebarPresented
+        )
+        .animation(
+            reduceMotion ? nil : .easeOut(duration: 0.2),
+            value: isLauncherVisible
         )
     }
 }

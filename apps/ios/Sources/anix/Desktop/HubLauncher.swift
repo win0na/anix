@@ -77,7 +77,7 @@ struct HubLauncher: View {
             }
         }
         .animation(
-            reduceMotion ? nil : .snappy,
+            reduceMotion ? nil : .snappy(duration: 0.28, extraBounce: 0),
             value: isManagementSidebarPresented
         )
     }

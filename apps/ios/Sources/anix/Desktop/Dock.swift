@@ -93,7 +93,7 @@ struct DockButton: View {
             .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressableButtonStyle())
         .accessibilityLabel(title)
         .accessibilityValue(isRunning ? "Running" : "Not running")
     }

@@ -57,7 +57,7 @@ struct ManagementSidebar: View {
                         }
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressableButtonStyle())
                     .accessibilityLabel("\(host.name) host settings")
                     .accessibilityValue(host.status.displayName)
                     .accessibilityIdentifier("management-host-\(host.id)")

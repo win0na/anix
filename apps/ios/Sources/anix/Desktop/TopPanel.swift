@@ -83,7 +83,7 @@ struct TopPanel: View {
                     .padding(.vertical, 6)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressableButtonStyle())
             .accessibilityLabel("Management")
             .accessibilityValue(model.activeHost?.name ?? "Local")
             .accessibilityIdentifier("managementSidebarButton")
@@ -110,7 +110,7 @@ struct TopPanel: View {
                     .font(.subheadline.weight(.semibold))
                     .frame(width: 28, height: 28)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressableButtonStyle())
             .accessibilityLabel("Command palette")
             .accessibilityIdentifier("commandPaletteButton")
 
@@ -121,7 +121,7 @@ struct TopPanel: View {
                     .font(.subheadline.weight(.semibold))
                     .frame(width: 28, height: 28)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressableButtonStyle())
             .accessibilityLabel("Quick settings")
         }
     }

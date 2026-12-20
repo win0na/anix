@@ -219,7 +219,7 @@ struct HostManagerView: View {
                 } label: {
                     hostRow(host)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressableButtonStyle())
                 .accessibilityIdentifier("host-\(host.id)")
             }
         }

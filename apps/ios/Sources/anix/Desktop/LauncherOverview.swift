@@ -102,7 +102,7 @@ struct LauncherOverview: View {
                             .frame(width: 44, height: 44)
                             .background(.quaternary, in: RoundedRectangle(cornerRadius: 14))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressableButtonStyle())
                     .accessibilityLabel("New workspace")
                 }
                 .padding(.vertical, 2)
@@ -332,7 +332,7 @@ struct WorkspaceCard: View {
                     )
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressableButtonStyle())
         .contextMenu {
             Button("Rename", systemImage: "pencil") { onRename() }
             Button("Delete", systemImage: "trash", role: .destructive) { onDelete() }
@@ -372,7 +372,7 @@ struct AppTile: View {
             }
             .frame(maxWidth: .infinity)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressableButtonStyle())
         .accessibilityLabel(app.name)
         .accessibilityValue(isRunning ? "Running" : "Not running")
         .contextMenu {
