@@ -112,7 +112,14 @@ public struct UnavailableHostCreationService: HostCreationServicing {
 
 /// Moves legacy shared secrets into fresh per-host SOPS files.
 public protocol SecretMigrationServicing: Sendable {
+    func pendingMigrationRequest() async throws -> SecretMigrationRequest?
     func migrate(_ request: SecretMigrationRequest) async throws -> SecretMigrationReceipt
+}
+
+public extension SecretMigrationServicing {
+    func pendingMigrationRequest() async throws -> SecretMigrationRequest? {
+        nil
+    }
 }
 
 public struct UnavailableSecretMigrationService: SecretMigrationServicing {

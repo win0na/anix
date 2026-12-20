@@ -64,8 +64,10 @@ public final class AppModel {
     public private(set) var hosts: [HostSummary] = []
     public private(set) var hostsState: LoadState = .idle
     public private(set) var hostCreationError: String?
+    public private(set) var pendingSecretMigrationRequest: SecretMigrationRequest?
     public private(set) var secretMigrationReceipt: SecretMigrationReceipt?
     public private(set) var secretMigrationError: String?
+    public private(set) var secretMigrationDiscoveryError: String?
     public private(set) var secretLifecyclePlan: SecretLifecyclePlan?
     public private(set) var secretLifecycleReceipt: SecretLifecycleReceipt?
     public private(set) var secretLifecycleError: String?
@@ -699,13 +701,28 @@ public final class AppModel {
         }
     }
 
+    /// Loads the legacy shared-secret migration the backend found in the
+    /// active repository, if one still needs review.
+    public func refreshSecretMigrationRequest() async {
+        secretMigrationDiscoveryError = nil
+        do {
+            pendingSecretMigrationRequest = try await secretMigration.pendingMigrationRequest()
+        } catch {
+            pendingSecretMigrationRequest = nil
+            secretMigrationDiscoveryError = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+        }
+    }
+
     /// Runs the legacy shared-secret migration and keeps the backend's
     /// per-host write and verification receipt for review.
     @discardableResult
     public func migrateLegacySecrets(_ request: SecretMigrationRequest) async -> Bool {
         secretMigrationError = nil
+        secretMigrationReceipt = nil
         do {
             let receipt = try await secretMigration.migrate(request)
+            pendingSecretMigrationRequest = nil
             secretMigrationReceipt = receipt
             recordAudit(
                 .secretsMigrated,

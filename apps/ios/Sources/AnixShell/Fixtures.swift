@@ -1630,6 +1630,30 @@ public actor FixtureSecretLifecycleService: SecretLifecycleServicing {
     }
 }
 
+/// Deterministic legacy migration service that plans a fresh per-host file set
+/// and records what it verified.
+public actor FixtureSecretMigrationService: SecretMigrationServicing {
+    private var pendingRequest: SecretMigrationRequest?
+
+    public init(pendingRequest: SecretMigrationRequest? = nil) {
+        self.pendingRequest = pendingRequest
+    }
+
+    public func pendingMigrationRequest() async throws -> SecretMigrationRequest? {
+        pendingRequest
+    }
+
+    public func migrate(_ request: SecretMigrationRequest) async throws -> SecretMigrationReceipt {
+        let plan = try SecretMigrationPlanner.plan(request)
+        pendingRequest = nil
+        return SecretMigrationReceipt(
+            plan: plan,
+            writtenFiles: plan.files.map(\.repositoryPath),
+            verifiedHosts: plan.files.map(\.hostName)
+        )
+    }
+}
+
 // MARK: - Account defaults
 
 public struct FixtureAccountDefaultsBehavior: Equatable, Sendable {
@@ -1726,6 +1750,7 @@ public struct FixtureContainer {
     public let hostCreation: FixtureHostCreationService
     public let sopsRecipients: FixtureSopsRecipientService
     public let secretLifecycle: FixtureSecretLifecycleService
+    public let secretMigration: FixtureSecretMigrationService
     public let runtimeSettings: FixtureRuntimeSettingsService
     public let capabilities: FixtureCapabilityProbe
     public let accountDefaults: FixtureAccountDefaultsStore
@@ -1764,6 +1789,9 @@ public struct FixtureContainer {
         )
         self.sopsRecipients = sopsRecipients
         self.secretLifecycle = FixtureSecretLifecycleService(recipients: sopsRecipients)
+        self.secretMigration = FixtureSecretMigrationService(
+            pendingRequest: options.skipBootstrap ? Self.makeSecretMigrationRequest() : nil
+        )
         self.runtimeSettings = FixtureRuntimeSettingsService()
         self.capabilities = FixtureCapabilityProbe(
             profile: options.fixtureDeveloperSigned ? .developerSigned : .freeSideload
@@ -1807,6 +1835,7 @@ public struct FixtureContainer {
             hostHub: hostHub,
             hostProvisioning: hostProvisioning,
             hostCreation: hostCreation,
+            secretMigration: secretMigration,
             secretLifecycle: secretLifecycle,
             sopsRecipients: sopsRecipients,
             runtimeSettings: runtimeSettings,
@@ -1857,6 +1886,23 @@ public struct FixtureContainer {
                 publicKey: "age1" + String(repeating: "p", count: 58)
             ),
         ]
+    }
+
+    private static func makeSecretMigrationRequest() -> SecretMigrationRequest {
+        SecretMigrationRequest(
+            legacySharedRecipient: "age1" + String(repeating: "z", count: 58),
+            hosts: makeSopsRecipients().map {
+                SecretMigrationHost(
+                    hostName: $0.hostName,
+                    recipientPublicKey: $0.publicKey
+                )
+            },
+            legacySecrets: ["hcli-api-key", "tailscale-authkey"],
+            usage: [
+                "hcli-api-key": ["aphone", "awsl"],
+                "tailscale-authkey": ["awsl"],
+            ]
+        )
     }
 }
 #endif

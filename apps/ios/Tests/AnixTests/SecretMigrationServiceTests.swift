@@ -5,10 +5,27 @@ import Testing
 
 private actor TestSecretMigrationService: SecretMigrationServicing {
     let failureMessage: String?
+    let pendingRequest: SecretMigrationRequest?
+    let discoveryFailure: String?
     private(set) var requests: [SecretMigrationRequest] = []
+    private(set) var pendingCalls = 0
 
-    init(failureMessage: String? = nil) {
+    init(
+        failureMessage: String? = nil,
+        pendingRequest: SecretMigrationRequest? = nil,
+        discoveryFailure: String? = nil
+    ) {
         self.failureMessage = failureMessage
+        self.pendingRequest = pendingRequest
+        self.discoveryFailure = discoveryFailure
+    }
+
+    func pendingMigrationRequest() async throws -> SecretMigrationRequest? {
+        pendingCalls += 1
+        if let discoveryFailure {
+            throw AnixServiceError(discoveryFailure)
+        }
+        return pendingRequest
     }
 
     func migrate(_ request: SecretMigrationRequest) async throws -> SecretMigrationReceipt {
@@ -87,6 +104,85 @@ struct SecretMigrationServiceTests {
         #expect(event.action == .secretsMigrated)
         #expect(event.details["hosts"] == "amac,awsl")
         #expect(event.details["files"] == "2")
+    }
+
+    @Test func fixtureServiceReturnsReceiptAndClearsPendingRequest() async throws {
+        let service = FixtureSecretMigrationService(pendingRequest: request())
+        let pending = try await service.pendingMigrationRequest()
+        #expect(pending == request())
+
+        let receipt = try await service.migrate(request())
+        let remaining = try await service.pendingMigrationRequest()
+
+        #expect(receipt.writtenFiles == ["secrets/amac.yaml", "secrets/awsl.yaml"])
+        #expect(receipt.verifiedHosts == ["amac", "awsl"])
+        #expect(remaining == nil)
+    }
+
+    @Test func refreshLoadsPendingMigrationRequest() async {
+        let pending = request()
+        let service = TestSecretMigrationService(pendingRequest: pending)
+        let model = makeModel(secretMigration: service)
+
+        await model.refreshSecretMigrationRequest()
+
+        let pendingCalls = await service.pendingCalls
+        #expect(model.pendingSecretMigrationRequest == pending)
+        #expect(model.secretMigrationDiscoveryError == nil)
+        #expect(pendingCalls == 1)
+    }
+
+    @Test func refreshReportsDiscoveryFailureWithoutRequest() async {
+        let service = TestSecretMigrationService(
+            pendingRequest: request(),
+            discoveryFailure: "The fixture could not scan legacy secrets."
+        )
+        let model = makeModel(secretMigration: service)
+
+        await model.refreshSecretMigrationRequest()
+
+        #expect(model.pendingSecretMigrationRequest == nil)
+        let pendingCalls = await service.pendingCalls
+        #expect(
+            model.secretMigrationDiscoveryError
+                == "The fixture could not scan legacy secrets."
+        )
+        #expect(pendingCalls == 1)
+    }
+
+    @Test func migrationClearsPendingRequestAfterSuccess() async {
+        let service = TestSecretMigrationService(pendingRequest: request())
+        let model = makeModel(secretMigration: service)
+        await model.refreshSecretMigrationRequest()
+
+        let migrated = await model.migrateLegacySecrets(request())
+
+        #expect(migrated)
+        #expect(model.pendingSecretMigrationRequest == nil)
+        #expect(model.secretMigrationReceipt?.writtenFiles.count == 2)
+    }
+
+    @Test func failedRetryClearsPreviousReceipt() async {
+        let service = TestSecretMigrationService()
+        let model = makeModel(secretMigration: service)
+        let first = await model.migrateLegacySecrets(request())
+        #expect(first)
+        #expect(model.secretMigrationReceipt != nil)
+
+        let invalid = SecretMigrationRequest(
+            legacySharedRecipient: key("z"),
+            hosts: request().hosts,
+            legacySecrets: request().legacySecrets,
+            usage: request().usage
+        )
+        let migrated = await model.migrateLegacySecrets(invalid)
+
+        #expect(!migrated)
+        #expect(model.secretMigrationReceipt == nil)
+        #expect(
+            model.secretMigrationError
+                == "The recipient for amac must be fresh, not the legacy shared recipient."
+        )
     }
 
     @Test func invalidPlanReportsLocalizedErrorAndNoReceipt() async {

@@ -567,6 +567,77 @@ final class AnixUITests: XCTestCase {
         XCTAssertEqual(applied.label, "Enrolled apc")
     }
 
+    func testSecretMigrationFlow() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-anixFixture", "-anixSkipBootstrap", "-anixFixtureInventory"]
+        app.launch()
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the shell did not appear"
+        )
+
+        let managementButton = app.buttons["managementSidebarButton"]
+        if managementButton.waitForExistence(timeout: 3) {
+            managementButton.tap()
+        } else {
+            let more = app.buttons["More"]
+            XCTAssertTrue(more.waitForExistence(timeout: 10), "the compact more menu did not appear")
+            more.tap()
+            let management = app.buttons["Management"]
+            XCTAssertTrue(
+                management.waitForExistence(timeout: 10),
+                "the compact management item did not appear"
+            )
+            management.tap()
+        }
+
+        XCTAssertTrue(
+            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
+            "the management sidebar did not appear"
+        )
+
+        func scrollPanelUp() {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.55))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.22))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+
+        func revealInPanel(_ element: XCUIElement, message: String) {
+            var swipes = 0
+            while !element.exists && swipes < 8 {
+                scrollPanelUp()
+                swipes += 1
+                _ = element.waitForExistence(timeout: 2)
+            }
+            XCTAssertTrue(element.exists, message)
+            while !element.isHittable && swipes < 12 {
+                scrollPanelUp()
+                swipes += 1
+            }
+            XCTAssertTrue(element.isHittable, "\(message) (stayed offscreen)")
+        }
+
+        let secretsLink = app.buttons["management-secrets"]
+        revealInPanel(secretsLink, message: "the secrets link did not appear")
+        secretsLink.tap()
+        XCTAssertTrue(
+            app.navigationBars["Secrets"].waitForExistence(timeout: 20),
+            "the secrets view did not open"
+        )
+
+        let migrate = app.buttons["migrate-legacy-secrets"]
+        revealInPanel(migrate, message: "the legacy migration button did not appear")
+        migrate.tap()
+
+        let files = app.staticTexts["secret-migration-files"]
+        revealInPanel(files, message: "the migration receipt did not appear")
+        XCTAssertEqual(files.label, "Files: secrets/aphone.yaml, secrets/awsl.yaml")
+
+        let hosts = app.staticTexts["secret-migration-hosts"]
+        revealInPanel(hosts, message: "the verified hosts did not appear")
+        XCTAssertEqual(hosts.label, "Verified Hosts: aphone, awsl")
+    }
+
     func testCapabilityFallbackStates() throws {
         let app = XCUIApplication()
         app.launchArguments = [

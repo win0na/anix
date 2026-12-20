@@ -22,6 +22,12 @@ struct SecretsView: View {
             if let receipt = model.secretLifecycleReceipt {
                 lifecycleReceiptSection(receipt)
             }
+            if showsSecretMigrationSection {
+                secretMigrationSection
+            }
+            if let receipt = model.secretMigrationReceipt {
+                secretMigrationReceiptSection(receipt)
+            }
             if model.isRecoveryCodeRevealed, let code = model.recoveryCode {
                 recoverySection(code)
             }
@@ -43,6 +49,7 @@ struct SecretsView: View {
         }
         .task {
             await model.refreshSopsRecipients()
+            await model.refreshSecretMigrationRequest()
         }
         .task(id: model.isRecoveryCodeRevealed) {
             guard model.isRecoveryCodeRevealed else { return }
@@ -231,6 +238,69 @@ struct SecretsView: View {
             return "Rotated \(hostName)"
         case .revoked(let hostName, _):
             return "Revoked \(hostName)"
+        }
+    }
+
+    private var showsSecretMigrationSection: Bool {
+        model.pendingSecretMigrationRequest != nil
+            || model.secretMigrationError != nil
+            || model.secretMigrationDiscoveryError != nil
+    }
+
+    private var secretMigrationSection: some View {
+        Section("Secret Migration") {
+            if let request = model.pendingSecretMigrationRequest {
+                Text(
+                    "Move the legacy shared secrets into fresh per-host files "
+                        + "encrypted to each host recipient."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                LabeledContent(
+                    "Target Hosts",
+                    value: request.hosts.map(\.hostName).joined(separator: ", ")
+                )
+                LabeledContent(
+                    "Legacy Secrets",
+                    value: request.legacySecrets.joined(separator: ", ")
+                )
+
+                Button("Migrate Legacy Secrets", systemImage: "arrow.triangle.branch") {
+                    Task { await model.migrateLegacySecrets(request) }
+                }
+                .accessibilityIdentifier("migrate-legacy-secrets")
+            }
+
+            if let error = model.secretMigrationError
+                ?? model.secretMigrationDiscoveryError
+            {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .accessibilityIdentifier("secret-migration-error")
+            }
+        }
+    }
+
+    private func secretMigrationReceiptSection(
+        _ receipt: SecretMigrationReceipt
+    ) -> some View {
+        Section("Migration Receipt") {
+            Text("Files: \(receipt.writtenFiles.joined(separator: ", "))")
+                .font(.caption.monospaced())
+                .accessibilityIdentifier("secret-migration-files")
+            Text("Verified Hosts: \(receipt.verifiedHosts.joined(separator: ", "))")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("secret-migration-hosts")
+            Text(
+                "Migrated Secrets: "
+                    + receipt.plan.migratedSecrets.joined(separator: ", ")
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .accessibilityIdentifier("secret-migration-secrets")
         }
     }
 
