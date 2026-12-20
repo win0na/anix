@@ -13,43 +13,45 @@ struct SecretsView: View {
 
     @State private var recipientHostName = ""
     @State private var recipientPublicKey = ""
+    @State private var lifecycleInputError: String?
 
     var body: some View {
-        NavigationStack {
-            Form {
-                keySection
-                sopsRecipientsSection
-                if model.isRecoveryCodeRevealed, let code = model.recoveryCode {
-                    recoverySection(code)
-                }
-                if let error = model.secretsError {
-                    Section {
-                        Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .accessibilityIdentifier("secrets-error")
-                    }
-                }
+        Form {
+            keySection
+            sopsRecipientsSection
+            if let receipt = model.secretLifecycleReceipt {
+                lifecycleReceiptSection(receipt)
             }
-            .navigationTitle("Secrets")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+            if model.isRecoveryCodeRevealed, let code = model.recoveryCode {
+                recoverySection(code)
+            }
+            if let error = model.secretsError {
+                Section {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("secrets-error")
                 }
             }
-            .task {
-                await model.refreshSopsRecipients()
+        }
+        .navigationTitle("Secrets")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Done") { dismiss() }
             }
-            .task(id: model.isRecoveryCodeRevealed) {
-                guard model.isRecoveryCodeRevealed else { return }
-                try? await Task.sleep(for: .seconds(60))
-                guard !Task.isCancelled else { return }
-                model.hideRecoveryCode()
-            }
-            .onDisappear {
-                model.hideRecoveryCode()
-            }
+        }
+        .task {
+            await model.refreshSopsRecipients()
+        }
+        .task(id: model.isRecoveryCodeRevealed) {
+            guard model.isRecoveryCodeRevealed else { return }
+            try? await Task.sleep(for: .seconds(60))
+            guard !Task.isCancelled else { return }
+            model.hideRecoveryCode()
+        }
+        .onDisappear {
+            model.hideRecoveryCode()
         }
     }
 
@@ -97,8 +99,7 @@ struct SecretsView: View {
                     }
                     .swipeActions {
                         Button("Remove", role: .destructive) {
-                            let hostName = recipient.hostName
-                            Task { await model.removeSopsRecipient(hostName: hostName) }
+                            revokeRecipient(recipient.hostName)
                         }
                     }
                     .accessibilityElement(children: .combine)
@@ -109,34 +110,127 @@ struct SecretsView: View {
             TextField("Host name", text: $recipientHostName)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .accessibilityIdentifier("recipient-host-name")
             TextField("Age public key", text: $recipientPublicKey)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .font(.caption.monospaced())
+                .accessibilityIdentifier("recipient-public-key")
 
             Button("Enroll Recipient", systemImage: "person.badge.key") {
-                let hostName = recipientHostName
-                let publicKey = recipientPublicKey
-                Task {
-                    await model.addSopsRecipient(hostName: hostName, publicKey: publicKey)
-                    if model.sopsRecipientError == nil {
-                        recipientHostName = ""
-                        recipientPublicKey = ""
-                    }
-                }
+                enrollRecipient()
             }
-            .disabled(
-                recipientHostName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || recipientPublicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            )
+            .disabled(recipientInputIsEmpty)
             .accessibilityIdentifier("enroll-sops-recipient")
 
-            if let error = model.sopsRecipientError {
+            Button("Rotate Recipient", systemImage: "arrow.triangle.2.circlepath") {
+                rotateRecipient()
+            }
+            .disabled(recipientInputIsEmpty)
+            .accessibilityIdentifier("rotate-sops-recipient")
+
+            if let error = lifecycleInputError
+                ?? model.sopsRecipientError
+                ?? model.secretLifecycleError
+            {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .accessibilityIdentifier("sops-recipient-error")
             }
+        }
+    }
+
+    private var recipientInputIsEmpty: Bool {
+        recipientHostName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || recipientPublicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private enum LifecycleAction {
+        case enroll(hostName: String, publicKey: String)
+        case rotate(hostName: String, publicKey: String)
+        case revoke(hostName: String)
+    }
+
+    private func enrollRecipient() {
+        applyLifecycle(
+            .enroll(hostName: recipientHostName, publicKey: recipientPublicKey)
+        )
+    }
+
+    private func rotateRecipient() {
+        applyLifecycle(
+            .rotate(hostName: recipientHostName, publicKey: recipientPublicKey)
+        )
+    }
+
+    private func revokeRecipient(_ hostName: String) {
+        applyLifecycle(.revoke(hostName: hostName))
+    }
+
+    private func applyLifecycle(_ action: LifecycleAction) {
+        lifecycleInputError = nil
+        Task {
+            do {
+                let roster = SopsRecipientRoster(recipients: model.sopsRecipientList)
+                let plan: SecretLifecyclePlan
+                switch action {
+                case .enroll(let hostName, let publicKey):
+                    plan = try SecretLifecyclePlanner.planEnrollment(
+                        roster: roster,
+                        hostName: hostName,
+                        publicKey: publicKey
+                    )
+                case .rotate(let hostName, let publicKey):
+                    plan = try SecretLifecyclePlanner.planRotation(
+                        roster: roster,
+                        hostName: hostName,
+                        newPublicKey: publicKey
+                    )
+                case .revoke(let hostName):
+                    plan = try SecretLifecyclePlanner.planRevocation(
+                        roster: roster,
+                        hostName: hostName
+                    )
+                }
+                if await model.applySecretLifecycle(plan) {
+                    recipientHostName = ""
+                    recipientPublicKey = ""
+                }
+            } catch {
+                lifecycleInputError = (error as? LocalizedError)?.errorDescription
+                    ?? error.localizedDescription
+            }
+        }
+    }
+
+    private func lifecycleReceiptSection(
+        _ receipt: SecretLifecycleReceipt
+    ) -> some View {
+        Section("Secret Lifecycle") {
+            HStack {
+                Text("Change")
+                Spacer(minLength: 8)
+                Text(Self.describe(receipt.plan.change))
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("secret-lifecycle-change")
+            }
+            ForEach(receipt.rewrittenFiles, id: \.self) { path in
+                Text(path)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private static func describe(_ change: SecretRecipientChange) -> String {
+        switch change {
+        case .enrolled(let hostName, _):
+            return "Enrolled \(hostName)"
+        case .rotated(let hostName, _, _):
+            return "Rotated \(hostName)"
+        case .revoked(let hostName, _):
+            return "Revoked \(hostName)"
         }
     }
 
@@ -199,7 +293,9 @@ private struct RecoveryQRCodeView: View {
 #if DEBUG
 #Preview {
     let fixtures = FixtureContainer(arguments: ["-anixFixture", "-anixSkipBootstrap"])
-    SecretsView()
-        .environment(fixtures.makeModel())
+    NavigationStack {
+        SecretsView()
+    }
+    .environment(fixtures.makeModel())
 }
 #endif

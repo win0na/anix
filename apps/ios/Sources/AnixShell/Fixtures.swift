@@ -1576,10 +1576,35 @@ public actor FixtureSopsRecipientService: SopsRecipientServicing {
         _ = try roster.remove(hostName: hostName)
     }
 
+    public func replaceRoster(_ roster: SopsRecipientRoster) throws {
+        try checkMutation()
+        self.roster = roster
+    }
+
     private func checkMutation() throws {
         if behavior.failsMutation {
             throw AnixServiceError("The fixture SOPS recipients could not be saved.")
         }
+    }
+}
+
+/// Deterministic secret lifecycle service that records the applied roster so
+/// fixture views see the same recipients after a plan is applied.
+public actor FixtureSecretLifecycleService: SecretLifecycleServicing {
+    private let recipients: FixtureSopsRecipientService?
+
+    public init(recipients: FixtureSopsRecipientService? = nil) {
+        self.recipients = recipients
+    }
+
+    public func apply(_ plan: SecretLifecyclePlan) async throws -> SecretLifecycleReceipt {
+        if let recipients {
+            try await recipients.replaceRoster(plan.roster)
+        }
+        return SecretLifecycleReceipt(
+            plan: plan,
+            rewrittenFiles: plan.repositoryPaths
+        )
     }
 }
 
@@ -1678,6 +1703,7 @@ public struct FixtureContainer {
     public let hostProvisioning: FixtureHostProvisioningService
     public let hostCreation: FixtureHostCreationService
     public let sopsRecipients: FixtureSopsRecipientService
+    public let secretLifecycle: FixtureSecretLifecycleService
     public let runtimeSettings: FixtureRuntimeSettingsService
     public let capabilities: FixtureCapabilityProbe
     public let accountDefaults: FixtureAccountDefaultsStore
@@ -1711,9 +1737,11 @@ public struct FixtureContainer {
         self.hostHub = FixtureHostHubService(networkAvailable: !options.disableNetwork)
         self.hostProvisioning = FixtureHostProvisioningService()
         self.hostCreation = FixtureHostCreationService()
-        self.sopsRecipients = FixtureSopsRecipientService(
+        let sopsRecipients = FixtureSopsRecipientService(
             recipients: options.skipBootstrap ? Self.makeSopsRecipients() : []
         )
+        self.sopsRecipients = sopsRecipients
+        self.secretLifecycle = FixtureSecretLifecycleService(recipients: sopsRecipients)
         self.runtimeSettings = FixtureRuntimeSettingsService()
         self.capabilities = FixtureCapabilityProbe(
             profile: options.fixtureDeveloperSigned ? .developerSigned : .freeSideload
@@ -1757,6 +1785,7 @@ public struct FixtureContainer {
             hostHub: hostHub,
             hostProvisioning: hostProvisioning,
             hostCreation: hostCreation,
+            secretLifecycle: secretLifecycle,
             sopsRecipients: sopsRecipients,
             runtimeSettings: runtimeSettings,
             capabilities: capabilities,

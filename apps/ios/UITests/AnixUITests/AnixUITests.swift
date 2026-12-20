@@ -475,4 +475,81 @@ final class AnixUITests: XCTestCase {
         revealInPanel(redemption, message: "the redemption result did not appear")
         XCTAssertEqual(redemption.label, "Authorized. The capability is consumed.")
     }
+
+    func testSecretLifecycleEnrollmentFlow() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-anixFixture", "-anixSkipBootstrap", "-anixFixtureInventory"]
+        app.launch()
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the shell did not appear"
+        )
+
+        let managementButton = app.buttons["managementSidebarButton"]
+        if managementButton.waitForExistence(timeout: 3) {
+            managementButton.tap()
+        } else {
+            let more = app.buttons["More"]
+            XCTAssertTrue(more.waitForExistence(timeout: 10), "the compact more menu did not appear")
+            more.tap()
+            let management = app.buttons["Management"]
+            XCTAssertTrue(
+                management.waitForExistence(timeout: 10),
+                "the compact management item did not appear"
+            )
+            management.tap()
+        }
+
+        XCTAssertTrue(
+            app.staticTexts["Config Repository"].waitForExistence(timeout: 20),
+            "the management sidebar did not appear"
+        )
+
+        func scrollPanelUp() {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.55))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.22))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+
+        func revealInPanel(_ element: XCUIElement, message: String) {
+            var swipes = 0
+            while !element.exists && swipes < 8 {
+                scrollPanelUp()
+                swipes += 1
+                _ = element.waitForExistence(timeout: 2)
+            }
+            XCTAssertTrue(element.exists, message)
+            while !element.isHittable && swipes < 12 {
+                scrollPanelUp()
+                swipes += 1
+            }
+            XCTAssertTrue(element.isHittable, "\(message) (stayed offscreen)")
+        }
+
+        let secretsLink = app.buttons["management-secrets"]
+        revealInPanel(secretsLink, message: "the secrets link did not appear")
+        secretsLink.tap()
+        XCTAssertTrue(
+            app.navigationBars["Secrets"].waitForExistence(timeout: 20),
+            "the secrets view did not open"
+        )
+
+        let hostField = app.textFields["recipient-host-name"]
+        revealInPanel(hostField, message: "the recipient host field did not appear")
+        hostField.tap()
+        hostField.typeText("apc")
+
+        let keyField = app.textFields["recipient-public-key"]
+        revealInPanel(keyField, message: "the recipient key field did not appear")
+        keyField.tap()
+        keyField.typeText("age1" + String(repeating: "z", count: 58))
+
+        let enroll = app.buttons["enroll-sops-recipient"]
+        revealInPanel(enroll, message: "the enroll recipient button did not appear")
+        enroll.tap()
+
+        let applied = app.staticTexts["secret-lifecycle-change"]
+        revealInPanel(applied, message: "the secret lifecycle receipt did not appear")
+        XCTAssertEqual(applied.label, "Enrolled apc")
+    }
 }

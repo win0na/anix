@@ -732,6 +732,8 @@ public final class AppModel {
             let receipt = try await secretLifecycle.apply(plan)
             secretLifecyclePlan = plan
             secretLifecycleReceipt = receipt
+            sopsRecipientList = receipt.plan.roster.recipients
+            sopsRecipientError = nil
             let change = receipt.plan.change
             let hostName: String
             let operation: String

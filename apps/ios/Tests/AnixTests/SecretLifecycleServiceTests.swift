@@ -63,6 +63,7 @@ struct SecretLifecycleServiceTests {
         #expect(model.secretLifecyclePlan == plan)
         #expect(model.secretLifecycleReceipt?.plan == plan)
         #expect(model.secretLifecycleReceipt?.rewrittenFiles == ["secrets/aphone.yaml"])
+        #expect(model.sopsRecipientList == plan.roster.recipients)
         #expect(plans == [plan])
         #expect(model.auditTrail.events.count == 1)
         #expect(model.auditTrail.events.last?.action == .secretLifecycleApplied)
@@ -101,6 +102,18 @@ struct SecretLifecycleServiceTests {
                 == "The secret lifecycle service is not linked in this build."
         )
         #expect(model.secretLifecycleReceipt == nil)
+    }
+
+    @Test func fixtureLifecycleUpdatesRecipientStore() async throws {
+        let store = FixtureSopsRecipientService()
+        let service = FixtureSecretLifecycleService(recipients: store)
+        let plan = try enrollmentPlan()
+
+        let receipt = try await service.apply(plan)
+        let recipients = try await store.recipients()
+
+        #expect(receipt.rewrittenFiles == ["secrets/aphone.yaml"])
+        #expect(recipients == plan.roster.recipients)
     }
 }
 #endif

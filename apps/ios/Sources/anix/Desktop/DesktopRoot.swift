@@ -74,8 +74,10 @@ struct DesktopRoot: View {
             TerminalTabsView(service: model.terminal)
         }
         .sheet(isPresented: $isSecretsPresented) {
-            SecretsView()
-                .environment(model)
+            NavigationStack {
+                SecretsView()
+                    .environment(model)
+            }
         }
         .sheet(isPresented: $isCommandPalettePresented) {
             CommandPaletteView(
