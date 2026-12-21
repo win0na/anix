@@ -1158,4 +1158,90 @@ final class AnixUITests: XCTestCase {
         add(attachment)
     }
 
+    func testWizardRecoveryQRFlow() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-anixFixture"]
+        app.launch()
+
+        XCTAssertTrue(
+            app.staticTexts["Choose a config repository"].waitForExistence(timeout: 20),
+            "the first-run wizard did not open"
+        )
+        let createRepository = app.buttons["Create Repository"]
+        XCTAssertTrue(
+            createRepository.waitForExistence(timeout: 10),
+            "the create repository button did not appear"
+        )
+        createRepository.tap()
+
+        XCTAssertTrue(
+            app.staticTexts["Name this device"].waitForExistence(timeout: 10),
+            "the host name step did not appear"
+        )
+        let hostContinue = app.buttons["wizard-host-continue"]
+        XCTAssertTrue(
+            hostContinue.waitForExistence(timeout: 10),
+            "the host name continue button did not appear"
+        )
+        hostContinue.tap()
+
+        XCTAssertTrue(
+            app.staticTexts["Device age key"].waitForExistence(timeout: 10),
+            "the device key step did not appear"
+        )
+        func reveal(_ element: XCUIElement, _ message: String) {
+            var swipes = 0
+            while !element.isHittable && swipes < 6 {
+                app.swipeUp()
+                swipes += 1
+                _ = element.waitForExistence(timeout: 1)
+            }
+            XCTAssertTrue(element.isHittable, message)
+        }
+
+        let generateKey = app.buttons["Generate Device Key"]
+        XCTAssertTrue(
+            generateKey.waitForExistence(timeout: 10),
+            "the generate device key button did not appear"
+        )
+        reveal(generateKey, "the generate device key button stayed offscreen")
+        generateKey.tap()
+
+        let qrCode = app.descendants(matching: .any)
+            .matching(identifier: "recovery-qr-code")
+            .firstMatch
+        XCTAssertTrue(
+            qrCode.waitForExistence(timeout: 15),
+            "the recovery QR code did not appear"
+        )
+        XCTAssertEqual(
+            app.staticTexts["recovery-code-payload"].label,
+            "anix-age:fixture-device-key",
+            "the recovery payload was not shown"
+        )
+        let qrAttachment = XCTAttachment(screenshot: app.screenshot())
+        qrAttachment.name = "wizard-recovery-qr"
+        qrAttachment.lifetime = .keepAlways
+        add(qrAttachment)
+
+        let keyContinue = app.buttons["wizard-continue"]
+        XCTAssertTrue(
+            keyContinue.waitForExistence(timeout: 10),
+            "the device key continue button did not appear"
+        )
+        reveal(keyContinue, "the device key continue button stayed offscreen")
+        keyContinue.tap()
+
+        XCTAssertTrue(
+            app.buttons["Open anix"].waitForExistence(timeout: 20),
+            "the wizard did not finish bootstrapping"
+        )
+        XCTAssertFalse(qrCode.exists, "the recovery QR remained visible after continue")
+        app.buttons["Open anix"].tap()
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the desktop did not open after the wizard"
+        )
+    }
+
 }

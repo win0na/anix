@@ -167,6 +167,7 @@ struct FirstRunWizard: View {
                 model.confirmDeviceHostName()
             }
             .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("wizard-host-continue")
         }
         .onAppear {
             if hostNameDraft.isEmpty {
