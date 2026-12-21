@@ -1,8 +1,5 @@
 import AnixShell
-import CoreImage
-import CoreImage.CIFilterBuiltins
 import SwiftUI
-import UIKit
 
 /// Device age key state and the biometric-gated recovery code.
 ///
@@ -322,41 +319,6 @@ struct SecretsView: View {
             }
             .privacySensitive()
         }
-    }
-}
-
-/// Renders the recovery payload as a QR image at a pixel-sharp scale.
-private struct RecoveryQRCodeView: View {
-    let payload: String
-
-    var body: some View {
-        if let image = Self.makeImage(payload: payload) {
-            Image(uiImage: image)
-                .interpolation(.none)
-                .resizable()
-                .scaledToFit()
-                .accessibilityLabel("Recovery QR code")
-        } else {
-            Image(systemName: "qrcode")
-                .resizable()
-                .scaledToFit()
-                .foregroundStyle(.secondary)
-                .accessibilityLabel("Recovery QR placeholder")
-        }
-    }
-
-    private static func makeImage(payload: String) -> UIImage? {
-        guard let data = payload.data(using: .utf8) else { return nil }
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = data
-        filter.correctionLevel = "M"
-        guard let output = filter.outputImage else { return nil }
-        let extent = output.extent
-        let scale = max(1, floor(220 / max(extent.width, 1)))
-        let scaled = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let context = CIContext()
-        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
-        return UIImage(cgImage: cgImage)
     }
 }
 

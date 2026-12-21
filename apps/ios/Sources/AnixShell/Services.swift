@@ -62,8 +62,8 @@ public enum DeviceAgeKeyState: Equatable, Sendable {
     case present
 }
 
-/// A recovery payload for the device age key. The QR renderer is a placeholder
-/// until the secrets broker ships.
+/// A recovery payload for the device age key, rendered as a QR code for offline
+/// recovery.
 public struct RecoveryCode: Equatable, Sendable {
     public let payload: String
 

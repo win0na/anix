@@ -165,7 +165,7 @@ struct FirstRunWizard: View {
                 .foregroundStyle(.secondary)
 
             if let recoveryCode = model.recoveryCode {
-                RecoveryCodePlaceholder(code: recoveryCode)
+                RecoveryCodeCard(code: recoveryCode)
             }
 
             if model.hasDeviceAgeKey {
@@ -241,34 +241,34 @@ struct FirstRunWizard: View {
     }
 }
 
-/// Placeholder for the QR recovery code. The secrets broker renders the real
-/// QR later; the payload is shown now so it can be copied offline.
-struct RecoveryCodePlaceholder: View {
+/// Shows a scannable recovery QR plus the copyable payload.
+struct RecoveryCodeCard: View {
     let code: RecoveryCode
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                Image(systemName: "qrcode")
-                    .font(.system(size: 54))
-                    .accessibilityLabel("QR recovery code placeholder")
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Recovery QR")
-                        .font(.headline)
-                    Text("QR rendering lands with the secrets broker. Keep this payload offline.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+        VStack(alignment: .leading, spacing: 10) {
+            RecoveryQRCodeView(payload: code.payload)
+                .frame(width: 180, height: 180)
+                .padding(8)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 10))
+                .frame(maxWidth: .infinity)
+
+            Text("Recovery QR")
+                .font(.headline)
+            Text("Scan this code or keep the payload offline. It decrypts your sops secrets.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Text(code.payload)
                 .font(.caption.monospaced())
                 .textSelection(.enabled)
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityIdentifier("recovery-code-payload")
         }
         .padding(12)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .privacySensitive()
     }
 }
 
