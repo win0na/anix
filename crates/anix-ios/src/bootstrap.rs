@@ -17,6 +17,31 @@ use crate::abi::AnixStatus;
 const ARCHIVE_SLACK_BYTES: u64 = 32 * 1024 * 1024;
 /// Tar header and padding allowance for each manifest file entry.
 const ENTRY_OVERHEAD_BYTES: u64 = 1024;
+/// Hard cap on the decompressed archive size accepted for installation.
+const MAX_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Derives the decompressed archive bound from the manifest.
+///
+/// Returns `BootstrapManifest` when the manifest sizes overflow `u64` or
+/// exceed [`MAX_DECOMPRESSED_BYTES`], before any decoding or allocation.
+fn decompression_limit(manifest: &Manifest) -> Result<u64, AnixStatus> {
+    let overhead = (manifest.files.len() as u64)
+        .checked_mul(ENTRY_OVERHEAD_BYTES)
+        .ok_or(AnixStatus::BootstrapManifest)?;
+    let mut total = overhead;
+    for file in &manifest.files {
+        total = total
+            .checked_add(file.size)
+            .ok_or(AnixStatus::BootstrapManifest)?;
+    }
+    let limit = total
+        .checked_add(ARCHIVE_SLACK_BYTES)
+        .ok_or(AnixStatus::BootstrapManifest)?;
+    if limit > MAX_DECOMPRESSED_BYTES {
+        return Err(AnixStatus::BootstrapManifest);
+    }
+    Ok(limit)
+}
 
 /// Parses `manifest_json`, decompresses `archive_gz` within a bound derived
 /// from the manifest, and installs the sealed archive under `root`.
@@ -30,13 +55,11 @@ pub(crate) fn install_archive(
     let manifest = Manifest::parse(text).map_err(map_error)?;
     manifest.validate().map_err(map_error)?;
 
-    let limit = manifest
-        .total_size()
-        .saturating_add((manifest.files.len() as u64).saturating_mul(ENTRY_OVERHEAD_BYTES))
-        .saturating_add(ARCHIVE_SLACK_BYTES);
+    let limit = decompression_limit(&manifest)?;
     let mut tar = Vec::new();
+    // `limit` is at most 512 MiB, so `limit + 1` cannot overflow.
     GzDecoder::new(archive_gz)
-        .take(limit.saturating_add(1))
+        .take(limit + 1)
         .read_to_end(&mut tar)
         .map_err(|_| AnixStatus::BootstrapArchive)?;
     if tar.len() as u64 > limit {
@@ -78,7 +101,7 @@ mod tests {
     use super::*;
     use crate::test_image::TempDir;
     use anix_host::bootstrap::pack::pack;
-    use anix_host::bootstrap::SCHEMA_VERSION;
+    use anix_host::bootstrap::{BootstrapFile, SCHEMA_VERSION};
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::fs;
@@ -101,6 +124,22 @@ mod tests {
         let packed = pack(&source, version, SCHEMA_VERSION).unwrap();
         let manifest = packed.manifest.to_json().unwrap().into_bytes();
         (manifest, gzip(&packed.archive))
+    }
+
+    fn manifest_json(version: &str, files: &[(&str, u64)]) -> Vec<u8> {
+        let manifest = Manifest {
+            version: version.to_string(),
+            schema_version: SCHEMA_VERSION,
+            archive_sha256: "0".repeat(64),
+            files: files
+                .iter()
+                .map(|(path, size)| BootstrapFile {
+                    path: (*path).to_string(),
+                    size: *size,
+                })
+                .collect(),
+        };
+        manifest.to_json().unwrap().into_bytes()
     }
 
     #[test]
@@ -174,6 +213,63 @@ mod tests {
             install_archive(&root, &[0xff], &archive, 0),
             Err(AnixStatus::BootstrapManifest)
         );
+    }
+
+    #[test]
+    fn manifest_file_size_overflow_is_bootstrap_manifest() {
+        let (_, archive) = packed_image("1.0.0", b"test");
+        let manifest = manifest_json("1.0.0", &[("bin/tool", u64::MAX)]);
+        let temp = TempDir::new("bootstrap-manifest-overflow");
+        let root = temp.path().join("root");
+        assert_eq!(
+            install_archive(&root, &manifest, &archive, 0),
+            Err(AnixStatus::BootstrapManifest)
+        );
+        assert!(!root.join("bootstrap/current").exists());
+        assert!(!root.join("bootstrap").exists());
+    }
+
+    #[test]
+    fn manifest_over_decompression_cap_is_bootstrap_manifest() {
+        let (_, archive) = packed_image("1.0.0", b"test");
+        let temp = TempDir::new("bootstrap-manifest-cap");
+        let root = temp.path().join("root");
+        let just_over_cap = MAX_DECOMPRESSED_BYTES - ENTRY_OVERHEAD_BYTES - ARCHIVE_SLACK_BYTES + 1;
+        let over_cap = manifest_json("1.0.0", &[("bin/tool", just_over_cap)]);
+        assert_eq!(
+            install_archive(&root, &over_cap, &archive, 0),
+            Err(AnixStatus::BootstrapManifest)
+        );
+        let overflow = manifest_json("1.0.0", &[("bin/a", u64::MAX), ("bin/b", 1)]);
+        assert_eq!(
+            install_archive(&root, &overflow, &archive, 0),
+            Err(AnixStatus::BootstrapManifest)
+        );
+        assert!(!root.join("bootstrap").exists());
+    }
+
+    #[test]
+    fn decompression_bomb_is_bootstrap_archive() {
+        let manifest = manifest_json("1.0.0", &[("bin/tool", 0)]);
+        let limit = ENTRY_OVERHEAD_BYTES + ARCHIVE_SLACK_BYTES;
+        let size = limit + 4096;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        let chunk = [0u8; 64 * 1024];
+        let mut remaining = size;
+        while remaining > 0 {
+            let take = remaining.min(chunk.len() as u64) as usize;
+            encoder.write_all(&chunk[..take]).unwrap();
+            remaining -= take as u64;
+        }
+        let archive = encoder.finish().unwrap();
+        let temp = TempDir::new("bootstrap-bomb");
+        let root = temp.path().join("root");
+        assert_eq!(
+            install_archive(&root, &manifest, &archive, 0),
+            Err(AnixStatus::BootstrapArchive)
+        );
+        assert!(!root.join("bootstrap/current").exists());
+        assert!(!root.join("bootstrap").exists());
     }
 
     #[test]

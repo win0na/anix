@@ -342,6 +342,75 @@ fn cleanup_removes_versions_without_gc_roots() {
 }
 
 #[test]
+fn cleanup_removes_stale_staging_entries_and_unreferenced_versions() {
+    let root = temp_root("stale-staging");
+    let installer = Installer::new(&root);
+    let bootstrap = root.join("bootstrap");
+    fs::create_dir_all(&bootstrap).unwrap();
+
+    let stale_dir = bootstrap.join(".staging-1.0.0-999999-old");
+    fs::create_dir_all(stale_dir.join("bin")).unwrap();
+    fs::write(stale_dir.join("bin/tool"), b"partial").unwrap();
+    let stale_file = bootstrap.join(".staging-1.0.0-999999-file");
+    fs::write(&stale_file, b"leftover").unwrap();
+    let other_dot = bootstrap.join(".keep-me");
+    fs::write(&other_dot, b"keep").unwrap();
+    let unreferenced = installer.version_dir("0.9.0");
+    fs::create_dir_all(&unreferenced).unwrap();
+
+    let (manifest, archive) = sealed("1.0.0", &[("bin/tool", b"tool")]);
+    let install = installer.install(&manifest, &archive, 0).unwrap();
+    assert!(install.extracted);
+    assert!(installer.version_dir("1.0.0").is_dir());
+    assert!(stale_dir.exists());
+
+    assert_eq!(installer.cleanup().unwrap(), vec!["0.9.0".to_string()]);
+    assert!(!stale_dir.exists());
+    assert!(!stale_file.exists());
+    assert!(!unreferenced.exists());
+    assert!(other_dot.exists());
+    assert!(installer.version_dir("1.0.0").is_dir());
+    assert_eq!(
+        installer.current_version().unwrap().as_deref(),
+        Some("1.0.0")
+    );
+    done(&root);
+}
+
+#[test]
+fn a_failed_extraction_removes_staging_and_leaves_no_version_or_current() {
+    let root = temp_root("failed-extract");
+    let installer = Installer::new(&root);
+    let mut archive = tar_bytes(&[("bin/tool", b"tool")]);
+    archive[20] ^= 0xff;
+    let manifest = Manifest::new(
+        "1.0.0",
+        &archive,
+        vec![BootstrapFile {
+            path: "bin/tool".to_string(),
+            size: 4,
+        }],
+    );
+    let error = installer.install(&manifest, &archive, 0).unwrap_err();
+    assert!(matches!(error, BootstrapError::Archive { .. }), "{error}");
+    let leftovers: Vec<String> = fs::read_dir(root.join("bootstrap"))
+        .map(|entries| {
+            entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with(".staging-"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        leftovers.is_empty(),
+        "leftover staging entries: {leftovers:?}"
+    );
+    assert!(!installer.version_dir("1.0.0").exists());
+    assert!(!root.join("bootstrap/current").exists());
+    done(&root);
+}
+
+#[test]
 fn the_archive_file_list_must_match_the_manifest() {
     let root = temp_root("file-list");
     let installer = Installer::new(&root);

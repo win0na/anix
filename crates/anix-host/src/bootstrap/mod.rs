@@ -16,6 +16,8 @@ use std::fmt;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,6 +36,21 @@ pub const MAX_VERSION_LEN: usize = 64;
 const CURRENT: &str = "current";
 const PREVIOUS: &str = "previous";
 const GC_ROOT_PREFIX: &str = "bootstrap-";
+const STAGING_PREFIX: &str = ".staging-";
+
+/// Counter that keeps staging and temporary names unique within a process.
+static NAME_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A collision-free suffix built from the process id, the clock in
+/// nanoseconds and a per-process counter.
+fn unique_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let counter = NAME_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{counter}", std::process::id())
+}
 
 /// One sealed userland version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +198,8 @@ pub struct Switch {
 }
 
 /// Installs, activates, rolls back and prunes bootstrap versions under a root.
+///
+/// The installer assumes a single writer at a time.
 #[derive(Debug, Clone)]
 pub struct Installer {
     root: PathBuf,
@@ -282,7 +301,7 @@ impl Installer {
 
         let staging = self
             .bootstrap_dir()
-            .join(format!(".staging-{version}-{}", std::process::id()));
+            .join(format!("{STAGING_PREFIX}{version}-{}", unique_suffix()));
         if staging.symlink_metadata().is_ok() {
             return Err(BootstrapError::io(
                 &staging,
@@ -328,8 +347,12 @@ impl Installer {
 
     /// Remove every version that no pointer or GC root references.
     ///
-    /// The removed versions are returned sorted. A GC root whose version is
-    /// gone is removed too.
+    /// Stale `.staging-*` entries left by interrupted extractions are removed
+    /// too, without being reported as versions. The removed versions are
+    /// returned sorted. A GC root whose version is gone is removed too.
+    ///
+    /// Do not run cleanup while an install is extracting: the installer
+    /// assumes a single writer at a time.
     pub fn cleanup(&self) -> Result<Vec<String>, BootstrapError> {
         let referenced = self.referenced_versions()?;
         let dir = self.bootstrap_dir();
@@ -344,6 +367,20 @@ impl Installer {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
+            if name.starts_with(STAGING_PREFIX) {
+                let path = entry.path();
+                let file_type = entry
+                    .file_type()
+                    .map_err(|source| BootstrapError::io(&path, "inspect", source))?;
+                if file_type.is_dir() {
+                    fs::remove_dir_all(&path)
+                        .map_err(|source| BootstrapError::io(&path, "remove", source))?;
+                } else {
+                    fs::remove_file(&path)
+                        .map_err(|source| BootstrapError::io(&path, "remove", source))?;
+                }
+                continue;
+            }
             if name == CURRENT || name == PREVIOUS || name.starts_with('.') {
                 continue;
             }
@@ -447,7 +484,7 @@ impl Installer {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("link");
-        let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
+        let tmp = parent.join(format!(".{name}.tmp-{}", unique_suffix()));
         match fs::remove_file(&tmp) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
