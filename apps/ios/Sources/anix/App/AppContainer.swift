@@ -36,7 +36,8 @@ enum AppContainer {
             clipboard: SystemClipboardService(),
             notifications: SystemNotificationService(),
             widgetSnapshots: WidgetSnapshotStore(),
-            widgetTimelineReloader: SystemWidgetTimelineReloader()
+            widgetTimelineReloader: SystemWidgetTimelineReloader(),
+            liveActivities: SystemLiveActivityService()
         )
     }
 }

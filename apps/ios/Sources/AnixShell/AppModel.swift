@@ -37,6 +37,7 @@ public final class AppModel {
     public let notifications: any NotificationServicing
     private let widgetSnapshots: any WidgetSnapshotStoring
     private let widgetTimelineReloader: any WidgetTimelineReloading
+    private let liveActivities: any LiveActivityServicing
 
     // MARK: Launch and first-run state
 
@@ -46,6 +47,7 @@ public final class AppModel {
     public private(set) var configRepositoryError: String?
     public private(set) var hostNameError: String?
     public private(set) var bootstrapState: BootstrapState = .idle
+    public private(set) var bootstrapLiveActivityError: String?
     public private(set) var activeRepository: ConfigRepositorySummary?
     public private(set) var configRepositories: [ConfigRepositorySummary] = []
     public private(set) var hasDeviceAgeKey = false
@@ -99,6 +101,7 @@ public final class AppModel {
 
     private var scenePhases: [String: AppLifecyclePhase] = [:]
     private var appliedPhase: AppLifecyclePhase?
+    private var isBootstrapLiveActivityActive = false
 
     // MARK: Init
 
@@ -131,7 +134,8 @@ public final class AppModel {
         clipboard: any ClipboardServicing = UnavailableClipboardService(),
         notifications: any NotificationServicing = UnavailableNotificationService(),
         widgetSnapshots: any WidgetSnapshotStoring = UnavailableWidgetSnapshotStore(),
-        widgetTimelineReloader: any WidgetTimelineReloading = UnavailableWidgetTimelineReloader()
+        widgetTimelineReloader: any WidgetTimelineReloading = UnavailableWidgetTimelineReloader(),
+        liveActivities: any LiveActivityServicing = UnavailableLiveActivityService()
     ) {
         self.runtime = runtime
         self.bootstrap = bootstrap
@@ -157,6 +161,7 @@ public final class AppModel {
         self.notifications = notifications
         self.widgetSnapshots = widgetSnapshots
         self.widgetTimelineReloader = widgetTimelineReloader
+        self.liveActivities = liveActivities
         self.deviceKind = deviceKind
         self.biometricsEnabled = biometricsEnabled
         self.deviceHostName = deviceKind.defaultHostName
@@ -401,15 +406,35 @@ public final class AppModel {
 
     public func startBootstrap() async {
         if bootstrapState.isRunning { return }
-        bootstrapState = .running(BootstrapProgress(fraction: 0, message: "Preparing bootstrap"))
+        let initialProgress = BootstrapProgress(
+            fraction: 0,
+            message: BootstrapActivityState.runningMessage
+        )
+        bootstrapState = .running(initialProgress)
+        bootstrapLiveActivityError = nil
+        await beginBootstrapLiveActivity(state: BootstrapActivityState(progress: initialProgress))
         do {
             try await bootstrap.run { [weak self] progress in
                 await self?.receive(progress)
             }
             bootstrapState = .complete
             wizardState = .ready
+            await finishBootstrapLiveActivity(
+                state: BootstrapActivityState.complete(),
+                keepVisibleFor: BootstrapActivityState.defaultKeepVisibleDuration
+            )
         } catch {
+            let failedFraction: Double
+            if case .running(let progress) = bootstrapState {
+                failedFraction = BootstrapActivityState(progress: progress).fraction
+            } else {
+                failedFraction = initialProgress.fraction
+            }
             bootstrapState = .failed(error.localizedDescription)
+            await finishBootstrapLiveActivity(
+                state: BootstrapActivityState.failed(fraction: failedFraction),
+                keepVisibleFor: BootstrapActivityState.defaultKeepVisibleDuration
+            )
         }
     }
 
@@ -619,9 +644,31 @@ public final class AppModel {
         await startBootstrap()
     }
 
-    private func receive(_ progress: BootstrapProgress) {
+    private func receive(_ progress: BootstrapProgress) async {
         guard bootstrapState.isRunning else { return }
         bootstrapState = .running(progress)
+        guard isBootstrapLiveActivityActive else { return }
+        await liveActivities.update(BootstrapActivityState(progress: progress))
+    }
+
+    private func beginBootstrapLiveActivity(state: BootstrapActivityState) async {
+        do {
+            try await liveActivities.start(startedAt: clock.now, state: state)
+            isBootstrapLiveActivityActive = true
+        } catch {
+            isBootstrapLiveActivityActive = false
+            bootstrapLiveActivityError = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+        }
+    }
+
+    private func finishBootstrapLiveActivity(
+        state: BootstrapActivityState,
+        keepVisibleFor seconds: TimeInterval
+    ) async {
+        guard isBootstrapLiveActivityActive else { return }
+        isBootstrapLiveActivityActive = false
+        await liveActivities.end(state, keepVisibleFor: seconds)
     }
 
     // MARK: Wizard: finish

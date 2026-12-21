@@ -7,6 +7,7 @@ import WidgetKit
 struct AnixWidgets: WidgetBundle {
     var body: some Widget {
         AnixStatusWidget()
+        AnixBootstrapLiveActivity()
     }
 }
 

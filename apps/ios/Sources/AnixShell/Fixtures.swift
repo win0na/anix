@@ -1921,6 +1921,56 @@ public final class FixtureNotificationService: NotificationServicing {
     }
 }
 
+// MARK: - Live activities
+
+/// Deterministic Live Activity service for tests and debug runs.
+///
+/// Records every lifecycle call and the state passed to it. Set `failsStart`
+/// to simulate a start failure without touching ActivityKit.
+@MainActor
+public final class FixtureLiveActivityService: LiveActivityServicing {
+    public var failsStart: Bool
+    public private(set) var startCount = 0
+    public private(set) var startedAt: Date?
+    public private(set) var states: [BootstrapActivityState] = []
+    public private(set) var updateCount = 0
+    public private(set) var endCount = 0
+    public private(set) var lastDismissDelay: TimeInterval?
+    public private(set) var startFailure: (any Error)?
+
+    private let failureMessage: String
+
+    public init(
+        failsStart: Bool = false,
+        failureMessage: String = "The fixture live activity could not start."
+    ) {
+        self.failsStart = failsStart
+        self.failureMessage = failureMessage
+    }
+
+    public func start(startedAt: Date, state: BootstrapActivityState) async throws {
+        startCount += 1
+        if failsStart {
+            let error = AnixServiceError(failureMessage)
+            startFailure = error
+            throw error
+        }
+        self.startedAt = startedAt
+        states.append(state)
+    }
+
+    public func update(_ state: BootstrapActivityState) async {
+        updateCount += 1
+        states.append(state)
+    }
+
+    public func end(_ state: BootstrapActivityState, keepVisibleFor seconds: TimeInterval) async {
+        endCount += 1
+        lastDismissDelay = seconds
+        states.append(state)
+    }
+}
+
 // MARK: - Container
 
 /// Wires fixture services from debug launch arguments.
@@ -1949,10 +1999,12 @@ public struct FixtureContainer {
     public let notifications: FixtureNotificationService
     public let capabilities: FixtureCapabilityProbe
     public let accountDefaults: FixtureAccountDefaultsStore
+    public let liveActivities: FixtureLiveActivityService
 
     public init(
         arguments: [String] = ProcessInfo.processInfo.arguments,
-        clock: FixtureClock = FixtureClock()
+        clock: FixtureClock = FixtureClock(),
+        liveActivities: FixtureLiveActivityService = FixtureLiveActivityService()
     ) {
         let options = LaunchOptions(arguments: arguments)
         self.options = options
@@ -2017,6 +2069,7 @@ public struct FixtureContainer {
                 iCloudEntitled: options.fixtureDeveloperSigned
             )
         )
+        self.liveActivities = liveActivities
     }
 
     public func makeModel() -> AppModel {
@@ -2059,7 +2112,8 @@ public struct FixtureContainer {
             clipboard: clipboard,
             notifications: notifications,
             widgetSnapshots: UnavailableWidgetSnapshotStore(),
-            widgetTimelineReloader: UnavailableWidgetTimelineReloader()
+            widgetTimelineReloader: UnavailableWidgetTimelineReloader(),
+            liveActivities: liveActivities
         )
 
         if options.skipBootstrap {
