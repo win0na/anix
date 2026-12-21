@@ -1111,4 +1111,53 @@ final class AnixUITests: XCTestCase {
             "the manage repositories link stayed offscreen"
         )
     }
+    func testFilesShareFlow() throws {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-anixFixture",
+            "-anixSkipBootstrap",
+            "-anixFixtureInventory",
+        ]
+        app.launch()
+
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the shell did not appear"
+        )
+
+        let filesButton = app.buttons["Files"]
+        XCTAssertTrue(
+            filesButton.waitForExistence(timeout: 10),
+            "the Files button did not appear"
+        )
+        filesButton.tap()
+
+        let readme = app.buttons.matching(identifier: "file-entry-/home/guest/README.md").firstMatch
+        XCTAssertTrue(
+            readme.waitForExistence(timeout: 15),
+            "the fixture guest home did not load"
+        )
+
+        let share = app.buttons["files-share"]
+        XCTAssertTrue(
+            share.waitForExistence(timeout: 10),
+            "the toolbar share button did not appear"
+        )
+        XCTAssertTrue(share.isEnabled, "the toolbar share button was disabled")
+        share.tap()
+
+        let shareSheet = app.descendants(matching: .any)
+            .matching(identifier: "files-share-sheet")
+            .firstMatch
+        XCTAssertTrue(
+            shareSheet.waitForExistence(timeout: 15),
+            "the system share sheet did not appear"
+        )
+
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = "files-share-sheet"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
 }

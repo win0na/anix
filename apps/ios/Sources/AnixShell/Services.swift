@@ -167,6 +167,13 @@ public protocol FileBrowserServicing: Sendable {
     func move(_ paths: [String], to directory: String) async throws
     func copy(_ paths: [String], to directory: String) async throws
     func delete(_ paths: [String]) async throws
+    func prepareShareItems(for paths: [String], in directory: URL) async throws -> [URL]
+}
+
+public extension FileBrowserServicing {
+    func prepareShareItems(for paths: [String], in directory: URL) async throws -> [URL] {
+        throw AnixServiceError("Sharing is unavailable until the file browser service is linked.")
+    }
 }
 
 /// A placeholder file service used until the `anix-ios` bridge is linked.

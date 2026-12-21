@@ -582,6 +582,166 @@ public actor FixtureFileBrowserService: FileBrowserServicing {
         }
     }
 
+    public func prepareShareItems(for paths: [String], in directory: URL) async throws -> [URL] {
+        let items = unique(paths)
+        guard !items.isEmpty else {
+            throw AnixServiceError("Select at least one item.")
+        }
+
+        // Validate every source before touching the destination so a bad path
+        // leaves no partially materialized files behind.
+        for path in items {
+            guard let node = nodes[path] else {
+                throw AnixServiceError("No item at \(path).")
+            }
+            let name = FileBrowserPath.name(of: path)
+            guard Self.isSafeShareComponent(name) else {
+                throw AnixServiceError("The item at \(path) cannot be shared.")
+            }
+            guard node.kind == .directory else { continue }
+            let prefix = path.hasSuffix("/") ? path : path + "/"
+            for descendant in nodes.keys where descendant.hasPrefix(prefix) {
+                let components = Self.shareComponents(of: descendant, under: prefix)
+                guard !components.isEmpty,
+                      components.allSatisfy(Self.isSafeShareComponent)
+                else {
+                    throw AnixServiceError("The item at \(path) cannot be shared.")
+                }
+            }
+        }
+
+        let fileManager = FileManager.default
+        let directoryURL = directory.standardizedFileURL
+        var isDirectory: ObjCBool = false
+        if fileManager.fileExists(atPath: directoryURL.path, isDirectory: &isDirectory) {
+            guard isDirectory.boolValue else {
+                throw AnixServiceError("The share destination is not a folder.")
+            }
+        } else {
+            try fileManager.createDirectory(
+                at: directoryURL,
+                withIntermediateDirectories: true
+            )
+        }
+
+        var reservedNames = Set<String>()
+        var created: [URL] = []
+        for path in items {
+            guard let node = nodes[path] else {
+                throw AnixServiceError("No item at \(path).")
+            }
+            let sourceName = FileBrowserPath.name(of: path)
+            let targetName = Self.availableShareName(
+                sourceName,
+                in: directoryURL,
+                reserved: &reservedNames
+            )
+            let target = try Self.shareDestination(
+                in: directoryURL,
+                components: [targetName]
+            )
+            if node.kind == .directory {
+                try fileManager.createDirectory(
+                    at: target,
+                    withIntermediateDirectories: true
+                )
+                let prefix = path.hasSuffix("/") ? path : path + "/"
+                let descendants = nodes.keys
+                    .filter { $0.hasPrefix(prefix) }
+                    .sorted()
+                for descendant in descendants {
+                    guard let descendantNode = nodes[descendant] else { continue }
+                    let components = Self.shareComponents(of: descendant, under: prefix)
+                    let destination = try Self.shareDestination(
+                        in: target,
+                        components: components
+                    )
+                    if descendantNode.kind == .directory {
+                        try fileManager.createDirectory(
+                            at: destination,
+                            withIntermediateDirectories: true
+                        )
+                    } else {
+                        try fileManager.createDirectory(
+                            at: destination.deletingLastPathComponent(),
+                            withIntermediateDirectories: true
+                        )
+                        try Self.shareData(for: descendant).write(to: destination)
+                    }
+                }
+            } else {
+                try Self.shareData(for: path).write(to: target)
+            }
+            created.append(target)
+        }
+        return created
+    }
+
+    private static func shareComponents(of path: String, under prefix: String) -> [String] {
+        guard path.hasPrefix(prefix) else { return [] }
+        return path.dropFirst(prefix.count)
+            .split(separator: "/", omittingEmptySubsequences: false)
+            .map(String.init)
+    }
+
+    private static func isSafeShareComponent(_ component: String) -> Bool {
+        guard !component.isEmpty, component != ".", component != ".." else { return false }
+        return !component.contains("/") && !component.contains("\0")
+    }
+
+    private static func shareDestination(
+        in directory: URL,
+        components: [String]
+    ) throws -> URL {
+        let root = directory.standardizedFileURL
+        var url = root
+        for component in components {
+            guard isSafeShareComponent(component) else {
+                throw AnixServiceError("A selected item has an invalid name.")
+            }
+            url.appendPathComponent(component)
+        }
+        let rootPath = root.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        let target = url.standardizedFileURL
+        guard target.path != rootPath, target.path.hasPrefix(prefix) else {
+            throw AnixServiceError("Refusing to write outside the share folder.")
+        }
+        return target
+    }
+
+    private static func availableShareName(
+        _ name: String,
+        in directory: URL,
+        reserved: inout Set<String>
+    ) -> String {
+        var index = 1
+        while true {
+            let candidate = numberedShareName(name, index: index)
+            let key = candidate.lowercased()
+            let url = directory.appendingPathComponent(candidate)
+            if !reserved.contains(key),
+               !FileManager.default.fileExists(atPath: url.path) {
+                reserved.insert(key)
+                return candidate
+            }
+            index += 1
+        }
+    }
+
+    private static func numberedShareName(_ name: String, index: Int) -> String {
+        guard index > 1 else { return name }
+        let nsName = name as NSString
+        let pathExtension = nsName.pathExtension
+        guard !pathExtension.isEmpty else { return "\(name)-\(index)" }
+        let base = nsName.deletingPathExtension
+        return "\(base)-\(index).\(pathExtension)"
+    }
+
+    private static func shareData(for path: String) -> Data {
+        Data("Fixture share item: \(path)\n".utf8)
+    }
+
     private func makeEntry(_ path: String, _ node: Node) -> FileEntry {
         FileEntry(
             path: path,

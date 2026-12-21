@@ -10,7 +10,9 @@ import UIKit
 /// sorting, multi-selection actions, and drag and drop friendly rows.
 struct FilesBrowserView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var model: FilesBrowserModel
+    @State private var preferredCompactColumn: NavigationSplitViewColumn = .detail
     @State private var renamePath = ""
     @State private var renameText = ""
     @State private var isRenamePresented = false
@@ -18,7 +20,8 @@ struct FilesBrowserView: View {
     @State private var isDeleteConfirmationPresented = false
     @State private var transferAction: FileTransferAction?
     @State private var transferPaths: [String] = []
-    @State private var isSharePlaceholderPresented = false
+    @State private var sharePayload: FileSharePayload?
+    @State private var shareCleanupPayload: FileSharePayload?
 
     init(service: any FileBrowserServicing) {
         _model = State(initialValue: FilesBrowserModel(service: service))
@@ -29,7 +32,7 @@ struct FilesBrowserView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(preferredCompactColumn: $preferredCompactColumn) {
             sidebar
         } detail: {
             detail
@@ -76,6 +79,24 @@ struct FilesBrowserView: View {
                 }
             }
         }
+        .alert("Share Failed", isPresented: shareErrorPresented) {
+            Button("OK") {
+                model.dismissShareError()
+            }
+        } message: {
+            Text(model.shareErrorMessage ?? "The items could not be prepared for sharing.")
+        }
+    }
+
+    private var shareErrorPresented: Binding<Bool> {
+        Binding(
+            get: { model.shareErrorMessage != nil },
+            set: { isPresented in
+                if !isPresented {
+                    model.dismissShareError()
+                }
+            }
+        )
     }
 
     // MARK: Bindings
@@ -101,6 +122,7 @@ struct FilesBrowserView: View {
             Section("Locations") {
                 ForEach(model.locations) { location in
                     Button {
+                        preferredCompactColumn = .detail
                         Task { await model.openLocation(location) }
                     } label: {
                         HStack(spacing: 10) {
@@ -134,11 +156,6 @@ struct FilesBrowserView: View {
         }
         .listStyle(.sidebar)
         .navigationTitle("Files")
-        .alert("Share and Export", isPresented: $isSharePlaceholderPresented) {
-            Button("OK") {}
-        } message: {
-            Text("Sharing and export will connect to the file bridge in a later build.")
-        }
     }
 
     // MARK: Detail
@@ -171,6 +188,11 @@ struct FilesBrowserView: View {
         .safeAreaInset(edge: .bottom) {
             if model.loadState == .loaded && model.hasSelection {
                 selectionBar
+            }
+        }
+        .sheet(item: $sharePayload, onDismiss: finishShareDismissal) { payload in
+            FileShareSheet(urls: payload.urls) {
+                dismissShare(payload)
             }
         }
     }
@@ -247,6 +269,12 @@ struct FilesBrowserView: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
+            if horizontalSizeClass == .compact {
+                Button("Locations", systemImage: "sidebar.left") {
+                    preferredCompactColumn = .sidebar
+                }
+                .accessibilityLabel("Locations")
+            }
             if model.loadState == .loaded {
                 Button(model.isSelecting ? "Done" : "Select") {
                     if model.isSelecting {
@@ -284,10 +312,16 @@ struct FilesBrowserView: View {
             .accessibilityLabel("Sort")
 
             Button {
-                isSharePlaceholderPresented = true
+                beginShare(paths: shareTargetPaths)
             } label: {
-                Image(systemName: "square.and.arrow.up")
+                if model.isPreparingShare {
+                    ProgressView()
+                } else {
+                    Image(systemName: "square.and.arrow.up")
+                }
             }
+            .disabled(model.isPreparingShare || shareTargetPaths.isEmpty)
+            .accessibilityIdentifier("files-share")
             .accessibilityLabel("Share or export")
         }
 
@@ -417,6 +451,11 @@ struct FilesBrowserView: View {
                     Button("Copy", systemImage: "doc.on.doc") {
                         beginTransfer(.copy, paths: model.selectedEntries.map(\.path))
                     }
+                    Button("Share", systemImage: "square.and.arrow.up") {
+                        beginShare(paths: model.selectedEntries.map(\.path))
+                    }
+                    .disabled(model.isPreparingShare || model.selectedEntries.isEmpty)
+                    .accessibilityIdentifier("files-share-selection")
                     Button("Delete", systemImage: "trash", role: .destructive) {
                         requestDelete(paths: model.selectedEntries.map(\.path))
                     }
@@ -491,6 +530,48 @@ struct FilesBrowserView: View {
         guard !items.isEmpty else { return }
         pendingDeletePaths = items
         isDeleteConfirmationPresented = true
+    }
+
+    private var shareTargetPaths: [String] {
+        let selected = model.selectedEntries.map(\.path)
+        if !selected.isEmpty {
+            return selected
+        }
+        return model.displayedEntries.map(\.path)
+    }
+
+    private func beginShare(paths: [String]) {
+        guard !paths.isEmpty, !model.isPreparingShare else { return }
+        Task {
+            let payload = await model.prepareShare(paths: paths)
+            guard let payload else { return }
+            if let stale = shareCleanupPayload {
+                shareCleanupPayload = nil
+                stale.cleanup()
+            }
+            shareCleanupPayload = payload
+            sharePayload = payload
+        }
+    }
+
+    private func dismissShare(_ payload: FileSharePayload) {
+        cleanUpShare(payload)
+        if sharePayload?.id == payload.id {
+            sharePayload = nil
+        }
+    }
+
+    private func finishShareDismissal() {
+        if let payload = shareCleanupPayload {
+            cleanUpShare(payload)
+        }
+        sharePayload = nil
+    }
+
+    private func cleanUpShare(_ payload: FileSharePayload) {
+        guard shareCleanupPayload?.id == payload.id else { return }
+        shareCleanupPayload = nil
+        payload.cleanup()
     }
 }
 
@@ -690,6 +771,7 @@ private struct FileListRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("file-entry-\(entry.path)")
         .listRowBackground(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
         .draggable(entry.path)
         .dropDestination(for: String.self) { items, _ in
@@ -775,6 +857,7 @@ private struct FileGridCell: View {
             )
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("file-entry-\(entry.path)")
         .draggable(entry.path)
         .dropDestination(for: String.self) { items, _ in
             handleDrop(items)

@@ -193,6 +193,26 @@ public enum FileBrowserDisplayMode: String, CaseIterable, Identifiable, Hashable
     public var id: String { rawValue }
 }
 
+// MARK: - Sharing
+
+/// Temporary files prepared for the system share sheet.
+public struct FileSharePayload: Identifiable, Sendable {
+    public let id: UUID
+    public let urls: [URL]
+    public let directory: URL
+
+    public init(id: UUID = UUID(), urls: [URL], directory: URL) {
+        self.id = id
+        self.urls = urls
+        self.directory = directory
+    }
+
+    /// Removes the temporary share folder. Safe to call more than once.
+    public func cleanup() {
+        try? FileManager.default.removeItem(at: directory)
+    }
+}
+
 // MARK: - Model
 
 /// Observable state for the unified native file browser.
@@ -216,6 +236,8 @@ public final class FilesBrowserModel {
     public private(set) var isSelecting = false
     public private(set) var searchResults: [FileEntry] = []
     public private(set) var isSearching = false
+    public private(set) var isPreparingShare = false
+    public private(set) var shareErrorMessage: String?
 
     public var searchQuery: String = ""
     public var sortField: FileSortField = .name
@@ -617,6 +639,43 @@ public final class FilesBrowserModel {
     @discardableResult
     public func deleteSelection() async -> Bool {
         await delete(selectedEntries.map(\.path))
+    }
+
+    // MARK: Sharing
+
+    public func dismissShareError() {
+        shareErrorMessage = nil
+    }
+
+    /// Copies the selected items into a temporary directory for sharing.
+    public func prepareShare(paths: [String]) async -> FileSharePayload? {
+        let items = uniquePaths(paths)
+        guard !items.isEmpty else {
+            shareErrorMessage = "Select at least one item."
+            return nil
+        }
+        guard !isPreparingShare else { return nil }
+        isPreparingShare = true
+        shareErrorMessage = nil
+        defer { isPreparingShare = false }
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("anix-share-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true
+            )
+            let urls = try await service.prepareShareItems(for: items, in: directory)
+            guard !urls.isEmpty else {
+                throw AnixServiceError("The file browser prepared no share items.")
+            }
+            return FileSharePayload(id: UUID(), urls: urls, directory: directory)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            shareErrorMessage = error.localizedDescription
+            return nil
+        }
     }
 
     /// Lists the folders inside a path for the move/copy destination picker.
