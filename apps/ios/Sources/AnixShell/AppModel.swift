@@ -111,6 +111,11 @@ public final class AppModel {
     /// The latest published guest audio bridge state.
     public private(set) var guestAudioState: GuestAudioState
     private var guestAudioPump: GuestAudioPump?
+    private var appliedGuestAudioPlayback: Bool?
+    private var appliedGuestAudioCapture: Bool?
+    private var isConfiguringGuestAudio = false
+    private var needsGuestAudioConfiguration = false
+    private var pendingGuestAudioForce = false
 
     // MARK: Workspaces
 
@@ -216,6 +221,11 @@ public final class AppModel {
         backgroundKeepAlive.setEventHandler { [weak self] event in
             guard let self else { return }
             await self.handleBackgroundKeepAliveEvent(event)
+        }
+        if let reporter = runtime as? any RuntimeStateReporting {
+            reporter.onStateChange = { [weak self] _ in
+                await self?.handleRuntimeStateChange()
+            }
         }
     }
 
@@ -752,6 +762,21 @@ public final class AppModel {
         runtimeState = await runtime.status()
         publishWidgetSnapshot()
         clearMediaIfRuntimeStopped()
+        await configureGuestAudioForRuntime()
+        refreshGuestAudio()
+        syncGuestAudioPump()
+    }
+
+    private func handleRuntimeStateChange() async {
+        await refreshRuntimeStatus()
+        await refreshBackgroundKeepAlive()
+    }
+
+    /// Reapplies persisted settings after the runtime settings panel saves or
+    /// resets them.
+    public func runtimeSettingsDidChange() async {
+        await refreshBackgroundKeepAlive()
+        await configureGuestAudioForRuntime(force: true)
         refreshGuestAudio()
         syncGuestAudioPump()
     }
@@ -763,8 +788,7 @@ public final class AppModel {
             runtimeState = .failed(error.localizedDescription)
             publishWidgetSnapshot()
             clearMediaIfRuntimeStopped()
-            refreshGuestAudio()
-            syncGuestAudioPump()
+            await syncGuestAudioWithRuntimeState()
             await stopBackgroundKeepAlive(success: false)
             await refreshBackgroundKeepAlive()
             return
@@ -780,8 +804,7 @@ public final class AppModel {
             runtimeState = .failed(error.localizedDescription)
             publishWidgetSnapshot()
             clearMediaIfRuntimeStopped()
-            refreshGuestAudio()
-            syncGuestAudioPump()
+            await syncGuestAudioWithRuntimeState()
             await stopBackgroundKeepAlive(success: false)
             await refreshBackgroundKeepAlive()
             return
@@ -800,8 +823,7 @@ public final class AppModel {
             runtimeState = .failed(error.localizedDescription)
             publishWidgetSnapshot()
             clearMediaIfRuntimeStopped()
-            refreshGuestAudio()
-            syncGuestAudioPump()
+            await syncGuestAudioWithRuntimeState()
             await stopBackgroundKeepAlive(success: false)
             await refreshBackgroundKeepAlive()
             return []
@@ -1144,6 +1166,100 @@ public final class AppModel {
     /// Reloads the published guest audio state from the audio service.
     public func refreshGuestAudio() {
         guestAudioState = guestAudio.state
+    }
+
+    /// Applies the saved runtime settings to the guest audio service.
+    ///
+    /// Playback and capture follow the persisted settings while the runtime
+    /// is running. When the runtime stops, any enabled audio is disabled.
+    /// Calls are serialized on the main actor; a call that arrives while an
+    /// earlier apply is suspended marks the current pass stale and waits for
+    /// the fresh pass instead of racing stale enable calls.
+    private func configureGuestAudioForRuntime(force: Bool = false) async {
+        if isConfiguringGuestAudio {
+            needsGuestAudioConfiguration = true
+            pendingGuestAudioForce = pendingGuestAudioForce || force
+            while isConfiguringGuestAudio {
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+            return
+        }
+
+        isConfiguringGuestAudio = true
+        defer { isConfiguringGuestAudio = false }
+
+        var applyForce = force
+        repeat {
+            let forceNow = applyForce || pendingGuestAudioForce
+            applyForce = false
+            pendingGuestAudioForce = false
+            needsGuestAudioConfiguration = false
+            await applyGuestAudioForCurrentRuntime(force: forceNow)
+        } while needsGuestAudioConfiguration
+    }
+
+    private func applyGuestAudioForCurrentRuntime(force: Bool) async {
+        guard runtimeState.isRunning else {
+            if appliedGuestAudioCapture == true {
+                appliedGuestAudioCapture = false
+                try? await guestAudio.setCaptureEnabled(false)
+            }
+            if appliedGuestAudioPlayback == true {
+                appliedGuestAudioPlayback = false
+                await guestAudio.setPlaybackEnabled(false)
+            }
+            appliedGuestAudioPlayback = nil
+            appliedGuestAudioCapture = nil
+            guestAudioState = guestAudio.state
+            return
+        }
+
+        let settings = (try? await runtimeSettings.loadSettings()) ?? RuntimeSettings.defaults
+        guard runtimeState.isRunning else {
+            needsGuestAudioConfiguration = true
+            return
+        }
+
+        let playbackDesired = settings.audioPlaybackEnabled
+        let captureDesired = settings.audioCaptureEnabled
+
+        if force || appliedGuestAudioPlayback != playbackDesired {
+            appliedGuestAudioPlayback = playbackDesired
+            await guestAudio.setPlaybackEnabled(playbackDesired)
+            if !runtimeState.isRunning {
+                needsGuestAudioConfiguration = true
+                guestAudioState = guestAudio.state
+                return
+            }
+        }
+
+        if force || (appliedGuestAudioCapture ?? false) != captureDesired {
+            appliedGuestAudioCapture = captureDesired
+            if captureDesired {
+                do {
+                    try await guestAudio.setCaptureEnabled(true)
+                } catch {
+                    // The audio service records the failure in its state. Keep
+                    // the desired value applied so routine refreshes do not
+                    // retry and prompt for permission again; forcing a settings
+                    // change retries.
+                }
+            } else {
+                try? await guestAudio.setCaptureEnabled(false)
+            }
+            if !runtimeState.isRunning {
+                needsGuestAudioConfiguration = true
+                guestAudioState = guestAudio.state
+                return
+            }
+        }
+        guestAudioState = guestAudio.state
+    }
+
+    private func syncGuestAudioWithRuntimeState() async {
+        await configureGuestAudioForRuntime()
+        refreshGuestAudio()
+        syncGuestAudioPump()
     }
 
     /// Starts or stops the pump to match the runtime and transport availability.

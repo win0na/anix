@@ -43,6 +43,15 @@ public extension RuntimeControlling {
     func resumeAfterBackground() async {}
 }
 
+/// Reports runtime state transitions to the app model.
+///
+/// Controllers call the handler after changing state so the model can refresh
+/// audio, media, and background keepalive when the guest exits or fails.
+@MainActor
+public protocol RuntimeStateReporting: AnyObject {
+    var onStateChange: (@MainActor @Sendable (RuntimeState) async -> Void)? { get set }
+}
+
 // MARK: - Bootstrap
 
 /// Installs the embedded userland, Nix, and CLI.

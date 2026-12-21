@@ -2,6 +2,50 @@
 
 #include "Generated/anix_ios.h"
 
+uint32_t anix_shim_abi_version(void) {
+    return anix_ios_abi_version();
+}
+
+uint32_t anix_shim_expected_abi_version(void) {
+    return (uint32_t)ANIX_IOS_ABI_VERSION;
+}
+
+void *anix_shim_session_create(const char *root, const char *elf_path,
+                               int32_t *out_status) {
+    if (out_status == NULL) {
+        return NULL;
+    }
+    *out_status = (int32_t)AnixStatus_InvalidArgument;
+    if (root == NULL || elf_path == NULL) {
+        return NULL;
+    }
+    AnixSession *session = NULL;
+    AnixStatus status = anix_session_create(root, elf_path, &session);
+    *out_status = (int32_t)status;
+    if (status != AnixStatus_Ok) {
+        return NULL;
+    }
+    return (void *)session;
+}
+
+int32_t anix_shim_session_run(void *session, uint64_t budget,
+                              int32_t *out_outcome) {
+    if (out_outcome == NULL) {
+        return (int32_t)AnixStatus_InvalidArgument;
+    }
+    AnixRunOutcome outcome = AnixRunOutcome_Running;
+    AnixStatus status =
+        anix_session_run((AnixSession *)session, budget, &outcome);
+    if (status == AnixStatus_Ok) {
+        *out_outcome = (int32_t)outcome;
+    }
+    return (int32_t)status;
+}
+
+int32_t anix_shim_session_destroy(void *session) {
+    return (int32_t)anix_session_destroy((AnixSession *)session);
+}
+
 int32_t anix_shim_audio_read_playback(void *session, uint8_t *buffer,
                                       size_t capacity, size_t *out_read) {
     return (int32_t)anix_session_audio_read_playback(

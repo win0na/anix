@@ -165,7 +165,7 @@ struct ManagementSidebar: View {
                 RuntimeSettingsView(
                     service: model.runtimeSettings,
                     capabilities: model.capabilities,
-                    onSaved: { await model.refreshBackgroundKeepAlive() }
+                    onSaved: { await model.runtimeSettingsDidChange() }
                 )
             } label: {
                 Label("Runtime Settings", systemImage: "slider.horizontal.3")

@@ -1,3 +1,4 @@
+import AnixCore
 import AnixShell
 import Foundation
 import UIKit
@@ -5,8 +6,10 @@ import UIKit
 /// Builds the app model for the running process.
 ///
 /// Debug builds honor the `-anix*` launch arguments and wire deterministic
-/// fixtures through `FixtureContainer`. Everything else uses the unlinked
-/// placeholders until the `anix-ios` framework supplies real services.
+/// fixtures through `FixtureContainer`. Other builds wire the real guest
+/// runtime, audio transport, runtime settings store, and capability probe,
+/// and use unlinked placeholders for services whose FFI bridges are not
+/// implemented yet (bootstrap, secrets, sync, and inventory).
 @MainActor
 enum AppContainer {
     static func makeModel(
@@ -19,8 +22,10 @@ enum AppContainer {
         }
         #endif
 
+        let router = SessionAudioTransportRouter()
+        let runtime = SystemRuntimeController(router: router)
         return AppModel(
-            runtime: UnlinkedRuntimeController(),
+            runtime: runtime,
             bootstrap: UnlinkedBootstrapService(),
             secrets: UnlinkedSecretsBroker(),
             configRepository: UnlinkedConfigRepositoryStore(),
@@ -31,8 +36,8 @@ enum AppContainer {
             fileBrowser: UnavailableFileBrowserService(),
             terminal: UnavailableTerminalService(),
             hostHub: UnavailableHostHubService(),
-            runtimeSettings: UnavailableRuntimeSettingsService(),
-            capabilities: UnavailableCapabilityProbe(),
+            runtimeSettings: SystemRuntimeSettingsService(),
+            capabilities: SystemCapabilityProbe(),
             clipboard: SystemClipboardService(),
             notifications: SystemNotificationService(),
             widgetSnapshots: WidgetSnapshotStore(),
@@ -40,7 +45,8 @@ enum AppContainer {
             liveActivities: SystemLiveActivityService(),
             mediaSession: SystemMediaSessionService(),
             backgroundKeepAlive: SystemBackgroundKeepAliveService.shared,
-            guestAudio: SystemGuestAudioService()
+            guestAudio: SystemGuestAudioService(),
+            guestAudioTransport: router
         )
     }
 }

@@ -5,9 +5,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Thin C wrappers over the anix-ios session audio FFI. Swift cannot import the
+// Thin C wrappers over the anix-ios session FFI. Swift cannot import the
 // generated header directly, so these keep the zero-indexed enum values and raw
 // status codes explicit at the module boundary.
+
+uint32_t anix_shim_abi_version(void);
+uint32_t anix_shim_expected_abi_version(void);
+
+void *anix_shim_session_create(const char *root, const char *elf_path,
+                               int32_t *out_status);
+int32_t anix_shim_session_run(void *session, uint64_t budget,
+                              int32_t *out_outcome);
+int32_t anix_shim_session_destroy(void *session);
 
 int32_t anix_shim_audio_read_playback(void *session, uint8_t *buffer,
                                       size_t capacity, size_t *out_read);

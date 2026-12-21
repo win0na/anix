@@ -6,6 +6,7 @@ struct QuickSettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dismissWindow) private var dismissWindow
+    @State private var runtimeOperationInFlight = false
 
     var body: some View {
         NavigationStack {
@@ -34,19 +35,32 @@ struct QuickSettingsView: View {
 
             HStack {
                 Button("Start") {
-                    Task { await model.startRuntime() }
+                    Task {
+                        runtimeOperationInFlight = true
+                        defer { runtimeOperationInFlight = false }
+                        await model.startRuntime()
+                    }
                 }
+                .disabled(runtimeOperationInFlight || model.runtimeState == .stopping)
                 Button("Stop") {
-                    Task { await model.stopRuntime() }
+                    Task {
+                        runtimeOperationInFlight = true
+                        defer { runtimeOperationInFlight = false }
+                        await model.stopRuntime()
+                    }
                 }
+                .disabled(runtimeOperationInFlight || model.runtimeState == .stopping)
                 Button("Reset", role: .destructive) {
                     Task {
+                        runtimeOperationInFlight = true
+                        defer { runtimeOperationInFlight = false }
                         let windows = await model.resetRuntime()
                         for window in windows {
                             dismissWindow(id: SceneID.guestWindow, value: window)
                         }
                     }
                 }
+                .disabled(runtimeOperationInFlight || model.runtimeState == .stopping)
             }
             .buttonStyle(.bordered)
 
@@ -54,7 +68,7 @@ struct QuickSettingsView: View {
                 RuntimeSettingsView(
                     service: model.runtimeSettings,
                     capabilities: model.capabilities,
-                    onSaved: { await model.refreshBackgroundKeepAlive() }
+                    onSaved: { await model.runtimeSettingsDidChange() }
                 )
             } label: {
                 Label("Runtime Settings", systemImage: "slider.horizontal.3")
