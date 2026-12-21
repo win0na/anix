@@ -2271,6 +2271,254 @@ public final class FixtureMediaSessionService: MediaSessionServicing {
     }
 }
 
+// MARK: - Guest audio
+
+/// One playback buffer recorded by the fixture guest audio service.
+public struct FixtureGuestAudioBuffer: Equatable, Sendable {
+    public let samples: [Float]
+    public let sampleRate: Double
+    public let channels: Int
+
+    public init(samples: [Float], sampleRate: Double, channels: Int) {
+        self.samples = samples
+        self.sampleRate = sampleRate
+        self.channels = channels
+    }
+}
+
+/// Deterministic guest audio service for tests and debug runs.
+///
+/// The default state starts stopped with a headphone output route and an
+/// available input. Capture requests grant an unknown permission
+/// automatically; set `capturePermission` to `.denied` or configure
+/// `playbackError`/`captureError` to inject failures without touching
+/// AVFoundation.
+@MainActor
+public final class FixtureGuestAudioService: GuestAudioServicing {
+    public static let defaultState = GuestAudioState(
+        route: .headphones,
+        isInputAvailable: true
+    )
+
+    public private(set) var state: GuestAudioState
+    public var playbackError: (any Error)?
+    public var captureError: (any Error)?
+    public private(set) var captureHandler: (
+        @MainActor @Sendable (_ samples: [Float], _ sampleRate: Double, _ channels: Int) -> Void
+    )?
+    public private(set) var playbackEnabledCalls: [Bool] = []
+    public private(set) var captureEnabledCalls: [Bool] = []
+    public private(set) var scheduledBuffers: [FixtureGuestAudioBuffer] = []
+    public private(set) var scheduledSamples: [Float] = []
+    public private(set) var pendingScheduledFrames = 0
+    public private(set) var interruptions: [GuestAudioInterruption] = []
+    public private(set) var routeChangeCount = 0
+    public private(set) var shutdownCount = 0
+
+    private var isPlaybackRequested = false
+    private var isCaptureRequested = false
+
+    public init(
+        state: GuestAudioState = GuestAudioState(route: .headphones, isInputAvailable: true),
+        playbackError: (any Error)? = nil,
+        captureError: (any Error)? = nil
+    ) {
+        self.state = state
+        self.playbackError = playbackError
+        self.captureError = captureError
+        self.isPlaybackRequested = state.isPlaybackRunning
+        self.isCaptureRequested = state.isCaptureRunning
+    }
+
+    public var route: GuestAudioOutputRoute {
+        get { state.route }
+        set { state.route = newValue }
+    }
+
+    public var capturePermission: GuestAudioCapturePermission {
+        get { state.capturePermission }
+        set { state.capturePermission = newValue }
+    }
+
+    public var isInputAvailable: Bool {
+        get { state.isInputAvailable }
+        set { state.isInputAvailable = newValue }
+    }
+
+    public var scheduledCount: Int { scheduledBuffers.count }
+
+    public var lastScheduledSamples: [Float]? { scheduledBuffers.last?.samples }
+
+    public var lastScheduledSampleRate: Double? { scheduledBuffers.last?.sampleRate }
+
+    public var lastScheduledChannels: Int? { scheduledBuffers.last?.channels }
+
+    public func setPlaybackEnabled(_ enabled: Bool) async {
+        playbackEnabledCalls.append(enabled)
+        guard enabled else {
+            isPlaybackRequested = false
+            pendingScheduledFrames = 0
+            state.isPlaybackRunning = false
+            state.errorMessage = nil
+            updateSessionPhase()
+            return
+        }
+        if let playbackError {
+            isPlaybackRequested = false
+            state.isPlaybackRunning = false
+            state.errorMessage = Self.message(for: playbackError)
+            updateSessionPhase()
+            return
+        }
+        isPlaybackRequested = true
+        state.isPlaybackRunning = true
+        state.errorMessage = nil
+        updateSessionPhase()
+    }
+
+    public func setCaptureEnabled(_ enabled: Bool) async throws {
+        captureEnabledCalls.append(enabled)
+        guard enabled else {
+            isCaptureRequested = false
+            state.isCaptureRunning = false
+            state.errorMessage = nil
+            updateSessionPhase()
+            return
+        }
+        if state.capturePermission == .denied {
+            let error = captureError
+                ?? AnixServiceError(GuestAudioPlaybackPolicy.microphoneDeniedMessage)
+            failCapture(error)
+            throw error
+        }
+        if state.capturePermission == .unknown {
+            state.capturePermission = .granted
+        }
+        if let captureError {
+            failCapture(captureError)
+            throw captureError
+        }
+        guard state.isInputAvailable else {
+            let error = AnixServiceError(GuestAudioPlaybackPolicy.inputUnavailableMessage)
+            failCapture(error)
+            throw error
+        }
+        isCaptureRequested = true
+        state.isCaptureRunning = true
+        state.errorMessage = nil
+        updateSessionPhase()
+    }
+
+    public func schedulePlayback(samples: [Float], sampleRate: Double, channels: Int) async throws {
+        do {
+            try GuestAudioPlaybackPolicy.validatePlayback(
+                samples: samples,
+                sampleRate: sampleRate,
+                channels: channels,
+                scheduledFrames: pendingScheduledFrames
+            )
+        } catch {
+            state.errorMessage = Self.message(for: error)
+            throw error
+        }
+        if let playbackError {
+            state.errorMessage = Self.message(for: playbackError)
+            throw playbackError
+        }
+        scheduledBuffers.append(
+            FixtureGuestAudioBuffer(
+                samples: samples,
+                sampleRate: sampleRate,
+                channels: channels
+            )
+        )
+        scheduledSamples.append(contentsOf: samples)
+        pendingScheduledFrames += samples.count / channels
+        isPlaybackRequested = true
+        state.isPlaybackRunning = true
+        state.errorMessage = nil
+        updateSessionPhase()
+    }
+
+    /// Clears pending scheduled frames as if every queued buffer finished.
+    public func completeScheduledPlayback() {
+        pendingScheduledFrames = 0
+    }
+
+    public func setCaptureHandler(
+        _ handler: (
+            @MainActor @Sendable (_ samples: [Float], _ sampleRate: Double, _ channels: Int) -> Void
+        )?
+    ) {
+        captureHandler = handler
+    }
+
+    public func simulateCapture(samples: [Float], sampleRate: Double, channels: Int) {
+        guard state.isCaptureRunning else { return }
+        captureHandler?(samples, sampleRate, channels)
+    }
+
+    public func handleInterruption(_ interruption: GuestAudioInterruption) {
+        interruptions.append(interruption)
+        switch interruption {
+        case .began:
+            state.isPlaybackRunning = false
+            state.isCaptureRunning = false
+            state.sessionPhase = .interrupted
+        case .ended(let shouldResume):
+            if shouldResume && (isPlaybackRequested || isCaptureRequested) {
+                state.isPlaybackRunning = isPlaybackRequested
+                state.isCaptureRunning = isCaptureRequested
+                state.sessionPhase = .active
+            } else {
+                if !shouldResume {
+                    isPlaybackRequested = false
+                    isCaptureRequested = false
+                }
+                pendingScheduledFrames = 0
+                state.isPlaybackRunning = false
+                state.isCaptureRunning = false
+                state.sessionPhase = .stopped
+            }
+        }
+    }
+
+    public func handleRouteChange() {
+        routeChangeCount += 1
+        if state.isPlaybackRunning || state.isCaptureRunning {
+            state.sessionPhase = .active
+        }
+    }
+
+    public func shutdown() {
+        shutdownCount += 1
+        isPlaybackRequested = false
+        isCaptureRequested = false
+        pendingScheduledFrames = 0
+        captureHandler = nil
+        state = .idle
+    }
+
+    private func updateSessionPhase() {
+        if state.isPlaybackRunning || state.isCaptureRunning {
+            state.sessionPhase = .active
+        } else if state.sessionPhase != .interrupted {
+            state.sessionPhase = .stopped
+        }
+    }
+
+    private func failCapture(_ error: any Error) {
+        isCaptureRequested = false
+        state.isCaptureRunning = false
+        state.errorMessage = Self.message(for: error)
+        updateSessionPhase()
+    }
+
+    private static func message(for error: any Error) -> String {
+        (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+    }
+}
+
 // MARK: - Container
 
 /// Wires fixture services from debug launch arguments.
@@ -2302,13 +2550,15 @@ public struct FixtureContainer {
     public let liveActivities: FixtureLiveActivityService
     public let mediaSession: FixtureMediaSessionService
     public let backgroundKeepAlive: FixtureBackgroundKeepAliveService
+    public let guestAudio: FixtureGuestAudioService
 
     public init(
         arguments: [String] = ProcessInfo.processInfo.arguments,
         clock: FixtureClock = FixtureClock(),
         liveActivities: FixtureLiveActivityService = FixtureLiveActivityService(),
         mediaSession: FixtureMediaSessionService? = nil,
-        backgroundKeepAlive: FixtureBackgroundKeepAliveService = FixtureBackgroundKeepAliveService()
+        backgroundKeepAlive: FixtureBackgroundKeepAliveService = FixtureBackgroundKeepAliveService(),
+        guestAudio: FixtureGuestAudioService = FixtureGuestAudioService()
     ) {
         let options = LaunchOptions(arguments: arguments)
         self.options = options
@@ -2404,6 +2654,7 @@ public struct FixtureContainer {
         self.mediaSession = mediaSession
             ?? FixtureMediaSessionService(nowPlaying: initialNowPlaying)
         self.backgroundKeepAlive = backgroundKeepAlive
+        self.guestAudio = guestAudio
     }
 
     public func makeModel() -> AppModel {
@@ -2449,7 +2700,8 @@ public struct FixtureContainer {
             widgetTimelineReloader: UnavailableWidgetTimelineReloader(),
             liveActivities: liveActivities,
             mediaSession: mediaSession,
-            backgroundKeepAlive: backgroundKeepAlive
+            backgroundKeepAlive: backgroundKeepAlive,
+            guestAudio: guestAudio
         )
 
         if options.skipBootstrap {

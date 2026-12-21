@@ -39,7 +39,8 @@ enum AppContainer {
             widgetTimelineReloader: SystemWidgetTimelineReloader(),
             liveActivities: SystemLiveActivityService(),
             mediaSession: SystemMediaSessionService(),
-            backgroundKeepAlive: SystemBackgroundKeepAliveService.shared
+            backgroundKeepAlive: SystemBackgroundKeepAliveService.shared,
+            guestAudio: SystemGuestAudioService()
         )
     }
 }

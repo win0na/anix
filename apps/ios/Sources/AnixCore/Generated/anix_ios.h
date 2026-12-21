@@ -6,12 +6,13 @@
 #ifndef ANIX_IOS_H
 #define ANIX_IOS_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 // Version of the C ABI implemented by the library. It must equal
 // abi::ABI_VERSION in crates/anix-ios/src/abi.rs.
-#define ANIX_IOS_ABI_VERSION 2
+#define ANIX_IOS_ABI_VERSION 3
 
 // Status returned by every fallible call. The values match the AnixStatus
 // discriminants in crates/anix-ios/src/abi.rs.
@@ -24,6 +25,12 @@ typedef enum AnixStatus {
   AnixStatus_Io = 5,
   AnixStatus_Load = 6,
   AnixStatus_Panic = 7,
+  AnixStatus_AudioInvalidFormat = 8,
+  AnixStatus_AudioFull = 9,
+  AnixStatus_AudioClosed = 10,
+  AnixStatus_AudioPermissionDenied = 11,
+  AnixStatus_AudioInputUnavailable = 12,
+  AnixStatus_AudioInvalidTransition = 13,
 } AnixStatus;
 
 // Result of one anix_session_run slice. The values match the AnixRunOutcome
@@ -33,6 +40,51 @@ typedef enum AnixRunOutcome {
   AnixRunOutcome_Exited = 1,
   AnixRunOutcome_BudgetExhausted = 2,
 } AnixRunOutcome;
+
+// Sample encoding of one PCM channel value. The values match the
+// AnixAudioSampleFormat discriminants in crates/anix-ios/src/abi.rs.
+typedef enum AnixAudioSampleFormat {
+  AnixAudioSampleFormat_U8 = 0,
+  AnixAudioSampleFormat_S16Le = 1,
+  AnixAudioSampleFormat_S32Le = 2,
+  AnixAudioSampleFormat_F32Le = 3,
+} AnixAudioSampleFormat;
+
+// Where playback is going, as reported by the host audio session. The values
+// match the AnixAudioOutputRoute discriminants in crates/anix-ios/src/abi.rs.
+typedef enum AnixAudioOutputRoute {
+  AnixAudioOutputRoute_Speaker = 0,
+  AnixAudioOutputRoute_Headphones = 1,
+  AnixAudioOutputRoute_Bluetooth = 2,
+  AnixAudioOutputRoute_AirPlay = 3,
+  AnixAudioOutputRoute_Unknown = 4,
+} AnixAudioOutputRoute;
+
+// Host microphone permission. The values match the AnixAudioMicPermission
+// discriminants in crates/anix-ios/src/abi.rs.
+typedef enum AnixAudioMicPermission {
+  AnixAudioMicPermission_Unknown = 0,
+  AnixAudioMicPermission_Granted = 1,
+  AnixAudioMicPermission_Denied = 2,
+} AnixAudioMicPermission;
+
+// State of the audio session. The values match the AnixAudioSessionState
+// discriminants in crates/anix-ios/src/abi.rs.
+typedef enum AnixAudioSessionState {
+  AnixAudioSessionState_Active = 0,
+  AnixAudioSessionState_Interrupted = 1,
+  AnixAudioSessionState_Suspended = 2,
+  AnixAudioSessionState_Stopped = 3,
+} AnixAudioSessionState;
+
+// Counters for one session audio bridge, covering both directions. The fields
+// match AnixAudioStats in crates/anix-ios/src/abi.rs.
+typedef struct AnixAudioStats {
+  uint64_t pushed;
+  uint64_t dropped;
+  uint64_t converted_frames;
+  uint64_t underruns;
+} AnixAudioStats;
 
 // An opaque guest session. Create it with anix_session_create and destroy it
 // exactly once with anix_session_destroy.
@@ -67,5 +119,57 @@ AnixStatus anix_session_request_exit(AnixSession *session, int32_t code);
 
 // Destroys a session. The handle is dangling afterwards.
 AnixStatus anix_session_destroy(AnixSession *session);
+
+// Queues len bytes of guest playback PCM in the given format. Zero length is
+// accepted with a null data pointer.
+AnixStatus anix_session_audio_push(AnixSession *session, uint32_t sample_rate,
+                                   uint8_t channels,
+                                   AnixAudioSampleFormat sample_format,
+                                   const uint8_t *data, size_t len);
+
+// Submits host microphone PCM (48 kHz stereo f32 little-endian) converted to
+// the given guest format.
+AnixStatus anix_session_audio_capture(AnixSession *session,
+                                      uint32_t sample_rate, uint8_t channels,
+                                      AnixAudioSampleFormat sample_format,
+                                      const uint8_t *data, size_t len);
+
+// Copies up to capacity bytes of host-format playback audio and writes how many
+// bytes were read. out_read is set to zero on error.
+AnixStatus anix_session_audio_read_playback(AnixSession *session,
+                                            uint8_t *buffer, size_t capacity,
+                                            size_t *out_read);
+
+// Copies up to capacity bytes of guest-format capture audio and writes how many
+// bytes were read. out_read is set to zero on error.
+AnixStatus anix_session_audio_read_capture(AnixSession *session,
+                                           uint8_t *buffer, size_t capacity,
+                                           size_t *out_read);
+
+// Records the host output route and whether audio input is available.
+AnixStatus anix_session_audio_set_route(AnixSession *session,
+                                        AnixAudioOutputRoute route,
+                                        bool input_available);
+
+// Records the host microphone permission.
+AnixStatus anix_session_audio_set_mic_permission(
+    AnixSession *session, AnixAudioMicPermission permission);
+
+// Requests a transition of the audio session state.
+AnixStatus anix_session_audio_set_state(AnixSession *session,
+                                        AnixAudioSessionState state);
+
+// Discards queued playback, capture, and pending audio bytes.
+AnixStatus anix_session_audio_clear(AnixSession *session);
+
+// Writes a snapshot of the session audio counters.
+AnixStatus anix_session_audio_stats(AnixSession *session,
+                                    AnixAudioStats *out_stats);
+
+// Writes the fixed host audio format (48 kHz stereo f32 little-endian).
+AnixStatus anix_session_audio_host_format(AnixSession *session,
+                                          uint32_t *out_sample_rate,
+                                          uint8_t *out_channels,
+                                          AnixAudioSampleFormat *out_sample_format);
 
 #endif // ANIX_IOS_H

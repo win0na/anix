@@ -40,6 +40,7 @@ public final class AppModel {
     private let liveActivities: any LiveActivityServicing
     public let mediaSession: any MediaSessionServicing
     private let backgroundKeepAlive: any BackgroundKeepAliveServicing
+    public let guestAudio: any GuestAudioServicing
 
     // MARK: Launch and first-run state
 
@@ -103,6 +104,11 @@ public final class AppModel {
         backgroundKeepAlivePhase.errorMessage
     }
 
+    // MARK: Guest audio
+
+    /// The latest published guest audio bridge state.
+    public private(set) var guestAudioState: GuestAudioState
+
     // MARK: Workspaces
 
     public private(set) var workspaces: [Workspace]
@@ -149,7 +155,8 @@ public final class AppModel {
         widgetTimelineReloader: any WidgetTimelineReloading = UnavailableWidgetTimelineReloader(),
         liveActivities: any LiveActivityServicing = UnavailableLiveActivityService(),
         mediaSession: any MediaSessionServicing = UnavailableMediaSessionService(),
-        backgroundKeepAlive: any BackgroundKeepAliveServicing = UnavailableBackgroundKeepAliveService()
+        backgroundKeepAlive: any BackgroundKeepAliveServicing = UnavailableBackgroundKeepAliveService(),
+        guestAudio: any GuestAudioServicing = UnavailableGuestAudioService()
     ) {
         self.runtime = runtime
         self.bootstrap = bootstrap
@@ -178,6 +185,8 @@ public final class AppModel {
         self.liveActivities = liveActivities
         self.mediaSession = mediaSession
         self.backgroundKeepAlive = backgroundKeepAlive
+        self.guestAudio = guestAudio
+        self.guestAudioState = guestAudio.state
         self.deviceKind = deviceKind
         self.biometricsEnabled = biometricsEnabled
         self.deviceHostName = deviceKind.defaultHostName
@@ -738,6 +747,7 @@ public final class AppModel {
         runtimeState = await runtime.status()
         publishWidgetSnapshot()
         clearMediaIfRuntimeStopped()
+        refreshGuestAudio()
     }
 
     public func startRuntime() async {
@@ -1104,6 +1114,40 @@ public final class AppModel {
         guard !runtimeState.isRunning else { return }
         guard nowPlaying != nil || mediaSession.currentNowPlaying() != nil else { return }
         _ = clearNowPlaying()
+    }
+
+    // MARK: Guest audio
+
+    /// Reloads the published guest audio state from the audio service.
+    public func refreshGuestAudio() {
+        guestAudioState = guestAudio.state
+    }
+
+    /// Toggles guest playback and republishes the service state.
+    public func setGuestAudioPlayback(_ enabled: Bool) async {
+        await guestAudio.setPlaybackEnabled(enabled)
+        guestAudioState = guestAudio.state
+    }
+
+    /// Toggles guest capture and records failures in the published state.
+    public func setGuestAudioCapture(_ enabled: Bool) async {
+        do {
+            try await guestAudio.setCaptureEnabled(enabled)
+            guestAudioState = guestAudio.state
+        } catch {
+            var updated = guestAudio.state
+            updated.errorMessage = mediaErrorMessage(error)
+            guestAudioState = updated
+        }
+    }
+
+    /// Forwards captured interleaved samples from the service.
+    public func setGuestAudioCaptureHandler(
+        _ handler: (
+            @MainActor @Sendable (_ samples: [Float], _ sampleRate: Double, _ channels: Int) -> Void
+        )?
+    ) {
+        guestAudio.setCaptureHandler(handler)
     }
 
     // MARK: Clock

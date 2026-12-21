@@ -21,6 +21,7 @@ use anix_emu::syscall::Kernel;
 use anix_emu::vfs::Vfs;
 
 use crate::abi::AnixStatus;
+use crate::audio::SessionAudio;
 use crate::host::CaptureHost;
 
 /// Load bias applied to position-independent guest images.
@@ -47,6 +48,8 @@ pub(crate) struct SessionState {
     pub(crate) process: Process,
     /// The kernel the guest runs against.
     pub(crate) kernel: Kernel<CaptureHost>,
+    /// The per-session guest audio bridge and pending byte queues.
+    pub(crate) audio: SessionAudio,
 }
 
 impl AnixSession {
@@ -103,8 +106,13 @@ pub(crate) fn create(root: &Path, elf_path: &Path) -> Result<*mut AnixSession, A
 
     let process = Process::new(GUEST_PID, memory, loaded.entry, sp);
     let kernel = Kernel::new(vfs, CaptureHost::new());
+    let audio = SessionAudio::new();
     let raw = Box::into_raw(Box::new(AnixSession {
-        state: Mutex::new(SessionState { process, kernel }),
+        state: Mutex::new(SessionState {
+            process,
+            kernel,
+            audio,
+        }),
     }));
     registry().push(raw as usize);
     Ok(raw)
