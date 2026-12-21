@@ -7,9 +7,9 @@ import UIKit
 ///
 /// Debug builds honor the `-anix*` launch arguments and wire deterministic
 /// fixtures through `FixtureContainer`. Other builds wire the real guest
-/// runtime, audio transport, runtime settings store, and capability probe,
-/// and use unlinked placeholders for services whose FFI bridges are not
-/// implemented yet (bootstrap, secrets, sync, and inventory).
+/// runtime, bootstrap, audio transport, runtime settings store, and capability
+/// probe, and use unlinked placeholders for services whose FFI bridges are not
+/// implemented yet (secrets, sync, and inventory).
 @MainActor
 enum AppContainer {
     static func makeModel(
@@ -26,7 +26,7 @@ enum AppContainer {
         let runtime = SystemRuntimeController(router: router)
         return AppModel(
             runtime: runtime,
-            bootstrap: UnlinkedBootstrapService(),
+            bootstrap: SystemBootstrapService(),
             secrets: UnlinkedSecretsBroker(),
             configRepository: UnlinkedConfigRepositoryStore(),
             inventory: UnlinkedHostInventoryLoader(),

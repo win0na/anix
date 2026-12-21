@@ -79,3 +79,14 @@ int32_t anix_shim_audio_set_session_state(void *session, int32_t state) {
 int32_t anix_shim_audio_clear(void *session) {
     return (int32_t)anix_session_audio_clear((AnixSession *)session);
 }
+
+int32_t anix_shim_bootstrap_install(const char *root,
+                                    const uint8_t *manifest_json,
+                                    size_t manifest_json_len,
+                                    const uint8_t *archive_gz,
+                                    size_t archive_gz_len,
+                                    uint64_t reserve_bytes) {
+    return (int32_t)anix_bootstrap_install(root, manifest_json,
+                                           manifest_json_len, archive_gz,
+                                           archive_gz_len, reserve_bytes);
+}

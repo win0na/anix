@@ -1,12 +1,13 @@
-import CryptoKit
 import Foundation
 
 /// The sealed bootstrap archive and manifest embedded in the app bundle.
 ///
 /// Both files are build outputs of `packages.<system>.anix-bootstrap`; they are
-/// not committed. Create a value with ``load(bundle:)`` or ``verify(archive:manifestData:)``
-/// and nothing installs the archive until the manifest has been parsed and the
-/// archive SHA-256 checked.
+/// not committed. Create a value with ``load(bundle:)`` or
+/// ``load(archive:manifestData:)``. Swift preflight parses the manifest and
+/// checks its structure; the compressed archive is decompressed and its
+/// SHA-256 verified against the manifest by `AnixBootstrapInstaller` (or the
+/// anix-host installer) during installation, not here.
 public struct BootstrapResources: Equatable, Sendable {
     /// The manifest schema this build reads.
     public static let supportedSchemaVersion: UInt32 = 1
@@ -14,34 +15,44 @@ public struct BootstrapResources: Equatable, Sendable {
     /// The parsed manifest that describes ``archive``.
     public let manifest: BootstrapManifest
 
+    /// The raw `manifest.json` bytes passed to the native installer.
+    public let manifestData: Data
+
     /// The sealed `bootstrap.tar.gz` bytes.
+    ///
+    /// The manifest pins the SHA-256 of the decompressed tar, so the archive
+    /// hash is verified by the native installer, not by Swift preflight.
     public let archive: Data
 
-    public init(manifest: BootstrapManifest, archive: Data) {
+    public init(manifest: BootstrapManifest, manifestData: Data, archive: Data) {
         self.manifest = manifest
+        self.manifestData = manifestData
         self.archive = archive
     }
 
-    /// Load `manifest.json` and `bootstrap.tar.gz` from `bundle` and verify them.
+    /// Load `manifest.json` and `bootstrap.tar.gz` from `bundle` and run the
+    /// structural preflight.
     ///
     /// - Parameter bundle: The bundle holding both resources, normally the app.
     /// - Throws: ``BootstrapResourceError`` when a resource is missing,
-    ///   unreadable, malformed, or does not match the archive.
+    ///   unreadable, malformed, or fails manifest validation.
     public static func load(bundle: Bundle = .main) throws -> BootstrapResources {
         let manifestData = try data(named: "manifest.json", bundle: bundle)
         let archive = try data(named: "bootstrap.tar.gz", bundle: bundle)
-        return try verify(archive: archive, manifestData: manifestData)
+        return try load(archive: archive, manifestData: manifestData)
     }
 
-    /// Parse `manifestData`, verify `archive` against it, and return the pair.
+    /// Parse `manifestData`, validate its structure, and return the pair.
     ///
     /// The manifest must use the supported schema, name a safe version and file
-    /// list, and pin the archive SHA-256. The hash check uses CryptoKit's
-    /// SHA-256.
+    /// list, and pin a 64-character hex SHA-256. The hash covers the
+    /// decompressed tar archive, so `archive` is not hashed here; the native
+    /// installer decompresses the gzip bytes and verifies the hash and file
+    /// list before activating the version.
     ///
     /// - Throws: ``BootstrapResourceError`` when the manifest is malformed or
-    ///   the archive does not match it.
-    public static func verify(archive: Data, manifestData: Data) throws -> BootstrapResources {
+    ///   fails validation.
+    public static func load(archive: Data, manifestData: Data) throws -> BootstrapResources {
         let manifest: BootstrapManifest
         do {
             manifest = try JSONDecoder().decode(BootstrapManifest.self, from: manifestData)
@@ -56,16 +67,12 @@ public struct BootstrapResources: Equatable, Sendable {
         }
         try validate(version: manifest.version)
         try validate(files: manifest.files)
-
-        let expected = try bytes(fromHex: manifest.archiveSha256)
-        let found = Array(SHA256.hash(data: archive))
-        guard expected == found else {
-            throw BootstrapResourceError.archiveHashMismatch(
-                expected: hex(expected),
-                found: hex(found)
-            )
-        }
-        return BootstrapResources(manifest: manifest, archive: archive)
+        try validate(archiveSha256: manifest.archiveSha256)
+        return BootstrapResources(
+            manifest: manifest,
+            manifestData: manifestData,
+            archive: archive
+        )
     }
 
     /// Read one resource by its full file name, including compound extensions.
@@ -124,27 +131,12 @@ public struct BootstrapResources: Equatable, Sendable {
         }
     }
 
-    /// Decode a 64-character hex SHA-256.
-    private static func bytes(fromHex value: String) throws -> [UInt8] {
-        guard value.count == 64 else {
+    /// Check that the manifest pins a 64-character hex SHA-256.
+    private static func validate(archiveSha256 value: String) throws {
+        let hexDigits = Set("0123456789abcdefABCDEF")
+        guard value.count == 64, value.allSatisfy({ hexDigits.contains($0) }) else {
             throw BootstrapResourceError.malformedArchiveHash(value: value)
         }
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(32)
-        var index = value.startIndex
-        while index < value.endIndex {
-            let next = value.index(index, offsetBy: 2)
-            guard let byte = UInt8(value[index..<next], radix: 16) else {
-                throw BootstrapResourceError.malformedArchiveHash(value: value)
-            }
-            bytes.append(byte)
-            index = next
-        }
-        return bytes
-    }
-
-    private static func hex(_ bytes: [UInt8]) -> String {
-        bytes.map { String(format: "%02x", Int($0)) }.joined()
     }
 }
 
@@ -173,7 +165,7 @@ public struct BootstrapManifest: Decodable, Equatable, Sendable {
     /// The manifest schema version.
     public let schemaVersion: UInt32
 
-    /// The hex SHA-256 of the sealed archive.
+    /// The hex SHA-256 of the decompressed tar archive.
     public let archiveSha256: String
 
     /// Every file the archive must contain.
@@ -211,9 +203,6 @@ public enum BootstrapResourceError: LocalizedError, Equatable, Sendable {
     /// The manifest hash is not 64 hex characters.
     case malformedArchiveHash(value: String)
 
-    /// The archive does not hash to the manifest value.
-    case archiveHashMismatch(expected: String, found: String)
-
     /// The version is not a safe installation directory name.
     case invalidVersion(version: String)
 
@@ -232,8 +221,6 @@ public enum BootstrapResourceError: LocalizedError, Equatable, Sendable {
             "The bootstrap manifest schema \(found) is not supported; this build reads schema \(supported)."
         case .malformedArchiveHash(let value):
             "The archive SHA-256 \(value) is not 64 hex characters."
-        case .archiveHashMismatch(let expected, let found):
-            "The bootstrap archive does not match the manifest: expected \(expected), found \(found)."
         case .invalidVersion(let version):
             "The bootstrap version \(version) is not a safe directory name."
         case .invalidFilePath(let path):

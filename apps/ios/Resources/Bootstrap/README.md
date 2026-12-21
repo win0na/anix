@@ -17,9 +17,11 @@ when the host is not aarch64 Linux. The real device archive is built in the
 release job.
 
 `BootstrapResources` in `AnixShell` loads both files from the app bundle. It
-parses the manifest fields and checks the archive SHA-256 with CryptoKit before
-anything installs the archive. A missing, malformed or mismatched resource
-throws a typed `BootstrapResourceError`.
+parses the manifest fields structurally and keeps the raw manifest bytes. The
+native `AnixBootstrapInstaller` decompresses `bootstrap.tar.gz`, verifies the
+uncompressed tar SHA-256 and file list, and activates the installed version.
+`SystemBootstrapService` runs that installer during first-run bootstrap. A
+missing, malformed, or mismatched resource throws a typed error.
 
 The manifest schema is 1 and matches `crates/anix-host/src/bootstrap/mod.rs`.
 The simulator CI job stages these files and records the manifest hash before it

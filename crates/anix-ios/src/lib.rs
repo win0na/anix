@@ -11,9 +11,13 @@
 //! [`abi::AnixStatus::Panic`] instead of unwinding into C. Note that the
 //! workspace release profile sets `panic = "abort"`; under that profile a
 //! panic aborts the process rather than being caught.
+//!
+//! [`anix_bootstrap_install`] verifies and installs a sealed bootstrap archive
+//! under a root directory.
 
 pub mod abi;
 mod audio;
+mod bootstrap;
 pub mod capabilities;
 mod ffi;
 mod host;
@@ -32,11 +36,11 @@ pub use capabilities::{
     PermissionState, ProvisioningProfile, RuntimeProbe,
 };
 pub use ffi::{
-    anix_session_audio_capture, anix_session_audio_clear, anix_session_audio_host_format,
-    anix_session_audio_push, anix_session_audio_read_capture, anix_session_audio_read_playback,
-    anix_session_audio_set_mic_permission, anix_session_audio_set_route,
-    anix_session_audio_set_state, anix_session_audio_stats, anix_session_create,
-    anix_session_destroy, anix_session_exit_status, anix_session_read_output,
+    anix_bootstrap_install, anix_session_audio_capture, anix_session_audio_clear,
+    anix_session_audio_host_format, anix_session_audio_push, anix_session_audio_read_capture,
+    anix_session_audio_read_playback, anix_session_audio_set_mic_permission,
+    anix_session_audio_set_route, anix_session_audio_set_state, anix_session_audio_stats,
+    anix_session_create, anix_session_destroy, anix_session_exit_status, anix_session_read_output,
     anix_session_request_exit, anix_session_run, anix_session_write_input,
 };
 pub use session::AnixSession;

@@ -12,7 +12,7 @@
 
 // Version of the C ABI implemented by the library. It must equal
 // abi::ABI_VERSION in crates/anix-ios/src/abi.rs.
-#define ANIX_IOS_ABI_VERSION 3
+#define ANIX_IOS_ABI_VERSION 4
 
 // Status returned by every fallible call. The values match the AnixStatus
 // discriminants in crates/anix-ios/src/abi.rs.
@@ -31,6 +31,11 @@ typedef enum AnixStatus {
   AnixStatus_AudioPermissionDenied = 11,
   AnixStatus_AudioInputUnavailable = 12,
   AnixStatus_AudioInvalidTransition = 13,
+  AnixStatus_BootstrapManifest = 14,
+  AnixStatus_BootstrapArchive = 15,
+  AnixStatus_BootstrapNoSpace = 16,
+  AnixStatus_BootstrapConflict = 17,
+  AnixStatus_BootstrapIo = 18,
 } AnixStatus;
 
 // Result of one anix_session_run slice. The values match the AnixRunOutcome
@@ -171,5 +176,13 @@ AnixStatus anix_session_audio_host_format(AnixSession *session,
                                           uint32_t *out_sample_rate,
                                           uint8_t *out_channels,
                                           AnixAudioSampleFormat *out_sample_format);
+
+// Verifies the manifest and gzip-compressed sealed tar archive, then extracts
+// and activates the version under root using the anix-host Bootstrap Installer.
+AnixStatus anix_bootstrap_install(const char *root, const uint8_t *manifest_json,
+                                  size_t manifest_json_len,
+                                  const uint8_t *archive_gz,
+                                  size_t archive_gz_len,
+                                  uint64_t reserve_bytes);
 
 #endif // ANIX_IOS_H

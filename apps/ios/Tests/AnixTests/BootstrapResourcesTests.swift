@@ -1,16 +1,14 @@
-import CryptoKit
 import Foundation
 import Testing
 @testable import AnixShell
 
-// The archive is opaque to verification: only its SHA-256 is checked, so the
-// fixture is a deterministic few-byte gzip header instead of a real userland.
+// Swift preflight is structural only: the archive hash covers the decompressed
+// tar and is verified by the native installer, so the fixture is a
+// deterministic few-byte gzip header instead of a real userland.
+private let fixtureHash = String(repeating: "a", count: 64)
+
 private func fixtureArchive() -> Data {
     Data([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x61, 0x6e, 0x69, 0x78])
-}
-
-private func hexDigest(of data: Data) -> String {
-    SHA256.hash(data: data).map { String(format: "%02x", Int($0)) }.joined()
 }
 
 private func fixtureManifest(
@@ -19,7 +17,7 @@ private func fixtureManifest(
     version: String = "0.1.0+emu.0.0.1",
     files: [(path: String, size: UInt64)] = [(path: "bin/anix", size: 4)]
 ) -> Data {
-    let digest = hash ?? hexDigest(of: fixtureArchive())
+    let digest = hash ?? fixtureHash
     let fileList = files
         .map { #"{"path":"\#($0.path)","size":\#($0.size)}"# }
         .joined(separator: ",")
@@ -51,42 +49,38 @@ private func makeBundle(files: [String: Data] = [:]) throws -> Bundle {
 
 @Suite("Bootstrap resources")
 struct BootstrapResourcesTests {
-    @Test func verifiesAMatchingArchive() throws {
+    @Test func loadsResourcesWithoutHashingTheArchive() throws {
         let archive = fixtureArchive()
-        let resources = try BootstrapResources.verify(
+        let manifestData = fixtureManifest()
+        let resources = try BootstrapResources.load(
             archive: archive,
-            manifestData: fixtureManifest()
+            manifestData: manifestData
         )
 
         #expect(resources.archive == archive)
+        #expect(resources.manifestData == manifestData)
         #expect(resources.manifest.version == "0.1.0+emu.0.0.1")
         #expect(resources.manifest.schemaVersion == 1)
-        #expect(resources.manifest.archiveSha256 == hexDigest(of: archive))
+        #expect(resources.manifest.archiveSha256 == fixtureHash)
         #expect(resources.manifest.files.map(\.path) == ["bin/anix"])
         #expect(resources.manifest.files.map(\.size) == [4])
     }
 
-    @Test func rejectsATamperedArchive() throws {
+    @Test func defersArchiveHashVerificationToTheInstaller() throws {
         var tampered = fixtureArchive()
         tampered[tampered.startIndex] ^= 0xff
 
-        do {
-            _ = try BootstrapResources.verify(
-                archive: tampered,
-                manifestData: fixtureManifest()
-            )
-            Issue.record("Expected the tampered archive to be rejected")
-        } catch let error as BootstrapResourceError {
-            guard case .archiveHashMismatch = error else {
-                Issue.record("Expected a hash mismatch, got \(error)")
-                return
-            }
-        }
+        let resources = try BootstrapResources.load(
+            archive: tampered,
+            manifestData: fixtureManifest()
+        )
+
+        #expect(resources.archive == tampered)
     }
 
     @Test func rejectsAnUnsupportedSchema() throws {
         do {
-            _ = try BootstrapResources.verify(
+            _ = try BootstrapResources.load(
                 archive: fixtureArchive(),
                 manifestData: fixtureManifest(schema: 2)
             )
@@ -98,7 +92,7 @@ struct BootstrapResourcesTests {
 
     @Test func rejectsAMalformedManifest() throws {
         do {
-            _ = try BootstrapResources.verify(
+            _ = try BootstrapResources.load(
                 archive: fixtureArchive(),
                 manifestData: Data("not json".utf8)
             )
@@ -113,7 +107,7 @@ struct BootstrapResourcesTests {
 
     @Test func rejectsAMalformedHash() throws {
         do {
-            _ = try BootstrapResources.verify(
+            _ = try BootstrapResources.load(
                 archive: fixtureArchive(),
                 manifestData: fixtureManifest(hash: "abc")
             )
@@ -121,11 +115,22 @@ struct BootstrapResourcesTests {
         } catch let error as BootstrapResourceError {
             #expect(error == .malformedArchiveHash(value: "abc"))
         }
+
+        let nonHex = String(repeating: "g", count: 64)
+        do {
+            _ = try BootstrapResources.load(
+                archive: fixtureArchive(),
+                manifestData: fixtureManifest(hash: nonHex)
+            )
+            Issue.record("Expected the non-hex hash to be rejected")
+        } catch let error as BootstrapResourceError {
+            #expect(error == .malformedArchiveHash(value: nonHex))
+        }
     }
 
     @Test func rejectsAnUnsafeFilePath() throws {
         do {
-            _ = try BootstrapResources.verify(
+            _ = try BootstrapResources.load(
                 archive: fixtureArchive(),
                 manifestData: fixtureManifest(files: [(path: "../escape", size: 4)])
             )
@@ -137,7 +142,7 @@ struct BootstrapResourcesTests {
 
     @Test func rejectsAReservedVersion() throws {
         do {
-            _ = try BootstrapResources.verify(
+            _ = try BootstrapResources.load(
                 archive: fixtureArchive(),
                 manifestData: fixtureManifest(version: "current")
             )
@@ -148,25 +153,39 @@ struct BootstrapResourcesTests {
     }
 
     @Test func loadsFromABundle() throws {
+        let manifestData = fixtureManifest()
         let bundle = try makeBundle(files: [
-            "manifest.json": fixtureManifest(),
+            "manifest.json": manifestData,
             "bootstrap.tar.gz": fixtureArchive(),
         ])
         defer { try? FileManager.default.removeItem(at: bundle.bundleURL) }
 
         let resources = try BootstrapResources.load(bundle: bundle)
         #expect(resources.archive == fixtureArchive())
+        #expect(resources.manifestData == manifestData)
     }
 
     @Test func reportsMissingResources() throws {
-        let bundle = try makeBundle()
-        defer { try? FileManager.default.removeItem(at: bundle.bundleURL) }
+        let emptyBundle = try makeBundle()
+        defer { try? FileManager.default.removeItem(at: emptyBundle.bundleURL) }
 
         do {
-            _ = try BootstrapResources.load(bundle: bundle)
+            _ = try BootstrapResources.load(bundle: emptyBundle)
             Issue.record("Expected the empty bundle to be rejected")
         } catch let error as BootstrapResourceError {
             #expect(error == .missingResource(name: "manifest.json"))
+        }
+
+        let partialBundle = try makeBundle(files: [
+            "manifest.json": fixtureManifest(),
+        ])
+        defer { try? FileManager.default.removeItem(at: partialBundle.bundleURL) }
+
+        do {
+            _ = try BootstrapResources.load(bundle: partialBundle)
+            Issue.record("Expected the missing archive to be rejected")
+        } catch let error as BootstrapResourceError {
+            #expect(error == .missingResource(name: "bootstrap.tar.gz"))
         }
     }
 }

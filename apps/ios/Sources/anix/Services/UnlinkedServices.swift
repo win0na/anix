@@ -3,8 +3,8 @@ import Foundation
 
 // Placeholders for the services that will come from the `anix-ios` crate.
 // Each one reports an unavailable state instead of pretending to succeed, so
-// the shell never shows fabricated runtime, bootstrap, secret, or inventory
-// data. Debug builds can opt into deterministic fixtures with `-anixFixture`.
+// the shell never shows fabricated runtime, secret, or inventory data. Debug
+// builds can opt into deterministic fixtures with `-anixFixture`.
 
 struct UnlinkedRuntimeController: RuntimeControlling {
     func start() async throws {
@@ -24,13 +24,6 @@ struct UnlinkedRuntimeController: RuntimeControlling {
     }
 
     func prepareForBackground() async {}
-}
-
-struct UnlinkedBootstrapService: BootstrapServicing {
-    func run(progress: @escaping @concurrent @Sendable (BootstrapProgress) async -> Void) async throws {
-        await progress(BootstrapProgress(fraction: 0, message: "Waiting for the anix runtime bridge"))
-        throw AnixServiceError("The embedded bootstrap is not linked in this build.")
-    }
 }
 
 struct UnlinkedSecretsBroker: SecretsBrokering {

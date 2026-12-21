@@ -23,7 +23,9 @@ use anix_emu::audio::{
 ///   exit status.
 /// - `3`: per-session guest audio bridge (`anix_session_audio_*`), audio
 ///   status variants, audio enums, and [`AnixAudioStats`].
-pub const ABI_VERSION: u32 = 3;
+/// - `4`: production bootstrap installer (`anix_bootstrap_install`) and
+///   bootstrap status variants.
+pub const ABI_VERSION: u32 = 4;
 
 /// Status returned by every fallible FFI call.
 #[repr(C)]
@@ -58,6 +60,17 @@ pub enum AnixStatus {
     AudioInputUnavailable = 12,
     /// The requested audio session state transition is not allowed.
     AudioInvalidTransition = 13,
+    /// The bootstrap manifest is not valid JSON or failed validation.
+    BootstrapManifest = 14,
+    /// The bootstrap archive is corrupt, exceeds its bound, or does not match
+    /// the manifest.
+    BootstrapArchive = 15,
+    /// There is not enough free space for the bootstrap and its reserve.
+    BootstrapNoSpace = 16,
+    /// The bootstrap version is already installed with a different manifest.
+    BootstrapConflict = 17,
+    /// A filesystem operation during bootstrap install failed.
+    BootstrapIo = 18,
 }
 
 impl AnixStatus {

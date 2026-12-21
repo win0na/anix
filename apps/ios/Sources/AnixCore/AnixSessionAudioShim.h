@@ -34,4 +34,11 @@ int32_t anix_shim_audio_set_session_state(void *session, int32_t state);
 
 int32_t anix_shim_audio_clear(void *session);
 
+int32_t anix_shim_bootstrap_install(const char *root,
+                                    const uint8_t *manifest_json,
+                                    size_t manifest_json_len,
+                                    const uint8_t *archive_gz,
+                                    size_t archive_gz_len,
+                                    uint64_t reserve_bytes);
+
 #endif // ANIX_SESSION_AUDIO_SHIM_H

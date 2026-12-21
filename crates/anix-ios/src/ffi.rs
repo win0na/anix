@@ -723,6 +723,61 @@ pub unsafe extern "C" fn anix_session_audio_host_format(
     })
 }
 
+/// Verifies a bootstrap manifest and gzip-compressed sealed tar archive, then
+/// extracts and activates the version under `root`.
+///
+/// `manifest_json` and `archive_gz` are borrowed byte buffers and need not be
+/// NUL-terminated; both lengths must be non-zero and at most `isize::MAX`.
+/// `root` is a NUL-terminated path. On success the version named by the
+/// manifest is active at `<root>/bootstrap/current` and at least
+/// `reserve_bytes` remain free on the filesystem.
+///
+/// # Safety
+///
+/// - `root` must be a valid pointer to a NUL-terminated byte string that stays
+///   readable for the duration of the call.
+/// - `manifest_json` must point to `manifest_json_len` readable bytes and
+///   `archive_gz` must point to `archive_gz_len` readable bytes; neither
+///   pointer may be null and neither length may be zero.
+/// - Both lengths must be at most `isize::MAX`.
+#[no_mangle]
+pub unsafe extern "C" fn anix_bootstrap_install(
+    root: *const c_char,
+    manifest_json: *const u8,
+    manifest_json_len: usize,
+    archive_gz: *const u8,
+    archive_gz_len: usize,
+    reserve_bytes: u64,
+) -> AnixStatus {
+    guard(|| {
+        if root.is_null() || manifest_json.is_null() || archive_gz.is_null() {
+            return AnixStatus::InvalidArgument;
+        }
+        if manifest_json_len == 0
+            || archive_gz_len == 0
+            || manifest_json_len > isize::MAX as usize
+            || archive_gz_len > isize::MAX as usize
+        {
+            return AnixStatus::InvalidArgument;
+        }
+        // SAFETY: root is a NUL-terminated string per the contract.
+        let root = bytes_to_path(unsafe { CStr::from_ptr(root) }.to_bytes());
+        if root.as_os_str().is_empty() {
+            return AnixStatus::InvalidArgument;
+        }
+        // SAFETY: manifest_json points to manifest_json_len readable bytes per
+        // the contract, and the length was checked against isize::MAX.
+        let manifest_json = unsafe { std::slice::from_raw_parts(manifest_json, manifest_json_len) };
+        // SAFETY: archive_gz points to archive_gz_len readable bytes per the
+        // contract, and the length was checked against isize::MAX.
+        let archive_gz = unsafe { std::slice::from_raw_parts(archive_gz, archive_gz_len) };
+        match crate::bootstrap::install_archive(&root, manifest_json, archive_gz, reserve_bytes) {
+            Ok(()) => AnixStatus::Ok,
+            Err(status) => status,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,6 +831,167 @@ mod tests {
             }
             collected.extend_from_slice(&buffer[..read]);
         }
+    }
+
+    fn packed_bootstrap() -> (Vec<u8>, Vec<u8>) {
+        use anix_host::bootstrap::pack::pack;
+        use anix_host::bootstrap::SCHEMA_VERSION;
+        use std::io::Write;
+
+        let temp = TempDir::new("ffi-bootstrap-source");
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("bin")).unwrap();
+        fs::write(source.join("bin/tool"), b"test").unwrap();
+        let packed = pack(&source, "1.0.0", SCHEMA_VERSION).unwrap();
+        let manifest = packed.manifest.to_json().unwrap().into_bytes();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&packed.archive).unwrap();
+        (manifest, encoder.finish().unwrap())
+    }
+
+    #[test]
+    fn bootstrap_install_installs_and_validates_arguments() {
+        let (manifest, archive) = packed_bootstrap();
+        let temp = TempDir::new("ffi-bootstrap");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let root_c = CString::new(root.as_os_str().to_str().unwrap()).unwrap();
+
+        let status = unsafe {
+            anix_bootstrap_install(
+                root_c.as_ptr(),
+                manifest.as_ptr(),
+                manifest.len(),
+                archive.as_ptr(),
+                archive.len(),
+                0,
+            )
+        };
+        assert_eq!(status, AnixStatus::Ok);
+        assert_eq!(
+            fs::read(root.join("bootstrap/current/bin/tool")).unwrap(),
+            b"test"
+        );
+
+        let empty = CString::new("").unwrap();
+        assert_eq!(
+            unsafe {
+                anix_bootstrap_install(
+                    ptr::null(),
+                    manifest.as_ptr(),
+                    manifest.len(),
+                    archive.as_ptr(),
+                    archive.len(),
+                    0,
+                )
+            },
+            AnixStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                anix_bootstrap_install(
+                    empty.as_ptr(),
+                    manifest.as_ptr(),
+                    manifest.len(),
+                    archive.as_ptr(),
+                    archive.len(),
+                    0,
+                )
+            },
+            AnixStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                anix_bootstrap_install(
+                    root_c.as_ptr(),
+                    ptr::null(),
+                    manifest.len(),
+                    archive.as_ptr(),
+                    archive.len(),
+                    0,
+                )
+            },
+            AnixStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                anix_bootstrap_install(
+                    root_c.as_ptr(),
+                    manifest.as_ptr(),
+                    0,
+                    archive.as_ptr(),
+                    archive.len(),
+                    0,
+                )
+            },
+            AnixStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                anix_bootstrap_install(
+                    root_c.as_ptr(),
+                    manifest.as_ptr(),
+                    manifest.len(),
+                    ptr::null(),
+                    archive.len(),
+                    0,
+                )
+            },
+            AnixStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                anix_bootstrap_install(
+                    root_c.as_ptr(),
+                    manifest.as_ptr(),
+                    manifest.len(),
+                    archive.as_ptr(),
+                    0,
+                    0,
+                )
+            },
+            AnixStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                anix_bootstrap_install(
+                    root_c.as_ptr(),
+                    manifest.as_ptr(),
+                    isize::MAX as usize + 1,
+                    archive.as_ptr(),
+                    archive.len(),
+                    0,
+                )
+            },
+            AnixStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                anix_bootstrap_install(
+                    root_c.as_ptr(),
+                    manifest.as_ptr(),
+                    manifest.len(),
+                    archive.as_ptr(),
+                    isize::MAX as usize + 1,
+                    0,
+                )
+            },
+            AnixStatus::InvalidArgument
+        );
+
+        let mut tampered = archive.clone();
+        tampered[0] ^= 0xff;
+        let status = unsafe {
+            anix_bootstrap_install(
+                root_c.as_ptr(),
+                manifest.as_ptr(),
+                manifest.len(),
+                tampered.as_ptr(),
+                tampered.len(),
+                0,
+            )
+        };
+        assert_eq!(status, AnixStatus::BootstrapArchive);
     }
 
     #[test]

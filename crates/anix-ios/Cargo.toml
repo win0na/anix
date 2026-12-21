@@ -11,3 +11,5 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
 anix-emu = { path = "../anix-emu" }
+anix-host = { path = "../anix-host" }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
