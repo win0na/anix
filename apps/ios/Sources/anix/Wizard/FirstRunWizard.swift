@@ -7,6 +7,7 @@ import SwiftUI
 /// ends by opening the desktop once the local device setup is ready.
 struct FirstRunWizard: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var repositoryMode: RepositoryMode = .create
     @State private var newRepositoryName = "anix-config"
@@ -33,6 +34,24 @@ struct FirstRunWizard: View {
         }
         .frame(maxWidth: .infinity)
         .background(.background)
+        .task(id: model.isRecoveryCodeRevealed) {
+            guard model.isRecoveryCodeRevealed else { return }
+            guard scenePhase == .active else {
+                model.hideRecoveryCode()
+                return
+            }
+            try? await Task.sleep(for: .seconds(60))
+            guard !Task.isCancelled else { return }
+            model.hideRecoveryCode()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                model.hideRecoveryCode()
+            }
+        }
+        .onDisappear {
+            model.hideRecoveryCode()
+        }
     }
 
     // MARK: Header
@@ -164,7 +183,7 @@ struct FirstRunWizard: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
-            if let recoveryCode = model.recoveryCode {
+            if model.isRecoveryCodeRevealed, let recoveryCode = model.recoveryCode {
                 RecoveryCodeCard(code: recoveryCode)
             }
 

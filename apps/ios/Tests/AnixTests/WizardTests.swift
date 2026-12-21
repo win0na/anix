@@ -98,6 +98,25 @@ struct WizardTests {
         #expect(model.hosts.count == 3)
     }
 
+    @Test func hidingRecoveryCodeKeepsKeyAndAllowsContinue() async {
+        let model = makeModelWithActiveRepository()
+        await model.prepare()
+        model.confirmDeviceHostName()
+        await model.generateDeviceAgeKey()
+        #expect(model.isRecoveryCodeRevealed)
+        #expect(model.recoveryCode != nil)
+
+        model.hideRecoveryCode()
+
+        #expect(!model.isRecoveryCodeRevealed)
+        #expect(model.recoveryCode == nil)
+        #expect(model.hasDeviceAgeKey)
+        #expect(model.wizardState == .active(.deviceKey))
+
+        await model.confirmDeviceKey()
+        #expect(model.wizardState == .ready)
+    }
+
     @Test func confirmDeviceKeyRequiresAnExistingKey() async {
         let model = makeModelWithActiveRepository()
         await model.prepare()

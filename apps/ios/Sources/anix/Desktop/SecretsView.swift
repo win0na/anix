@@ -6,6 +6,7 @@ import SwiftUI
 /// The payload and QR clear when the view closes or after a short timeout.
 struct SecretsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
 
     @State private var recipientHostName = ""
@@ -50,9 +51,18 @@ struct SecretsView: View {
         }
         .task(id: model.isRecoveryCodeRevealed) {
             guard model.isRecoveryCodeRevealed else { return }
+            guard scenePhase == .active else {
+                model.hideRecoveryCode()
+                return
+            }
             try? await Task.sleep(for: .seconds(60))
             guard !Task.isCancelled else { return }
             model.hideRecoveryCode()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                model.hideRecoveryCode()
+            }
         }
         .onDisappear {
             model.hideRecoveryCode()
