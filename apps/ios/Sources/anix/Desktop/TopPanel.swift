@@ -37,11 +37,13 @@ struct TopPanel: View {
             Text(model.activeWindowTitle ?? "anix")
                 .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
+                .truncationMode(.middle)
 
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 Text(context.date, style: .time)
                     .font(.subheadline.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: true, vertical: false)
             }
         }
     }
@@ -67,6 +69,8 @@ struct TopPanel: View {
             Label(model.activeWorkspace?.name ?? "Workspace", systemImage: "square.grid.2x2")
                 .font(.subheadline.weight(.medium))
                 .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 170, alignment: .leading)
         }
         .accessibilityLabel("Workspace switcher")
     }
@@ -80,6 +84,8 @@ struct TopPanel: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 150, alignment: .leading)
                     .padding(.vertical, 6)
                     .contentShape(Rectangle())
             }
@@ -111,6 +117,7 @@ struct TopPanel: View {
                     .frame(width: 28, height: 28)
             }
             .buttonStyle(PressableButtonStyle())
+            .fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel("Command palette")
             .accessibilityIdentifier("commandPaletteButton")
 
@@ -122,6 +129,7 @@ struct TopPanel: View {
                     .frame(width: 28, height: 28)
             }
             .buttonStyle(PressableButtonStyle())
+            .fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel("Quick settings")
         }
     }
@@ -160,6 +168,7 @@ struct StatusChip: View {
             .font(.caption.weight(.medium))
             .foregroundStyle(.secondary)
             .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(accessibilityLabel)
             .accessibilityValue(text)

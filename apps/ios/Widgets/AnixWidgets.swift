@@ -175,7 +175,9 @@ private func anixAccessibilitySummary(
     if presentation.totalHosts == 0 {
         parts.append("No hosts configured")
     } else {
-        parts.append("\(presentation.onlineHosts) of \(presentation.totalHosts) hosts online")
+        parts.append(
+            "\(presentation.onlineHosts.formatted()) of \(presentation.totalHosts.formatted()) hosts online"
+        )
     }
     if includesContext {
         if let repository = anixNonEmpty(snapshot.activeRepositoryName) {
@@ -286,10 +288,10 @@ private struct HostsLabel: View {
                 .minimumScaleFactor(0.6)
         } else {
             (
-                Text("\(online)")
+                Text("\(online.formatted())")
                     .fontWeight(.bold)
                     .foregroundStyle(.primary)
-                + Text("/\(total) hosts online")
+                + Text("/\(total.formatted()) hosts online")
                     .foregroundStyle(.secondary)
             )
             .font(.system(size: fontSize, weight: .semibold, design: .rounded))

@@ -286,6 +286,32 @@ jobs:
           xcrun xcresulttool export attachments \
             --path "$RUNNER_TEMP/TestResults-iPadUI.xcresult" \
             --output-path screenshots/ipad || true
+      - name: Run the key UI tests on the iPad in dark appearance
+        run: |
+          set -o pipefail
+          xcrun simctl ui "$IPAD_UDID" appearance dark
+          XCTESTRUN=$(find "$HOME/Library/Developer/Xcode/DerivedData" -name '*.xctestrun' -print -quit)
+          xcodebuild test-without-building \
+            -xctestrun "$XCTESTRUN" \
+            -destination "id=$IPAD_UDID" \
+            -only-testing:AnixUITests/AnixUITests/testLaunch \
+            -only-testing:AnixUITests/AnixUITests/testWorstCaseLayout \
+            -resultBundlePath "$RUNNER_TEMP/TestResults-iPadUIDark.xcresult" \
+            -parallel-testing-enabled NO \
+            -collect-test-diagnostics never \
+            -enableCodeCoverage NO \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 420 \
+            | tee -a xcodebuild.log
+      - name: Export the dark iPad screenshots
+        if: always()
+        run: |
+          test -d "$RUNNER_TEMP/TestResults-iPadUIDark.xcresult" || exit 0
+          mkdir -p screenshots/ipad-dark
+          xcrun xcresulttool export attachments \
+            --path "$RUNNER_TEMP/TestResults-iPadUIDark.xcresult" \
+            --output-path screenshots/ipad-dark || true
+          xcrun simctl ui "$IPAD_UDID" appearance light || true
       - name: Stop the iPad
         if: always()
         run: xcrun simctl shutdown all || true
@@ -339,6 +365,32 @@ jobs:
           xcrun xcresulttool export attachments \
             --path "$RUNNER_TEMP/TestResults-iPhoneUI.xcresult" \
             --output-path screenshots/iphone || true
+      - name: Run the key UI tests on the iPhone in dark appearance
+        run: |
+          set -o pipefail
+          xcrun simctl ui "$IPHONE_UDID" appearance dark
+          XCTESTRUN=$(find "$HOME/Library/Developer/Xcode/DerivedData" -name '*.xctestrun' -print -quit)
+          xcodebuild test-without-building \
+            -xctestrun "$XCTESTRUN" \
+            -destination "id=$IPHONE_UDID" \
+            -only-testing:AnixUITests/AnixUITests/testLaunch \
+            -only-testing:AnixUITests/AnixUITests/testWorstCaseLayout \
+            -resultBundlePath "$RUNNER_TEMP/TestResults-iPhoneUIDark.xcresult" \
+            -parallel-testing-enabled NO \
+            -collect-test-diagnostics never \
+            -enableCodeCoverage NO \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 420 \
+            | tee -a xcodebuild.log
+      - name: Export the dark iPhone screenshots
+        if: always()
+        run: |
+          test -d "$RUNNER_TEMP/TestResults-iPhoneUIDark.xcresult" || exit 0
+          mkdir -p screenshots/iphone-dark
+          xcrun xcresulttool export attachments \
+            --path "$RUNNER_TEMP/TestResults-iPhoneUIDark.xcresult" \
+            --output-path screenshots/iphone-dark || true
+          xcrun simctl ui "$IPHONE_UDID" appearance light || true
       - name: Stop the iPhone
         if: always()
         run: xcrun simctl shutdown all || true
@@ -363,7 +415,9 @@ jobs:
           path: |
             ${{ runner.temp }}/TestResults-iPad.xcresult
             ${{ runner.temp }}/TestResults-iPadUI.xcresult
+            ${{ runner.temp }}/TestResults-iPadUIDark.xcresult
             ${{ runner.temp }}/TestResults-iPhoneUI.xcresult
+            ${{ runner.temp }}/TestResults-iPhoneUIDark.xcresult
           compression-level: 1
           retention-days: 7
           if-no-files-found: warn

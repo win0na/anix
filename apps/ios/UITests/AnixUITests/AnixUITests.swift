@@ -914,4 +914,97 @@ final class AnixUITests: XCTestCase {
         XCTAssertTrue(appGroups.label.contains("Degraded"))
         XCTAssertTrue(appGroups.label.contains("App container only"))
     }
+
+    func testWorstCaseLayout() throws {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-anixFixture",
+            "-anixSkipBootstrap",
+            "-anixFixtureInventory",
+            "-anixWorstCase",
+        ]
+        app.launch()
+
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the shell did not appear"
+        )
+        XCTAssertTrue(
+            app.staticTexts["awsl"].waitForExistence(timeout: 10),
+            "the worst-case host list did not load"
+        )
+
+        let launcherAttachment = XCTAttachment(screenshot: app.screenshot())
+        launcherAttachment.name = "worst-case-launcher"
+        launcherAttachment.lifetime = .keepAlways
+        add(launcherAttachment)
+
+        XCTAssertTrue(
+            app.buttons["commandPaletteButton"].waitForExistence(timeout: 10),
+            "the command palette button did not appear"
+        )
+        if !app.buttons["managementSidebarButton"].waitForExistence(timeout: 3) {
+            XCTAssertTrue(
+                app.buttons["More"].waitForExistence(timeout: 10),
+                "the compact more menu did not appear"
+            )
+        }
+
+        // The workspace card is a Button, so SwiftUI may flatten its label
+        // into the button instead of exposing a separate static text. Match
+        // any element whose accessibility label contains the workspace name
+        // rather than depending on the exact element type or truncation.
+        let activeWorkspace = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS %@", "Aleksandra"))
+            .firstMatch
+        XCTAssertTrue(
+            activeWorkspace.waitForExistence(timeout: 10),
+            "the long active workspace name did not appear"
+        )
+        XCTAssertTrue(
+            activeWorkspace.label.contains("研究と開発"),
+            "the active workspace label lost its Unicode name: \(activeWorkspace.label)"
+        )
+
+        _ = openManagementSidebar(in: app)
+        XCTAssertTrue(
+            app.staticTexts["Config Repository"].exists,
+            "the management sidebar did not show the config repository section"
+        )
+        XCTAssertTrue(
+            app.buttons["management-host-manager"].waitForExistence(timeout: 10),
+            "the host manager link did not appear"
+        )
+
+        let sidebarAttachment = XCTAttachment(screenshot: app.screenshot())
+        sidebarAttachment.name = "worst-case-management-sidebar"
+        sidebarAttachment.lifetime = .keepAlways
+        add(sidebarAttachment)
+
+        func scrollPanelUp() {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.72))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.32))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+
+        let repositories = app.buttons["management-repositories"]
+        var swipes = 0
+        while !repositories.exists && swipes < 6 {
+            scrollPanelUp()
+            swipes += 1
+            _ = repositories.waitForExistence(timeout: 2)
+        }
+        XCTAssertTrue(
+            repositories.waitForExistence(timeout: 10),
+            "the manage repositories link did not appear"
+        )
+        while !repositories.isHittable && swipes < 10 {
+            scrollPanelUp()
+            swipes += 1
+        }
+        XCTAssertTrue(
+            repositories.isHittable,
+            "the manage repositories link stayed offscreen"
+        )
+    }
 }

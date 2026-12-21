@@ -88,6 +88,7 @@ struct DriveBookmarksView: View {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
+                    .lineLimit(4)
                     .accessibilityIdentifier("drive-bookmark-error")
             }
         }
@@ -102,13 +103,16 @@ struct DriveBookmarksView: View {
                             .foregroundStyle(mount.isStale ? Color.orange : Color.accentColor)
                         Text(mount.displayName)
                             .font(.headline)
-                            .lineLimit(1)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
                             .accessibilityIdentifier("drive-mount-\(mount.id)")
                         Spacer(minLength: 4)
                         if mount.isStale {
                             Text("Stale")
                                 .font(.caption)
                                 .foregroundStyle(.orange)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
 

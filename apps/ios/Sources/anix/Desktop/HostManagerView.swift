@@ -241,14 +241,18 @@ struct HostManagerView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(host.name)
                     .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
                 Text(host.kind.displayName)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             Spacer(minLength: 4)
             Text(host.status.displayName)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             if host.id == model.activeHostID {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.tint)
@@ -365,7 +369,12 @@ struct HostManagerView: View {
             }
             LabeledContent("Kind", value: host.kind.displayName)
             if let detail = hub.detail {
-                LabeledContent("Address", value: detail.overview.address)
+                LabeledContent("Address") {
+                    Text(detail.overview.address)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .multilineTextAlignment(.trailing)
+                }
                 LabeledContent("Operating System", value: detail.overview.operatingSystem)
                 LabeledContent("Architecture", value: detail.overview.architecture)
                 LabeledContent("Uptime", value: detail.overview.uptime ?? "Unavailable")
@@ -496,14 +505,17 @@ struct HostManagerView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(check.title)
                     .font(.subheadline.weight(.medium))
+                    .lineLimit(2)
                 Text(check.detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(3)
             }
             Spacer(minLength: 0)
             Text(check.status.displayName)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(check.status.indicatorColor)
+                .lineLimit(1)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
@@ -523,9 +535,10 @@ struct HostManagerView: View {
                 Text("Logs")
                 Spacer()
                 if hub.isLogFollowPaused {
-                    Text("Paused · \(hub.bufferedLogCount) buffered")
+                    Text("Paused · \(hub.bufferedLogCount.formatted()) buffered")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
         }

@@ -93,10 +93,13 @@ struct HubLauncher: View {
                             .foregroundStyle(.secondary)
                         Text(workspace.name)
                             .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
                         Spacer()
-                        Text("\(workspace.windows.count)")
+                        Text("\(workspace.windows.count.formatted())")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                         if workspace.id == model.activeWorkspaceID {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(.tint)
@@ -127,11 +130,14 @@ struct HubLauncher: View {
                                 .foregroundStyle(.secondary)
                             Text(window.title)
                                 .foregroundStyle(.primary)
+                                .lineLimit(2)
+                                .truncationMode(.middle)
                             Spacer()
                             if !window.isRunning {
                                 Text("Stopped")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
                         }
                     }
@@ -158,10 +164,13 @@ struct HubLauncher: View {
                             .fill(host.status.indicatorColor)
                             .frame(width: 8, height: 8)
                         Text(host.name)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
                         Spacer()
                         Text(host.status.displayName)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
             }
@@ -179,11 +188,13 @@ struct HubLauncher: View {
             case .running(let progress):
                 ProgressView(value: progress.fraction) {
                     Text(progress.message)
+                        .lineLimit(2)
                 }
             case .failed(let message):
                 Text(message)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(4)
                 Button("Retry Bootstrap") {
                     Task { await model.retryBootstrap() }
                 }

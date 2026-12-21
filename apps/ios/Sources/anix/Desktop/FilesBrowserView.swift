@@ -114,9 +114,12 @@ struct FilesBrowserView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(location.title)
                                     .foregroundStyle(.primary)
+                                    .lineLimit(1)
                                 Text(location.subtitle)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
                             }
                             Spacer(minLength: 4)
                             if location == model.activeLocation {
@@ -429,11 +432,13 @@ struct FilesBrowserView: View {
 
     private var selectionSummary: String {
         let count = model.selectedEntries.count
-        return count == 1 ? "1 item selected" : "\(count) items selected"
+        return count == 1 ? "1 item selected" : "\(count.formatted()) items selected"
     }
 
     private var deleteTitle: String {
-        pendingDeletePaths.count == 1 ? "Delete Item?" : "Delete \(pendingDeletePaths.count) Items?"
+        pendingDeletePaths.count == 1
+            ? "Delete Item?"
+            : "Delete \(pendingDeletePaths.count.formatted()) Items?"
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -588,6 +593,8 @@ private struct FilesDestinationPicker: View {
                         } label: {
                             Label(directory.name, systemImage: "folder.fill")
                                 .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                         .buttonStyle(.plain)
                     }
@@ -667,12 +674,14 @@ private struct FileListRow: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 Spacer(minLength: 8)
                 Text(entry.modifiedAt.formatted(date: .abbreviated, time: .shortened))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 if showsSelection {
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                         .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)

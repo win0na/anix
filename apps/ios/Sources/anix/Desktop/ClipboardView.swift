@@ -72,6 +72,7 @@ struct ClipboardView: View {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
+                    .lineLimit(4)
                     .accessibilityIdentifier("clipboard-error")
             }
         }
@@ -94,6 +95,7 @@ struct ClipboardView: View {
                             Text("\(entry.source.displayName) clipboard")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
                                 .accessibilityIdentifier("clipboard-source-\(index)")
                             Spacer(minLength: 4)
                             Button("Copy", systemImage: "doc.on.doc") {

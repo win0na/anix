@@ -69,6 +69,7 @@ struct NotificationsView: View {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
+                    .lineLimit(4)
                     .accessibilityIdentifier("notification-error")
             }
         }
@@ -85,10 +86,12 @@ struct NotificationsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(notification.title)
                             .font(.headline)
+                            .lineLimit(2)
                             .accessibilityIdentifier("notification-entry-\(index)")
                         Text(notification.body)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(4)
                             .accessibilityIdentifier("notification-entry-body-\(index)")
                     }
                 }

@@ -176,6 +176,7 @@ struct LauncherOverview: View {
                     Text(error)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(4)
                     Button("Retry") {
                         Task { await model.refreshHosts() }
                     }
@@ -186,7 +187,8 @@ struct LauncherOverview: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(model.hosts) { host in
+                let visibleHosts = Array(model.hosts.prefix(5))
+                ForEach(visibleHosts) { host in
                     HStack(spacing: 8) {
                         Circle()
                             .fill(host.status.indicatorColor)
@@ -194,11 +196,21 @@ struct LauncherOverview: View {
                         Text(host.name)
                             .font(.subheadline)
                             .lineLimit(1)
+                            .truncationMode(.middle)
                         Spacer(minLength: 6)
                         Text(host.kind.displayName)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
+                }
+                if model.hosts.count > visibleHosts.count {
+                    Text(
+                        "and \((model.hosts.count - visibleHosts.count).formatted()) more hosts"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 }
             }
         }
@@ -226,6 +238,7 @@ struct LauncherOverview: View {
                     Text(message)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(4)
                     Button("Retry Bootstrap") {
                         Task { await model.retryBootstrap() }
                     }
@@ -238,6 +251,7 @@ struct LauncherOverview: View {
             Text(model.activeRepository?.displayName ?? "No active config repository")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .lineLimit(2)
         }
     }
 
@@ -302,6 +316,7 @@ struct WorkspaceCard: View {
                     Text(workspace.name)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
+                        .truncationMode(.middle)
                     Spacer(minLength: 4)
                     if isActive {
                         Image(systemName: "checkmark.circle.fill")
@@ -333,6 +348,7 @@ struct WorkspaceCard: View {
             )
         }
         .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel("\(workspace.name), \(windowCountText)")
         .contextMenu {
             Button("Rename", systemImage: "pencil") { onRename() }
             Button("Delete", systemImage: "trash", role: .destructive) { onDelete() }
@@ -341,7 +357,7 @@ struct WorkspaceCard: View {
 
     private var windowCountText: String {
         let count = workspace.windows.count
-        return count == 1 ? "1 window" : "\(count) windows"
+        return count == 1 ? "1 window" : "\(count.formatted()) windows"
     }
 }
 

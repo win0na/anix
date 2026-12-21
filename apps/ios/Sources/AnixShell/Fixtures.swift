@@ -8,9 +8,9 @@ import Foundation
 /// Debug launch arguments understood by the app.
 ///
 /// Any recognized `-anix*` argument selects the fixture container so UI tests
-/// can pass a single flag without naming `-anixFixture` every time. Wide
-/// argument handling (`-anixWideLayout`, appearance) belongs to the UI test
-/// harness later.
+/// can pass a single flag without naming `-anixFixture` every time.
+/// `-anixWorstCase` layers max-length names, Unicode text, long paths, and
+/// large counts onto the default fixtures for layout stress runs.
 public struct LaunchOptions: Equatable, Sendable {
     public static let fixtureArgument = "-anixFixture"
     public static let skipBootstrapArgument = "-anixSkipBootstrap"
@@ -19,6 +19,7 @@ public struct LaunchOptions: Equatable, Sendable {
     public static let fixtureDeveloperSignedArgument = "-anixFixtureDeveloperSigned"
     public static let disableBiometricsArgument = "-anixDisableBiometrics"
     public static let disableNetworkArgument = "-anixDisableNetwork"
+    public static let worstCaseArgument = "-anixWorstCase"
 
     public var fixture: Bool
     public var skipBootstrap: Bool
@@ -27,6 +28,7 @@ public struct LaunchOptions: Equatable, Sendable {
     public var fixtureDeveloperSigned: Bool
     public var disableBiometrics: Bool
     public var disableNetwork: Bool
+    public var worstCase: Bool
 
     public var useFixtures: Bool {
         fixture
@@ -36,6 +38,7 @@ public struct LaunchOptions: Equatable, Sendable {
             || fixtureDeveloperSigned
             || disableBiometrics
             || disableNetwork
+            || worstCase
     }
 
     public init(arguments: [String] = ProcessInfo.processInfo.arguments) {
@@ -47,6 +50,7 @@ public struct LaunchOptions: Equatable, Sendable {
         self.fixtureDeveloperSigned = arguments.contains(Self.fixtureDeveloperSignedArgument)
         self.disableBiometrics = arguments.contains(Self.disableBiometricsArgument)
         self.disableNetwork = arguments.contains(Self.disableNetworkArgument)
+        self.worstCase = arguments.contains(Self.worstCaseArgument)
     }
 }
 
@@ -276,7 +280,7 @@ public actor FixtureFileBrowserService: FileBrowserServicing {
 
     private var nodes: [String: Node]
 
-    public init() {
+    public init(worstCase: Bool = false) {
         let base = Date(timeIntervalSince1970: 1_767_000_000)
         var seeded: [String: Node] = [:]
 
@@ -331,6 +335,38 @@ public actor FixtureFileBrowserService: FileBrowserServicing {
         add("/home/guest/archive.tar.gz", .archive, size: 1_048_576, day: 5, hour: 14)
         add("/home/guest/config.nix", .document, size: 2_048, day: 11, hour: 7)
         add("/home/guest/snapshot.png", .image, size: 8_192, day: 3, hour: 16)
+
+        if worstCase {
+            add(
+                "/home/guest/Documents/2026-Q4-northwind-industries-holdings-acquisition-agreement-final-v12-signed.pdf",
+                .document,
+                size: 4_194_304,
+                day: 13,
+                hour: 6
+            )
+            add("/home/guest/Documents/研究と開発", .directory, day: 12, hour: 11)
+            add(
+                "/home/guest/Documents/研究と開発/設計書.md",
+                .document,
+                size: 12_288,
+                day: 12,
+                hour: 10
+            )
+            add(
+                "/home/guest/Documents/🚀 launch checklist ✅.md",
+                .document,
+                size: 2_560,
+                day: 11,
+                hour: 4
+            )
+            add("/home/guest/Documents/a.txt", .document, size: 12, day: 9, hour: 2)
+            add(
+                "/home/guest/Documents/production-workstation-configuration-and-policy-review",
+                .directory,
+                day: 8,
+                hour: 14
+            )
+        }
 
         // App container.
         add("/app/container", .directory, day: 15)
@@ -2011,22 +2047,30 @@ public struct FixtureContainer {
         self.runtime = FixtureRuntimeController()
         self.bootstrap = FixtureBootstrapService()
         self.secrets = FixtureSecretsBroker(state: options.skipBootstrap ? .present : .missing)
-        self.configRepository = FixtureConfigRepositoryStore(
-            active: options.skipBootstrap
-                ? ConfigRepositorySummary(
+        let activeRepository: ConfigRepositorySummary?
+        if options.skipBootstrap {
+            activeRepository = options.worstCase
+                ? Self.makeWorstCaseRepository()
+                : ConfigRepositorySummary(
                     displayName: "Fixture Config",
                     location: "fixture://config"
                 )
-                : nil
-        )
-        self.inventory = FixtureHostInventory(
-            hosts: options.fixtureInventory
-                ? Self.makeHosts(networkAvailable: !options.disableNetwork)
-                : []
-        )
+        } else {
+            activeRepository = nil
+        }
+        self.configRepository = FixtureConfigRepositoryStore(active: activeRepository)
+        let hosts: [HostSummary]
+        if options.worstCase {
+            hosts = Self.makeWorstCaseHosts(networkAvailable: !options.disableNetwork)
+        } else if options.fixtureInventory {
+            hosts = Self.makeHosts(networkAvailable: !options.disableNetwork)
+        } else {
+            hosts = []
+        }
+        self.inventory = FixtureHostInventory(hosts: hosts)
         self.clock = clock
         self.biometrics = FixtureBiometricAuthorizer()
-        self.fileBrowser = FixtureFileBrowserService()
+        self.fileBrowser = FixtureFileBrowserService(worstCase: options.worstCase)
         self.terminal = FixtureTerminalService()
         self.hostHub = FixtureHostHubService(networkAvailable: !options.disableNetwork)
         self.hostProvisioning = FixtureHostProvisioningService()
@@ -2041,22 +2085,33 @@ public struct FixtureContainer {
         )
         self.runtimeSettings = FixtureRuntimeSettingsService()
         self.backups = FixtureBackupService()
-        self.driveBookmarks = FixtureDriveBookmarkService(
-            mounts: [
+        var driveMounts = [
+            DriveBookmarkMount(
+                id: "drive-documents",
+                displayName: "Drive Documents",
+                bookmarkData: Data("fixture-bookmark-documents".utf8)
+            ),
+            DriveBookmarkMount(
+                id: "drive-shared",
+                displayName: "Shared Review",
+                bookmarkData: Data("fixture-bookmark-shared".utf8),
+                isStale: true
+            ),
+        ]
+        if options.worstCase {
+            driveMounts.append(
                 DriveBookmarkMount(
-                    id: "drive-documents",
-                    displayName: "Drive Documents",
-                    bookmarkData: Data("fixture-bookmark-documents".utf8)
-                ),
-                DriveBookmarkMount(
-                    id: "drive-shared",
-                    displayName: "Shared Review",
-                    bookmarkData: Data("fixture-bookmark-shared".utf8),
+                    id: "drive-worst-case-policy-review",
+                    displayName: "Northwind Production Workstations Policy Review Archives 2026-Q4",
+                    bookmarkData: Data("fixture-bookmark-worst-case".utf8),
                     isStale: true
-                ),
-            ]
-        )
-        self.clipboard = FixtureClipboardService()
+                )
+            )
+        }
+        self.driveBookmarks = FixtureDriveBookmarkService(mounts: driveMounts)
+        self.clipboard = options.worstCase
+            ? FixtureClipboardService(initialText: Self.worstCaseClipboardText)
+            : FixtureClipboardService()
         self.notifications = FixtureNotificationService()
         self.capabilities = FixtureCapabilityProbe(
             profile: options.fixtureDeveloperSigned ? .developerSigned : .freeSideload
@@ -2119,6 +2174,31 @@ public struct FixtureContainer {
         if options.skipBootstrap {
             model.togglePin("editor")
             _ = model.launchWindow(appID: "editor", title: "Editor")
+
+            if options.worstCase {
+                let originalWorkspaceID = model.activeWorkspaceID
+                model.renameWorkspace(
+                    originalWorkspaceID,
+                    to: "Aleksandra’s Workspace — 研究と開発 🚀"
+                )
+
+                let singleLetterWorkspaceID = model.createWorkspace(named: "A")
+                _ = model.switchWorkspace(to: singleLetterWorkspaceID)
+                _ = model.launchWindow(appID: "editor", title: "Editor")
+
+                let migrationWorkspaceID = model.createWorkspace(
+                    named: "northwind-industries-holdings-platform-migration-2026-q4"
+                )
+                _ = model.switchWorkspace(to: migrationWorkspaceID)
+                for _ in 0..<1_284 {
+                    _ = model.launchWindow(appID: "editor", title: "Editor")
+                }
+
+                let rtlWorkspaceID = model.createWorkspace(named: "مساحة العمل الرئيسية")
+                _ = model.switchWorkspace(to: rtlWorkspaceID)
+
+                _ = model.switchWorkspace(to: originalWorkspaceID)
+            }
         }
 
         return model
@@ -2147,6 +2227,50 @@ public struct FixtureContainer {
             HostSummary(name: "amac", kind: .darwin, status: .offline),
         ]
     }
+
+    private static func makeWorstCaseHosts(networkAvailable: Bool) -> [HostSummary] {
+        let onlineStatus: HostStatus = networkAvailable ? .online : .offline
+        return [
+            HostSummary(name: "aphone", kind: .ios, status: onlineStatus),
+            HostSummary(name: "awsl", kind: .nixosWSL, status: onlineStatus),
+            HostSummary(name: "amac", kind: .darwin, status: .offline),
+            HostSummary(
+                name: "aworkstation-production-cluster",
+                kind: .nixos,
+                status: onlineStatus
+            ),
+            HostSummary(
+                name: "amacbook-pro-16-inch-space-black",
+                kind: .darwin,
+                status: .unknown
+            ),
+            HostSummary(
+                name: "anorthwind-production-cluster-01",
+                kind: .nixos,
+                status: .offline
+            ),
+            HostSummary(
+                name: "ahomelab-storage-builder",
+                kind: .nixosWSL,
+                status: .unknown
+            ),
+        ]
+    }
+
+    private static func makeWorstCaseRepository() -> ConfigRepositorySummary {
+        ConfigRepositorySummary(
+            id: "fixture-worst-case-config",
+            displayName: "Northwind Industries Holdings — Production Workstations Policy Configuration 2026",
+            location: "file:///Users/aleksandra/Library/Mobile%20Documents/com~apple~CloudDocs/anix-configurations/production/wiśniewska-kowalczyk-workstations"
+        )
+    }
+
+    private static let worstCaseClipboardText = """
+    cd "/Users/aleksandra/Library/Mobile Documents/com~apple~CloudDocs/anix-configurations/production/wiśniewska-kowalczyk-workstations"
+    nix flake check --print-build-logs
+    sudo nixos-rebuild switch --flake .#aworkstation-production-cluster --show-trace
+    echo "🚀 研究と開発 deployment checklist ✅ — 2026-Q4 Northwind production policy review complete"
+    """
 
     private static func makeSopsRecipients() -> [SopsRecipient] {
         [

@@ -47,10 +47,12 @@ struct ManagementSidebar: View {
                                 .accessibilityHidden(true)
                             Text(host.name)
                                 .lineLimit(1)
+                                .truncationMode(.middle)
                             Spacer(minLength: 8)
                             Text(host.status.displayName)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
                             Image(systemName: "gearshape")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -62,6 +64,11 @@ struct ManagementSidebar: View {
                     .accessibilityLabel("\(host.name) host settings")
                     .accessibilityValue(host.status.displayName)
                     .accessibilityIdentifier("management-host-\(host.id)")
+                }
+                if model.hosts.count > 4 {
+                    Text("\((model.hosts.count - 4).formatted()) more hosts in Host Manager")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -77,8 +84,17 @@ struct ManagementSidebar: View {
     private var repositorySection: some View {
         Section("Config Repository") {
             if let repository = model.activeRepository {
-                LabeledContent("Name", value: repository.displayName)
-                LabeledContent("Location", value: repository.location)
+                LabeledContent("Name") {
+                    Text(repository.displayName)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.trailing)
+                }
+                LabeledContent("Location") {
+                    Text(repository.location)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .multilineTextAlignment(.trailing)
+                }
             } else {
                 Text("No active config repository.")
                     .foregroundStyle(.secondary)
@@ -149,7 +165,7 @@ struct ManagementSidebar: View {
 
     private var backupSection: some View {
         Section("Backup") {
-            LabeledContent("Snapshots", value: "\(model.backupReceipts.count)")
+            LabeledContent("Snapshots", value: "\(model.backupReceipts.count.formatted())")
 
             NavigationLink {
                 BackupView()
@@ -197,7 +213,7 @@ struct ManagementSidebar: View {
 
     private var auditSection: some View {
         Section("Audit") {
-            LabeledContent("Events", value: "\(model.auditTrail.events.count)")
+            LabeledContent("Events", value: "\(model.auditTrail.events.count.formatted())")
 
             NavigationLink {
                 AuditLogView()
