@@ -2,8 +2,10 @@
 //!
 //! The bootstrap root has no device tree, and the runtime must not expose the
 //! host's `/dev` to the guest. This module supplies the small device subset a
-//! static Nix build needs: `/dev/null`, zero/random/full character devices and
-//! a pseudo-terminal multiplexer (`/dev/ptmx` plus `/dev/pts/N`).
+//! static Nix build needs: `/dev/null`, zero/random/full character devices, a
+//! pseudo-terminal multiplexer (`/dev/ptmx` plus `/dev/pts/N`), and the fixed
+//! stereo S16LE PCM transport at `/dev/anix-audio` wired to the host audio
+//! bridge.
 //!
 //! Pseudo-terminals are byte queues rather than host PTYs. That keeps device
 //! state inside the guest isolation boundary and works on platforms without
@@ -52,6 +54,7 @@ pub(crate) enum DevNode {
     Stdin,
     Stdout,
     Stderr,
+    Audio,
 }
 
 /// A descriptor backed by a synthetic character device or pseudo-terminal end.
@@ -61,6 +64,7 @@ pub(crate) enum DeviceFile {
     Zero,
     Random,
     Full,
+    Audio,
     PtyMaster(PtyEnd),
     PtySlave(PtyEnd),
 }
@@ -251,6 +255,10 @@ impl DeviceFile {
                 source.read_exact(buf)?;
                 Ok(buf.len())
             }
+            Self::Audio => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "guest audio device is handled by the host audio bridge",
+            )),
             Self::PtyMaster(end) | Self::PtySlave(end) => end.read(buf),
         }
     }
@@ -259,13 +267,22 @@ impl DeviceFile {
         match self {
             Self::Null | Self::Zero | Self::Random => Ok(data.len()),
             Self::Full => Err(io::Error::from_raw_os_error(libc::ENOSPC)),
+            Self::Audio => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "guest audio device is handled by the host audio bridge",
+            )),
             Self::PtyMaster(end) | Self::PtySlave(end) => end.write(data),
         }
     }
 
     fn readiness(&self) -> (bool, bool, bool, bool) {
         match self {
-            Self::Null | Self::Zero | Self::Random | Self::Full => (true, true, false, false),
+            Self::Null | Self::Zero | Self::Random | Self::Full => {
+                (true, true, false, false)
+            }
+            // PCM readiness depends on the host audio bridge and the open
+            // access mode, so polling special-cases this descriptor.
+            Self::Audio => (false, false, false, false),
             Self::PtyMaster(end) | Self::PtySlave(end) => end.readiness(),
         }
     }
@@ -349,6 +366,7 @@ pub(crate) fn classify(path: &Path) -> Option<DevNode> {
         ["stdin"] => Some(DevNode::Stdin),
         ["stdout"] => Some(DevNode::Stdout),
         ["stderr"] => Some(DevNode::Stderr),
+        ["anix-audio"] => Some(DevNode::Audio),
         ["pts", number] if !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) => {
             number
                 .parse::<u32>()
@@ -386,6 +404,7 @@ fn inode(node: DevNode) -> u64 {
         DevNode::Stdin => 0xD009,
         DevNode::Stdout => 0xD00A,
         DevNode::Stderr => 0xD00B,
+        DevNode::Audio => 0xD00C,
         DevNode::PtsSlave(number) => 0xD100 + u64::from(number),
     }
 }
@@ -396,6 +415,7 @@ fn rdev(node: DevNode) -> u64 {
         DevNode::Zero => 0x0105,
         DevNode::Full => 0x0107,
         DevNode::Random => 0x0108,
+        DevNode::Audio => 0x010C,
         DevNode::Ptmx => 0x0502,
         DevNode::PtsSlave(number) => 0x0880 + u64::from(number),
         _ => 0,
@@ -455,6 +475,7 @@ impl Vfs {
         match node {
             DevNode::Root => {
                 for (name, node, kind) in [
+                    ("anix-audio", DevNode::Audio, DT_CHR),
                     ("full", DevNode::Full, DT_CHR),
                     ("null", DevNode::Null, DT_CHR),
                     ("ptmx", DevNode::Ptmx, DT_CHR),
@@ -563,6 +584,7 @@ impl Vfs {
             DevNode::Zero => DeviceFile::Zero,
             DevNode::Random => DeviceFile::Random,
             DevNode::Full => DeviceFile::Full,
+            DevNode::Audio => DeviceFile::Audio,
             DevNode::Ptmx => DeviceFile::PtyMaster(self.new_pty_master()?),
             DevNode::PtsSlave(number) => DeviceFile::PtySlave(self.new_pty_slave(number)?),
             _ => return Err(VfsError::NotFound),
@@ -685,6 +707,32 @@ mod tests {
         assert_eq!(classify(Path::new("/dev/pts/12")), Some(DevNode::PtsSlave(12)));
         assert_eq!(classify(Path::new("/dev/pts/x")), None);
         assert_eq!(classify(Path::new("/dev/../etc/passwd")), None);
+        assert_eq!(classify(Path::new("/dev/anix-audio")), Some(DevNode::Audio));
+    }
+
+    #[test]
+    fn audio_device_metadata_and_readiness() {
+        let (_temp, vfs) = vfs();
+        let entries = vfs.dev_entries(DevNode::Root);
+        let audio = entries
+            .iter()
+            .find(|entry| entry.name == b"anix-audio")
+            .expect("audio device entry");
+        assert_eq!(audio.inode, 0xD00C);
+        assert_eq!(audio.kind, DT_CHR);
+
+        let meta = metadata(DevNode::Audio);
+        assert_eq!(meta.mode, MODE_CHAR);
+        assert_eq!(meta.inode, 0xD00C);
+        assert_eq!(meta.rdev, 0x010C);
+
+        let resolved = vfs.resolve(Path::new("/"), Path::new("/dev/anix-audio")).unwrap();
+        let file = vfs.open_dev(&resolved, flags(false), 2).unwrap();
+        assert_eq!(file.guest_path(), Path::new("/dev/anix-audio"));
+        assert_eq!(
+            file.device_readiness(),
+            Some((false, false, false, false))
+        );
     }
 
     #[test]

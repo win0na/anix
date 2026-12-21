@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 
 use anix_emu::audio::{
     AudioBridge, AudioError, AudioFormat, AudioStats, MicPermission, OutputRoute, PcmBuffer,
-    SampleFormat, SessionState,
+    SampleFormat, SessionState, PCM_DEVICE_FORMAT, PCM_DEVICE_FRAME_BYTES,
 };
 
 /// Sample rate of the fixed host audio format.
@@ -71,6 +71,47 @@ impl SessionAudio {
     /// The host format playback drains in.
     pub(crate) fn host_format(&self) -> AudioFormat {
         self.bridge.host_format()
+    }
+
+    /// Whether the underlying bridge is closed.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.bridge.is_closed()
+    }
+
+    /// Whether captured guest audio is ready to read without blocking.
+    ///
+    /// Readiness is non-mutating: it neither drains buffers nor counts
+    /// underruns. Paused sessions report not ready even when bytes are queued.
+    pub(crate) fn capture_ready(&self) -> bool {
+        self.bridge.state() == SessionState::Active
+            && (!self.capture_pending.is_empty() || self.bridge.queued_capture() > 0)
+    }
+
+    /// Whether the guest playback device can accept one S16LE stereo frame
+    /// without blocking.
+    ///
+    /// Readiness is non-mutating. It requires an open bridge, room in the
+    /// playback queue, and retained PCM budget for the frame in host format.
+    pub(crate) fn playback_writable(&self) -> bool {
+        if self.bridge.is_closed()
+            || self.bridge.queued_playback() >= self.bridge.capacity()
+        {
+            return false;
+        }
+        let Some(incoming) =
+            converted_len(PCM_DEVICE_FORMAT, PCM_DEVICE_FRAME_BYTES, self.bridge.host_format())
+        else {
+            return false;
+        };
+        self.retained_bytes()
+            .checked_add(incoming)
+            .is_some_and(|total| total <= MAX_PENDING_AUDIO_BYTES)
+    }
+
+    /// Closes the bridge for tests that exercise closed-device errors.
+    #[cfg(test)]
+    pub(crate) fn close(&mut self) {
+        self.bridge.close();
     }
 
     /// Validates a playback push before the caller copies its payload.

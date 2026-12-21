@@ -8,8 +8,8 @@
 //! descriptor becomes ready (or a peer closes). With no other runnable
 //! context, or for finite timeouts, it reports the readiness it can see and
 //! returns `0` immediately when nothing is ready. Regular files are always
-//! ready; the terminal and pipes report what is buffered; sockets report
-//! whether I/O would make progress.
+//! ready; the terminal, pipes, and sockets report what is buffered; audio
+//! devices require both the matching open access mode and host readiness.
 
 use crate::event::EPOLLRDHUP;
 use crate::host::Host;
@@ -257,7 +257,17 @@ pub(super) fn descriptor_ready<H: Host>(host: &mut H, descriptor: &FileDescripto
         // Regular files never block; synthetic devices report buffered data.
         FileDescriptor::File(file) => {
             let guard = lock_file(file);
-            if let Some((readable, writable, hangup, error)) = guard.device_readiness() {
+            if guard.is_audio_device() {
+                let readable = guard.readable();
+                let writable = guard.writable();
+                drop(guard);
+                if readable && host.read_audio_ready() {
+                    ready |= POLLIN as u32;
+                }
+                if writable && host.write_audio_ready() {
+                    ready |= POLLOUT as u32;
+                }
+            } else if let Some((readable, writable, hangup, error)) = guard.device_readiness() {
                 if readable {
                     ready |= POLLIN as u32;
                 }
@@ -335,9 +345,84 @@ pub(super) fn descriptor_ready<H: Host>(host: &mut H, descriptor: &FileDescripto
 #[cfg(test)]
 mod tests {
     use super::super::nr;
-    use super::super::test_support::{call, setup};
+    use super::super::test_support::{call, setup, write_path};
+    use super::super::{AT_FDCWD, DispatchOutcome};
+    use crate::host::{
+        Audio, Clipboard, HeadlessHost, Notifications, TerminalInput, TerminalOutput,
+    };
+    use crate::memory::{AddressSpace, Permissions, PAGE_SIZE};
     use crate::pipe::PipeEnd;
+    use crate::test_image::TempDir;
+    use crate::vfs::Vfs;
     use super::*;
+
+    struct SilentAudioHost;
+
+    impl TerminalOutput for SilentAudioHost {
+        fn write_stdout(&mut self, _bytes: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn write_stderr(&mut self, _bytes: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl TerminalInput for SilentAudioHost {
+        fn read_input(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Clipboard for SilentAudioHost {
+        fn read_clipboard(&mut self) -> std::io::Result<String> {
+            Ok(String::new())
+        }
+
+        fn write_clipboard(&mut self, _text: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Notifications for SilentAudioHost {
+        fn notify(&mut self, _title: &str, _body: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Audio for SilentAudioHost {
+        fn play_audio(&mut self, _samples: &[i16]) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn invoke<H: Host>(
+        kernel: &mut Kernel<H>,
+        process: &mut Process,
+        number: u64,
+        args: [u64; 6],
+    ) -> i64 {
+        {
+            let cpu = &mut process.current_thread_mut().cpu;
+            cpu.x[8] = number;
+            cpu.x[..6].copy_from_slice(&args);
+        }
+        assert_eq!(kernel.dispatch(process), DispatchOutcome::Continue);
+        process.current_thread().cpu.x[0] as i64
+    }
+
+    fn silent_setup(tag: &str) -> (TempDir, Kernel<SilentAudioHost>, Process) {
+        let temp = TempDir::new(tag);
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let kernel = Kernel::new(Vfs::new(&root).unwrap(), SilentAudioHost);
+        let mut memory = AddressSpace::new();
+        memory
+            .map(0x1000, PAGE_SIZE * 4, Permissions::READ_WRITE)
+            .unwrap();
+        let process = Process::new(7, memory, 0x1000, 0x8000);
+        (temp, kernel, process)
+    }
 
     fn write_pollfd(process: &mut Process, at: u64, fd: i32, events: i16) {
         let mut entry = [0u8; 8];
@@ -382,6 +467,123 @@ mod tests {
             1
         );
         assert_eq!(read_revents(&process, 0x1008), POLLIN);
+    }
+
+    #[test]
+    fn audio_device_reports_read_and_write_readiness() {
+        let (_temp, mut kernel, mut process) = setup("ppoll-audio");
+        write_path(&mut process, 0x1100, "/dev/anix-audio");
+        let fd = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1100, 2, 0, 0, 0],
+        );
+        assert!(fd >= 3, "unexpected fd {fd}");
+        write_pollfd(&mut process, 0x1000, fd as i32, POLLIN | POLLOUT);
+        // No capture queued yet: only playback accepts writes.
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0x1000, 1, 0, 0, 0, 0]
+            ),
+            1
+        );
+        assert_eq!(read_revents(&process, 0x1000), POLLOUT);
+
+        kernel.host.push_capture(&[0; 4]);
+        assert_eq!(
+            call(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0x1000, 1, 0, 0, 0, 0]
+            ),
+            1
+        );
+        assert_eq!(read_revents(&process, 0x1000), POLLIN | POLLOUT);
+        // Polling observes readiness without consuming queued capture.
+        assert_eq!(kernel.host.capture.len(), 4);
+    }
+
+    #[test]
+    fn audio_device_poll_respects_access_mode() {
+        let (_temp, mut kernel, mut process) = setup("ppoll-audio-access");
+        write_path(&mut process, 0x1100, "/dev/anix-audio");
+        let open = |kernel: &mut Kernel<HeadlessHost>, process: &mut Process, flags: u64| {
+            let fd = call(
+                kernel,
+                process,
+                nr::OPENAT,
+                [AT_FDCWD as u64, 0x1100, flags, 0, 0, 0],
+            );
+            assert!(fd >= 3, "unexpected fd {fd}");
+            fd as i32
+        };
+        let read_write = open(&mut kernel, &mut process, 2);
+        let read_only = open(&mut kernel, &mut process, 0);
+        let write_only = open(&mut kernel, &mut process, 1);
+
+        for (fd, expected) in [
+            (read_write, POLLOUT),
+            (read_only, 0),
+            (write_only, POLLOUT),
+        ] {
+            write_pollfd(&mut process, 0x1000, fd, POLLIN | POLLOUT);
+            let count = call(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0x1000, 1, 0, 0, 0, 0],
+            );
+            assert_eq!(count, i64::from(expected != 0));
+            assert_eq!(read_revents(&process, 0x1000), expected);
+        }
+
+        kernel.host.push_capture(&[1, 2, 3, 4]);
+        for (fd, expected) in [
+            (read_write, POLLIN | POLLOUT),
+            (read_only, POLLIN),
+            (write_only, POLLOUT),
+        ] {
+            write_pollfd(&mut process, 0x1000, fd, POLLIN | POLLOUT);
+            assert_eq!(
+                call(
+                    &mut kernel,
+                    &mut process,
+                    nr::PPOLL,
+                    [0x1000, 1, 0, 0, 0, 0]
+                ),
+                1
+            );
+            assert_eq!(read_revents(&process, 0x1000), expected);
+        }
+    }
+
+    #[test]
+    fn audio_device_poll_requires_host_readiness() {
+        let (_temp, mut kernel, mut process) = silent_setup("ppoll-silent-audio");
+        write_path(&mut process, 0x1100, "/dev/anix-audio");
+        let fd = invoke(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1100, 2, 0, 0, 0],
+        );
+        assert!(fd >= 3, "unexpected fd {fd}");
+        write_pollfd(&mut process, 0x1000, fd as i32, POLLIN | POLLOUT);
+        assert_eq!(
+            invoke(
+                &mut kernel,
+                &mut process,
+                nr::PPOLL,
+                [0x1000, 1, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(read_revents(&process, 0x1000), 0);
     }
 
     #[test]

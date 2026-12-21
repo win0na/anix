@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::audio::PCM_DEVICE_FRAME_BYTES;
 use crate::host::Host;
 use crate::memory::{MAX_MAPPED_PAGES, PAGE_SIZE};
 use crate::process::{FileDescriptor, Pid, Process, ProcessTable, SharedFile};
@@ -1239,7 +1240,27 @@ impl<H: Host> Kernel<H> {
             Some(FileDescriptor::Stderr) => {
                 self.host.write_stderr(data).map(|()| data.len())
             }
-            Some(FileDescriptor::File(file)) => lock_file(file).write_bytes(data),
+            Some(FileDescriptor::File(file)) => {
+                let mut guard = lock_file(file);
+                if !guard.is_audio_device() {
+                    return guard.write_bytes(data);
+                }
+                if !guard.writable() {
+                    return Err(io::Error::from_raw_os_error(errno::EBADF));
+                }
+                drop(guard);
+                if data.len() % PCM_DEVICE_FRAME_BYTES != 0 {
+                    return Err(io::Error::from(io::ErrorKind::InvalidInput));
+                }
+                if data.is_empty() {
+                    return Ok(0);
+                }
+                let samples = data
+                    .chunks_exact(2)
+                    .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+                    .collect::<Vec<_>>();
+                self.host.play_audio(&samples).map(|()| data.len())
+            }
             Some(FileDescriptor::PipeWrite(end)) => end.write(data),
             Some(FileDescriptor::Socket(socket)) => socket.write(data),
             Some(FileDescriptor::Unix(socket)) => socket.write(data, &self.unix),
@@ -1261,7 +1282,26 @@ impl<H: Host> Kernel<H> {
     ) -> io::Result<usize> {
         match process.fds.get_mut(fd) {
             Some(FileDescriptor::Stdin) => self.host.read_input(data),
-            Some(FileDescriptor::File(file)) => lock_file(file).read_bytes(data),
+            Some(FileDescriptor::File(file)) => {
+                let mut guard = lock_file(file);
+                if !guard.is_audio_device() {
+                    return guard.read_bytes(data);
+                }
+                if !guard.readable() {
+                    return Err(io::Error::from_raw_os_error(errno::EBADF));
+                }
+                drop(guard);
+                if data.is_empty() {
+                    return Ok(0);
+                }
+                // Only whole stereo S16LE frames (4 bytes) reach the host
+                // bridge. The bridge returns `WouldBlock` when no capture is
+                // queued, which `sys_read` parks on or reports as `EAGAIN`.
+                if data.len() % PCM_DEVICE_FRAME_BYTES != 0 {
+                    return Err(io::Error::from(io::ErrorKind::InvalidInput));
+                }
+                self.host.read_audio(data)
+            }
             Some(FileDescriptor::PipeRead(end)) => end.read(data),
             Some(FileDescriptor::Socket(socket)) => socket.read(data),
             Some(FileDescriptor::Unix(socket)) => socket.read(data),
@@ -3224,6 +3264,129 @@ mod tests {
             ),
             -(errno::ENOENT) as i64
         );
+    }
+
+    #[test]
+    fn audio_device_writes_reach_host_playback() {
+        let (_temp, mut kernel, mut process) = setup();
+        write_path(&mut process, 0x1000, "/dev/anix-audio");
+        let fd = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1000, O_WRONLY as u64, 0, 0, 0],
+        );
+        assert!(fd >= 3, "unexpected fd {fd}");
+
+        let samples = [0i16, 16384, -16384, -32768];
+        let bytes: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        process.memory.write(0x1100, &bytes).unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::WRITE, [fd as u64, 0x1100, bytes.len() as u64, 0, 0, 0]),
+            bytes.len() as i64
+        );
+        assert_eq!(kernel.host.audio, samples);
+
+        // An empty write succeeds without touching the host.
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::WRITE, [fd as u64, 0x1100, 0, 0, 0, 0]),
+            0
+        );
+        // Partial frames are rejected before reaching the host.
+        process.memory.write(0x1100, &[1, 2, 3]).unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::WRITE, [fd as u64, 0x1100, 3, 0, 0, 0]),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(kernel.host.audio, samples);
+        // A write-only descriptor cannot read.
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::READ, [fd as u64, 0x1200, 8, 0, 0, 0]),
+            -(errno::EBADF) as i64
+        );
+    }
+
+    #[test]
+    fn audio_device_reads_consume_host_capture() {
+        let (_temp, mut kernel, mut process) = setup();
+        write_path(&mut process, 0x1000, "/dev/anix-audio");
+        let fd = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1000, O_RDWR as u64, 0, 0, 0],
+        );
+        assert!(fd >= 3, "unexpected fd {fd}");
+
+        // No captured audio reports the non-blocking wait as EAGAIN when the
+        // process cannot be parked.
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::READ, [fd as u64, 0x1100, 8, 0, 0, 0]),
+            -(errno::EAGAIN) as i64
+        );
+
+        kernel.host.push_capture(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        // A read length that is not frame aligned is rejected without
+        // consuming queued bytes.
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::READ, [fd as u64, 0x1100, 6, 0, 0, 0]),
+            -(errno::EINVAL) as i64
+        );
+        assert_eq!(kernel.host.capture.len(), 8);
+
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::READ, [fd as u64, 0x1100, 4, 0, 0, 0]),
+            4
+        );
+        let mut first = [0u8; 4];
+        process.memory.read(0x1100, &mut first).unwrap();
+        assert_eq!(first, [1, 2, 3, 4]);
+
+        // A larger read drains the remaining whole frame and short-counts.
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::READ, [fd as u64, 0x1200, 8, 0, 0, 0]),
+            4
+        );
+        let mut second = [0u8; 4];
+        process.memory.read(0x1200, &mut second).unwrap();
+        assert_eq!(second, [5, 6, 7, 8]);
+
+        // Zero-length reads succeed without touching the host; an empty queue
+        // is a non-blocking wait again.
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::READ, [fd as u64, 0x1200, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::READ, [fd as u64, 0x1200, 8, 0, 0, 0]),
+            -(errno::EAGAIN) as i64
+        );
+    }
+
+    #[test]
+    fn audio_device_respects_read_only_access() {
+        let (_temp, mut kernel, mut process) = setup();
+        write_path(&mut process, 0x1000, "/dev/anix-audio");
+        let fd = call(
+            &mut kernel,
+            &mut process,
+            nr::OPENAT,
+            [AT_FDCWD as u64, 0x1000, 0, 0, 0, 0],
+        );
+        assert!(fd >= 3, "unexpected fd {fd}");
+        process.memory.write(0x1100, &[0u8; 4]).unwrap();
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::WRITE, [fd as u64, 0x1100, 4, 0, 0, 0]),
+            -(errno::EBADF) as i64
+        );
+        kernel.host.push_capture(&[9, 8, 7, 6]);
+        assert_eq!(
+            call(&mut kernel, &mut process, nr::READ, [fd as u64, 0x1100, 4, 0, 0, 0]),
+            4
+        );
+        let mut got = [0u8; 4];
+        process.memory.read(0x1100, &mut got).unwrap();
+        assert_eq!(got, [9, 8, 7, 6]);
     }
 
     #[test]

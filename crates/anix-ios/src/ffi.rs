@@ -345,7 +345,8 @@ pub unsafe extern "C" fn anix_session_audio_push(
             session::with_session(session, |session| {
                 let format = AudioFormat::new(sample_rate, channels, sample_format.into());
                 let mut state = session.state();
-                state.audio.prepare_push(format, len)?;
+                let audio = state.kernel.host.audio_mut();
+                audio.prepare_push(format, len)?;
                 let bytes = if len == 0 {
                     &[][..]
                 } else {
@@ -353,7 +354,7 @@ pub unsafe extern "C" fn anix_session_audio_push(
                     // and prepare_push accepted the bounded frame-aligned length.
                     std::slice::from_raw_parts(data, len)
                 };
-                state.audio.push(format, bytes)
+                audio.push(format, bytes)
             })
         };
         match result {
@@ -373,7 +374,8 @@ pub unsafe extern "C" fn anix_session_audio_push(
 /// unknown values return [`AnixStatus::InvalidArgument`]. Permission, input
 /// availability, guest format, queue capacity, and byte bounds are checked
 /// before the payload is copied. A zero length is accepted even with a null
-/// `data`.
+/// `data`. Captures meant for `/dev/anix-audio` use its fixed 48 kHz stereo
+/// S16LE guest format.
 ///
 /// # Safety
 ///
@@ -404,7 +406,8 @@ pub unsafe extern "C" fn anix_session_audio_capture(
             session::with_session(session, |session| {
                 let guest_format = AudioFormat::new(sample_rate, channels, sample_format.into());
                 let mut state = session.state();
-                state.audio.prepare_capture(guest_format, len)?;
+                let audio = state.kernel.host.audio_mut();
+                audio.prepare_capture(guest_format, len)?;
                 let bytes = if len == 0 {
                     &[][..]
                 } else {
@@ -412,7 +415,7 @@ pub unsafe extern "C" fn anix_session_audio_capture(
                     // and prepare_capture accepted the bounded frame-aligned length.
                     std::slice::from_raw_parts(data, len)
                 };
-                state.audio.capture(guest_format, bytes)
+                audio.capture(guest_format, bytes)
             })
         };
         match result {
@@ -464,7 +467,7 @@ pub unsafe extern "C" fn anix_session_audio_read_playback(
                 // SAFETY: buffer points to capacity writable bytes per the contract.
                 let output = std::slice::from_raw_parts_mut(buffer, capacity);
                 let mut state = session.state();
-                state.audio.read_playback(output)
+                state.kernel.host.audio_mut().read_playback(output)
             })
         };
         match result {
@@ -517,7 +520,7 @@ pub unsafe extern "C" fn anix_session_audio_read_capture(
                 // SAFETY: buffer points to capacity writable bytes per the contract.
                 let output = std::slice::from_raw_parts_mut(buffer, capacity);
                 let mut state = session.state();
-                state.audio.read_capture(output)
+                state.kernel.host.audio_mut().read_capture(output)
             })
         };
         match result {
@@ -554,7 +557,11 @@ pub unsafe extern "C" fn anix_session_audio_set_route(
         unsafe {
             session::with_session(session, |session| {
                 let mut state = session.state();
-                state.audio.set_route(route.into(), input_available);
+                state
+                    .kernel
+                    .host
+                    .audio_mut()
+                    .set_route(route.into(), input_available);
             })
         }
         .map_or_else(|status| status, |()| AnixStatus::Ok)
@@ -580,7 +587,11 @@ pub unsafe extern "C" fn anix_session_audio_set_mic_permission(
         unsafe {
             session::with_session(session, |session| {
                 let mut state = session.state();
-                state.audio.set_mic_permission(permission.into());
+                state
+                    .kernel
+                    .host
+                    .audio_mut()
+                    .set_mic_permission(permission.into());
             })
         }
         .map_or_else(|status| status, |()| AnixStatus::Ok)
@@ -609,7 +620,7 @@ pub unsafe extern "C" fn anix_session_audio_set_state(
         let result = unsafe {
             session::with_session(session, |session| {
                 let mut guard = session.state();
-                guard.audio.set_state(state.into())
+                guard.kernel.host.audio_mut().set_state(state.into())
             })
         };
         match result {
@@ -633,7 +644,7 @@ pub unsafe extern "C" fn anix_session_audio_clear(session: *mut AnixSession) -> 
     guard(|| unsafe {
         session::with_session(session, |session| {
             let mut state = session.state();
-            state.audio.clear();
+            state.kernel.host.audio_mut().clear();
         })
     }
     .map_or_else(|status| status, |()| AnixStatus::Ok))
@@ -658,7 +669,7 @@ pub unsafe extern "C" fn anix_session_audio_stats(
         let result = unsafe {
             session::with_session(session, |session| {
                 let state = session.state();
-                AnixAudioStats::from(state.audio.stats())
+                AnixAudioStats::from(state.kernel.host.audio().stats())
             })
         };
         match result {
@@ -694,7 +705,7 @@ pub unsafe extern "C" fn anix_session_audio_host_format(
         let result = unsafe {
             session::with_session(session, |session| {
                 let state = session.state();
-                state.audio.host_format()
+                state.kernel.host.audio().host_format()
             })
         };
         match result {
@@ -715,7 +726,9 @@ pub unsafe extern "C" fn anix_session_audio_host_format(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_image::{echo_stdin, loop_forever, write_exit, TempDir};
+    use crate::test_image::{
+        audio_read, audio_write, echo_stdin, loop_forever, write_exit, TempDir,
+    };
     use std::ffi::CString;
     use std::fs;
 
@@ -2299,6 +2312,126 @@ mod tests {
         let stats = audio_stats(session);
         assert_eq!(stats.pushed, 1);
         assert_eq!(stats.dropped, 3);
+        assert_eq!(stats.underruns, 0);
+        assert_eq!(unsafe { anix_session_destroy(session) }, AnixStatus::Ok);
+    }
+
+    #[test]
+    fn guest_audio_device_write_reaches_playback_queue() {
+        let (session, _temp) = session(&audio_write());
+        assert_eq!(run_to_end(session, 1000), AnixRunOutcome::Exited);
+
+        let mut playback = [0u8; 16];
+        let mut read = 0;
+        assert_eq!(
+            unsafe {
+                anix_session_audio_read_playback(
+                    session,
+                    playback.as_mut_ptr(),
+                    playback.len(),
+                    &mut read,
+                )
+            },
+            AnixStatus::Ok
+        );
+        assert_eq!(read, playback.len());
+        let expected: Vec<u8> = [0.0f32, 0.5, -0.5, -1.0]
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        assert_eq!(&playback[..], &expected[..]);
+
+        let stats = audio_stats(session);
+        assert_eq!(stats.pushed, 1);
+        assert_eq!(stats.dropped, 0);
+        assert_eq!(stats.converted_frames, 2);
+        assert_eq!(stats.underruns, 0);
+        assert_eq!(unsafe { anix_session_destroy(session) }, AnixStatus::Ok);
+    }
+
+    #[test]
+    fn guest_audio_device_read_receives_capture_queue() {
+        let (session, _temp) = session(&audio_read());
+        assert_eq!(
+            unsafe {
+                anix_session_audio_set_state(session, AnixAudioSessionState::Active as i32)
+            },
+            AnixStatus::Ok
+        );
+        assert_eq!(
+            unsafe {
+                anix_session_audio_set_mic_permission(
+                    session,
+                    AnixAudioMicPermission::Granted as i32,
+                )
+            },
+            AnixStatus::Ok
+        );
+        assert_eq!(
+            unsafe { anix_session_audio_set_route(session, AnixAudioOutputRoute::Speaker as i32, true) },
+            AnixStatus::Ok
+        );
+
+        let host: Vec<u8> = [0.5f32, -0.25, 0.0, 0.25]
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        assert_eq!(
+            unsafe {
+                anix_session_audio_capture(
+                    session,
+                    48_000,
+                    2,
+                    AnixAudioSampleFormat::S16Le as i32,
+                    host.as_ptr(),
+                    host.len(),
+                )
+            },
+            AnixStatus::Ok
+        );
+
+        assert_eq!(run_to_end(session, 1000), AnixRunOutcome::Exited);
+        let expected: Vec<u8> = [16384i16, -8192, 0, 8192]
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        assert_eq!(read_output(session), expected);
+
+        let stats = audio_stats(session);
+        assert_eq!(stats.pushed, 1);
+        assert_eq!(stats.dropped, 0);
+        assert_eq!(stats.converted_frames, 2);
+        assert_eq!(stats.underruns, 0);
+        assert_eq!(unsafe { anix_session_destroy(session) }, AnixStatus::Ok);
+    }
+
+    #[test]
+    fn guest_audio_device_write_waits_when_playback_queue_is_full() {
+        let (session, _temp) = session(&audio_write());
+        let pcm = [0u8; 4];
+        for _ in 0..crate::audio::QUEUE_CAPACITY {
+            assert_eq!(
+                unsafe {
+                    anix_session_audio_push(
+                        session,
+                        48_000,
+                        2,
+                        AnixAudioSampleFormat::S16Le as i32,
+                        pcm.as_ptr(),
+                        pcm.len(),
+                    )
+                },
+                AnixStatus::Ok
+            );
+        }
+
+        // The guest's non-blocking write is rejected with EAGAIN and the guest
+        // continues to exit.
+        assert_eq!(run_to_end(session, 1000), AnixRunOutcome::Exited);
+        let stats = audio_stats(session);
+        assert_eq!(stats.pushed, crate::audio::QUEUE_CAPACITY as u64);
+        assert_eq!(stats.dropped, 1);
+        assert_eq!(stats.converted_frames, 0);
         assert_eq!(stats.underruns, 0);
         assert_eq!(unsafe { anix_session_destroy(session) }, AnixStatus::Ok);
     }

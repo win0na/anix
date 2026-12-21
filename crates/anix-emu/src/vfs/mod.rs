@@ -1149,6 +1149,16 @@ impl OpenFile {
         self.writable
     }
 
+    /// Whether this descriptor is the synthetic guest PCM audio device.
+    pub(crate) fn is_audio_device(&self) -> bool {
+        matches!(&self.backing, OpenBacking::Device(dev::DeviceFile::Audio))
+    }
+
+    /// Whether the open access mode permits reads (`O_RDONLY` or `O_RDWR`).
+    pub(crate) fn readable(&self) -> bool {
+        self.status_flags & 0o3 != 1
+    }
+
     /// Linux file status flags (`fcntl` `F_GETFL`).
     pub fn status_flags(&self) -> i32 {
         self.status_flags

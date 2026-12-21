@@ -60,6 +60,60 @@ pub(crate) fn echo_stdin() -> Vec<u8> {
     )
 }
 
+/// `openat(0, "/dev/anix-audio", O_WRONLY); write(fd, pcm, 8);
+/// exit(0);` with two stereo S16LE frames (four samples
+/// `[0, 16384, -16384, -32768]`).
+pub(crate) fn audio_write() -> Vec<u8> {
+    let mut data = b"/dev/anix-audio\0".to_vec();
+    for sample in [0i16, 16384, -16384, -32768] {
+        data.extend_from_slice(&sample.to_le_bytes());
+    }
+    build(
+        &[
+            0xD280_0000, // movz x0, #0        ; dirfd ignored for absolute path
+            0x1000_0161, // adr  x1, path      ; device path
+            0xD280_0022, // movz x2, #1        ; O_WRONLY
+            0xD280_0708, // movz x8, #56       ; __NR_openat
+            0xD400_0001, // svc  #0
+            0x1000_0161, // adr  x1, pcm       ; samples after the path
+            0xD280_0102, // movz x2, #8        ; 8 bytes = 2 stereo S16LE frames
+            0xD280_0808, // movz x8, #64       ; __NR_write
+            0xD400_0001, // svc  #0
+            0xD280_0000, // movz x0, #0        ; exit status
+            0xD280_0BA8, // movz x8, #93       ; __NR_exit
+            0xD400_0001, // svc  #0
+        ],
+        &data,
+    )
+}
+
+/// `openat(0, "/dev/anix-audio", O_RDWR); read(fd, sp, 8);
+/// write(1, sp, n); exit(0);`
+pub(crate) fn audio_read() -> Vec<u8> {
+    build(
+        &[
+            0xD280_0000, // movz x0, #0        ; dirfd ignored for absolute path
+            0x1000_0201, // adr  x1, path      ; device path
+            0xD280_0042, // movz x2, #2        ; O_RDWR
+            0xD280_0708, // movz x8, #56       ; __NR_openat
+            0xD400_0001, // svc  #0
+            0x9100_03E1, // mov  x1, sp        ; buffer
+            0xD280_0102, // movz x2, #8        ; 8 bytes = 2 stereo S16LE frames
+            0xD280_07E8, // movz x8, #63       ; __NR_read
+            0xD400_0001, // svc  #0
+            0xAA00_03E2, // mov  x2, x0        ; count = read result
+            0xD280_0020, // movz x0, #1        ; fd = stdout
+            0x9100_03E1, // mov  x1, sp        ; buffer
+            0xD280_0808, // movz x8, #64       ; __NR_write
+            0xD400_0001, // svc  #0
+            0xD280_0000, // movz x0, #0        ; exit status
+            0xD280_0BA8, // movz x8, #93       ; __NR_exit
+            0xD400_0001, // svc  #0
+        ],
+        b"/dev/anix-audio\0",
+    )
+}
+
 fn build(code: &[u32], data: &[u8]) -> Vec<u8> {
     let mut segment: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
     segment.extend_from_slice(data);

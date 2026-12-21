@@ -81,6 +81,15 @@ impl AudioFormat {
     }
 }
 
+/// Format of the guest PCM character device at `/dev/anix-audio`.
+///
+/// The device is a fixed 48 kHz stereo S16LE transport. The host bridge
+/// converts these samples to and from the host audio backend.
+pub const PCM_DEVICE_FORMAT: AudioFormat = AudioFormat::new(48_000, 2, SampleFormat::S16Le);
+
+/// Bytes in one frame of [`PCM_DEVICE_FORMAT`].
+pub const PCM_DEVICE_FRAME_BYTES: usize = PCM_DEVICE_FORMAT.frame_size();
+
 /// A validated block of interleaved PCM samples.
 ///
 /// Construction checks the format and that the data is a whole number of
