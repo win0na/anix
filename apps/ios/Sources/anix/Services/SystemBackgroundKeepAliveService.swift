@@ -65,7 +65,7 @@ final class SystemBackgroundKeepAliveService: BackgroundKeepAliveServicing {
         hasStarted = true
         pendingStopSuccess = nil
         do {
-            try await BGTaskScheduler.shared.submitTaskRequest(request)
+            try BGTaskScheduler.shared.submit(request)
         } catch {
             hasStarted = false
             pendingStopSuccess = nil
