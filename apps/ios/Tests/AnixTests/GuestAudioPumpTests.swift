@@ -71,6 +71,63 @@ private actor FailingRuntimeController: RuntimeControlling {
 }
 
 @MainActor
+private final class GatedScheduleGuestAudioService: GuestAudioServicing {
+    var state: GuestAudioState
+    private(set) var captureHandler: (
+        @MainActor @Sendable (_ samples: [Float], _ sampleRate: Double, _ channels: Int) -> Void
+    )?
+    private(set) var scheduledBuffers: [FixtureGuestAudioBuffer] = []
+    private(set) var scheduleStarted = false
+    private var scheduleContinuation: CheckedContinuation<Void, Never>?
+
+    init(state: GuestAudioState) {
+        self.state = state
+    }
+
+    func setPlaybackEnabled(_ enabled: Bool) async {}
+
+    func setCaptureEnabled(_ enabled: Bool) async throws {}
+
+    func schedulePlayback(samples: [Float], sampleRate: Double, channels: Int) async throws {
+        scheduleStarted = true
+        await withCheckedContinuation { continuation in
+            self.scheduleContinuation = continuation
+        }
+        scheduledBuffers.append(
+            FixtureGuestAudioBuffer(
+                samples: samples,
+                sampleRate: sampleRate,
+                channels: channels
+            )
+        )
+    }
+
+    func setCaptureHandler(
+        _ handler: (
+            @MainActor @Sendable (_ samples: [Float], _ sampleRate: Double, _ channels: Int) -> Void
+        )?
+    ) {
+        captureHandler = handler
+    }
+
+    func handleInterruption(_ interruption: GuestAudioInterruption) {}
+
+    func handleRouteChange() {}
+
+    func shutdown() {}
+
+    func resumeSchedule() {
+        scheduleContinuation?.resume()
+        scheduleContinuation = nil
+    }
+}
+
+@MainActor
+private final class StopCompletionFlag {
+    var completed = false
+}
+
+@MainActor
 @Suite("Guest audio pump")
 struct GuestAudioPumpTests {
     private func activeService(
@@ -327,14 +384,117 @@ struct GuestAudioPumpTests {
         #expect(pump.playbackReads == 1)
         #expect(pump.playbackFramesScheduled == 1)
         #expect(service.scheduledCount == 1)
+        #expect(transport.readCount == 6)
 
         service.playbackError = nil
         transport.playbackChunks = []
         await pump.pumpOnce()
         #expect(pump.lastError == nil)
+        #expect(pump.playbackReads == 2)
+        #expect(pump.playbackFramesScheduled == 2)
+        #expect(service.scheduledCount == 2)
+        #expect(transport.readCount == 6)
+    }
+
+    @Test func pumpRetriesPendingPlaybackWithoutReadingAgain() async {
+        let service = FixtureGuestAudioService(
+            state: GuestAudioState(
+                isPlaybackRunning: true,
+                sessionPhase: .active
+            )
+        )
+        let firstSamples: [Float] = [0.25, -0.25]
+        let secondSamples: [Float] = [0.5, -0.5]
+        let transport = FixtureGuestAudioSessionTransport(
+            playbackChunks: [
+                encodeFloat32LE(firstSamples),
+                encodeFloat32LE(secondSamples),
+            ]
+        )
+        service.playbackError = AnixServiceError("Output is busy.")
+        let pump = GuestAudioPump(service: service, transport: transport)
+
+        await pump.pumpOnce()
+        #expect(pump.lastError == "Output is busy.")
+        #expect(transport.readCount == 1)
+        #expect(service.scheduledCount == 0)
+        #expect(pump.playbackReads == 0)
+        #expect(pump.playbackFramesScheduled == 0)
+
+        service.playbackError = nil
+        await pump.pumpOnce()
+        #expect(pump.lastError == nil)
+        #expect(transport.readCount == 1)
+        #expect(service.scheduledBuffers == [
+            FixtureGuestAudioBuffer(samples: firstSamples, sampleRate: 48_000, channels: 2)
+        ])
         #expect(pump.playbackReads == 1)
         #expect(pump.playbackFramesScheduled == 1)
-        #expect(service.scheduledCount == 1)
+
+        await pump.pumpOnce()
+        #expect(pump.lastError == nil)
+        #expect(transport.readCount == 2)
+        #expect(service.scheduledBuffers == [
+            FixtureGuestAudioBuffer(samples: firstSamples, sampleRate: 48_000, channels: 2),
+            FixtureGuestAudioBuffer(samples: secondSamples, sampleRate: 48_000, channels: 2),
+        ])
+        #expect(pump.playbackReads == 2)
+        #expect(pump.playbackFramesScheduled == 2)
+    }
+
+    @Test func stopWithoutStartLeavesExternalCaptureHandlerAlone() async {
+        let service = captureService()
+        let transport = FixtureGuestAudioSessionTransport()
+        service.setCaptureHandler { _, _, _ in }
+        let pump = GuestAudioPump(service: service, transport: transport)
+
+        await pump.stop()
+
+        #expect(service.captureHandler != nil)
+        #expect(!pump.isRunning)
+        #expect(transport.clearCount == 0)
+    }
+
+    @Test func stopWaitsForInFlightScheduleAndIgnoresStaleCompletion() async {
+        let service = GatedScheduleGuestAudioService(
+            state: GuestAudioState(
+                isPlaybackRunning: true,
+                sessionPhase: .active
+            )
+        )
+        let transport = FixtureGuestAudioSessionTransport(
+            playbackChunks: [encodeFloat32LE([0.25, -0.25])]
+        )
+        let pump = GuestAudioPump(service: service, transport: transport)
+        let stopFlag = StopCompletionFlag()
+
+        pump.start()
+        for _ in 0..<100 where !service.scheduleStarted {
+            await Task.yield()
+        }
+        #expect(service.scheduleStarted)
+        #expect(pump.isRunning)
+        #expect(transport.readCount == 1)
+
+        let stopTask = Task { @MainActor in
+            await pump.stop()
+            stopFlag.completed = true
+        }
+        for _ in 0..<100 where pump.isRunning {
+            await Task.yield()
+        }
+        #expect(!pump.isRunning)
+        #expect(!stopFlag.completed)
+        #expect(service.captureHandler == nil)
+
+        service.resumeSchedule()
+        await stopTask.value
+        #expect(stopFlag.completed)
+        #expect(service.captureHandler == nil)
+        #expect(service.scheduledBuffers.count == 1)
+        #expect(pump.playbackReads == 0)
+        #expect(pump.playbackFramesScheduled == 0)
+        #expect(pump.lastError == nil)
     }
 
     @Test func pumpRecordsBridgeApplyFailureAndRetries() async {
@@ -376,7 +536,7 @@ struct GuestAudioPumpTests {
 
     // MARK: - Capture
 
-    @Test func captureForwardingRequiresRunningPumpAndEncodesStereo() {
+    @Test func captureForwardingRequiresRunningPumpAndEncodesStereo() async {
         let service = captureService()
         let transport = FixtureGuestAudioSessionTransport()
         let pump = GuestAudioPump(service: service, transport: transport)
@@ -405,23 +565,22 @@ struct GuestAudioPumpTests {
         #expect(pump.captureFramesSubmitted == 2)
         #expect(pump.lastError == nil)
 
-        pump.stop()
+        await pump.stop()
         #expect(!pump.isRunning)
         #expect(service.captureHandler == nil)
         service.simulateCapture(samples: [0.75, 0.75], sampleRate: 48_000, channels: 2)
         #expect(transport.capturePushes.count == 1)
         #expect(pump.captureSubmissions == 1)
-        pump.stop()
+        await pump.stop()
         #expect(!pump.isRunning)
         #expect(transport.clearCount == 0)
     }
 
-    @Test func captureDuplicatesMonoAndResamplesToHostRate() {
+    @Test func captureDuplicatesMonoAndResamplesToHostRate() async {
         let service = captureService()
         let transport = FixtureGuestAudioSessionTransport()
         let pump = GuestAudioPump(service: service, transport: transport)
         pump.start()
-        defer { pump.stop() }
 
         service.simulateCapture(samples: [0.25, 0.5], sampleRate: 48_000, channels: 1)
         #expect(transport.capturePushes.count == 1)
@@ -444,14 +603,16 @@ struct GuestAudioPumpTests {
         #expect(pump.captureFramesSubmitted == 8)
         #expect(pump.captureSubmissions == 2)
         #expect(pump.lastError == nil)
+
+        await pump.stop()
+        #expect(!pump.isRunning)
     }
 
-    @Test func captureRejectsInvalidSamplesAndTransportFailures() {
+    @Test func captureRejectsInvalidSamplesAndTransportFailures() async {
         let service = captureService()
         let transport = FixtureGuestAudioSessionTransport()
         let pump = GuestAudioPump(service: service, transport: transport)
         pump.start()
-        defer { pump.stop() }
 
         service.simulateCapture(samples: [], sampleRate: 48_000, channels: 2)
         #expect(pump.lastError == GuestAudioPlaybackPolicy.invalidBufferMessage)
@@ -492,14 +653,16 @@ struct GuestAudioPumpTests {
         #expect(transport.capturePushes.count == 1)
         #expect(pump.captureSubmissions == 1)
         #expect(pump.captureFramesSubmitted == 1)
+
+        await pump.stop()
+        #expect(!pump.isRunning)
     }
 
-    @Test func captureSkipsEmptyResampledOutputAndClampsOversizedBuffers() {
+    @Test func captureSkipsEmptyResampledOutputAndClampsOversizedBuffers() async {
         let service = captureService()
         let transport = FixtureGuestAudioSessionTransport()
         let pump = GuestAudioPump(service: service, transport: transport)
         pump.start()
-        defer { pump.stop() }
 
         service.simulateCapture(samples: [1, 2], sampleRate: 192_000, channels: 2)
         #expect(transport.capturePushes.isEmpty)
@@ -513,6 +676,9 @@ struct GuestAudioPumpTests {
         #expect(transport.capturePushes[0].hostPCM.count == 131_072 * 2 * 4)
         #expect(pump.captureSubmissions == 1)
         #expect(pump.captureFramesSubmitted == 131_072)
+
+        await pump.stop()
+        #expect(!pump.isRunning)
     }
 
     // MARK: - AppModel lifecycle

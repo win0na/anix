@@ -764,7 +764,7 @@ public final class AppModel {
         clearMediaIfRuntimeStopped()
         await configureGuestAudioForRuntime()
         refreshGuestAudio()
-        syncGuestAudioPump()
+        await syncGuestAudioPump()
     }
 
     private func handleRuntimeStateChange() async {
@@ -778,7 +778,7 @@ public final class AppModel {
         await refreshBackgroundKeepAlive()
         await configureGuestAudioForRuntime(force: true)
         refreshGuestAudio()
-        syncGuestAudioPump()
+        await syncGuestAudioPump()
     }
 
     public func startRuntime() async {
@@ -1259,23 +1259,26 @@ public final class AppModel {
     private func syncGuestAudioWithRuntimeState() async {
         await configureGuestAudioForRuntime()
         refreshGuestAudio()
-        syncGuestAudioPump()
+        await syncGuestAudioPump()
     }
 
     /// Starts or stops the pump to match the runtime and transport availability.
-    func syncGuestAudioPump() {
-        if runtimeState.isRunning, let guestAudioTransport {
-            if guestAudioPump == nil {
-                let pump = GuestAudioPump(
-                    service: guestAudio,
-                    transport: guestAudioTransport
-                )
-                guestAudioPump = pump
-                pump.start()
+    func syncGuestAudioPump() async {
+        while true {
+            if runtimeState.isRunning, let guestAudioTransport {
+                if guestAudioPump == nil {
+                    let pump = GuestAudioPump(
+                        service: guestAudio,
+                        transport: guestAudioTransport
+                    )
+                    guestAudioPump = pump
+                    pump.start()
+                }
+                return
             }
-        } else if let pump = guestAudioPump {
-            pump.stop()
+            guard let pump = guestAudioPump else { return }
             guestAudioPump = nil
+            await pump.stop()
         }
     }
 

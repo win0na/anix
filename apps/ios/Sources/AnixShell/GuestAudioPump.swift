@@ -11,10 +11,21 @@ public final class GuestAudioPump {
     private let maxPlaybackBytes: Int
 
     private var task: Task<Void, Never>?
+    private var pendingPlayback: PendingPlayback?
+    private var isPumping = false
+    private var runGeneration = 0
     private var appliedRoute: AnixAudioBridgeRoute?
     private var appliedInputAvailable: Bool?
     private var appliedPermission: AnixAudioBridgeMicPermission?
     private var appliedSessionState: AnixAudioBridgeSessionState?
+
+    /// At most one decoded playback buffer awaiting a successful schedule. It
+    /// is bounded by the single `readPlayback(maxBytes:)` call that produced
+    /// it.
+    private struct PendingPlayback {
+        let samples: [Float]
+        let frames: Int
+    }
 
     public private(set) var isRunning = false
     public private(set) var lastError: String?
@@ -53,6 +64,7 @@ public final class GuestAudioPump {
             while !Task.isCancelled {
                 guard let isRunning = self?.isRunning, isRunning else { return }
                 await self?.pumpOnce()
+                if Task.isCancelled { return }
                 do {
                     try await Task.sleep(for: interval)
                 } catch {
@@ -62,15 +74,24 @@ public final class GuestAudioPump {
         }
     }
 
-    /// Stops the pump task and removes the capture handler.
+    /// Stops the pump task, waits for any in-flight tick to finish, and
+    /// removes the capture handler.
     ///
-    /// The transport is intentionally left untouched; the session owns any
-    /// queued audio.
-    public func stop() {
+    /// Calling this before `start()` does nothing, so an externally installed
+    /// capture handler is left alone. The transport is intentionally left
+    /// untouched; the session owns any queued audio.
+    public func stop() async {
+        if !isRunning && task == nil {
+            return
+        }
         isRunning = false
-        task?.cancel()
+        runGeneration += 1
+        pendingPlayback = nil
+        let capturedTask = task
         task = nil
+        capturedTask?.cancel()
         service.setCaptureHandler(nil)
+        await capturedTask?.value
     }
 
     /// Runs one deterministic pump tick.
@@ -78,6 +99,10 @@ public final class GuestAudioPump {
     /// This can be called directly by tests even while the pump is stopped;
     /// the capture handler is still only installed by `start()`.
     public func pumpOnce() async {
+        guard !isPumping else { return }
+        isPumping = true
+        defer { isPumping = false }
+
         let state = service.state
         do {
             let route = Self.bridgeRoute(state.route)
@@ -105,27 +130,46 @@ public final class GuestAudioPump {
         }
 
         if state.isPlaybackRunning && state.isActive {
-            do {
-                let data = try transport.readPlayback(maxBytes: maxPlaybackBytes)
-                if !data.isEmpty {
-                    let samples = try Self.decodePlayback(data)
-                    try GuestAudioPlaybackPolicy.validatePlayback(
-                        samples: samples,
-                        sampleRate: GuestAudioPlaybackPolicy.hostSampleRate,
-                        channels: GuestAudioPlaybackPolicy.hostChannelCount
-                    )
-                    try await service.schedulePlayback(
-                        samples: samples,
-                        sampleRate: GuestAudioPlaybackPolicy.hostSampleRate,
-                        channels: GuestAudioPlaybackPolicy.hostChannelCount
-                    )
-                    playbackReads += 1
-                    playbackFramesScheduled +=
-                        samples.count / GuestAudioPlaybackPolicy.hostChannelCount
+            var pending = pendingPlayback
+            if pending == nil {
+                do {
+                    let data = try transport.readPlayback(maxBytes: maxPlaybackBytes)
+                    if !data.isEmpty {
+                        let samples = try Self.decodePlayback(data)
+                        try GuestAudioPlaybackPolicy.validatePlayback(
+                            samples: samples,
+                            sampleRate: GuestAudioPlaybackPolicy.hostSampleRate,
+                            channels: GuestAudioPlaybackPolicy.hostChannelCount
+                        )
+                        pending = PendingPlayback(
+                            samples: samples,
+                            frames: samples.count / GuestAudioPlaybackPolicy.hostChannelCount
+                        )
+                        pendingPlayback = pending
+                    }
+                } catch {
+                    pendingPlayback = nil
+                    lastError = Self.message(for: error)
+                    return
                 }
-            } catch {
-                lastError = Self.message(for: error)
-                return
+            }
+            if let pending {
+                let generation = runGeneration
+                do {
+                    try await service.schedulePlayback(
+                        samples: pending.samples,
+                        sampleRate: GuestAudioPlaybackPolicy.hostSampleRate,
+                        channels: GuestAudioPlaybackPolicy.hostChannelCount
+                    )
+                } catch {
+                    guard generation == runGeneration else { return }
+                    lastError = Self.message(for: error)
+                    return
+                }
+                guard generation == runGeneration else { return }
+                pendingPlayback = nil
+                playbackReads += 1
+                playbackFramesScheduled += pending.frames
             }
         }
 
