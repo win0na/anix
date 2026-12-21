@@ -38,6 +38,7 @@ public final class AppModel {
     private let widgetSnapshots: any WidgetSnapshotStoring
     private let widgetTimelineReloader: any WidgetTimelineReloading
     private let liveActivities: any LiveActivityServicing
+    public let mediaSession: any MediaSessionServicing
 
     // MARK: Launch and first-run state
 
@@ -135,7 +136,8 @@ public final class AppModel {
         notifications: any NotificationServicing = UnavailableNotificationService(),
         widgetSnapshots: any WidgetSnapshotStoring = UnavailableWidgetSnapshotStore(),
         widgetTimelineReloader: any WidgetTimelineReloading = UnavailableWidgetTimelineReloader(),
-        liveActivities: any LiveActivityServicing = UnavailableLiveActivityService()
+        liveActivities: any LiveActivityServicing = UnavailableLiveActivityService(),
+        mediaSession: any MediaSessionServicing = UnavailableMediaSessionService()
     ) {
         self.runtime = runtime
         self.bootstrap = bootstrap
@@ -162,6 +164,7 @@ public final class AppModel {
         self.widgetSnapshots = widgetSnapshots
         self.widgetTimelineReloader = widgetTimelineReloader
         self.liveActivities = liveActivities
+        self.mediaSession = mediaSession
         self.deviceKind = deviceKind
         self.biometricsEnabled = biometricsEnabled
         self.deviceHostName = deviceKind.defaultHostName
@@ -177,6 +180,11 @@ public final class AppModel {
             self.launchPhase = .desktop
             self.wizardState = .ready
             self.bootstrapState = .complete
+        }
+
+        self.nowPlaying = mediaSession.currentNowPlaying().map(MediaSessionPolicy.normalize)
+        mediaSession.setRemoteCommandHandler { [weak self] command in
+            self?.receiveMediaRemoteCommand(command)
         }
     }
 
@@ -685,6 +693,7 @@ public final class AppModel {
     public func refreshRuntimeStatus() async {
         runtimeState = await runtime.status()
         publishWidgetSnapshot()
+        clearMediaIfRuntimeStopped()
     }
 
     public func startRuntime() async {
@@ -693,6 +702,7 @@ public final class AppModel {
         } catch {
             runtimeState = .failed(error.localizedDescription)
             publishWidgetSnapshot()
+            clearMediaIfRuntimeStopped()
             return
         }
         await refreshRuntimeStatus()
@@ -704,6 +714,7 @@ public final class AppModel {
         } catch {
             runtimeState = .failed(error.localizedDescription)
             publishWidgetSnapshot()
+            clearMediaIfRuntimeStopped()
             return
         }
         await refreshRuntimeStatus()
@@ -717,6 +728,7 @@ public final class AppModel {
         } catch {
             runtimeState = .failed(error.localizedDescription)
             publishWidgetSnapshot()
+            clearMediaIfRuntimeStopped()
             return []
         }
         await refreshRuntimeStatus()
@@ -933,6 +945,112 @@ public final class AppModel {
             widgetSnapshotError = error.localizedDescription
         }
         widgetTimelineReloader.reload()
+    }
+
+    // MARK: Media session
+
+    public private(set) var nowPlaying: NowPlayingMetadata?
+    public private(set) var lastMediaRemoteCommand: MediaRemoteCommand?
+    public private(set) var mediaCommandHistory: [MediaRemoteCommand] = []
+    public private(set) var mediaSessionError: String?
+
+    /// Reloads Now Playing metadata from the media session service.
+    public func refreshMediaSession() {
+        nowPlaying = mediaSession.currentNowPlaying().map(MediaSessionPolicy.normalize)
+        if runtimeState.isRunning {
+            mediaSessionError = nil
+        } else {
+            clearMediaIfRuntimeStopped()
+        }
+    }
+
+    /// Publishes normalized metadata to the host Now Playing surface.
+    ///
+    /// A failed publish keeps the previous metadata and records the error.
+    @discardableResult
+    public func setNowPlaying(_ metadata: NowPlayingMetadata?) -> Bool {
+        guard let metadata else { return clearNowPlaying() }
+        let normalized = MediaSessionPolicy.normalize(metadata)
+        do {
+            try mediaSession.update(normalized)
+            nowPlaying = normalized
+            mediaSessionError = nil
+            return true
+        } catch {
+            mediaSessionError = mediaErrorMessage(error)
+            return false
+        }
+    }
+
+    /// Clears the host Now Playing surface.
+    ///
+    /// The local model drops stale metadata even when the service fails to
+    /// clear, so a stopped runtime never keeps showing old media.
+    @discardableResult
+    public func clearNowPlaying() -> Bool {
+        do {
+            try mediaSession.update(nil)
+            nowPlaying = nil
+            mediaSessionError = nil
+            return true
+        } catch {
+            nowPlaying = nil
+            mediaSessionError = mediaErrorMessage(error)
+            return false
+        }
+    }
+
+    /// Applies a remote command to the current metadata and records it.
+    public func receiveMediaRemoteCommand(_ command: MediaRemoteCommand) {
+        lastMediaRemoteCommand = command
+        mediaCommandHistory.append(command)
+        if mediaCommandHistory.count > MediaSessionPolicy.maxCommandHistoryEntries {
+            mediaCommandHistory.removeFirst(
+                mediaCommandHistory.count - MediaSessionPolicy.maxCommandHistoryEntries
+            )
+        }
+        guard let current = nowPlaying else { return }
+
+        var updated = current
+        switch command {
+        case .play:
+            updated.playbackState = .playing
+        case .pause:
+            updated.playbackState = .paused
+        case .togglePlayPause:
+            updated.playbackState = updated.playbackState == .playing ? .paused : .playing
+        case .nextTrack, .previousTrack:
+            return
+        case .seek(let position):
+            if position.isFinite, position >= 0 {
+                if let duration = updated.duration, duration.isFinite, duration > 0 {
+                    updated.elapsedTime = min(position, duration)
+                } else {
+                    updated.elapsedTime = position
+                }
+            } else {
+                updated.elapsedTime = 0
+            }
+        }
+
+        let normalized = MediaSessionPolicy.normalize(updated)
+        do {
+            try mediaSession.update(normalized)
+            nowPlaying = normalized
+            mediaSessionError = nil
+        } catch {
+            mediaSessionError = mediaErrorMessage(error)
+        }
+    }
+
+    private func mediaErrorMessage(_ error: any Error) -> String {
+        (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+    }
+
+    private func clearMediaIfRuntimeStopped() {
+        guard !runtimeState.isRunning else { return }
+        guard nowPlaying != nil || mediaSession.currentNowPlaying() != nil else { return }
+        _ = clearNowPlaying()
     }
 
     // MARK: Clock

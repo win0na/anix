@@ -37,7 +37,8 @@ enum AppContainer {
             notifications: SystemNotificationService(),
             widgetSnapshots: WidgetSnapshotStore(),
             widgetTimelineReloader: SystemWidgetTimelineReloader(),
-            liveActivities: SystemLiveActivityService()
+            liveActivities: SystemLiveActivityService(),
+            mediaSession: SystemMediaSessionService()
         )
     }
 }

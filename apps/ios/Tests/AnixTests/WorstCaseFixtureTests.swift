@@ -39,6 +39,15 @@ struct WorstCaseFixtureTests {
         let clipboardText = fixtures.clipboard.clipboardText()
         #expect(clipboardText == "anix fixture clipboard")
 
+        let nowPlaying = try #require(model.nowPlaying)
+        #expect(nowPlaying.title == "Northwind Systems Theme")
+        #expect(nowPlaying.artist == "Aleksandra Wiśniewska-Kowalczyk")
+        #expect(nowPlaying.album == "Guest Sessions")
+        #expect(nowPlaying.duration == 245)
+        #expect(nowPlaying.elapsedTime == 73)
+        #expect(nowPlaying.playbackState == .playing)
+        #expect(fixtures.mediaSession.currentNowPlaying() == nowPlaying)
+
         let documents = try await fixtures.fileBrowser.listDirectory("/home/guest/Documents")
         #expect(
             !documents.contains {
@@ -105,6 +114,16 @@ struct WorstCaseFixtureTests {
         let clipboardText = fixtures.clipboard.clipboardText()
         #expect((clipboardText?.count ?? 0) > 100)
         #expect(clipboardText?.contains("研究と開発") == true)
+
+        let nowPlaying = try #require(model.nowPlaying)
+        #expect(nowPlaying.title.count == MediaSessionPolicy.maxTitleLength)
+        #expect(nowPlaying.artist.count == MediaSessionPolicy.maxArtistLength)
+        #expect(nowPlaying.album?.count == MediaSessionPolicy.maxAlbumLength)
+        #expect(nowPlaying.id.count == MediaSessionPolicy.maxIDLength)
+        #expect(nowPlaying.duration == 2 * 3600 + 45)
+        #expect(nowPlaying.elapsedTime == 95)
+        #expect(nowPlaying.playbackState == .paused)
+        #expect(fixtures.mediaSession.currentNowPlaying() == nowPlaying)
 
         let documents = try await fixtures.fileBrowser.listDirectory("/home/guest/Documents")
         let documentNames = Set(documents.map(\.name))

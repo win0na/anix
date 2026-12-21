@@ -915,6 +915,110 @@ final class AnixUITests: XCTestCase {
         XCTAssertTrue(appGroups.label.contains("App container only"))
     }
 
+    func testMediaSession() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-anixFixture", "-anixSkipBootstrap", "-anixFixtureInventory"]
+        app.launch()
+        XCTAssertTrue(
+            app.staticTexts["Workspaces"].waitForExistence(timeout: 20),
+            "the shell did not appear"
+        )
+
+        _ = openManagementSidebar(in: app)
+        func scrollPanelUp() {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.72))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.32))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+
+        let mediaLink = app.buttons["management-media"]
+        var swipes = 0
+        while !mediaLink.exists && swipes < 8 {
+            scrollPanelUp()
+            swipes += 1
+            _ = mediaLink.waitForExistence(timeout: 2)
+        }
+        XCTAssertTrue(mediaLink.exists, "the media link did not appear")
+        while !mediaLink.isHittable && swipes < 12 {
+            scrollPanelUp()
+            swipes += 1
+            _ = mediaLink.waitForExistence(timeout: 1)
+        }
+        XCTAssertTrue(mediaLink.isHittable, "the media link stayed offscreen")
+        mediaLink.tap()
+
+        XCTAssertTrue(
+            app.navigationBars["Media"].waitForExistence(timeout: 20),
+            "the media view did not open"
+        )
+
+        let title = app.staticTexts["media-title"]
+        XCTAssertTrue(
+            title.waitForExistence(timeout: 10),
+            "the fixture now playing title did not appear"
+        )
+        XCTAssertEqual(title.label, "Northwind Systems Theme")
+
+        let state = app.descendants(matching: .any)
+            .matching(identifier: "media-state")
+            .firstMatch
+        XCTAssertTrue(
+            state.waitForExistence(timeout: 10),
+            "the media playback state did not appear"
+        )
+        XCTAssertEqual(state.label, "Playing")
+
+        let toggle = app.buttons["media-toggle-play"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 10), "the play pause button did not appear")
+        toggle.tap()
+
+        let paused = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == %@", "Paused"),
+            object: state
+        )
+        XCTAssertEqual(
+            XCTWaiter().wait(for: [paused], timeout: 10),
+            .completed,
+            "the media playback state did not pause"
+        )
+
+        let lastCommand = app.descendants(matching: .any)
+            .matching(identifier: "media-last-command")
+            .firstMatch
+        XCTAssertTrue(
+            lastCommand.waitForExistence(timeout: 10),
+            "the remote command record did not appear"
+        )
+        XCTAssertTrue(
+            lastCommand.label.contains("Toggle Play/Pause"),
+            "the remote command record did not name the toggle command: \(lastCommand.label)"
+        )
+
+        let mediaAttachment = XCTAttachment(screenshot: app.screenshot())
+        mediaAttachment.name = "media-session"
+        mediaAttachment.lifetime = .keepAlways
+        add(mediaAttachment)
+
+        let clear = app.buttons["media-clear"]
+        XCTAssertTrue(clear.waitForExistence(timeout: 10), "the clear now playing button did not appear")
+        var clearSwipes = 0
+        while !clear.isHittable && clearSwipes < 10 {
+            scrollPanelUp()
+            clearSwipes += 1
+            _ = clear.waitForExistence(timeout: 1)
+        }
+        XCTAssertTrue(clear.isHittable, "the clear now playing button stayed offscreen")
+        clear.tap()
+
+        let empty = app.descendants(matching: .any)
+            .matching(identifier: "media-empty")
+            .firstMatch
+        XCTAssertTrue(
+            empty.waitForExistence(timeout: 10),
+            "the empty media state did not appear after clearing"
+        )
+    }
+
     func testWorstCaseLayout() throws {
         let app = XCUIApplication()
         app.launchArguments = [

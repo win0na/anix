@@ -20,6 +20,7 @@ struct ManagementSidebar: View {
                 filesSection
                 clipboardSection
                 notificationsSection
+                mediaSection
                 auditSection
             }
             .navigationTitle("Management")
@@ -208,6 +209,17 @@ struct ManagementSidebar: View {
                 Label("Notifications", systemImage: "bell")
             }
             .accessibilityIdentifier("management-notifications")
+        }
+    }
+
+    private var mediaSection: some View {
+        Section("Media") {
+            NavigationLink {
+                MediaSessionView()
+            } label: {
+                Label("Now Playing", systemImage: "music.note")
+            }
+            .accessibilityIdentifier("management-media")
         }
     }
 

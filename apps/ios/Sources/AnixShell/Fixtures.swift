@@ -2007,6 +2007,60 @@ public final class FixtureLiveActivityService: LiveActivityServicing {
     }
 }
 
+// MARK: - Media session
+
+/// Deterministic media session service for tests and debug runs.
+///
+/// Seeds normalized Now Playing metadata, records every update, and can fail
+/// updates without touching MediaPlayer.
+@MainActor
+public final class FixtureMediaSessionService: MediaSessionServicing {
+    public var failsUpdate: Bool
+    public let failureMessage: String
+    public private(set) var updateCount = 0
+    public private(set) var updates: [NowPlayingMetadata?] = []
+    public private(set) var lastFailure: (any Error)?
+
+    private var current: NowPlayingMetadata?
+    private var handler: (@MainActor @Sendable (MediaRemoteCommand) -> Void)?
+
+    public init(
+        nowPlaying: NowPlayingMetadata? = nil,
+        failsUpdate: Bool = false,
+        failureMessage: String = "The fixture media session update failed."
+    ) {
+        self.failsUpdate = failsUpdate
+        self.failureMessage = failureMessage
+        self.current = nowPlaying.map(MediaSessionPolicy.normalize)
+    }
+
+    public func currentNowPlaying() -> NowPlayingMetadata? {
+        current
+    }
+
+    public func update(_ metadata: NowPlayingMetadata?) throws {
+        updateCount += 1
+        if failsUpdate {
+            let error = AnixServiceError(failureMessage)
+            lastFailure = error
+            throw error
+        }
+        let normalized = metadata.map(MediaSessionPolicy.normalize)
+        updates.append(normalized)
+        current = normalized
+    }
+
+    public func setRemoteCommandHandler(
+        _ handler: (@MainActor @Sendable (MediaRemoteCommand) -> Void)?
+    ) {
+        self.handler = handler
+    }
+
+    public func simulateRemoteCommand(_ command: MediaRemoteCommand) {
+        handler?(command)
+    }
+}
+
 // MARK: - Container
 
 /// Wires fixture services from debug launch arguments.
@@ -2036,11 +2090,13 @@ public struct FixtureContainer {
     public let capabilities: FixtureCapabilityProbe
     public let accountDefaults: FixtureAccountDefaultsStore
     public let liveActivities: FixtureLiveActivityService
+    public let mediaSession: FixtureMediaSessionService
 
     public init(
         arguments: [String] = ProcessInfo.processInfo.arguments,
         clock: FixtureClock = FixtureClock(),
-        liveActivities: FixtureLiveActivityService = FixtureLiveActivityService()
+        liveActivities: FixtureLiveActivityService = FixtureLiveActivityService(),
+        mediaSession: FixtureMediaSessionService? = nil
     ) {
         let options = LaunchOptions(arguments: arguments)
         self.options = options
@@ -2125,6 +2181,16 @@ public struct FixtureContainer {
             )
         )
         self.liveActivities = liveActivities
+        let initialNowPlaying: NowPlayingMetadata?
+        if options.worstCase {
+            initialNowPlaying = Self.makeWorstCaseNowPlaying()
+        } else if options.skipBootstrap {
+            initialNowPlaying = Self.makeFixtureNowPlaying()
+        } else {
+            initialNowPlaying = nil
+        }
+        self.mediaSession = mediaSession
+            ?? FixtureMediaSessionService(nowPlaying: initialNowPlaying)
     }
 
     public func makeModel() -> AppModel {
@@ -2168,7 +2234,8 @@ public struct FixtureContainer {
             notifications: notifications,
             widgetSnapshots: UnavailableWidgetSnapshotStore(),
             widgetTimelineReloader: UnavailableWidgetTimelineReloader(),
-            liveActivities: liveActivities
+            liveActivities: liveActivities,
+            mediaSession: mediaSession
         )
 
         if options.skipBootstrap {
@@ -2262,6 +2329,33 @@ public struct FixtureContainer {
             id: "fixture-worst-case-config",
             displayName: "Northwind Industries Holdings — Production Workstations Policy Configuration 2026",
             location: "file:///Users/aleksandra/Library/Mobile%20Documents/com~apple~CloudDocs/anix-configurations/production/wiśniewska-kowalczyk-workstations"
+        )
+    }
+
+    private static func makeFixtureNowPlaying() -> NowPlayingMetadata {
+        NowPlayingMetadata(
+            id: "fixture-northwind-theme",
+            title: "Northwind Systems Theme",
+            artist: "Aleksandra Wiśniewska-Kowalczyk",
+            album: "Guest Sessions",
+            duration: 245,
+            elapsedTime: 73,
+            playbackState: .playing
+        )
+    }
+
+    private static func makeWorstCaseNowPlaying() -> NowPlayingMetadata {
+        NowPlayingMetadata(
+            id: "fixture-worst-case-track-" + String(repeating: "northwind-", count: 16),
+            title: "Northwind Industries Holdings — Production Workstations Policy Configuration 2026 Q4: 研究と開発 🚀 launch checklist ✅ — "
+                + String(repeating: "production review ", count: 4),
+            artist: "Aleksandra Wiśniewska-Kowalczyk & The Northwind Production Workstation Ensemble — 研究と開発 🚀 "
+                + String(repeating: "featuring guest artists ", count: 4),
+            album: "Guest Sessions from the Northwind Production Cluster — Complete Archive Edition 2026 "
+                + String(repeating: "deluxe remastered ", count: 4),
+            duration: 2 * 3600 + 45,
+            elapsedTime: 95,
+            playbackState: .paused
         )
     }
 
