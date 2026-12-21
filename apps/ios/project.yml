@@ -35,12 +35,17 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         LIBRARY_SEARCH_PATHS: $(SRCROOT)/RustLib
         SWIFT_INCLUDE_PATHS: $(SRCROOT)/Sources/AnixCore/Generated
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/AnixCore/AnixCore-Bridging.h
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) ANIX_IOS_FFI"
   AnixShell:
     type: framework
     platform: iOS
     sources:
       - path: Sources/AnixShell
       - path: Shared
+    dependencies:
+      - target: AnixCore
+        embed: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: moe.winona.anix.shell

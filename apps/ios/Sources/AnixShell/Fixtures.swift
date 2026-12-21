@@ -1,4 +1,5 @@
 #if DEBUG
+import AnixCore
 import Foundation
 
 // Deterministic doubles for unit tests and simulator UI runs. Every fixture
@@ -2519,6 +2520,119 @@ public final class FixtureGuestAudioService: GuestAudioServicing {
     }
 }
 
+/// One capture buffer pushed to the fixture session audio transport.
+public struct FixtureCapturePush: Equatable, Sendable {
+    public let hostPCM: Data
+    public let guestSampleRate: UInt32
+    public let guestChannels: UInt8
+    public let guestFormat: AnixAudioBridgeSampleFormat
+
+    public init(
+        hostPCM: Data,
+        guestSampleRate: UInt32,
+        guestChannels: UInt8,
+        guestFormat: AnixAudioBridgeSampleFormat
+    ) {
+        self.hostPCM = hostPCM
+        self.guestSampleRate = guestSampleRate
+        self.guestChannels = guestChannels
+        self.guestFormat = guestFormat
+    }
+}
+
+/// Deterministic session audio transport for tests and debug runs.
+@MainActor
+public final class FixtureGuestAudioSessionTransport: AnixSessionAudioTransporting {
+    public var playbackChunks: [Data]
+    public var failApply: Bool
+    public var failRead: Bool
+    public var failCapture: Bool
+    public var errorMessage: String
+
+    public private(set) var appliedRoutes: [AnixAudioBridgeRoute] = []
+    public private(set) var inputAvailableValues: [Bool] = []
+    public private(set) var appliedPermissions: [AnixAudioBridgeMicPermission] = []
+    public private(set) var appliedStates: [AnixAudioBridgeSessionState] = []
+    public private(set) var clearCount = 0
+    public private(set) var capturePushes: [FixtureCapturePush] = []
+    public private(set) var readCount = 0
+    public private(set) var readMaxBytes: [Int] = []
+
+    public init(
+        playbackChunks: [Data] = [],
+        failApply: Bool = false,
+        failRead: Bool = false,
+        failCapture: Bool = false,
+        errorMessage: String = "Fixture audio transport failed."
+    ) {
+        self.playbackChunks = playbackChunks
+        self.failApply = failApply
+        self.failRead = failRead
+        self.failCapture = failCapture
+        self.errorMessage = errorMessage
+    }
+
+    public func setOutputRoute(
+        _ route: AnixAudioBridgeRoute,
+        inputAvailable: Bool
+    ) throws {
+        if failApply {
+            throw AnixServiceError(errorMessage)
+        }
+        appliedRoutes.append(route)
+        inputAvailableValues.append(inputAvailable)
+    }
+
+    public func setMicrophonePermission(
+        _ permission: AnixAudioBridgeMicPermission
+    ) throws {
+        if failApply {
+            throw AnixServiceError(errorMessage)
+        }
+        appliedPermissions.append(permission)
+    }
+
+    public func setSessionState(_ state: AnixAudioBridgeSessionState) throws {
+        if failApply {
+            throw AnixServiceError(errorMessage)
+        }
+        appliedStates.append(state)
+    }
+
+    public func clear() throws {
+        clearCount += 1
+    }
+
+    public func readPlayback(maxBytes: Int) throws -> Data {
+        readCount += 1
+        readMaxBytes.append(maxBytes)
+        if failRead {
+            throw AnixServiceError(errorMessage)
+        }
+        guard !playbackChunks.isEmpty else { return Data() }
+        return playbackChunks.removeFirst()
+    }
+
+    public func pushCapture(
+        hostPCM: Data,
+        guestSampleRate: UInt32,
+        guestChannels: UInt8,
+        guestFormat: AnixAudioBridgeSampleFormat
+    ) throws {
+        if failCapture {
+            throw AnixServiceError(errorMessage)
+        }
+        capturePushes.append(
+            FixtureCapturePush(
+                hostPCM: hostPCM,
+                guestSampleRate: guestSampleRate,
+                guestChannels: guestChannels,
+                guestFormat: guestFormat
+            )
+        )
+    }
+}
+
 // MARK: - Container
 
 /// Wires fixture services from debug launch arguments.
@@ -2551,6 +2665,7 @@ public struct FixtureContainer {
     public let mediaSession: FixtureMediaSessionService
     public let backgroundKeepAlive: FixtureBackgroundKeepAliveService
     public let guestAudio: FixtureGuestAudioService
+    public let guestAudioTransport: FixtureGuestAudioSessionTransport
 
     public init(
         arguments: [String] = ProcessInfo.processInfo.arguments,
@@ -2558,11 +2673,13 @@ public struct FixtureContainer {
         liveActivities: FixtureLiveActivityService = FixtureLiveActivityService(),
         mediaSession: FixtureMediaSessionService? = nil,
         backgroundKeepAlive: FixtureBackgroundKeepAliveService = FixtureBackgroundKeepAliveService(),
-        guestAudio: FixtureGuestAudioService = FixtureGuestAudioService()
+        guestAudio: FixtureGuestAudioService = FixtureGuestAudioService(),
+        runtime: FixtureRuntimeController = FixtureRuntimeController(),
+        guestAudioTransport: FixtureGuestAudioSessionTransport = FixtureGuestAudioSessionTransport()
     ) {
         let options = LaunchOptions(arguments: arguments)
         self.options = options
-        self.runtime = FixtureRuntimeController()
+        self.runtime = runtime
         self.bootstrap = FixtureBootstrapService()
         self.secrets = FixtureSecretsBroker(state: options.skipBootstrap ? .present : .missing)
         let activeRepository: ConfigRepositorySummary?
@@ -2655,6 +2772,7 @@ public struct FixtureContainer {
             ?? FixtureMediaSessionService(nowPlaying: initialNowPlaying)
         self.backgroundKeepAlive = backgroundKeepAlive
         self.guestAudio = guestAudio
+        self.guestAudioTransport = guestAudioTransport
     }
 
     public func makeModel() -> AppModel {
@@ -2701,7 +2819,8 @@ public struct FixtureContainer {
             liveActivities: liveActivities,
             mediaSession: mediaSession,
             backgroundKeepAlive: backgroundKeepAlive,
-            guestAudio: guestAudio
+            guestAudio: guestAudio,
+            guestAudioTransport: guestAudioTransport
         )
 
         if options.skipBootstrap {

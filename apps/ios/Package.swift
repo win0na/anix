@@ -12,10 +12,20 @@ let package = Package(
     ],
     targets: [
         // The Generated directory holds UniFFI output that XcodeGen compiles
-        // through its own module map.
-        .target(name: "AnixCore", exclude: ["Generated"]),
+        // through its own module map. SwiftPM cannot build the C shim or the
+        // Xcode bridging header, so exclude them on this platform.
+        .target(
+            name: "AnixCore",
+            exclude: [
+                "Generated",
+                "AnixSessionAudioShim.c",
+                "AnixSessionAudioShim.h",
+                "AnixCore-Bridging.h",
+            ]
+        ),
         .target(
             name: "AnixShell",
+            dependencies: ["AnixCore"],
             path: ".",
             sources: ["Sources/AnixShell", "Shared"]
         ),

@@ -1,3 +1,4 @@
+import AnixCore
 import Foundation
 import Observation
 
@@ -41,6 +42,7 @@ public final class AppModel {
     public let mediaSession: any MediaSessionServicing
     private let backgroundKeepAlive: any BackgroundKeepAliveServicing
     public let guestAudio: any GuestAudioServicing
+    public let guestAudioTransport: (any AnixSessionAudioTransporting)?
 
     // MARK: Launch and first-run state
 
@@ -108,6 +110,7 @@ public final class AppModel {
 
     /// The latest published guest audio bridge state.
     public private(set) var guestAudioState: GuestAudioState
+    private var guestAudioPump: GuestAudioPump?
 
     // MARK: Workspaces
 
@@ -156,7 +159,8 @@ public final class AppModel {
         liveActivities: any LiveActivityServicing = UnavailableLiveActivityService(),
         mediaSession: any MediaSessionServicing = UnavailableMediaSessionService(),
         backgroundKeepAlive: any BackgroundKeepAliveServicing = UnavailableBackgroundKeepAliveService(),
-        guestAudio: any GuestAudioServicing = UnavailableGuestAudioService()
+        guestAudio: any GuestAudioServicing = UnavailableGuestAudioService(),
+        guestAudioTransport: (any AnixSessionAudioTransporting)? = nil
     ) {
         self.runtime = runtime
         self.bootstrap = bootstrap
@@ -186,6 +190,7 @@ public final class AppModel {
         self.mediaSession = mediaSession
         self.backgroundKeepAlive = backgroundKeepAlive
         self.guestAudio = guestAudio
+        self.guestAudioTransport = guestAudioTransport
         self.guestAudioState = guestAudio.state
         self.deviceKind = deviceKind
         self.biometricsEnabled = biometricsEnabled
@@ -748,6 +753,7 @@ public final class AppModel {
         publishWidgetSnapshot()
         clearMediaIfRuntimeStopped()
         refreshGuestAudio()
+        syncGuestAudioPump()
     }
 
     public func startRuntime() async {
@@ -757,6 +763,8 @@ public final class AppModel {
             runtimeState = .failed(error.localizedDescription)
             publishWidgetSnapshot()
             clearMediaIfRuntimeStopped()
+            refreshGuestAudio()
+            syncGuestAudioPump()
             await stopBackgroundKeepAlive(success: false)
             await refreshBackgroundKeepAlive()
             return
@@ -772,6 +780,8 @@ public final class AppModel {
             runtimeState = .failed(error.localizedDescription)
             publishWidgetSnapshot()
             clearMediaIfRuntimeStopped()
+            refreshGuestAudio()
+            syncGuestAudioPump()
             await stopBackgroundKeepAlive(success: false)
             await refreshBackgroundKeepAlive()
             return
@@ -785,10 +795,13 @@ public final class AppModel {
     public func resetRuntime() async -> [GuestWindowID] {
         do {
             try await runtime.reset()
+            runtimeState = .stopped
         } catch {
             runtimeState = .failed(error.localizedDescription)
             publishWidgetSnapshot()
             clearMediaIfRuntimeStopped()
+            refreshGuestAudio()
+            syncGuestAudioPump()
             await stopBackgroundKeepAlive(success: false)
             await refreshBackgroundKeepAlive()
             return []
@@ -1118,9 +1131,36 @@ public final class AppModel {
 
     // MARK: Guest audio
 
+    /// Whether the guest audio pump is currently draining the session transport.
+    public var isGuestAudioPumpRunning: Bool {
+        guestAudioPump?.isRunning ?? false
+    }
+
+    /// The most recent error reported by the guest audio pump.
+    public var lastGuestAudioPumpError: String? {
+        guestAudioPump?.lastError
+    }
+
     /// Reloads the published guest audio state from the audio service.
     public func refreshGuestAudio() {
         guestAudioState = guestAudio.state
+    }
+
+    /// Starts or stops the pump to match the runtime and transport availability.
+    func syncGuestAudioPump() {
+        if runtimeState.isRunning, let guestAudioTransport {
+            if guestAudioPump == nil {
+                let pump = GuestAudioPump(
+                    service: guestAudio,
+                    transport: guestAudioTransport
+                )
+                guestAudioPump = pump
+                pump.start()
+            }
+        } else if let pump = guestAudioPump {
+            pump.stop()
+            guestAudioPump = nil
+        }
     }
 
     /// Toggles guest playback and republishes the service state.
