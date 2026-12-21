@@ -32,6 +32,15 @@ public protocol RuntimeControlling: Sendable {
     /// Checkpoints guest state and releases guest file locks before the app is
     /// suspended. Called when every connected scene is in the background.
     func prepareForBackground() async
+
+    /// Resumes guest state after a checkpoint when the app returns to the
+    /// foreground.
+    func resumeAfterBackground() async
+}
+
+public extension RuntimeControlling {
+    /// Default no-op for controllers that do not suspend guest state.
+    func resumeAfterBackground() async {}
 }
 
 // MARK: - Bootstrap

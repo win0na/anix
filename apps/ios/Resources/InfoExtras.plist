@@ -20,8 +20,13 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+		<string>processing</string>
 	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>anix uses the microphone to bridge guest audio capture when you enable it.</string>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>moe.winona.anix.continuedProcessing.*</string>
+	</array>
 </dict>
 </plist>

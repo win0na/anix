@@ -39,6 +39,7 @@ public final class AppModel {
     private let widgetTimelineReloader: any WidgetTimelineReloading
     private let liveActivities: any LiveActivityServicing
     public let mediaSession: any MediaSessionServicing
+    private let backgroundKeepAlive: any BackgroundKeepAliveServicing
 
     // MARK: Launch and first-run state
 
@@ -91,6 +92,15 @@ public final class AppModel {
     public private(set) var currentTime: Date
     public private(set) var lastCheckpointAt: Date?
     public private(set) var fileLocksReleased = false
+    public private(set) var backgroundKeepAlivePhase: BackgroundKeepAlivePhase = .inactive
+    private var isStartingBackgroundKeepAlive = false
+    private var backgroundKeepAliveGeneration = 0
+    private var isCheckpointingForBackground = false
+
+    /// The failure message when the background keep alive task failed to start.
+    public var backgroundKeepAliveError: String? {
+        backgroundKeepAlivePhase.errorMessage
+    }
 
     // MARK: Workspaces
 
@@ -137,7 +147,8 @@ public final class AppModel {
         widgetSnapshots: any WidgetSnapshotStoring = UnavailableWidgetSnapshotStore(),
         widgetTimelineReloader: any WidgetTimelineReloading = UnavailableWidgetTimelineReloader(),
         liveActivities: any LiveActivityServicing = UnavailableLiveActivityService(),
-        mediaSession: any MediaSessionServicing = UnavailableMediaSessionService()
+        mediaSession: any MediaSessionServicing = UnavailableMediaSessionService(),
+        backgroundKeepAlive: any BackgroundKeepAliveServicing = UnavailableBackgroundKeepAliveService()
     ) {
         self.runtime = runtime
         self.bootstrap = bootstrap
@@ -165,6 +176,7 @@ public final class AppModel {
         self.widgetTimelineReloader = widgetTimelineReloader
         self.liveActivities = liveActivities
         self.mediaSession = mediaSession
+        self.backgroundKeepAlive = backgroundKeepAlive
         self.deviceKind = deviceKind
         self.biometricsEnabled = biometricsEnabled
         self.deviceHostName = deviceKind.defaultHostName
@@ -185,6 +197,10 @@ public final class AppModel {
         self.nowPlaying = mediaSession.currentNowPlaying().map(MediaSessionPolicy.normalize)
         mediaSession.setRemoteCommandHandler { [weak self] command in
             self?.receiveMediaRemoteCommand(command)
+        }
+        backgroundKeepAlive.setEventHandler { [weak self] event in
+            guard let self else { return }
+            await self.handleBackgroundKeepAliveEvent(event)
         }
     }
 
@@ -247,6 +263,7 @@ public final class AppModel {
             await refreshSopsRecipients()
             await refreshHosts()
             await refreshRuntimeStatus()
+            await refreshBackgroundKeepAlive()
         case .wizard:
             break
         }
@@ -686,6 +703,7 @@ public final class AppModel {
         launchPhase = .desktop
         await refreshHosts()
         await refreshRuntimeStatus()
+        await refreshBackgroundKeepAlive()
     }
 
     // MARK: Runtime
@@ -703,9 +721,12 @@ public final class AppModel {
             runtimeState = .failed(error.localizedDescription)
             publishWidgetSnapshot()
             clearMediaIfRuntimeStopped()
+            await stopBackgroundKeepAlive(success: false)
+            await refreshBackgroundKeepAlive()
             return
         }
         await refreshRuntimeStatus()
+        await refreshBackgroundKeepAlive()
     }
 
     public func stopRuntime() async {
@@ -715,9 +736,12 @@ public final class AppModel {
             runtimeState = .failed(error.localizedDescription)
             publishWidgetSnapshot()
             clearMediaIfRuntimeStopped()
+            await stopBackgroundKeepAlive(success: false)
+            await refreshBackgroundKeepAlive()
             return
         }
         await refreshRuntimeStatus()
+        await refreshBackgroundKeepAlive()
     }
 
     /// Resets the guest and returns the window IDs whose scenes should close.
@@ -729,9 +753,12 @@ public final class AppModel {
             runtimeState = .failed(error.localizedDescription)
             publishWidgetSnapshot()
             clearMediaIfRuntimeStopped()
+            await stopBackgroundKeepAlive(success: false)
+            await refreshBackgroundKeepAlive()
             return []
         }
         await refreshRuntimeStatus()
+        await refreshBackgroundKeepAlive()
 
         var stopped: [GuestWindowID] = []
         for workspaceIndex in workspaces.indices {
@@ -1059,6 +1086,95 @@ public final class AppModel {
         currentTime = clock.now
     }
 
+    // MARK: Background keepalive
+
+    /// Starts or stops host continued processing to match the current
+    /// foreground phase, runtime state, settings, and capability.
+    public func refreshBackgroundKeepAlive() async {
+        guard runtimeState.isRunning else {
+            await stopBackgroundKeepAlive(success: true)
+            return
+        }
+        guard appliedPhase != .background else { return }
+
+        let settings: RuntimeSettings
+        do {
+            settings = try await runtimeSettings.loadSettings()
+        } catch {
+            await stopBackgroundKeepAlive(success: true)
+            backgroundKeepAlivePhase = .failed(mediaErrorMessage(error))
+            return
+        }
+        let statuses = await capabilities.probe()
+        let capability = statuses[.backgroundKeepAlive] ?? .unavailable(
+            reason: "Background keep alive capability was not reported."
+        )
+        guard BackgroundKeepAlivePolicy.shouldStartContinuedProcessing(
+            settings: settings,
+            capability: capability,
+            runtimeState: runtimeState
+        ) else {
+            await stopBackgroundKeepAlive(success: true)
+            return
+        }
+        guard backgroundKeepAlivePhase != .active, !isStartingBackgroundKeepAlive else { return }
+        isStartingBackgroundKeepAlive = true
+        let generation = backgroundKeepAliveGeneration
+        defer { isStartingBackgroundKeepAlive = false }
+        do {
+            try await backgroundKeepAlive.start(
+                title: BackgroundKeepAlivePolicy.continuedProcessingTitle,
+                subtitle: BackgroundKeepAlivePolicy.continuedProcessingSubtitle
+            )
+            if generation == backgroundKeepAliveGeneration,
+               runtimeState.isRunning,
+               appliedPhase != .background {
+                backgroundKeepAlivePhase = .active
+            } else {
+                await backgroundKeepAlive.stop(success: true)
+                backgroundKeepAlivePhase = .inactive
+            }
+        } catch {
+            backgroundKeepAlivePhase = .failed(mediaErrorMessage(error))
+        }
+    }
+
+    private func stopBackgroundKeepAlive(success: Bool) async {
+        backgroundKeepAliveGeneration &+= 1
+        guard backgroundKeepAlivePhase == .active else { return }
+        backgroundKeepAlivePhase = .inactive
+        await backgroundKeepAlive.stop(success: success)
+    }
+
+    private func handleBackgroundKeepAliveEvent(_ event: BackgroundKeepAliveEvent) async {
+        switch event {
+        case .expired:
+            guard backgroundKeepAlivePhase == .active else { return }
+            backgroundKeepAlivePhase = .expired
+            if appliedPhase == .background {
+                await checkpointForBackground()
+            } else {
+                await refreshBackgroundKeepAlive()
+            }
+        }
+    }
+
+    private func checkpointForBackground() async {
+        guard appliedPhase == .background,
+              !fileLocksReleased,
+              !isCheckpointingForBackground else { return }
+        isCheckpointingForBackground = true
+        await runtime.prepareForBackground()
+        isCheckpointingForBackground = false
+        lastCheckpointAt = clock.now
+        fileLocksReleased = true
+        if appliedPhase != .background {
+            await runtime.resumeAfterBackground()
+            fileLocksReleased = false
+            await refreshBackgroundKeepAlive()
+        }
+    }
+
     // MARK: Scene lifecycle
 
     /// Records one scene's phase and applies the aggregate when it changes.
@@ -1091,12 +1207,17 @@ public final class AppModel {
         appliedPhase = aggregate
 
         switch aggregate {
-        case .active, .inactive:
-            fileLocksReleased = false
+        case .active:
+            if fileLocksReleased {
+                await runtime.resumeAfterBackground()
+                fileLocksReleased = false
+            }
+            await refreshBackgroundKeepAlive()
+        case .inactive:
+            break
         case .background:
-            await runtime.prepareForBackground()
-            lastCheckpointAt = clock.now
-            fileLocksReleased = true
+            guard backgroundKeepAlivePhase != .active else { return }
+            await checkpointForBackground()
         }
     }
 

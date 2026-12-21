@@ -3,6 +3,7 @@ import SwiftUI
 
 @main
 struct AnixApp: App {
+    @UIApplicationDelegateAdaptor(AnixAppDelegate.self) private var appDelegate
     @State private var model = AppContainer.makeModel()
 
     var body: some Scene {

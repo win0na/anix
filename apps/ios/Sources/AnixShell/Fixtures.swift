@@ -70,6 +70,7 @@ public actor FixtureRuntimeController: RuntimeControlling {
     public private(set) var stopCount = 0
     public private(set) var resetCount = 0
     public private(set) var backgroundPreparations = 0
+    public private(set) var backgroundResumptions = 0
 
     public init(state: RuntimeState = .running) {
         self.state = state
@@ -96,6 +97,55 @@ public actor FixtureRuntimeController: RuntimeControlling {
 
     public func prepareForBackground() async {
         backgroundPreparations += 1
+    }
+
+    public func resumeAfterBackground() async {
+        backgroundResumptions += 1
+    }
+}
+
+/// In-memory background keepalive service for tests and debug runs.
+@MainActor
+public final class FixtureBackgroundKeepAliveService: BackgroundKeepAliveServicing {
+    private var handler: (@MainActor @Sendable (BackgroundKeepAliveEvent) async -> Void)?
+
+    public var startError: (any Error)?
+    public private(set) var startCount = 0
+    public private(set) var stopCount = 0
+    public private(set) var stopSuccessValues: [Bool] = []
+    public private(set) var lastTitle: String?
+    public private(set) var lastSubtitle: String?
+    public private(set) var isActive = false
+
+    public init() {}
+
+    public func setEventHandler(
+        _ handler: (@MainActor @Sendable (BackgroundKeepAliveEvent) async -> Void)?
+    ) {
+        self.handler = handler
+    }
+
+    public func start(title: String, subtitle: String) async throws {
+        startCount += 1
+        lastTitle = title
+        lastSubtitle = subtitle
+        if let startError {
+            throw startError
+        }
+        isActive = true
+    }
+
+    public func stop(success: Bool) async {
+        stopCount += 1
+        stopSuccessValues.append(success)
+        isActive = false
+    }
+
+    public func simulateExpiration() async {
+        isActive = false
+        if let handler {
+            await handler(.expired)
+        }
     }
 }
 
@@ -2091,12 +2141,14 @@ public struct FixtureContainer {
     public let accountDefaults: FixtureAccountDefaultsStore
     public let liveActivities: FixtureLiveActivityService
     public let mediaSession: FixtureMediaSessionService
+    public let backgroundKeepAlive: FixtureBackgroundKeepAliveService
 
     public init(
         arguments: [String] = ProcessInfo.processInfo.arguments,
         clock: FixtureClock = FixtureClock(),
         liveActivities: FixtureLiveActivityService = FixtureLiveActivityService(),
-        mediaSession: FixtureMediaSessionService? = nil
+        mediaSession: FixtureMediaSessionService? = nil,
+        backgroundKeepAlive: FixtureBackgroundKeepAliveService = FixtureBackgroundKeepAliveService()
     ) {
         let options = LaunchOptions(arguments: arguments)
         self.options = options
@@ -2191,6 +2243,7 @@ public struct FixtureContainer {
         }
         self.mediaSession = mediaSession
             ?? FixtureMediaSessionService(nowPlaying: initialNowPlaying)
+        self.backgroundKeepAlive = backgroundKeepAlive
     }
 
     public func makeModel() -> AppModel {
@@ -2235,7 +2288,8 @@ public struct FixtureContainer {
             widgetSnapshots: UnavailableWidgetSnapshotStore(),
             widgetTimelineReloader: UnavailableWidgetTimelineReloader(),
             liveActivities: liveActivities,
-            mediaSession: mediaSession
+            mediaSession: mediaSession,
+            backgroundKeepAlive: backgroundKeepAlive
         )
 
         if options.skipBootstrap {

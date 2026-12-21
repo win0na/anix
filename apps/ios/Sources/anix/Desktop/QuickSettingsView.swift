@@ -53,7 +53,8 @@ struct QuickSettingsView: View {
             NavigationLink {
                 RuntimeSettingsView(
                     service: model.runtimeSettings,
-                    capabilities: model.capabilities
+                    capabilities: model.capabilities,
+                    onSaved: { await model.refreshBackgroundKeepAlive() }
                 )
             } label: {
                 Label("Runtime Settings", systemImage: "slider.horizontal.3")

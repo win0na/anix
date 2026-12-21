@@ -38,7 +38,8 @@ enum AppContainer {
             widgetSnapshots: WidgetSnapshotStore(),
             widgetTimelineReloader: SystemWidgetTimelineReloader(),
             liveActivities: SystemLiveActivityService(),
-            mediaSession: SystemMediaSessionService()
+            mediaSession: SystemMediaSessionService(),
+            backgroundKeepAlive: SystemBackgroundKeepAliveService.shared
         )
     }
 }

@@ -6,15 +6,25 @@ struct RuntimeSettingsView: View {
     @State private var model: RuntimeSettingsModel
     @State private var isResetConfirmationPresented = false
     @Environment(\.dismiss) private var dismiss
+    private let onSaved: @MainActor () async -> Void
 
-    init(service: any RuntimeSettingsServicing, capabilities: any CapabilityProbing) {
+    init(
+        service: any RuntimeSettingsServicing,
+        capabilities: any CapabilityProbing,
+        onSaved: @escaping @MainActor () async -> Void = {}
+    ) {
         _model = State(
             initialValue: RuntimeSettingsModel(service: service, capabilities: capabilities)
         )
+        self.onSaved = onSaved
     }
 
-    init(model: RuntimeSettingsModel) {
+    init(
+        model: RuntimeSettingsModel,
+        onSaved: @escaping @MainActor () async -> Void = {}
+    ) {
         _model = State(initialValue: model)
+        self.onSaved = onSaved
     }
 
     var body: some View {
@@ -51,6 +61,7 @@ struct RuntimeSettingsView: View {
                 Button("Save") {
                     Task {
                         if await model.save() {
+                            await onSaved()
                             dismiss()
                         }
                     }
@@ -65,7 +76,11 @@ struct RuntimeSettingsView: View {
             titleVisibility: .visible
         ) {
             Button("Reset to Defaults", role: .destructive) {
-                Task { _ = await model.resetToDefaults() }
+                Task {
+                    if await model.resetToDefaults() {
+                        await onSaved()
+                    }
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -208,7 +223,7 @@ struct RuntimeSettingsView: View {
             .accessibilityLabel("Keep Alive")
             .accessibilityIdentifier("runtime-keepalive")
 
-            Text(model.draftSettings.keepAliveMode.detailText)
+            Text(keepAliveDetailText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -218,10 +233,18 @@ struct RuntimeSettingsView: View {
                     .foregroundStyle(.orange)
                     .accessibilityIdentifier("runtime-keepalive-fallback")
             }
+
+            Text("Effective mode: \(model.effectiveKeepAliveMode.displayName)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         } header: {
             Text("Keep Alive")
         } footer: {
-            Text("Background keep alive: \(model.keepAliveCapabilityStatus.detailText)")
+            Text(
+                "Background keep alive: \(model.keepAliveCapabilityStatus.detailText) "
+                    + "Allow in Background uses iOS continued processing when available "
+                    + "and checkpoints the guest when that time expires."
+            )
         }
     }
 
@@ -259,6 +282,17 @@ struct RuntimeSettingsView: View {
             .accessibilityIdentifier("runtime-reset")
         } footer: {
             Text("Reset requires confirmation and replaces the saved settings.")
+        }
+    }
+
+    private var keepAliveDetailText: String {
+        switch model.draftSettings.keepAliveMode {
+        case .pausedOnSuspend:
+            return "The guest pauses and checkpoints when the app is suspended."
+        case .optInAudio:
+            return "Uses the current suspend checkpoint until the guest audio session bridge is active."
+        case .allowedBackground:
+            return "Runs the guest in continued processing while iOS allows it, then checkpoints on expiration."
         }
     }
 

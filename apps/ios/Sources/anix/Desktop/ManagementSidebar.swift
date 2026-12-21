@@ -147,10 +147,25 @@ struct ManagementSidebar: View {
         Section("Runtime") {
             LabeledContent("State", value: model.runtimeState.displayName)
 
+            LabeledContent(
+                "Background Keep Alive",
+                value: model.backgroundKeepAlivePhase.displayName
+            )
+            .accessibilityIdentifier("management-background-keepalive")
+
+            if let error = model.backgroundKeepAliveError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                    .accessibilityIdentifier("management-background-keepalive-error")
+            }
+
             NavigationLink {
                 RuntimeSettingsView(
                     service: model.runtimeSettings,
-                    capabilities: model.capabilities
+                    capabilities: model.capabilities,
+                    onSaved: { await model.refreshBackgroundKeepAlive() }
                 )
             } label: {
                 Label("Runtime Settings", systemImage: "slider.horizontal.3")
