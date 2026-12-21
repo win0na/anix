@@ -1146,12 +1146,10 @@ final class AnixUITests: XCTestCase {
         XCTAssertTrue(share.isEnabled, "the toolbar share button was disabled")
         share.tap()
 
-        let shareSheet = app.descendants(matching: .any)
-            .matching(identifier: "files-share-sheet")
-            .firstMatch
+        let shareSheet = app.otherElements["ActivityListView"]
         XCTAssertTrue(
             shareSheet.waitForExistence(timeout: 15),
-            "the system share sheet did not appear"
+            "the system share list did not appear"
         )
 
         let attachment = XCTAttachment(screenshot: app.screenshot())
