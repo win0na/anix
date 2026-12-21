@@ -172,11 +172,17 @@ struct FirstRunWizard: View {
                 Label("Device key ready", systemImage: "checkmark.circle.fill")
                     .font(.subheadline)
                     .foregroundStyle(.green)
+                Button("Continue") {
+                    Task { await model.confirmDeviceKey() }
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("wizard-continue")
             } else {
                 Button("Generate Device Key") {
                     Task { await model.generateDeviceAgeKey() }
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(model.isGeneratingDeviceAgeKey)
             }
         }
     }
@@ -241,7 +247,7 @@ struct FirstRunWizard: View {
     }
 }
 
-/// Shows a scannable recovery QR plus the copyable payload.
+/// Shows a scannable recovery QR plus the read-only payload.
 struct RecoveryCodeCard: View {
     let code: RecoveryCode
 
@@ -260,7 +266,7 @@ struct RecoveryCodeCard: View {
                 .foregroundStyle(.secondary)
             Text(code.payload)
                 .font(.caption.monospaced())
-                .textSelection(.enabled)
+                .textSelection(.disabled)
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))

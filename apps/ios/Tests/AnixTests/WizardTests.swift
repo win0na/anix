@@ -82,13 +82,33 @@ struct WizardTests {
 
         await model.generateDeviceAgeKey()
         #expect(model.hasDeviceAgeKey)
-        #expect(model.recoveryCode != nil)
+        #expect(model.recoveryCode?.payload == "anix-age:fixture-device-key")
+        #expect(model.wizardState == .active(.deviceKey))
+        #expect(model.bootstrapState == .idle)
+
+        await model.confirmDeviceKey()
+        #expect(model.recoveryCode == nil)
+        #expect(!model.isRecoveryCodeRevealed)
+        #expect(!model.isGeneratingDeviceAgeKey)
         #expect(model.bootstrapState == .complete)
         #expect(model.wizardState == .ready)
 
         await model.enterDesktop()
         #expect(model.launchPhase == .desktop)
         #expect(model.hosts.count == 3)
+    }
+
+    @Test func confirmDeviceKeyRequiresAnExistingKey() async {
+        let model = makeModelWithActiveRepository()
+        await model.prepare()
+        model.confirmDeviceHostName()
+        #expect(model.wizardState == .active(.deviceKey))
+
+        await model.confirmDeviceKey()
+
+        #expect(model.wizardState == .active(.deviceKey))
+        #expect(model.wizardError == "Create the device age key before continuing.")
+        #expect(model.bootstrapState == .idle)
     }
 
     @Test func cloningARepositoryAlsoAdvancesTheWizard() async {

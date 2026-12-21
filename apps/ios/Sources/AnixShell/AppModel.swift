@@ -54,6 +54,7 @@ public final class AppModel {
     public private(set) var configRepositories: [ConfigRepositorySummary] = []
     public private(set) var hasDeviceAgeKey = false
     public private(set) var recoveryCode: RecoveryCode?
+    public private(set) var isGeneratingDeviceAgeKey = false
     public private(set) var secretsError: String?
     public private(set) var isRecoveryCodeRevealed = false
     public private(set) var sopsRecipientList: [SopsRecipient] = []
@@ -409,6 +410,9 @@ public final class AppModel {
     // MARK: Wizard: device key
 
     public func generateDeviceAgeKey() async {
+        guard !isGeneratingDeviceAgeKey else { return }
+        isGeneratingDeviceAgeKey = true
+        defer { isGeneratingDeviceAgeKey = false }
         wizardError = nil
         if biometricsEnabled {
             let authorized = await biometrics.authorize(reason: "Create the device age key")
@@ -420,11 +424,33 @@ public final class AppModel {
         do {
             recoveryCode = try await secrets.generateDeviceAgeKey()
             hasDeviceAgeKey = await secrets.deviceAgeKeyState() == .present
-            wizardState = .active(.bootstrap)
-            await startBootstrap()
+            guard hasDeviceAgeKey else {
+                hideRecoveryCode()
+                wizardError = "The device age key was not stored. Try again."
+                return
+            }
+            isRecoveryCodeRevealed = true
+            recordAudit(
+                .deviceKeyCreated,
+                hostName: deviceHostName,
+                details: ["biometrics": biometricsEnabled ? "enabled" : "disabled"]
+            )
         } catch {
             wizardError = error.localizedDescription
         }
+    }
+
+    /// Advances from the device key step after the recovery code was shown.
+    public func confirmDeviceKey() async {
+        guard wizardState == .active(.deviceKey) else { return }
+        guard hasDeviceAgeKey else {
+            wizardError = "Create the device age key before continuing."
+            return
+        }
+        wizardError = nil
+        hideRecoveryCode()
+        wizardState = .active(.bootstrap)
+        await startBootstrap()
     }
 
     // MARK: Wizard: bootstrap
