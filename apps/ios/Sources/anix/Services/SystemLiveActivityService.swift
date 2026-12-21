@@ -1,4 +1,4 @@
-import ActivityKit
+@preconcurrency import ActivityKit
 import AnixShell
 import Foundation
 
@@ -7,7 +7,7 @@ import Foundation
 final class SystemLiveActivityService: LiveActivityServicing {
     private static let staleInterval: TimeInterval = 15 * 60
 
-    private var activity: Activity<BootstrapActivityAttributes>?
+    nonisolated(unsafe) private var activity: Activity<BootstrapActivityAttributes>?
     private var isStarting = false
 
     func start(startedAt: Date, state: BootstrapActivityState) async throws {
