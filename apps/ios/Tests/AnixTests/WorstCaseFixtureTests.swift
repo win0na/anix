@@ -120,7 +120,7 @@ struct WorstCaseFixtureTests {
         #expect(nowPlaying.artist.count == MediaSessionPolicy.maxArtistLength)
         #expect(nowPlaying.album?.count == MediaSessionPolicy.maxAlbumLength)
         #expect(nowPlaying.id.count == MediaSessionPolicy.maxIDLength)
-        #expect(nowPlaying.duration == 2 * 3600 + 45)
+        #expect(nowPlaying.duration == 7_245.0)
         #expect(nowPlaying.elapsedTime == 95)
         #expect(nowPlaying.playbackState == .paused)
         #expect(fixtures.mediaSession.currentNowPlaying() == nowPlaying)

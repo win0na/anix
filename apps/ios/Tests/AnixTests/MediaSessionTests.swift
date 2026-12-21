@@ -338,33 +338,26 @@ struct MediaSessionTests {
 
     // MARK: App model
 
-    @Test func modelSeedsNowPlayingAndRefreshesFromService() throws {
-        let service = FixtureMediaSessionService(
-            nowPlaying: NowPlayingMetadata(
-                title: "  Seed\nTrack  ",
-                artist: " Artist ",
-                album: " Album ",
-                duration: 240,
-                elapsedTime: 60,
-                playbackState: .playing
-            )
+    @Test func modelSeedsNowPlayingAndRefreshesFromService() async throws {
+        let metadata = NowPlayingMetadata(
+            id: "seed-track",
+            title: "  Seed\nTrack  ",
+            artist: " Artist ",
+            album: " Album ",
+            duration: 240,
+            elapsedTime: 60,
+            playbackState: .playing
         )
+        let service = FixtureMediaSessionService(nowPlaying: metadata)
         let model = makeModel(mediaSession: service)
-        let expectedSeed = MediaSessionPolicy.normalize(
-            NowPlayingMetadata(
-                title: "  Seed\nTrack  ",
-                artist: " Artist ",
-                album: " Album ",
-                duration: 240,
-                elapsedTime: 60,
-                playbackState: .playing
-            )
-        )
+        await model.refreshRuntimeStatus()
+        let expectedSeed = MediaSessionPolicy.normalize(metadata)
         #expect(model.nowPlaying == expectedSeed)
         #expect(model.mediaSessionError == nil)
 
         try service.update(
             NowPlayingMetadata(
+                id: "external-track",
                 title: "External",
                 artist: "Guest",
                 playbackState: .paused
