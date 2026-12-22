@@ -7,9 +7,10 @@ import UIKit
 ///
 /// Debug builds honor the `-anix*` launch arguments and wire deterministic
 /// fixtures through `FixtureContainer`. Other builds wire the real guest
-/// runtime, bootstrap, audio transport, runtime settings store, and capability
-/// probe, and use unlinked placeholders for services whose FFI bridges are not
-/// implemented yet (secrets, sync, and inventory).
+/// runtime, bootstrap, audio transport, runtime settings store, read-only
+/// guest files browser, and capability probe, and use unlinked placeholders
+/// for services whose FFI bridges are not implemented yet (secrets,
+/// sync/config, inventory, terminal, host hub, and biometrics).
 @MainActor
 enum AppContainer {
     static func makeModel(
@@ -33,7 +34,7 @@ enum AppContainer {
             clock: SystemClock(),
             biometrics: UnlinkedBiometricAuthorizer(),
             deviceKind: UIDevice.current.userInterfaceIdiom == .phone ? .phone : .pad,
-            fileBrowser: UnavailableFileBrowserService(),
+            fileBrowser: SystemFileBrowserService(),
             terminal: UnavailableTerminalService(),
             hostHub: UnavailableHostHubService(),
             runtimeSettings: SystemRuntimeSettingsService(),

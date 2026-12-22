@@ -90,3 +90,16 @@ int32_t anix_shim_bootstrap_install(const char *root,
                                            manifest_json_len, archive_gz,
                                            archive_gz_len, reserve_bytes);
 }
+
+int32_t anix_shim_files_list(const char *root, const char *path,
+                             uint8_t *out, size_t capacity,
+                             size_t *out_len) {
+    return (int32_t)anix_files_list(root, path, out, capacity, out_len);
+}
+
+int32_t anix_shim_files_search(const char *root, const char *directory,
+                               const char *query, uint8_t *out,
+                               size_t capacity, size_t *out_len) {
+    return (int32_t)anix_files_search(root, directory, query, out, capacity,
+                                      out_len);
+}

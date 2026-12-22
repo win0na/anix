@@ -12,7 +12,7 @@
 
 // Version of the C ABI implemented by the library. It must equal
 // abi::ABI_VERSION in crates/anix-ios/src/abi.rs.
-#define ANIX_IOS_ABI_VERSION 4
+#define ANIX_IOS_ABI_VERSION 5
 
 // Status returned by every fallible call. The values match the AnixStatus
 // discriminants in crates/anix-ios/src/abi.rs.
@@ -36,6 +36,14 @@ typedef enum AnixStatus {
   AnixStatus_BootstrapNoSpace = 16,
   AnixStatus_BootstrapConflict = 17,
   AnixStatus_BootstrapIo = 18,
+  // The requested guest path does not exist.
+  AnixStatus_NotFound = 19,
+  // The output buffer is too small; out_len receives the required size.
+  AnixStatus_BufferTooSmall = 20,
+  // The guest path leaves the root or is not permitted.
+  AnixStatus_AccessDenied = 21,
+  // The guest path is a file where a directory was required.
+  AnixStatus_NotDirectory = 22,
 } AnixStatus;
 
 // Result of one anix_session_run slice. The values match the AnixRunOutcome
@@ -184,5 +192,22 @@ AnixStatus anix_bootstrap_install(const char *root, const uint8_t *manifest_json
                                   const uint8_t *archive_gz,
                                   size_t archive_gz_len,
                                   uint64_t reserve_bytes);
+
+// Lists the immediate children of absolute guest directory path as a JSON
+// array sorted by path, bounded in entry count and encoded size. Each object
+// has path, name, is_directory, size, modified_seconds, and modified_nanos.
+// On failure out_len is zero; when out is null or capacity is too small,
+// out_len receives the required size and BufferTooSmall is returned.
+AnixStatus anix_files_list(const char *root, const char *path,
+                           uint8_t *out, size_t capacity, size_t *out_len);
+
+// Searches absolute guest directory recursively for entries whose name
+// contains query case-insensitively and writes a JSON array with the same
+// object fields as anix_files_list. Empty query returns an empty array.
+// Output uses the same required-size and BufferTooSmall protocol as
+// anix_files_list.
+AnixStatus anix_files_search(const char *root, const char *directory,
+                             const char *query, uint8_t *out,
+                             size_t capacity, size_t *out_len);
 
 #endif // ANIX_IOS_H

@@ -25,7 +25,9 @@ use anix_emu::audio::{
 ///   status variants, audio enums, and [`AnixAudioStats`].
 /// - `4`: production bootstrap installer (`anix_bootstrap_install`) and
 ///   bootstrap status variants.
-pub const ABI_VERSION: u32 = 4;
+/// - `5`: read-only guest Files listing and search (`anix_files_list`,
+///   `anix_files_search`) and filesystem status variants.
+pub const ABI_VERSION: u32 = 5;
 
 /// Status returned by every fallible FFI call.
 #[repr(C)]
@@ -71,6 +73,14 @@ pub enum AnixStatus {
     BootstrapConflict = 17,
     /// A filesystem operation during bootstrap install failed.
     BootstrapIo = 18,
+    /// The requested guest path does not exist.
+    NotFound = 19,
+    /// The output buffer is too small; the required length is reported.
+    BufferTooSmall = 20,
+    /// The guest path leaves the root or is not permitted.
+    AccessDenied = 21,
+    /// The guest path is a file where a directory was required.
+    NotDirectory = 22,
 }
 
 impl AnixStatus {

@@ -940,12 +940,15 @@ public final class AppModel {
         backupError = nil
         defer { isBackingUp = false }
         do {
+            let guestHomeRoot = try await fileBrowser.rootPath(for: .guestHome)
             let entries = try await BackupHarvester.collectGuestHomeFiles(
-                using: fileBrowser
+                using: fileBrowser,
+                guestHomeRoot: guestHomeRoot
             )
             let settings = try await runtimeSettings.loadSettings()
             let manifest = try BackupPlanner.plan(
                 entries: entries,
+                guestHomeRoot: guestHomeRoot,
                 configRepositoryLocation: activeRepository?.location,
                 runtimeSettings: settings,
                 createdAt: clock.now

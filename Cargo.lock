@@ -52,6 +52,8 @@ dependencies = [
  "anix-emu",
  "anix-host",
  "flate2",
+ "libc",
+ "serde_json",
 ]
 
 [[package]]

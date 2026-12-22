@@ -163,11 +163,11 @@ public struct UnavailableSecretLifecycleService: SecretLifecycleServicing {
 
 // MARK: - Files
 
-/// Lists and mutates files for the unified native file browser.
+/// Lists, searches, and mutates files for the unified native file browser.
 ///
-/// The real implementation will bridge the guest filesystem and the `anix-ios`
-/// host bridge over FFI; fixtures provide deterministic trees for tests and
-/// debug runs.
+/// `SystemFileBrowserService` reads the guest filesystem root through the
+/// `anix-ios` files bridge over FFI in read-only mode; fixtures provide
+/// deterministic trees for tests and debug runs.
 public protocol FileBrowserServicing: Sendable {
     func rootPath(for location: FileBrowserLocation) async throws -> String
     func listDirectory(_ path: String) async throws -> [FileEntry]

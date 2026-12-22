@@ -41,4 +41,11 @@ int32_t anix_shim_bootstrap_install(const char *root,
                                     size_t archive_gz_len,
                                     uint64_t reserve_bytes);
 
+int32_t anix_shim_files_list(const char *root, const char *path,
+                             uint8_t *out, size_t capacity, size_t *out_len);
+
+int32_t anix_shim_files_search(const char *root, const char *directory,
+                               const char *query, uint8_t *out,
+                               size_t capacity, size_t *out_len);
+
 #endif // ANIX_SESSION_AUDIO_SHIM_H
