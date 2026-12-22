@@ -1,7 +1,7 @@
 final: prev:
 
 {
-  anix-cli = final.callPackage ../pkgs/anix-cli { };
+  anix = final.callPackage ../crates/anix { };
   fff-mcp = final.callPackage ../pkgs/fff-mcp { };
   hcli = final.callPackage ../pkgs/hcli { };
   jadx-headless-mcp = final.callPackage ../pkgs/jadx-headless-mcp { };

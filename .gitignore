@@ -18,7 +18,8 @@ node_modules/
 
 .serena/
 
-# Rust build output for flake-packaged crates.
+# Rust build output for the workspace and flake-packaged crates.
+/target/
 pkgs/*/target/
 
 # Vale packages fetched by `vale sync`; `scripts/check.sh` refetches them.

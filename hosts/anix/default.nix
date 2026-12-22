@@ -76,6 +76,10 @@ in
 
   networking.hostName = "anix";
   system.stateVersion = "26.11";
+
+  # Build aarch64-linux packages (the iOS guest userland) on this
+  # x86_64 host through QEMU user-mode emulation.
+  boot.binfmt.emulatedSystems = [ "aarch64-linux" ];
   time.timeZone = timeZone;
 
   wsl = {

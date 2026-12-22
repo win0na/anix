@@ -1,0 +1,10 @@
+[package]
+name = "anix-emu"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room user-mode Linux runtime and host bridges"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+# Used by the PTY bridge for posix_openpt, grantpt, unlockpt and ptsname.
+libc = "0.2"

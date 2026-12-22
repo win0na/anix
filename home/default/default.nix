@@ -64,7 +64,7 @@ in
 
   home.username = userName;
   home.packages = [
-    pkgs.anix-cli
+    pkgs.anix
     # The toolchain is cached by the flake pin and works offline. `rustup` is
     # the manager only; its cargo/rustc/rust-analyzer shims lose to the real
     # toolchain and the nixpkgs language server in this profile.
