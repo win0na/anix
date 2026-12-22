@@ -115,7 +115,7 @@ struct AnixSessionRuntimeHandleTests {
         }
     }
 
-    @Test func runExitsForWriteExitImage() throws {
+    @Test func runExitsForWriteExitImage() async throws {
         let root = try makeTemporaryRoot()
         defer {
             try? FileManager.default.removeItem(at: root)
@@ -130,7 +130,7 @@ struct AnixSessionRuntimeHandleTests {
 
         var outcome: AnixSessionRunOutcome = .running
         for _ in 0..<1000 {
-            outcome = try handle.run(budget: 10_000)
+            outcome = try await handle.run(budget: 10_000)
             if outcome == .exited {
                 break
             }
@@ -138,7 +138,24 @@ struct AnixSessionRuntimeHandleTests {
         #expect(outcome == .exited)
     }
 
-    @Test func runAndAudioTransportReachGuestDevice() throws {
+    @Test func runSlicesDoNotRequireMainActorExecutionForLoopingGuest() async throws {
+        let root = try makeTemporaryRoot()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+        }
+        try RuntimeTestELF.install(root: root, image: RuntimeTestELF.loopForever())
+
+        let handle = try AnixSessionRuntimeHandle.create(
+            rootURL: root,
+            elfPath: "/bin/anix"
+        )
+        defer { handle.destroy() }
+
+        let outcome = try await handle.run(budget: 50_000)
+        #expect(outcome == .budgetExhausted)
+    }
+
+    @Test func runAndAudioTransportReachGuestDevice() async throws {
         let root = try makeTemporaryRoot()
         defer {
             try? FileManager.default.removeItem(at: root)
@@ -154,7 +171,7 @@ struct AnixSessionRuntimeHandleTests {
 
         var outcome: AnixSessionRunOutcome = .running
         for _ in 0..<1000 {
-            outcome = try handle.run(budget: 10_000)
+            outcome = try await handle.run(budget: 10_000)
             if outcome == .exited {
                 break
             }
@@ -167,8 +184,8 @@ struct AnixSessionRuntimeHandleTests {
 
         handle.destroy()
         handle.destroy()
-        #expect(throws: AnixSessionRuntimeError.closed) {
-            _ = try handle.run(budget: 10_000)
+        await #expect(throws: AnixSessionRuntimeError.closed) {
+            _ = try await handle.run(budget: 10_000)
         }
         #expect(throws: AnixSessionRuntimeError.closed) {
             _ = try handle.makeAudioTransport()

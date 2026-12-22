@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 
 /// A failure from the native guest session handle.
@@ -56,12 +57,70 @@ public enum AnixSessionRunOutcome: Int32, Sendable, Equatable {
     case budgetExhausted = 2
 }
 
+/// A raw session pointer that crosses onto the slice execution queue.
+private struct SessionPointer: @unchecked Sendable {
+    let raw: UnsafeMutableRawPointer
+}
+
+/// Runs guest instruction slices on the process-wide serial background queue.
+///
+/// The Rust `AnixSession` mutex synchronizes concurrent audio FFI, while the
+/// controller destroys the session only after every awaited slice returns.
+private final class SessionSliceExecutor: @unchecked Sendable {
+    static let shared = SessionSliceExecutor()
+
+    private let queue = DispatchQueue(
+        label: "moe.winona.anix.runtime-slices",
+        qos: .userInitiated
+    )
+
+    func run(
+        _ pointer: SessionPointer,
+        budget: UInt64
+    ) async throws -> AnixSessionRunOutcome {
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<AnixSessionRunOutcome, any Error>) in
+            queue.async {
+                let result = Self.runSlice(pointer, budget: budget)
+                switch result {
+                case .success(let outcome):
+                    continuation.resume(returning: outcome)
+                case .failure(let error):
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func runSlice(
+        _ pointer: SessionPointer,
+        budget: UInt64
+    ) -> Result<AnixSessionRunOutcome, AnixSessionRuntimeError> {
+#if ANIX_IOS_FFI
+        var rawOutcome: Int32 = 0
+        let status = anix_shim_session_run(pointer.raw, budget, &rawOutcome)
+        guard status == 0 else {
+            return .failure(.runFailed(status))
+        }
+        guard let outcome = AnixSessionRunOutcome(rawValue: rawOutcome) else {
+            return .failure(.runFailed(rawOutcome))
+        }
+        return .success(outcome)
+#else
+        return .failure(.unavailable)
+#endif
+    }
+}
+
 /// Owns one native `AnixSession` handle for a guest runtime session.
 ///
 /// Create the handle with ``create(rootURL:elfPath:)`` and release it with
-/// ``destroy()``. The runtime controller owns this lifecycle and calls
-/// `destroy()` when it stops; the handle never frees the raw session from
-/// `deinit`, so destruction stays on the main actor.
+/// ``destroy()``. Guest instruction slices passed to ``run(budget:)`` execute
+/// on the shared serial background queue; the Rust `AnixSession` mutex
+/// synchronizes them with concurrent audio FFI calls. The runtime controller
+/// owns this lifecycle and calls `destroy()` only after awaited runs return.
+/// The handle never frees the raw session from `deinit`, so destruction stays
+/// on the main actor.
 @MainActor
 public final class AnixSessionRuntimeHandle {
     private var session: UnsafeMutableRawPointer?
@@ -118,24 +177,18 @@ public final class AnixSessionRuntimeHandle {
 #endif
     }
 
-    /// Runs at most `budget` guest instructions and reports what happened.
-    public func run(budget: UInt64) throws -> AnixSessionRunOutcome {
-#if ANIX_IOS_FFI
+    /// Runs at most `budget` guest instructions off the main actor and reports
+    /// what happened.
+    ///
+    /// The slice runs on the shared serial background queue. The Rust session
+    /// mutex synchronizes concurrent audio FFI, so call ``destroy()`` only
+    /// after this async call returns.
+    public func run(budget: UInt64) async throws -> AnixSessionRunOutcome {
         guard let session else {
             throw AnixSessionRuntimeError.closed
         }
-        var rawOutcome: Int32 = 0
-        let status = anix_shim_session_run(session, budget, &rawOutcome)
-        guard status == 0 else {
-            throw AnixSessionRuntimeError.runFailed(status)
-        }
-        guard let outcome = AnixSessionRunOutcome(rawValue: rawOutcome) else {
-            throw AnixSessionRuntimeError.runFailed(rawOutcome)
-        }
-        return outcome
-#else
-        throw AnixSessionRuntimeError.unavailable
-#endif
+        let pointer = SessionPointer(raw: session)
+        return try await SessionSliceExecutor.shared.run(pointer, budget: budget)
     }
 
     /// Destroys the native session exactly once. Repeated calls are no-ops.

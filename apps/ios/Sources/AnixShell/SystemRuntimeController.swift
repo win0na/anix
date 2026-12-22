@@ -7,8 +7,10 @@ import Foundation
 /// `Application Support/anix/bootstrap/current`; the default executable is
 /// `/bin/anix` inside that root. The controller owns the session lifecycle:
 /// it creates the native handle, attaches its audio transport to the router,
-/// runs instruction slices on the main actor, and destroys the handle when
-/// the run ends or the runtime stops. The handle's `deinit` never destroys
+/// runs instruction slices on the shared serial background queue, and
+/// destroys the handle when the run ends or the runtime stops. It awaits the
+/// run task before destroying the handle, so destruction stays on the main
+/// actor and never races a live slice. The handle's `deinit` never destroys
 /// the native session, so that ownership stays on the main actor.
 @MainActor
 public final class SystemRuntimeController: RuntimeControlling, RuntimeStateReporting {
@@ -151,12 +153,15 @@ public final class SystemRuntimeController: RuntimeControlling, RuntimeStateRepo
         }
     }
 
+    /// Runs guest slices on the shared serial background queue until exit or
+    /// cancellation. Cancellation exits only after the awaited slice returns,
+    /// so `stop()` never destroys a session with a call in flight.
     private func runLoop() async {
         while !Task.isCancelled {
             guard let session else { return }
             let outcome: AnixSessionRunOutcome
             do {
-                outcome = try session.run(budget: Self.runSliceBudget)
+                outcome = try await session.run(budget: Self.runSliceBudget)
             } catch {
                 guard !Task.isCancelled else { return }
                 finishRun(error: error)
