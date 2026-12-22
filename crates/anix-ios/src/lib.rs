@@ -37,7 +37,8 @@ pub use capabilities::{
     PermissionState, ProvisioningProfile, RuntimeProbe,
 };
 pub use ffi::{
-    anix_bootstrap_install, anix_files_list, anix_files_search, anix_session_audio_capture,
+    anix_bootstrap_install, anix_files_list, anix_files_read, anix_files_search,
+    anix_session_audio_capture,
     anix_session_audio_clear, anix_session_audio_host_format, anix_session_audio_push,
     anix_session_audio_read_capture, anix_session_audio_read_playback,
     anix_session_audio_set_mic_permission, anix_session_audio_set_route,

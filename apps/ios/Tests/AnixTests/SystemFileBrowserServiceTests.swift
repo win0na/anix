@@ -77,6 +77,8 @@ struct SystemFileBrowserServiceTests {
         #expect(AnixGuestFilesError.from(status: 20) == .ioFailure)
         #expect(AnixGuestFilesError.from(status: 21) == .accessDenied)
         #expect(AnixGuestFilesError.from(status: 22) == .notDirectory)
+        #expect(AnixGuestFilesError.from(status: 23) == .isDirectory)
+        #expect(AnixGuestFilesError.from(status: 24) == .tooLarge)
         #expect(AnixGuestFilesError.from(status: 42) == .unexpectedStatus(42))
     }
 
@@ -100,6 +102,14 @@ struct SystemFileBrowserServiceTests {
         #expect(
             AnixGuestFilesError.notDirectory.errorDescription
                 == "The guest path is not a directory."
+        )
+        #expect(
+            AnixGuestFilesError.isDirectory.errorDescription
+                == "The guest path is a directory."
+        )
+        #expect(
+            AnixGuestFilesError.tooLarge.errorDescription
+                == "The guest file exceeds the 16 MiB read limit."
         )
         #expect(
             AnixGuestFilesError.accessDenied.errorDescription
@@ -236,6 +246,9 @@ struct SystemFileBrowserServiceTests {
         await #expect(throws: AnixGuestFilesError.notFound) {
             _ = try await AnixGuestFiles.list(root: root.path, path: "/")
         }
+        await #expect(throws: AnixGuestFilesError.notFound) {
+            _ = try await AnixGuestFiles.read(root: root.path, path: "/")
+        }
 
         #expect(!FileManager.default.fileExists(atPath: root.path))
     }
@@ -264,6 +277,79 @@ struct SystemFileBrowserServiceTests {
         }
         await #expect(throws: AnixGuestFilesError.accessDenied) {
             _ = try await AnixGuestFiles.list(root: root.path, path: "/../../etc")
+        }
+    }
+
+    @Test func bridgeReadsGuestFileBytes() async throws {
+        let root = try makeGuestFilesFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hello = try await AnixGuestFiles.read(
+            root: root.path,
+            path: "/bin/hello.txt"
+        )
+        #expect(hello == Data("hello\n".utf8))
+
+        let emptyURL = root.appendingPathComponent("empty.txt")
+        try Data().write(to: emptyURL)
+        let empty = try await AnixGuestFiles.read(
+            root: root.path,
+            path: "/empty.txt"
+        )
+        #expect(empty.isEmpty)
+    }
+
+    @Test func bridgeReadRejectsDirectoryAndInvalidInput() async throws {
+        let root = try makeGuestFilesFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        await #expect(throws: AnixGuestFilesError.isDirectory) {
+            _ = try await AnixGuestFiles.read(root: root.path, path: "/bin")
+        }
+        await #expect(throws: AnixGuestFilesError.invalidInput) {
+            _ = try await AnixGuestFiles.read(root: root.path, path: "")
+        }
+        await #expect(throws: AnixGuestFilesError.invalidInput) {
+            _ = try await AnixGuestFiles.read(root: root.path, path: "bin/hello.txt")
+        }
+        await #expect(throws: AnixGuestFilesError.notFound) {
+            _ = try await AnixGuestFiles.read(
+                root: root.path,
+                path: "/missing.txt"
+            )
+        }
+        await #expect(throws: AnixGuestFilesError.accessDenied) {
+            _ = try await AnixGuestFiles.read(
+                root: root.path,
+                path: "/../../etc/passwd"
+            )
+        }
+    }
+
+    @Test func bridgeReadRejectsEscapingSymlink() async throws {
+        let root = try makeGuestFilesFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createSymbolicLink(
+            atPath: root.appendingPathComponent("escape.txt").path,
+            withDestinationPath: "../outside"
+        )
+
+        await #expect(throws: AnixGuestFilesError.accessDenied) {
+            _ = try await AnixGuestFiles.read(
+                root: root.path,
+                path: "/escape.txt"
+            )
+        }
+    }
+
+    @Test func bridgeReadRejectsOversizedFile() async throws {
+        let root = try makeGuestFilesFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let largeURL = root.appendingPathComponent("large.bin")
+        try Data(count: AnixGuestFiles.maximumFileBytes + 1).write(to: largeURL)
+
+        await #expect(throws: AnixGuestFilesError.tooLarge) {
+            _ = try await AnixGuestFiles.read(root: root.path, path: "/large.bin")
         }
     }
 
@@ -373,19 +459,199 @@ struct SystemFileBrowserServiceTests {
         }
     }
 
-    @Test func serviceSharingThrowsUnavailableError() async throws {
-        let root = try makeTemporaryRoot()
+    @Test func serviceExportsSelectedGuestFilesForSharing() async throws {
+        let root = try makeGuestFilesFixtureRoot()
         defer { try? FileManager.default.removeItem(at: root) }
+        let shareRoot = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: shareRoot) }
+        let shareDirectory = shareRoot.appendingPathComponent(
+            "share",
+            isDirectory: true
+        )
+        let service = SystemFileBrowserService(rootURL: root)
+
+        let urls = try await service.prepareShareItems(
+            for: ["/bin/hello.txt", "/bin/hello.txt", "/etc/config"],
+            in: shareDirectory
+        )
+
+        #expect(urls.map(\.lastPathComponent) == ["hello.txt", "config"])
+        #expect(try Data(contentsOf: urls[0]) == Data("hello\n".utf8))
+        #expect(try Data(contentsOf: urls[1]) == Data("config".utf8))
+        for url in urls {
+            let path = url.standardizedFileURL.path
+            let prefix = shareDirectory.standardizedFileURL.path + "/"
+            #expect(path.hasPrefix(prefix))
+        }
+    }
+
+    @Test func serviceExportsSelectedGuestDirectories() async throws {
+        let root = try makeGuestFilesFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let shareRoot = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: shareRoot) }
+        let shareDirectory = shareRoot.appendingPathComponent(
+            "share",
+            isDirectory: true
+        )
+        let service = SystemFileBrowserService(rootURL: root)
+
+        let urls = try await service.prepareShareItems(
+            for: ["/notes", "/bin"],
+            in: shareDirectory
+        )
+
+        #expect(urls.map(\.lastPathComponent) == ["notes", "bin"])
+        var isDirectory: ObjCBool = false
+        let notesExists = FileManager.default.fileExists(
+            atPath: urls[0].path,
+            isDirectory: &isDirectory
+        )
+        #expect(notesExists)
+        #expect(isDirectory.boolValue)
+        #expect(
+            try Data(contentsOf: urls[0].appendingPathComponent("研究.txt"))
+                == Data("研究".utf8)
+        )
+        #expect(
+            try Data(contentsOf: urls[1].appendingPathComponent("hello.txt"))
+                == Data("hello\n".utf8)
+        )
+        #expect(
+            try Data(contentsOf: urls[1].appendingPathComponent("anix"))
+                == Data("tool".utf8)
+        )
+    }
+
+    @Test func serviceSharingValidatesSelection() async throws {
+        let root = try makeGuestFilesFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let shareRoot = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: shareRoot) }
+        let shareDirectory = shareRoot.appendingPathComponent(
+            "share",
+            isDirectory: true
+        )
         let service = SystemFileBrowserService(rootURL: root)
 
         await #expect(
+            throws: AnixServiceError("Select at least one file or folder to share.")
+        ) {
+            _ = try await service.prepareShareItems(for: [], in: shareDirectory)
+        }
+        await #expect(
+            throws: AnixServiceError("Select at least one file or folder to share.")
+        ) {
+            _ = try await service.prepareShareItems(for: [""], in: shareDirectory)
+        }
+        await #expect(
             throws: AnixServiceError(
-                "Sharing guest files is unavailable until export is implemented."
+                "Select a file or folder inside the guest home to share."
             )
         ) {
+            _ = try await service.prepareShareItems(for: ["/"], in: shareDirectory)
+        }
+        await #expect(throws: AnixServiceError("Guest paths must be absolute.")) {
             _ = try await service.prepareShareItems(
-                for: ["/bin/anix"],
-                in: root
+                for: ["bin/hello.txt"],
+                in: shareDirectory
+            )
+        }
+        await #expect(throws: AnixServiceError("The guest path was not found.")) {
+            _ = try await service.prepareShareItems(
+                for: ["/missing.txt"],
+                in: shareDirectory
+            )
+        }
+
+        let firstDirectory = root.appendingPathComponent("a", isDirectory: true)
+        let secondDirectory = root.appendingPathComponent("b", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: firstDirectory,
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(
+            at: secondDirectory,
+            withIntermediateDirectories: true
+        )
+        try Data("a".utf8).write(
+            to: firstDirectory.appendingPathComponent("Same.txt")
+        )
+        try Data("b".utf8).write(
+            to: secondDirectory.appendingPathComponent("same.txt")
+        )
+        await #expect(
+            throws: AnixServiceError("Selected items have duplicate names.")
+        ) {
+            _ = try await service.prepareShareItems(
+                for: ["/a/Same.txt", "/b/same.txt"],
+                in: shareDirectory
+            )
+        }
+
+        let missingRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "anix-missing-share-root-\(UUID().uuidString)",
+                isDirectory: true
+            )
+        defer { try? FileManager.default.removeItem(at: missingRoot) }
+        let missingService = SystemFileBrowserService(rootURL: missingRoot)
+        await #expect(throws: AnixServiceError("The guest path was not found.")) {
+            _ = try await missingService.prepareShareItems(
+                for: ["/bin/hello.txt"],
+                in: shareDirectory
+            )
+        }
+        #expect(!FileManager.default.fileExists(atPath: missingRoot.path))
+
+        let blocker = shareRoot.appendingPathComponent("blocker")
+        try Data("not a folder".utf8).write(to: blocker)
+        await #expect(
+            throws: AnixServiceError("The share folder could not be created.")
+        ) {
+            _ = try await service.prepareShareItems(
+                for: ["/bin/hello.txt"],
+                in: blocker
+            )
+        }
+    }
+
+    @Test func serviceSharingRejectsDeepSelections() async throws {
+        let root = try makeGuestFilesFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let shareRoot = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: shareRoot) }
+        let shareDirectory = shareRoot.appendingPathComponent(
+            "share",
+            isDirectory: true
+        )
+        let service = SystemFileBrowserService(rootURL: root)
+
+        var deepest = root.appendingPathComponent("deep", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: deepest,
+            withIntermediateDirectories: true
+        )
+        for level in 1...8 {
+            deepest = deepest.appendingPathComponent(
+                "level\(level)",
+                isDirectory: true
+            )
+            try FileManager.default.createDirectory(
+                at: deepest,
+                withIntermediateDirectories: true
+            )
+        }
+        try Data("leaf".utf8).write(
+            to: deepest.appendingPathComponent("leaf.txt")
+        )
+
+        await #expect(
+            throws: AnixServiceError("The selection is too deep to share.")
+        ) {
+            _ = try await service.prepareShareItems(
+                for: ["/deep"],
+                in: shareDirectory
             )
         }
     }
@@ -393,6 +659,12 @@ struct SystemFileBrowserServiceTests {
     @Test func bridgeThrowsUnavailableWithoutFFI() async {
         await #expect(throws: AnixGuestFilesError.unavailable) {
             _ = try await AnixGuestFiles.list(root: "/guest", path: "/")
+        }
+        await #expect(throws: AnixGuestFilesError.unavailable) {
+            _ = try await AnixGuestFiles.read(
+                root: "/guest",
+                path: "/hello.txt"
+            )
         }
     }
 

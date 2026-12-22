@@ -944,6 +944,71 @@ pub unsafe extern "C" fn anix_files_search(
     })
 }
 
+/// Reads the raw bytes of absolute guest file `path` under `root`.
+///
+/// `root` must already exist as a directory and is never created. `path` is an
+/// absolute guest path; symlinks are confined to the guest root. Synthetic
+/// `/proc` and `/dev` paths report [`AnixStatus::NotFound`], directories report
+/// [`AnixStatus::IsDirectory`], non-regular files report
+/// [`AnixStatus::AccessDenied`], and files larger than 16 MiB report
+/// [`AnixStatus::TooLarge`].
+///
+/// `*out_len` is set to zero at entry. If the bytes do not fit in `capacity`,
+/// or `out` is null, nothing is written: `*out_len` receives the required
+/// length and [`AnixStatus::BufferTooSmall`] is returned. The caller retries
+/// with a buffer of that size. An empty file returns [`AnixStatus::Ok`] with
+/// `*out_len` zero even when `out` is null and `capacity` is zero.
+///
+/// # Safety
+///
+/// - `root` and `path` must be valid pointers to NUL-terminated UTF-8 byte
+///   strings readable for the duration of the call.
+/// - `out_len` must be a valid, writable pointer to a `usize`.
+/// - `out` may be null only when `capacity` is zero; otherwise it must point
+///   to `capacity` writable bytes.
+/// - No other thread may mutate `*out_len` or the `out` buffer during the call.
+#[no_mangle]
+pub unsafe extern "C" fn anix_files_read(
+    root: *const c_char,
+    path: *const c_char,
+    out: *mut u8,
+    capacity: usize,
+    out_len: *mut usize,
+) -> AnixStatus {
+    guard(|| {
+        if out_len.is_null() {
+            return AnixStatus::InvalidArgument;
+        }
+        // SAFETY: out_len is writable per the contract.
+        unsafe { *out_len = 0 };
+        if out.is_null() && capacity != 0 {
+            return AnixStatus::InvalidArgument;
+        }
+        if root.is_null() || path.is_null() {
+            return AnixStatus::InvalidArgument;
+        }
+        // SAFETY: root is non-null and NUL-terminated per the contract.
+        let root = match unsafe { c_string_utf8(root) } {
+            Ok(root) if !root.is_empty() => root,
+            _ => return AnixStatus::InvalidArgument,
+        };
+        // SAFETY: path is non-null and NUL-terminated per the contract.
+        let path = match unsafe { c_string_utf8(path) } {
+            Ok(path) if !path.is_empty() && Path::new(path).is_absolute() => path,
+            _ => return AnixStatus::InvalidArgument,
+        };
+        let bytes = match crate::files::read(Path::new(root), path) {
+            Ok(bytes) => bytes,
+            Err(status) => return status,
+        };
+        if bytes.is_empty() {
+            return AnixStatus::Ok;
+        }
+        // SAFETY: out/out_len were validated and out is writable when non-null.
+        unsafe { copy_json_output(out, capacity, out_len, &bytes) }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3420,5 +3485,410 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["path"], "/escape");
         assert_eq!(entries[0]["is_directory"], false);
+    }
+
+    #[test]
+    fn files_read_ffi_uses_required_size_protocol() {
+        let (temp, root_c) = files_root("ffi-files-read");
+        let root = temp.path().join("root");
+        let content = b"\x00hello\xff\n";
+        fs::write(root.join("data.bin"), content).unwrap();
+        fs::write(root.join("empty.txt"), b"").unwrap();
+        let path = CString::new("/data.bin").unwrap();
+        let empty_path = CString::new("/empty.txt").unwrap();
+
+        // A full buffer reads the raw bytes in one call.
+        let mut direct = vec![0u8; content.len()];
+        let mut direct_written = 0usize;
+        let status = unsafe {
+            crate::anix_files_read(
+                root_c.as_ptr(),
+                path.as_ptr(),
+                direct.as_mut_ptr(),
+                direct.len(),
+                &mut direct_written,
+            )
+        };
+        assert_eq!(status, AnixStatus::Ok);
+        assert_eq!(&direct[..direct_written], content);
+
+        // The two-call protocol first queries the required size.
+        let mut required = 0usize;
+        let status = unsafe {
+            crate::anix_files_read(
+                root_c.as_ptr(),
+                path.as_ptr(),
+                ptr::null_mut(),
+                0,
+                &mut required,
+            )
+        };
+        assert_eq!(status, AnixStatus::BufferTooSmall);
+        assert_eq!(required, content.len());
+
+        let mut buffer = vec![0xAAu8; required];
+        let mut written = 0usize;
+        let status = unsafe {
+            crate::anix_files_read(
+                root_c.as_ptr(),
+                path.as_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut written,
+            )
+        };
+        assert_eq!(status, AnixStatus::Ok);
+        assert_eq!(written, content.len());
+        assert_eq!(buffer.as_slice(), content);
+
+        // A too-small non-null buffer reports the required size and writes
+        // nothing.
+        let mut short = vec![0xAAu8; required - 1];
+        let mut short_len = 0usize;
+        let status = unsafe {
+            crate::anix_files_read(
+                root_c.as_ptr(),
+                path.as_ptr(),
+                short.as_mut_ptr(),
+                short.len(),
+                &mut short_len,
+            )
+        };
+        assert_eq!(status, AnixStatus::BufferTooSmall);
+        assert_eq!(short_len, required);
+        assert!(short.iter().all(|&byte| byte == 0xAA));
+
+        // Zero capacity with a non-null buffer also reports the required size.
+        let mut empty_out: [u8; 0] = [];
+        let mut zero_len = 0usize;
+        let status = unsafe {
+            crate::anix_files_read(
+                root_c.as_ptr(),
+                path.as_ptr(),
+                empty_out.as_mut_ptr(),
+                0,
+                &mut zero_len,
+            )
+        };
+        assert_eq!(status, AnixStatus::BufferTooSmall);
+        assert_eq!(zero_len, required);
+
+        // An empty file succeeds with a null output and zero capacity.
+        let mut empty_file_len = 99usize;
+        let status = unsafe {
+            crate::anix_files_read(
+                root_c.as_ptr(),
+                empty_path.as_ptr(),
+                ptr::null_mut(),
+                0,
+                &mut empty_file_len,
+            )
+        };
+        assert_eq!(status, AnixStatus::Ok);
+        assert_eq!(empty_file_len, 0);
+
+        // An empty file also succeeds with a non-null buffer.
+        let mut output = [0xAAu8; 4];
+        let mut empty_file_written = 99usize;
+        let status = unsafe {
+            crate::anix_files_read(
+                root_c.as_ptr(),
+                empty_path.as_ptr(),
+                output.as_mut_ptr(),
+                output.len(),
+                &mut empty_file_written,
+            )
+        };
+        assert_eq!(status, AnixStatus::Ok);
+        assert_eq!(empty_file_written, 0);
+        assert_eq!(output, [0xAAu8; 4]);
+    }
+
+    #[test]
+    fn files_read_ffi_rejects_bad_arguments_and_paths() {
+        let (temp, root_c) = files_root("ffi-files-read-args");
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("file.txt"), b"x").unwrap();
+        let file = CString::new("/file.txt").unwrap();
+        let directory = CString::new("/sub").unwrap();
+        let empty = CString::new("").unwrap();
+        let relative = CString::new("file.txt").unwrap();
+        let invalid_utf8 = CString::new(vec![0xff]).unwrap();
+        let missing = CString::new("/missing").unwrap();
+        let escape = CString::new("/../escape").unwrap();
+        let proc_path = CString::new("/proc").unwrap();
+        let proc_file = CString::new("/proc/cpuinfo").unwrap();
+        let dev_path = CString::new("/dev").unwrap();
+        let dev_null = CString::new("/dev/null").unwrap();
+
+        let mut out_len = 99usize;
+        assert_eq!(
+            unsafe {
+                crate::anix_files_read(
+                    root_c.as_ptr(),
+                    file.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                )
+            },
+            AnixStatus::InvalidArgument
+        );
+        // out_len resets to zero at entry for every subsequent error.
+        assert_eq!(
+            unsafe {
+                crate::anix_files_read(
+                    ptr::null(),
+                    file.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                    &mut out_len,
+                )
+            },
+            AnixStatus::InvalidArgument
+        );
+        assert_eq!(out_len, 0);
+        out_len = 99;
+        assert_eq!(
+            unsafe {
+                crate::anix_files_read(
+                    root_c.as_ptr(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    0,
+                    &mut out_len,
+                )
+            },
+            AnixStatus::InvalidArgument
+        );
+        assert_eq!(out_len, 0);
+        // Null out with non-zero capacity is invalid.
+        assert_eq!(
+            unsafe {
+                crate::anix_files_read(
+                    root_c.as_ptr(),
+                    file.as_ptr(),
+                    ptr::null_mut(),
+                    8,
+                    &mut out_len,
+                )
+            },
+            AnixStatus::InvalidArgument
+        );
+        let mut buffer = [0u8; 8];
+        assert_eq!(
+            unsafe {
+                crate::anix_files_read(
+                    root_c.as_ptr(),
+                    file.as_ptr(),
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    ptr::null_mut(),
+                )
+            },
+            AnixStatus::InvalidArgument
+        );
+        for bad_path in [&empty, &relative, &invalid_utf8] {
+            assert_eq!(
+                unsafe {
+                    crate::anix_files_read(
+                        root_c.as_ptr(),
+                        bad_path.as_ptr(),
+                        ptr::null_mut(),
+                        0,
+                        &mut out_len,
+                    )
+                },
+                AnixStatus::InvalidArgument
+            );
+        }
+        assert_eq!(
+            unsafe {
+                crate::anix_files_read(
+                    empty.as_ptr(),
+                    file.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                    &mut out_len,
+                )
+            },
+            AnixStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                crate::anix_files_read(
+                    invalid_utf8.as_ptr(),
+                    file.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                    &mut out_len,
+                )
+            },
+            AnixStatus::InvalidArgument
+        );
+
+        // A missing host root reports NotFound and is never created.
+        let missing_root = temp.path().join("missing-root");
+        let missing_root_c = CString::new(missing_root.to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe {
+                crate::anix_files_read(
+                    missing_root_c.as_ptr(),
+                    file.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                    &mut out_len,
+                )
+            },
+            AnixStatus::NotFound
+        );
+        assert!(!missing_root.exists());
+        assert_eq!(out_len, 0);
+
+        assert_eq!(
+            unsafe {
+                crate::anix_files_read(
+                    root_c.as_ptr(),
+                    missing.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                    &mut out_len,
+                )
+            },
+            AnixStatus::NotFound
+        );
+        let status = unsafe {
+            crate::anix_files_read(
+                root_c.as_ptr(),
+                directory.as_ptr(),
+                ptr::null_mut(),
+                0,
+                &mut out_len,
+            )
+        };
+        assert_eq!(status, AnixStatus::IsDirectory);
+        assert_eq!(status as i32, 23);
+        for synthetic in [&proc_path, &proc_file, &dev_path, &dev_null] {
+            assert_eq!(
+                unsafe {
+                    crate::anix_files_read(
+                        root_c.as_ptr(),
+                        synthetic.as_ptr(),
+                        ptr::null_mut(),
+                        0,
+                        &mut out_len,
+                    )
+                },
+                AnixStatus::NotFound
+            );
+        }
+        assert_eq!(
+            unsafe {
+                crate::anix_files_read(
+                    root_c.as_ptr(),
+                    escape.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                    &mut out_len,
+                )
+            },
+            AnixStatus::AccessDenied
+        );
+
+        fs::File::create(root.join("large.bin"))
+            .unwrap()
+            .set_len(crate::files::MAX_FILE_BYTES as u64 + 1)
+            .unwrap();
+        let large = CString::new("/large.bin").unwrap();
+        let status = unsafe {
+            crate::anix_files_read(
+                root_c.as_ptr(),
+                large.as_ptr(),
+                ptr::null_mut(),
+                0,
+                &mut out_len,
+            )
+        };
+        assert_eq!(status, AnixStatus::TooLarge);
+        assert_eq!(status as i32, 24);
+        assert_eq!(out_len, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_read_ffi_confines_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let (temp, root_c) = files_root("ffi-files-read-symlink");
+        let root = temp.path().join("root");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"secret").unwrap();
+        symlink("../outside/secret.txt", root.join("escape")).unwrap();
+        symlink(outside.join("secret.txt"), root.join("abs-escape")).unwrap();
+        fs::write(root.join("target.txt"), b"inside").unwrap();
+        symlink("target.txt", root.join("link")).unwrap();
+
+        let escape = CString::new("/escape").unwrap();
+        let abs_escape = CString::new("/abs-escape").unwrap();
+        let link = CString::new("/link").unwrap();
+        let mut out_len = 0usize;
+        assert_eq!(
+            unsafe {
+                crate::anix_files_read(
+                    root_c.as_ptr(),
+                    escape.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                    &mut out_len,
+                )
+            },
+            AnixStatus::AccessDenied
+        );
+        assert_eq!(out_len, 0);
+        // Absolute symlink targets resolve inside the guest root, where the
+        // host outside path does not exist.
+        assert_eq!(
+            unsafe {
+                crate::anix_files_read(
+                    root_c.as_ptr(),
+                    abs_escape.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                    &mut out_len,
+                )
+            },
+            AnixStatus::NotFound
+        );
+
+        let mut required = 0usize;
+        assert_eq!(
+            unsafe {
+                crate::anix_files_read(
+                    root_c.as_ptr(),
+                    link.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                    &mut required,
+                )
+            },
+            AnixStatus::BufferTooSmall
+        );
+        let mut buffer = vec![0u8; required];
+        let mut written = 0usize;
+        assert_eq!(
+            unsafe {
+                crate::anix_files_read(
+                    root_c.as_ptr(),
+                    link.as_ptr(),
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut written,
+                )
+            },
+            AnixStatus::Ok
+        );
+        assert_eq!(&buffer[..written], b"inside");
     }
 }

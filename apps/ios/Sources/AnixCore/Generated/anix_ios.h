@@ -12,7 +12,7 @@
 
 // Version of the C ABI implemented by the library. It must equal
 // abi::ABI_VERSION in crates/anix-ios/src/abi.rs.
-#define ANIX_IOS_ABI_VERSION 5
+#define ANIX_IOS_ABI_VERSION 6
 
 // Status returned by every fallible call. The values match the AnixStatus
 // discriminants in crates/anix-ios/src/abi.rs.
@@ -44,6 +44,10 @@ typedef enum AnixStatus {
   AnixStatus_AccessDenied = 21,
   // The guest path is a file where a directory was required.
   AnixStatus_NotDirectory = 22,
+  // The guest path is a directory where a file was required.
+  AnixStatus_IsDirectory = 23,
+  // The guest file exceeds the read size bound.
+  AnixStatus_TooLarge = 24,
 } AnixStatus;
 
 // Result of one anix_session_run slice. The values match the AnixRunOutcome
@@ -209,5 +213,15 @@ AnixStatus anix_files_list(const char *root, const char *path,
 AnixStatus anix_files_search(const char *root, const char *directory,
                              const char *query, uint8_t *out,
                              size_t capacity, size_t *out_len);
+
+// Reads the raw bytes of absolute guest file path under root. root must
+// already exist as a directory and is never created. Symlinks stay inside the
+// guest root, /proc and /dev paths are hidden, and non-regular files or files
+// over 16 MiB are rejected. On failure out_len is zero; when out is null or
+// capacity is too small, out_len receives the required size and
+// BufferTooSmall is returned. An empty file succeeds with out_len zero even
+// when out is null and capacity is zero.
+AnixStatus anix_files_read(const char *root, const char *path, uint8_t *out,
+                           size_t capacity, size_t *out_len);
 
 #endif // ANIX_IOS_H

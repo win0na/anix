@@ -1,8 +1,10 @@
-//! Read-only guest Files listing and search over the guest VFS.
+//! Read-only guest Files listing, search, and raw file reads over the guest
+//! VFS.
 //!
 //! The FFI layer validates C strings and the output buffer protocol; this
 //! module checks that the guest root already exists without creating it, walks
-//! the guest namespace with bounded work, and encodes JSON entries for Swift.
+//! the guest namespace with bounded work, reads regular files up to a size
+//! bound, and encodes JSON entries for Swift.
 
 use std::fs;
 use std::io;
@@ -22,11 +24,19 @@ pub(crate) const MAX_SEARCH_DEPTH: usize = 8;
 pub(crate) const MAX_SEARCH_RESULTS: usize = 256;
 /// Maximum encoded JSON payload produced by listing or search.
 pub(crate) const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of bytes read from one guest file.
+pub(crate) const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Bytes read from one directory per `getdents64` chunk.
 const DIRENT_CHUNK_BYTES: usize = 64 * 1024;
+/// Bytes requested from a guest file per read.
+const READ_CHUNK_BYTES: usize = 64 * 1024;
 /// Read-only directory open flags used by list and search.
-const DIRECTORY_FLAGS: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+///
+/// `Vfs::open` decodes aarch64 Linux `openat` flags, so use the Linux
+/// `O_DIRECTORY` bit rather than the host libc value.
+const LINUX_O_DIRECTORY: i32 = 0o200_000;
+const DIRECTORY_FLAGS: i32 = LINUX_O_DIRECTORY;
 
 /// One JSON entry for a listed or matched guest path.
 #[derive(Clone, Debug)]
@@ -151,6 +161,57 @@ pub(crate) fn search(root: &Path, directory: &str, query: &str) -> Result<Vec<u8
     encode_entries(&results)
 }
 
+/// Reads the raw bytes of absolute guest file `path` under `root`.
+///
+/// `root` must already exist as a directory; it is never created. Symlinks are
+/// resolved with confinement to the guest root. Synthetic `/proc` and `/dev`
+/// paths report [`AnixStatus::NotFound`], directories report
+/// [`AnixStatus::IsDirectory`], non-regular files report
+/// [`AnixStatus::AccessDenied`] before opening, and files larger than
+/// [`MAX_FILE_BYTES`] report [`AnixStatus::TooLarge`].
+pub(crate) fn read(root: &Path, path: &str) -> Result<Vec<u8>, AnixStatus> {
+    let path = validate_guest_path(path)?;
+    let vfs = open_root(root)?;
+    let resolved = vfs.resolve(Path::new("/"), path).map_err(map_vfs_error)?;
+    if resolved.guest.to_str().is_some_and(is_synthetic_path) {
+        return Err(AnixStatus::NotFound);
+    }
+    let metadata = vfs.stat(&resolved.guest).map_err(map_vfs_error)?;
+    let file_type = metadata.mode & libc::S_IFMT as u32;
+    if file_type == libc::S_IFDIR as u32 {
+        return Err(AnixStatus::IsDirectory);
+    }
+    if file_type != libc::S_IFREG as u32 {
+        return Err(AnixStatus::AccessDenied);
+    }
+    if metadata.size > MAX_FILE_BYTES as u64 {
+        return Err(AnixStatus::TooLarge);
+    }
+    let mut file = vfs
+        .open(Path::new("/"), path, libc::O_RDONLY | libc::O_CLOEXEC)
+        .map_err(map_vfs_error)?;
+    let mut data = Vec::with_capacity(metadata.size as usize);
+    let mut chunk = [0u8; READ_CHUNK_BYTES];
+    loop {
+        let remaining = MAX_FILE_BYTES.saturating_sub(data.len());
+        let want = remaining.saturating_add(1).min(chunk.len());
+        let read = file
+            .read_bytes(&mut chunk[..want])
+            .map_err(map_read_error)?;
+        if read == 0 {
+            break;
+        }
+        if data.len() + read > MAX_FILE_BYTES {
+            return Err(AnixStatus::TooLarge);
+        }
+        if data.capacity() - data.len() < read {
+            data.reserve_exact(read);
+        }
+        data.extend_from_slice(&chunk[..read]);
+    }
+    Ok(data)
+}
+
 /// Recursively searches `directory`; `depth` is the depth of its children.
 fn search_directory(
     vfs: &Vfs,
@@ -252,6 +313,13 @@ fn validate_guest_path(path: &str) -> Result<&Path, AnixStatus> {
     Ok(path)
 }
 
+fn map_read_error(error: io::Error) -> AnixStatus {
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => AnixStatus::AccessDenied,
+        _ => AnixStatus::Io,
+    }
+}
+
 fn open_directory(vfs: &Vfs, path: &Path) -> Result<OpenFile, AnixStatus> {
     vfs.open(Path::new("/"), path, DIRECTORY_FLAGS)
         .map_err(map_vfs_error)
@@ -321,7 +389,7 @@ fn encode_entries(entries: &[Entry]) -> Result<Vec<u8>, AnixStatus> {
 
 #[cfg(test)]
 mod tests {
-    use super::{list, search, MAX_SEARCH_RESULTS};
+    use super::{list, read, search, MAX_FILE_BYTES, MAX_SEARCH_RESULTS};
     use crate::abi::AnixStatus;
     use crate::test_image::TempDir;
     use serde_json::Value;
@@ -454,19 +522,36 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
-    fn list_skips_non_utf8_names_and_rejects_symlink_escape() {
+    fn list_skips_non_utf8_names() {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
-        use std::os::unix::fs::symlink;
 
-        let temp = TempDir::new("files-list-unix");
+        let temp = TempDir::new("files-list-non-utf8");
         let root = temp.path().join("root");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("good.txt"), b"ok").unwrap();
         let bad_name = OsString::from_vec(b"bad-\xff.txt".to_vec());
         fs::write(root.join(&bad_name), b"bad").unwrap();
+
+        let listed = decode(&list(&root, "/").unwrap());
+        let paths: Vec<&str> = listed
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["/good.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_rejects_symlink_escape_and_reports_link_metadata() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new("files-list-symlink");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("good.txt"), b"ok").unwrap();
         symlink("../outside", root.join("escape")).unwrap();
 
         let listed = decode(&list(&root, "/").unwrap());
@@ -648,5 +733,148 @@ mod tests {
         let visible = decode(&search(&root, "/", "visible").unwrap());
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0]["path"], "/visible.txt");
+    }
+
+    #[test]
+    fn read_returns_text_binary_and_empty_files() {
+        let temp = TempDir::new("files-read");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("text.txt"), "héllo".as_bytes()).unwrap();
+        fs::write(root.join("raw.bin"), [0u8, 0xff, 0x7f, b'\n']).unwrap();
+        fs::write(root.join("empty.txt"), b"").unwrap();
+
+        assert_eq!(read(&root, "/text.txt").unwrap().as_slice(), "héllo".as_bytes());
+        assert_eq!(
+            read(&root, "/raw.bin").unwrap().as_slice(),
+            &[0u8, 0xff, 0x7f, b'\n']
+        );
+        assert_eq!(read(&root, "/empty.txt").unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn read_reports_root_and_path_errors() {
+        let temp = TempDir::new("files-read-errors");
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("file.txt"), b"data").unwrap();
+
+        let missing = temp.path().join("missing-root");
+        assert_eq!(read(&missing, "/").unwrap_err(), AnixStatus::NotFound);
+        assert!(!missing.exists());
+
+        let file_root = temp.path().join("file-root");
+        fs::write(&file_root, b"not a directory").unwrap();
+        assert_eq!(
+            read(&file_root, "/file.txt").unwrap_err(),
+            AnixStatus::NotDirectory
+        );
+
+        assert_eq!(read(&root, "sub").unwrap_err(), AnixStatus::InvalidArgument);
+        assert_eq!(read(&root, "").unwrap_err(), AnixStatus::InvalidArgument);
+        assert_eq!(read(&root, "/missing").unwrap_err(), AnixStatus::NotFound);
+        assert_eq!(read(&root, "/sub").unwrap_err(), AnixStatus::IsDirectory);
+        assert_eq!(
+            read(&root, "/../outside").unwrap_err(),
+            AnixStatus::AccessDenied
+        );
+    }
+
+    #[test]
+    fn read_rejects_files_over_the_size_limit() {
+        let temp = TempDir::new("files-read-large");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::File::create(root.join("large.bin"))
+            .unwrap()
+            .set_len(MAX_FILE_BYTES as u64 + 1)
+            .unwrap();
+
+        assert_eq!(
+            read(&root, "/large.bin").unwrap_err(),
+            AnixStatus::TooLarge
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_confines_symlinks_to_the_root() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new("files-read-links");
+        let root = temp.path().join("root");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("sub/target.txt"), b"inside").unwrap();
+        fs::write(outside.join("secret.txt"), b"outside").unwrap();
+        symlink("sub/target.txt", root.join("link.txt")).unwrap();
+        symlink("/sub/target.txt", root.join("root-link.txt")).unwrap();
+        symlink("../outside/secret.txt", root.join("escape.txt")).unwrap();
+        symlink(outside.join("secret.txt"), root.join("abs-escape.txt")).unwrap();
+
+        assert_eq!(
+            read(&root, "/link.txt").unwrap().as_slice(),
+            b"inside"
+        );
+        assert_eq!(
+            read(&root, "/root-link.txt").unwrap().as_slice(),
+            b"inside"
+        );
+        assert_eq!(
+            read(&root, "/escape.txt").unwrap_err(),
+            AnixStatus::AccessDenied
+        );
+        // Absolute host symlink targets are resolved in the guest root, where
+        // that path does not exist.
+        assert_eq!(
+            read(&root, "/abs-escape.txt").unwrap_err(),
+            AnixStatus::NotFound
+        );
+    }
+
+    #[test]
+    fn read_hides_synthetic_proc_and_dev_paths() {
+        let temp = TempDir::new("files-read-synthetic");
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("proc")).unwrap();
+        fs::write(root.join("proc/secret.txt"), b"x").unwrap();
+        fs::create_dir_all(root.join("dev")).unwrap();
+        fs::write(root.join("dev/null"), b"null").unwrap();
+        fs::write(root.join("visible.txt"), b"ok").unwrap();
+
+        for path in [
+            "/proc",
+            "/proc/secret.txt",
+            "/proc/cpuinfo",
+            "/dev",
+            "/dev/null",
+        ] {
+            assert_eq!(
+                read(&root, path).unwrap_err(),
+                AnixStatus::NotFound,
+                "{path}"
+            );
+        }
+        assert_eq!(read(&root, "/visible.txt").unwrap().as_slice(), b"ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_rejects_non_regular_files_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp = TempDir::new("files-read-fifo");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let fifo = root.join("pipe");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        assert_eq!(
+            read(&root, "/pipe").unwrap_err(),
+            AnixStatus::AccessDenied
+        );
     }
 }

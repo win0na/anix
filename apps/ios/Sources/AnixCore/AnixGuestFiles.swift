@@ -18,6 +18,12 @@ public enum AnixGuestFilesError: Error, Equatable, Sendable, LocalizedError {
     /// The guest path exists but is not a directory.
     case notDirectory
 
+    /// The guest path is a directory where a file was required.
+    case isDirectory
+
+    /// The guest file exceeds the maximum read size.
+    case tooLarge
+
     /// The guest path escapes the guest root or cannot be accessed.
     case accessDenied
 
@@ -39,6 +45,10 @@ public enum AnixGuestFilesError: Error, Equatable, Sendable, LocalizedError {
             "The guest path was not found."
         case .notDirectory:
             "The guest path is not a directory."
+        case .isDirectory:
+            "The guest path is a directory."
+        case .tooLarge:
+            "The guest file exceeds the 16 MiB read limit."
         case .accessDenied:
             "The guest path is outside the guest root or cannot be accessed."
         case .ioFailure:
@@ -66,6 +76,10 @@ public enum AnixGuestFilesError: Error, Equatable, Sendable, LocalizedError {
             .accessDenied
         case 22:
             .notDirectory
+        case 23:
+            .isDirectory
+        case 24:
+            .tooLarge
         default:
             .unexpectedStatus(status)
         }
@@ -90,6 +104,21 @@ private final class AnixGuestFilesExecutor: @unchecked Sendable {
         label: "moe.winona.anix.guest-files",
         qos: .userInitiated
     )
+
+    func read(root: String, path: String) async throws -> Data {
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Data, any Error>) in
+            queue.async {
+                let result = Self.readSync(root: root, path: path)
+                switch result {
+                case .success(let data):
+                    continuation.resume(returning: data)
+                case .failure(let error):
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
 
     func list(root: String, path: String) async throws -> Data {
         try await withCheckedThrowingContinuation {
@@ -124,6 +153,25 @@ private final class AnixGuestFilesExecutor: @unchecked Sendable {
                     continuation.resume(returning: data)
                 case .failure(let error):
                     continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func readSync(
+        root: String,
+        path: String
+    ) -> Result<Data, AnixGuestFilesError> {
+        root.withCString { rootPointer in
+            path.withCString { pathPointer in
+                fetch(limit: AnixGuestFiles.maximumFileBytes) { out, capacity, outLen in
+                    anix_shim_files_read(
+                        rootPointer,
+                        pathPointer,
+                        out,
+                        capacity,
+                        outLen
+                    )
                 }
             }
         }
@@ -172,12 +220,14 @@ private final class AnixGuestFilesExecutor: @unchecked Sendable {
     }
 
     private static func fetch(
+        limit: Int? = nil,
         _ call: (
             _ out: UnsafeMutablePointer<UInt8>?,
             _ capacity: Int,
             _ outLen: UnsafeMutablePointer<Int>
         ) -> Int32
     ) -> Result<Data, AnixGuestFilesError> {
+        let maximumBytes = limit ?? Self.maximumResponseBytes
         var required = 0
         let initialStatus = call(nil, 0, &required)
         if initialStatus == 0 {
@@ -188,7 +238,7 @@ private final class AnixGuestFilesExecutor: @unchecked Sendable {
         guard initialStatus == 20 else {
             return .failure(error(for: initialStatus))
         }
-        guard required > 0, required <= Self.maximumResponseBytes else {
+        guard required > 0, required <= maximumBytes else {
             return .failure(.ioFailure)
         }
 
@@ -199,7 +249,7 @@ private final class AnixGuestFilesExecutor: @unchecked Sendable {
                 call(pointer.baseAddress, pointer.count, &actual)
             }
             if status == 20 {
-                guard actual > 0, actual <= Self.maximumResponseBytes else {
+                guard actual > 0, actual <= maximumBytes else {
                     return .failure(.ioFailure)
                 }
                 required = actual
@@ -223,8 +273,28 @@ private final class AnixGuestFilesExecutor: @unchecked Sendable {
 }
 #endif
 
-/// Reads guest directory listings and search results through the native bridge.
+/// Reads guest directory listings, search results, and files through the native
+/// bridge.
 public enum AnixGuestFiles {
+    /// Maximum number of bytes returned by a single file read.
+    public static let maximumFileBytes = 16 * 1024 * 1024
+
+    /// Reads the contents of the guest file at `path` under the guest `root`.
+    public static func read(root: String, path: String) async throws -> Data {
+#if ANIX_IOS_FFI
+        try checkABI()
+        guard !root.isEmpty, !path.isEmpty else {
+            throw AnixGuestFilesError.invalidInput
+        }
+        return try await AnixGuestFilesExecutor.shared.read(
+            root: root,
+            path: path
+        )
+#else
+        throw AnixGuestFilesError.unavailable
+#endif
+    }
+
     /// Lists the entries of `path` under the guest `root`.
     public static func list(root: String, path: String) async throws -> Data {
 #if ANIX_IOS_FFI

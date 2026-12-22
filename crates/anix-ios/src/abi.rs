@@ -27,7 +27,9 @@ use anix_emu::audio::{
 ///   bootstrap status variants.
 /// - `5`: read-only guest Files listing and search (`anix_files_list`,
 ///   `anix_files_search`) and filesystem status variants.
-pub const ABI_VERSION: u32 = 5;
+/// - `6`: bounded raw guest file reads (`anix_files_read`) and the
+///   [`AnixStatus::IsDirectory`] and [`AnixStatus::TooLarge`] status variants.
+pub const ABI_VERSION: u32 = 6;
 
 /// Status returned by every fallible FFI call.
 #[repr(C)]
@@ -81,6 +83,10 @@ pub enum AnixStatus {
     AccessDenied = 21,
     /// The guest path is a file where a directory was required.
     NotDirectory = 22,
+    /// The guest path is a directory where a file was required.
+    IsDirectory = 23,
+    /// The guest file exceeds the read size bound.
+    TooLarge = 24,
 }
 
 impl AnixStatus {
