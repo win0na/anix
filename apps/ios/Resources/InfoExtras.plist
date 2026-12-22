@@ -24,6 +24,8 @@
 	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>anix uses the microphone to bridge guest audio capture when you enable it.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>anix uses Face ID to confirm access to your secrets and sensitive operations.</string>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>moe.winona.anix.continuedProcessing.*</string>
