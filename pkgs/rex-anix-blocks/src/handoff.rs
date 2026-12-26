@@ -297,25 +297,60 @@ pub fn try_handoff(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const MAX_SOCKET_PATH_BYTES: usize = 103;
+
+    fn short_temp_root() -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        for _ in 0..64 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            let mut value = nanos
+                ^ (std::process::id() as u64).rotate_left(17)
+                ^ NEXT
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut suffix = String::with_capacity(6);
+            for _ in 0..6 {
+                suffix.push(ALPHABET[(value % 36) as usize] as char);
+                value /= 36;
+            }
+            let path = PathBuf::from(format!("/tmp/rx-{suffix}"));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+                    assert!(path.as_os_str().len() <= 16);
+                    return path;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create {}: {error}", path.display()),
+            }
+        }
+        panic!("could not create a unique short temp root under /tmp");
+    }
+
+    fn assert_socket_path_fits(path: &Path) {
+        assert!(
+            path.as_os_str().len() <= MAX_SOCKET_PATH_BYTES,
+            "socket path exceeds the 103-byte Darwin sun_path limit: {}",
+            path.display()
+        );
+    }
 
     struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new(label: &str) -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "rex-anix-handoff-{label}-{}-{nanos}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
+        fn new() -> Self {
+            Self(short_temp_root())
         }
     }
 
@@ -408,7 +443,7 @@ mod tests {
 
     #[test]
     fn fallback_writes_atomic_request_and_uses_tmp_then_rename() {
-        let temp = TempDir::new("write");
+        let temp = TempDir::new();
         let rexdir = temp.0.join("rex-diff");
         let request = HandoffRequest::new(
             "t (diff)",
@@ -439,7 +474,7 @@ mod tests {
 
     #[test]
     fn deliver_outcome_without_receiver_then_fallback_with_live_socket() {
-        let temp = TempDir::new("deliver");
+        let temp = TempDir::new();
         let runtime = temp.0.join("abc12345-def67890");
         fs::create_dir_all(&runtime).unwrap();
         let patch = "diff --git a/f b/f\n@@ -1 +1 @@\n-a\n+b\n";
@@ -449,7 +484,9 @@ mod tests {
         );
         let ttt_dir = runtime.join(format!("ttt-{}", unsafe { libc::getuid() }));
         fs::create_dir_all(&ttt_dir).unwrap();
-        let listener = UnixListener::bind(ttt_dir.join("1.sock")).unwrap();
+        let socket_path = ttt_dir.join("1.sock");
+        assert_socket_path_fits(&socket_path);
+        let listener = UnixListener::bind(&socket_path).unwrap();
         assert_eq!(
             deliver_to_runtime(&runtime, "f (diff)", "/tmp/f", patch),
             HandoffOutcome::Sent
@@ -469,7 +506,7 @@ mod tests {
 
     #[test]
     fn stale_fallback_request_is_not_written() {
-        let temp = TempDir::new("stale");
+        let temp = TempDir::new();
         let mut request =
             HandoffRequest::new("t", "/t", "diff --git a/t b/t\n@@ -1 +1 @@\n-a\n+b\n");
         request.ts = now_secs().saturating_sub(FALLBACK_TTL_SECS + 5);
@@ -479,16 +516,20 @@ mod tests {
 
     #[test]
     fn live_socket_probe_ignores_stale_socket_file() {
-        let temp = TempDir::new("probe");
+        let temp = TempDir::new();
         let runtime = temp.0.clone();
         let ttt_dir = runtime.join(format!("ttt-{}", unsafe { libc::getuid() }));
         fs::create_dir_all(&ttt_dir).unwrap();
         let uid = unsafe { libc::getuid() };
         assert!(!live_ttt_socket(&runtime, uid));
-        let listener = UnixListener::bind(ttt_dir.join("1.sock")).unwrap();
+        let socket_path = ttt_dir.join("1.sock");
+        assert_socket_path_fits(&socket_path);
+        let listener = UnixListener::bind(&socket_path).unwrap();
         assert!(live_ttt_socket(&runtime, uid));
         drop(listener);
+        fs::remove_file(&socket_path).unwrap();
         assert!(!live_ttt_socket(&runtime, uid));
-        std::thread::sleep(Duration::from_millis(5));
+        fs::write(&socket_path, "stale").unwrap();
+        assert!(!live_ttt_socket(&runtime, uid));
     }
 }

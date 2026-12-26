@@ -757,6 +757,16 @@ rex.action{
         method = "open_selected",
         args = { focus = true },
       })
+      -- A deleted selection is not a failed call to fall back from: the Tree
+      -- has no file to open. Report it without warning or opening anything.
+      if type(queued) == "table" and queued.deleted == true then
+        return {
+          deleted = true,
+          queued = false,
+          window_id = window_id,
+          tree = focused.block_id,
+        }
+      end
       local queued_ok = queued ~= nil and queued ~= false
       if queued_ok and type(queued) == "table"
         and (queued.queued == false or queued.ok == false) then
@@ -790,13 +800,22 @@ rex.action{
         rex.log("warn", "block_viewer: could not read Tree selection: " .. tostring(selected_err))
       else
         local sel = selected
-        if type(sel) == "table" and sel.kind == nil and sel.path == nil and sel.name == nil then
+        if type(sel) == "table" and sel.kind == nil and sel.path == nil and sel.name == nil
+          and sel.deleted ~= true then
           for _, key in ipairs({ "selected", "result", "value" }) do
             if type(sel[key]) == "table" then
               sel = sel[key]
               break
             end
           end
+        end
+        if type(sel) == "table" and sel.deleted == true then
+          rex.log("warn", "block_viewer: Tree selected file was deleted")
+          return {
+            deleted = true,
+            window_id = window_id,
+            tree = focused.block_id,
+          }
         end
         if type(sel) ~= "table" then
           rex.log("warn", "block_viewer: Tree selected returned " .. type(sel))

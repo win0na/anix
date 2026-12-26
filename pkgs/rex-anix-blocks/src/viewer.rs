@@ -1,6 +1,7 @@
 //! com.winona.anix.viewer: line-numbered text viewer with tabs, markdown
 //! preview, syntax highlighting, and git diff views.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -50,6 +51,8 @@ pub struct TabState {
     pub markdown: bool,
     #[serde(default)]
     pub preview: bool,
+    #[serde(default)]
+    pub diff_base: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -158,6 +161,12 @@ enum OpenMode {
     Preview,
 }
 
+enum DiffBaseArg {
+    Absent,
+    Clear,
+    Set(String),
+}
+
 struct OpenItemIn {
     item_index: usize,
     path: String,
@@ -174,6 +183,7 @@ struct Tab {
     scroll: usize,
     pending_line: Option<usize>,
     diff: bool,
+    diff_base: Option<String>,
     markdown: bool,
     preview: bool,
     lines: Vec<String>,
@@ -191,6 +201,7 @@ struct Tab {
     markdown_doc: Option<markdown::MarkdownDoc>,
     message: Option<String>,
     handoff: Option<String>,
+    handoff_seq: u64,
     load_wanted: u64,
     diff_wanted: u64,
 }
@@ -215,6 +226,7 @@ impl Tab {
             scroll,
             pending_line: None,
             diff,
+            diff_base: None,
             markdown,
             preview,
             lines: Vec::new(),
@@ -232,6 +244,7 @@ impl Tab {
             markdown_doc: None,
             message: None,
             handoff: None,
+            handoff_seq: 0,
             load_wanted: 0,
             diff_wanted: 0,
         }
@@ -255,6 +268,7 @@ impl Tab {
         self.scroll = 0;
         self.pending_line = None;
         self.diff = diff;
+        self.diff_base = None;
         self.markdown = markdown;
         self.preview = preview;
         self.lines.clear();
@@ -266,6 +280,7 @@ impl Tab {
         self.markdown_doc = None;
         self.message = None;
         self.handoff = None;
+        self.handoff_seq = 0;
         self.load_wanted = 0;
         self.clear_diff();
     }
@@ -285,6 +300,14 @@ impl Tab {
             return;
         }
         self.diff = on;
+        self.clear_diff();
+    }
+
+    fn set_diff_base(&mut self, base: Option<String>) {
+        if self.diff_base == base {
+            return;
+        }
+        self.diff_base = base;
         self.clear_diff();
     }
 
@@ -309,8 +332,7 @@ pub struct Viewer {
     message: Option<String>,
     handoff: Option<String>,
     next_tab_id: u64,
-    handoff_wanted: u64,
-    handoff_target: Option<HandoffTarget>,
+    pending_handoffs: BTreeMap<u64, HandoffTarget>,
     jobs: Jobs,
 }
 
@@ -573,7 +595,16 @@ impl Viewer {
 
     fn parse_open_items(
         args: &Value,
-    ) -> Result<(OpenMode, Vec<OpenItemIn>, Option<usize>, Option<bool>), Error> {
+    ) -> Result<
+        (
+            OpenMode,
+            Vec<OpenItemIn>,
+            Option<usize>,
+            Option<bool>,
+            DiffBaseArg,
+        ),
+        Error,
+    > {
         let items = args
             .get("items")
             .and_then(Value::as_array)
@@ -594,6 +625,21 @@ impl Viewer {
             Some(Value::Bool(value)) => Some(*value),
             Some(_) => return Err(Error::bad_request("diff must be a boolean")),
         };
+        let diff_base = match args.get("diff_base") {
+            None => DiffBaseArg::Absent,
+            Some(Value::Null) => DiffBaseArg::Clear,
+            Some(Value::String(text)) => {
+                let base = text.trim();
+                if base.is_empty() {
+                    DiffBaseArg::Clear
+                } else if base.starts_with('-') {
+                    return Err(Error::bad_request(format!("invalid diff base {base:?}")));
+                } else {
+                    DiffBaseArg::Set(base.to_owned())
+                }
+            }
+            Some(_) => return Err(Error::bad_request("diff_base must be a string")),
+        };
         let force_global = args.get("force").and_then(Value::as_bool).unwrap_or(false);
         let requested_index = match args.get("index") {
             None | Some(Value::Null) => None,
@@ -611,8 +657,8 @@ impl Viewer {
                 "index {index} is outside items"
             )));
         }
-        Ok((mode, Vec::new(), requested_index, diff_arg)).map(
-            |(mode, mut accepted, requested_index, diff_arg)| {
+        Ok((mode, Vec::new(), requested_index, diff_arg, diff_base)).map(
+            |(mode, mut accepted, requested_index, diff_arg, diff_base)| {
                 for (item_index, item) in items.iter().enumerate() {
                     let Some(object) = item.as_object() else {
                         continue;
@@ -666,7 +712,7 @@ impl Viewer {
                         line,
                     });
                 }
-                (mode, accepted, requested_index, diff_arg)
+                (mode, accepted, requested_index, diff_arg, diff_base)
             },
         )
     }
@@ -674,8 +720,17 @@ impl Viewer {
     fn parse_open_items_with_root(
         &self,
         args: &Value,
-    ) -> Result<(OpenMode, Vec<OpenItemIn>, Option<usize>, Option<bool>), Error> {
-        let (mode, items, index, diff) = Self::parse_open_items(args)?;
+    ) -> Result<
+        (
+            OpenMode,
+            Vec<OpenItemIn>,
+            Option<usize>,
+            Option<bool>,
+            DiffBaseArg,
+        ),
+        Error,
+    > {
+        let (mode, items, index, diff, diff_base) = Self::parse_open_items(args)?;
         let items = items
             .into_iter()
             .map(|mut item| {
@@ -683,11 +738,12 @@ impl Viewer {
                 item
             })
             .collect();
-        Ok((mode, items, index, diff))
+        Ok((mode, items, index, diff, diff_base))
     }
 
     fn apply_open(&mut self, args: &Value) -> Result<Option<usize>, Error> {
-        let (mode, accepted, requested_index, diff_arg) = self.parse_open_items_with_root(args)?;
+        let (mode, accepted, requested_index, diff_arg, diff_base) =
+            self.parse_open_items_with_root(args)?;
         if accepted.is_empty() {
             return Ok(None);
         }
@@ -703,7 +759,7 @@ impl Viewer {
             .iter()
             .position(|item| item.item_index == primary_item_index)
             .unwrap_or(0);
-        let mut mapping: Vec<(usize, usize)> = Vec::new();
+        let mut mapping: Vec<(usize, usize, bool)> = Vec::new();
 
         match mode {
             OpenMode::Tabs => {
@@ -732,13 +788,14 @@ impl Viewer {
                     {
                         tab.set_diff_flag(on);
                     }
-                    mapping.push((item.item_index, tab_index));
+                    mapping.push((item.item_index, tab_index, is_new));
                 }
             }
             OpenMode::Open => {
                 let mut used_preview = false;
                 for item in &accepted {
-                    let tab_index = if let Some(index) = self.find_tab_by_path(&item.path) {
+                    let (tab_index, fresh) = if let Some(index) = self.find_tab_by_path(&item.path)
+                    {
                         if let Some(tab) = self.tabs.get_mut(index) {
                             if tab.preview {
                                 tab.preview = false;
@@ -749,7 +806,7 @@ impl Viewer {
                                 tab.set_diff_flag(on);
                             }
                         }
-                        index
+                        (index, false)
                     } else {
                         let preview_index = if !used_preview {
                             self.tabs.iter().position(|tab| tab.preview)
@@ -770,7 +827,7 @@ impl Viewer {
                                 is_markdown_path(&item.path),
                                 false,
                             );
-                            index
+                            (index, true)
                         } else {
                             let id = self.next_tab_id();
                             let tab = Tab::fresh(
@@ -784,72 +841,87 @@ impl Viewer {
                                 false,
                             );
                             self.tabs.push(tab);
-                            self.tabs.len() - 1
+                            (self.tabs.len() - 1, true)
                         }
                     };
-                    mapping.push((item.item_index, tab_index));
+                    mapping.push((item.item_index, tab_index, fresh));
                 }
             }
             OpenMode::Preview => {
                 let item = &accepted[primary_pos];
-                let tab_index = if let Some(index) = self.tabs.iter().position(|tab| tab.preview) {
-                    if self.tabs[index].path == item.path {
-                        if let Some(tab) = self.tabs.get_mut(index) {
-                            tab.name = item.name.clone();
-                            tab.kind = item.kind.clone();
-                            if let Some(on) = diff_arg {
-                                tab.set_diff_flag(on);
+                let (tab_index, fresh) =
+                    if let Some(index) = self.tabs.iter().position(|tab| tab.preview) {
+                        if self.tabs[index].path == item.path {
+                            if let Some(tab) = self.tabs.get_mut(index) {
+                                tab.name = item.name.clone();
+                                tab.kind = item.kind.clone();
+                                if let Some(on) = diff_arg {
+                                    tab.set_diff_flag(on);
+                                }
                             }
+                            (index, false)
+                        } else {
+                            let id = self.next_tab_id();
+                            let old_diff = self.tabs[index].diff;
+                            self.tabs[index].replace(
+                                id,
+                                item.path.clone(),
+                                item.name.clone(),
+                                item.kind.clone(),
+                                diff_arg.unwrap_or(old_diff),
+                                is_markdown_path(&item.path),
+                                true,
+                            );
+                            (index, true)
                         }
+                    } else if let Some(index) = self.find_tab_by_path(&item.path) {
+                        if let Some(tab) = self.tabs.get_mut(index)
+                            && let Some(on) = diff_arg
+                        {
+                            tab.set_diff_flag(on);
+                        }
+                        (index, false)
                     } else {
                         let id = self.next_tab_id();
-                        let old_diff = self.tabs[index].diff;
-                        self.tabs[index].replace(
+                        let tab = Tab::fresh(
                             id,
                             item.path.clone(),
                             item.name.clone(),
                             item.kind.clone(),
-                            diff_arg.unwrap_or(old_diff),
+                            0,
+                            diff_arg.unwrap_or(false),
                             is_markdown_path(&item.path),
                             true,
                         );
-                    }
-                    index
-                } else if let Some(index) = self.find_tab_by_path(&item.path) {
-                    if let Some(tab) = self.tabs.get_mut(index)
-                        && let Some(on) = diff_arg
-                    {
-                        tab.set_diff_flag(on);
-                    }
-                    index
-                } else {
-                    let id = self.next_tab_id();
-                    let tab = Tab::fresh(
-                        id,
-                        item.path.clone(),
-                        item.name.clone(),
-                        item.kind.clone(),
-                        0,
-                        diff_arg.unwrap_or(false),
-                        is_markdown_path(&item.path),
-                        true,
-                    );
-                    self.tabs.push(tab);
-                    self.tabs.len() - 1
-                };
-                mapping.push((item.item_index, tab_index));
+                        self.tabs.push(tab);
+                        (self.tabs.len() - 1, true)
+                    };
+                mapping.push((item.item_index, tab_index, fresh));
             }
         }
-        for (item_index, tab_index) in &mapping {
+        for (_, tab_index, fresh) in &mapping {
+            if let Some(tab) = self.tabs.get_mut(*tab_index) {
+                match &diff_base {
+                    DiffBaseArg::Absent => {
+                        if *fresh {
+                            tab.set_diff_base(None);
+                        }
+                    }
+                    DiffBaseArg::Clear => tab.set_diff_base(None),
+                    DiffBaseArg::Set(base) => tab.set_diff_base(Some(base.clone())),
+                }
+            }
+        }
+        for (item_index, tab_index, _) in &mapping {
             if let Some(item) = accepted.iter().find(|item| item.item_index == *item_index) {
                 self.set_item_line(*tab_index, item.line);
             }
         }
         let selected = mapping
             .iter()
-            .find(|(item_index, _)| *item_index == primary_item_index)
-            .map(|(_, tab_index)| *tab_index)
-            .or_else(|| mapping.first().map(|(_, tab_index)| *tab_index))
+            .find(|(item_index, _, _)| *item_index == primary_item_index)
+            .map(|(_, tab_index, _)| *tab_index)
+            .or_else(|| mapping.first().map(|(_, tab_index, _)| *tab_index))
             .unwrap_or(self.active);
         if selected < self.tabs.len() {
             self.active = selected;
@@ -939,21 +1011,14 @@ impl Viewer {
             return;
         }
         let path = tab.path.clone();
+        let base = tab.diff_base.clone();
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.diff_loading = true;
             tab.diff_error = None;
         }
-        let started = self.jobs.start(cx, "viewer_diff", move || {
-            let mut value = git::diff_for_path(&path, git::MAX_DIFF_BYTES)?;
-            let parsed = value
-                .get("text")
-                .and_then(Value::as_str)
-                .map(diff::parse_diff);
-            if let Some(doc) = parsed {
-                value["parsed"] = serde_json::to_value(doc).unwrap_or(Value::Null);
-            }
-            Ok(value)
-        });
+        let started = self
+            .jobs
+            .start(cx, "viewer_diff", move || load_diff(&path, base.as_deref()));
         match started {
             Some(seq) => {
                 if let Some(tab) = self.tabs.get_mut(index) {
@@ -1135,7 +1200,7 @@ impl Viewer {
                 };
                 (Some("failed".to_owned()), Some(message), true)
             }
-            "no_diff" => (None, Some("No diff".to_owned()), false),
+            "no_diff" => (None, Some("No diff hunks; showing diff".to_owned()), true),
             "too_large" => (None, Some("Diff too large".to_owned()), false),
             "invalid" => {
                 let message = if reason.is_empty() {
@@ -1173,6 +1238,7 @@ impl Viewer {
         } else {
             tab.name.clone()
         };
+        let diff_base = tab.diff_base.clone();
         let target = HandoffTarget {
             tab_id: tab.id,
             tab_index: index,
@@ -1180,15 +1246,15 @@ impl Viewer {
         };
         let session_id = self.session_id.clone();
         let block_id = self.id.clone();
-        if let Some(tab) = self.tabs.get_mut(index) {
-            tab.message = None;
-            tab.handoff = Some("queued".to_owned());
-        }
-        self.message = None;
-        self.handoff = Some("queued".to_owned());
         let request_target = target.clone();
         let started = self.jobs.start(cx, "viewer_handoff", move || {
-            let outcome = run_handoff(&session_id, &block_id, &title, &request_target.path);
+            let outcome = run_handoff(
+                &session_id,
+                &block_id,
+                &title,
+                &request_target.path,
+                diff_base.as_deref(),
+            );
             Ok(json!({
                 "tab_id": request_target.tab_id,
                 "tab_index": request_target.tab_index,
@@ -1198,14 +1264,17 @@ impl Viewer {
         });
         match started {
             Some(seq) => {
-                self.handoff_wanted = seq;
-                self.handoff_target = Some(target);
+                self.pending_handoffs.insert(seq, target);
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.message = None;
+                    tab.handoff = Some("queued".to_owned());
+                }
+                self.message = None;
+                self.handoff = Some("queued".to_owned());
                 cx.redraw();
                 Ok(())
             }
             None => {
-                self.handoff_wanted = 0;
-                self.handoff_target = None;
                 if let Some(tab) = self.tabs.get_mut(index) {
                     tab.handoff = None;
                     tab.message = Some("Handoff failed: the worker is not running".to_owned());
@@ -1393,55 +1462,55 @@ impl Viewer {
             .position(|tab| tab.id == target.tab_id && tab.path == target.path)
     }
 
-    fn clear_queued_handoff(&mut self) {
-        if self.handoff.as_deref() == Some("queued") {
-            self.message = None;
-            self.handoff = None;
-        }
-        if let Some(index) = self.active_index()
-            && self.tabs[index].handoff.as_deref() == Some("queued")
+    fn clear_queued_for_tab(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get_mut(index)
+            && tab.handoff.as_deref() == Some("queued")
         {
-            self.tabs[index].handoff = None;
+            tab.handoff = None;
+            tab.message = None;
+        }
+        if self.active_index() == Some(index) && self.handoff.as_deref() == Some("queued") {
+            self.handoff = None;
+            self.message = None;
         }
     }
 
-    /// Applies a handoff job result only to the tab captured when the job
-    /// started. Returns `None` when the result is stale, or
+    /// Applies a handoff job result only to the tab captured when its job
+    /// started. Returns `None` when no target is known, or
     /// `Some(Some(index))` when the fallback needs a diff requested for that
     /// tab. `tab_index` is diagnostic only; id and path must still match.
     fn apply_handoff_result(&mut self, result: jobs::JobResult) -> Option<Option<usize>> {
-        if result.seq != self.handoff_wanted {
-            return None;
+        let captured = self.pending_handoffs.remove(&result.seq);
+        let value_target = match &result.result {
+            Ok(value) => Self::handoff_target_from_value(value),
+            Err(_) => None,
+        };
+        let target = captured.or(value_target)?;
+        let Some(index) = self.find_handoff_tab(&target) else {
+            return Some(None);
+        };
+        let superseded_by_newer = self.pending_handoffs.iter().any(|(seq, pending)| {
+            *seq > result.seq && pending.tab_id == target.tab_id && pending.path == target.path
+        });
+        if superseded_by_newer {
+            return Some(None);
         }
-        self.handoff_wanted = 0;
-        let captured = self.handoff_target.take();
+        if result.seq < self.tabs[index].handoff_seq {
+            self.clear_queued_for_tab(index);
+            return Some(None);
+        }
+        self.tabs[index].handoff_seq = result.seq;
+        self.clear_queued_for_tab(index);
         match result.result {
             Ok(value) => {
-                let target = captured.or_else(|| Self::handoff_target_from_value(&value));
-                let Some(target) = target else {
-                    self.clear_queued_handoff();
-                    return Some(None);
-                };
-                if let Some(index) = self.find_handoff_tab(&target) {
-                    let outcome = value.get("outcome").cloned().unwrap_or(Value::Null);
-                    let need_diff = self.handle_handoff_outcome(index, &outcome);
-                    Some(need_diff.then_some(index))
-                } else {
-                    self.clear_queued_handoff();
-                    Some(None)
-                }
+                let outcome = value.get("outcome").cloned().unwrap_or(Value::Null);
+                let need_diff = self.handle_handoff_outcome(index, &outcome);
+                Some(need_diff.then_some(index))
             }
             Err(error) => {
-                if let Some(target) = captured
-                    && let Some(index) = self.find_handoff_tab(&target)
-                {
-                    let outcome = json!({"kind": "failed", "reason": error});
-                    let need_diff = self.handle_handoff_outcome(index, &outcome);
-                    Some(need_diff.then_some(index))
-                } else {
-                    self.clear_queued_handoff();
-                    Some(None)
-                }
+                let outcome = json!({"kind": "failed", "reason": error});
+                let need_diff = self.handle_handoff_outcome(index, &outcome);
+                Some(need_diff.then_some(index))
             }
         }
     }
@@ -1457,8 +1526,26 @@ impl Viewer {
     }
 }
 
-fn run_handoff(session_id: &str, block_id: &str, title: &str, path: &str) -> Value {
-    match git::handoff_patch(path, None, git::MAX_HANDOFF_PATCH_BYTES) {
+fn load_diff(path: &str, base: Option<&str>) -> Result<Value, String> {
+    let mut value = git::diff_for_path_with_base(path, base, git::MAX_DIFF_BYTES)?;
+    let parsed = value
+        .get("text")
+        .and_then(Value::as_str)
+        .map(diff::parse_diff);
+    if let Some(doc) = parsed {
+        value["parsed"] = serde_json::to_value(doc).unwrap_or(Value::Null);
+    }
+    Ok(value)
+}
+
+fn run_handoff(
+    session_id: &str,
+    block_id: &str,
+    title: &str,
+    path: &str,
+    base: Option<&str>,
+) -> Value {
+    match git::handoff_patch(path, base, git::MAX_HANDOFF_PATCH_BYTES) {
         Ok(git::HandoffPatch::Patch(patch)) => {
             match handoff::try_handoff(session_id, block_id, title, path, &patch) {
                 HandoffOutcome::Sent => json!({"kind": "sent"}),
@@ -1503,6 +1590,7 @@ impl Block for Viewer {
                     "index": {"type": "integer"},
                     "mode": {"type": "string", "enum": ["tabs", "open", "preview"]},
                     "diff": {"type": "boolean"},
+                    "diff_base": {"type": "string"},
                     "force": {"type": "boolean"},
                 }))
                 .returns_anything(),
@@ -1602,7 +1690,7 @@ impl Block for Viewer {
                 state.name
             };
             let kind = normalize_kind(&state.kind, &resolved);
-            tabs.push(Tab::fresh(
+            let mut tab = Tab::fresh(
                 next_id,
                 resolved,
                 name,
@@ -1611,7 +1699,9 @@ impl Block for Viewer {
                 state.diff,
                 state.markdown,
                 state.preview,
-            ));
+            );
+            tab.diff_base = state.diff_base;
+            tabs.push(tab);
         }
         if tabs.is_empty()
             && let Some(raw) = path.or(saved_path)
@@ -1646,8 +1736,7 @@ impl Block for Viewer {
             message: None,
             handoff: None,
             next_tab_id: next_id,
-            handoff_wanted: 0,
-            handoff_target: None,
+            pending_handoffs: BTreeMap::new(),
             jobs: Jobs::default(),
         };
         if let Some(index) = viewer.active_index() {
@@ -1676,6 +1765,7 @@ impl Block for Viewer {
                     diff: tab.diff,
                     markdown: tab.markdown,
                     preview: tab.preview,
+                    diff_base: tab.diff_base.clone(),
                 })
                 .collect(),
             active_tab: if self.tabs.is_empty() { 0 } else { self.active },
@@ -2135,8 +2225,7 @@ mod tests {
             message: None,
             handoff: None,
             next_tab_id: 0,
-            handoff_wanted: 0,
-            handoff_target: None,
+            pending_handoffs: BTreeMap::new(),
             jobs: Jobs::default(),
         }
     }
@@ -2152,6 +2241,51 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn git_run(dir: &std::path::Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn git_repo(tag: &str) -> std::path::PathBuf {
+        let dir = temp_dir(tag);
+        git_run(&dir, &["init", "-q", "-b", "main"]);
+        git_run(&dir, &["config", "user.email", "test@example.com"]);
+        git_run(&dir, &["config", "user.name", "Test"]);
+        git_run(&dir, &["config", "commit.gpgsign", "false"]);
+        dir
+    }
+
+    fn commit_all(dir: &std::path::Path, message: &str) {
+        git_run(dir, &["add", "-A"]);
+        git_run(dir, &["commit", "-q", "-m", message]);
+    }
+
+    fn mark_handoff_queued(viewer: &mut Viewer, seq: u64, index: usize) {
+        let tab = &mut viewer.tabs[index];
+        tab.message = None;
+        tab.handoff = Some("queued".to_owned());
+        let target = HandoffTarget {
+            tab_id: tab.id,
+            tab_index: index,
+            path: tab.path.clone(),
+        };
+        if viewer.active == index {
+            viewer.message = None;
+            viewer.handoff = Some("queued".to_owned());
+        }
+        viewer.pending_handoffs.insert(seq, target);
     }
 
     #[test]
@@ -2308,6 +2442,53 @@ mod tests {
     }
 
     #[test]
+    fn preview_in_new_viewer_creates_and_replaces_preview_tab() {
+        let dir = temp_dir("new-preview");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        let c = dir.join("c.txt");
+        for path in [&a, &b, &c] {
+            std::fs::write(path, "x\n").unwrap();
+        }
+        // A new Viewer created without options.path starts empty; the first
+        // preview open must still create a preview tab.
+        let mut viewer = test_viewer(Some(dir.to_str().unwrap()));
+        let item =
+            |path: &std::path::Path| json!([{"kind": "file", "path": path.to_str().unwrap()}]);
+        viewer
+            .apply_open(&json!({"items": item(&a), "index": 0, "mode": "preview"}))
+            .unwrap();
+        assert_eq!(viewer.tabs.len(), 1);
+        assert!(viewer.tabs[0].preview);
+        assert_eq!(viewer.tabs[0].path, a.to_str().unwrap());
+        assert_eq!(viewer.active, 0);
+
+        // Later previews replace that preview tab.
+        viewer
+            .apply_open(&json!({"items": item(&b), "index": 0, "mode": "preview"}))
+            .unwrap();
+        assert_eq!(viewer.tabs.len(), 1);
+        assert!(viewer.tabs[0].preview);
+        assert_eq!(viewer.tabs[0].path, b.to_str().unwrap());
+
+        // A normal open promotes the preview tab.
+        viewer
+            .apply_open(&json!({"items": item(&b), "index": 0, "mode": "open"}))
+            .unwrap();
+        assert_eq!(viewer.tabs.len(), 1);
+        assert!(!viewer.tabs[0].preview);
+
+        // The next preview opens a separate preview tab.
+        viewer
+            .apply_open(&json!({"items": item(&c), "index": 0, "mode": "preview"}))
+            .unwrap();
+        assert_eq!(viewer.tabs.len(), 2);
+        assert!(viewer.tabs[1].preview);
+        assert_eq!(viewer.active, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn declines_directories_and_invalid_kinds_unless_forced() {
         let dir = temp_dir("decline");
         let file = dir.join("a.txt");
@@ -2419,6 +2600,7 @@ mod tests {
             "block:test",
             "a.txt",
             file.to_str().unwrap(),
+            None,
         );
         assert!(outcome["kind"].is_string());
         let failed = json!({"kind": "failed", "reason": "handoff not implemented"});
@@ -2439,10 +2621,16 @@ mod tests {
         assert_eq!(viewer.handoff.as_deref(), Some("sent"));
 
         viewer.tabs[0].diff = true;
-        assert!(!viewer.handle_handoff_outcome(0, &json!({"kind": "no_diff"})));
-        assert_eq!(viewer.message.as_deref(), Some("No diff"));
+        assert!(viewer.handle_handoff_outcome(0, &json!({"kind": "no_diff"})));
+        assert_eq!(
+            viewer.message.as_deref(),
+            Some("No diff hunks; showing diff")
+        );
         assert_eq!(viewer.handoff, None);
-        assert_eq!(viewer.tabs[0].message.as_deref(), Some("No diff"));
+        assert_eq!(
+            viewer.tabs[0].message.as_deref(),
+            Some("No diff hunks; showing diff")
+        );
 
         viewer.tabs[0].diff = false;
         assert!(viewer.handle_handoff_outcome(0, &json!({"kind": "no_receiver"})));
@@ -2494,6 +2682,7 @@ mod tests {
                     diff: false,
                     markdown: false,
                     preview: false,
+                    diff_base: None,
                 },
                 TabState {
                     path: "/tmp/b.txt".into(),
@@ -2503,6 +2692,7 @@ mod tests {
                     diff: true,
                     markdown: true,
                     preview: true,
+                    diff_base: Some("main".into()),
                 },
             ],
             active_tab: 1,
@@ -2513,6 +2703,7 @@ mod tests {
         assert_eq!(back.tabs.len(), 2);
         assert!(back.tabs[1].preview);
         assert!(back.tabs[1].markdown);
+        assert_eq!(back.tabs[1].diff_base.as_deref(), Some("main"));
     }
 
     #[test]
@@ -2595,8 +2786,8 @@ mod tests {
             tab_index: 0,
             path: viewer.tabs[0].path.clone(),
         };
-        viewer.handoff_wanted = 7;
-        viewer.handoff_target = Some(target);
+        viewer.pending_handoffs.insert(7, target);
+        viewer.tabs[0].handoff = Some("queued".into());
         viewer.handoff = Some("queued".into());
         assert!(viewer.select_tab_plain(1));
         assert_eq!(viewer.active, 1);
@@ -2658,8 +2849,7 @@ mod tests {
             path: viewer.tabs[0].path.clone(),
         };
         viewer.select_tab_plain(0);
-        viewer.handoff_wanted = 3;
-        viewer.handoff_target = Some(target.clone());
+        viewer.pending_handoffs.insert(3, target.clone());
         viewer.select_tab_plain(1);
         let applied = viewer.apply_handoff_result(jobs::JobResult {
             tag: "viewer_handoff",
@@ -2671,9 +2861,13 @@ mod tests {
                 "outcome": {"kind": "no_diff"},
             })),
         });
-        assert_eq!(applied, Some(None));
+        assert_eq!(applied, Some(Some(0)));
         assert_eq!(viewer.active, 1);
-        assert_eq!(viewer.tabs[0].message.as_deref(), Some("No diff"));
+        assert_eq!(
+            viewer.tabs[0].message.as_deref(),
+            Some("No diff hunks; showing diff")
+        );
+        assert!(viewer.tabs[0].diff);
         assert!(viewer.tabs[1].message.is_none());
         assert!(viewer.message.is_none());
 
@@ -2696,8 +2890,7 @@ mod tests {
             false,
         );
         viewer.select_tab_plain(1);
-        viewer.handoff_wanted = 4;
-        viewer.handoff_target = Some(old_target);
+        viewer.pending_handoffs.insert(4, old_target);
         let applied = viewer.apply_handoff_result(jobs::JobResult {
             tag: "viewer_handoff",
             seq: 4,
@@ -2709,6 +2902,403 @@ mod tests {
         assert!(!viewer.tabs[1].diff);
         assert!(viewer.tabs[0].message.is_none());
         assert!(viewer.tabs[1].message.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_handoffs_clear_each_target_in_either_result_order() {
+        for a_first in [true, false] {
+            let dir = temp_dir(if a_first {
+                "handoff-order-ab"
+            } else {
+                "handoff-order-b"
+            });
+            let a = dir.join("a.txt");
+            let b = dir.join("b.txt");
+            std::fs::write(&a, "one\n").unwrap();
+            std::fs::write(&b, "two\n").unwrap();
+            let mut viewer = test_viewer(Some(dir.to_str().unwrap()));
+            viewer
+                .apply_open(&json!({
+                    "items": [{"kind": "file", "path": a}],
+                    "index": 0,
+                }))
+                .unwrap();
+            viewer
+                .apply_open(&json!({
+                    "items": [{"kind": "file", "path": b}],
+                    "index": 0,
+                }))
+                .unwrap();
+            assert_eq!(viewer.active, 1);
+            viewer.select_tab_plain(0);
+            mark_handoff_queued(&mut viewer, 11, 0);
+            viewer.select_tab_plain(1);
+            mark_handoff_queued(&mut viewer, 12, 1);
+            assert_eq!(viewer.handoff.as_deref(), Some("queued"));
+            assert_eq!(viewer.tabs[0].handoff.as_deref(), Some("queued"));
+            assert_eq!(viewer.tabs[1].handoff.as_deref(), Some("queued"));
+
+            let a_id = viewer.tabs[0].id;
+            let a_path = viewer.tabs[0].path.clone();
+            let b_id = viewer.tabs[1].id;
+            let b_path = viewer.tabs[1].path.clone();
+            let result_a = jobs::JobResult {
+                tag: "viewer_handoff",
+                seq: 11,
+                result: Ok(json!({
+                    "tab_id": a_id,
+                    "tab_index": 0,
+                    "path": a_path,
+                    "outcome": {"kind": "sent"},
+                })),
+            };
+            let result_b = jobs::JobResult {
+                tag: "viewer_handoff",
+                seq: 12,
+                result: Ok(json!({
+                    "tab_id": b_id,
+                    "tab_index": 1,
+                    "path": b_path,
+                    "outcome": {"kind": "no_receiver"},
+                })),
+            };
+            if a_first {
+                assert_eq!(viewer.apply_handoff_result(result_a), Some(None));
+                assert_eq!(viewer.tabs[0].handoff.as_deref(), Some("sent"));
+                assert_eq!(viewer.tabs[0].message.as_deref(), Some("Sent diff to ttt"));
+                assert_eq!(viewer.tabs[1].handoff.as_deref(), Some("queued"));
+                assert_eq!(viewer.handoff.as_deref(), Some("queued"));
+                assert!(!viewer.tabs[1].diff);
+
+                assert_eq!(viewer.apply_handoff_result(result_b), Some(Some(1)));
+                assert_eq!(viewer.tabs[1].handoff.as_deref(), Some("no_receiver"));
+                assert!(
+                    viewer.tabs[1]
+                        .message
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("No ttt receiver")
+                );
+                assert!(viewer.tabs[1].diff);
+                assert_eq!(viewer.handoff.as_deref(), Some("no_receiver"));
+                assert!(
+                    viewer
+                        .message
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("No ttt receiver")
+                );
+            } else {
+                assert_eq!(viewer.apply_handoff_result(result_b), Some(Some(1)));
+                assert_eq!(viewer.tabs[0].handoff.as_deref(), Some("queued"));
+                assert_eq!(viewer.tabs[1].handoff.as_deref(), Some("no_receiver"));
+                assert!(viewer.tabs[1].diff);
+                assert_eq!(viewer.handoff.as_deref(), Some("no_receiver"));
+
+                assert_eq!(viewer.apply_handoff_result(result_a), Some(None));
+                assert_eq!(viewer.tabs[0].handoff.as_deref(), Some("sent"));
+                assert_eq!(viewer.tabs[0].message.as_deref(), Some("Sent diff to ttt"));
+                assert!(!viewer.tabs[0].diff);
+                // B stays active; A's result must not leak into the active status.
+                assert_eq!(viewer.handoff.as_deref(), Some("no_receiver"));
+                assert!(
+                    viewer
+                        .message
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("No ttt receiver")
+                );
+            }
+            assert!(viewer.pending_handoffs.is_empty());
+            assert!(
+                viewer
+                    .tabs
+                    .iter()
+                    .all(|tab| tab.handoff.as_deref() != Some("queued"))
+            );
+            assert_ne!(viewer.handoff.as_deref(), Some("queued"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn open_without_diff_base_key_preserves_existing_base_and_loaded_diff() {
+        let dir = temp_dir("preserve-base");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "a\n").unwrap();
+        let path = file.to_str().unwrap();
+        let mut viewer = test_viewer(Some(dir.to_str().unwrap()));
+        viewer
+            .apply_open(&json!({
+                "items": [{"kind": "file", "path": path}],
+                "mode": "open",
+                "index": 0,
+                "diff": true,
+                "diff_base": "main",
+            }))
+            .unwrap();
+        assert_eq!(viewer.tabs[0].diff_base.as_deref(), Some("main"));
+        assert!(viewer.tabs[0].diff);
+        viewer.tabs[0].diff_text = Some("-a\n+b\n".into());
+
+        // Enter in Tree sends mode "open" with no diff_base and no diff key.
+        viewer
+            .apply_open(&json!({
+                "items": [{"kind": "file", "path": path}],
+                "mode": "open",
+                "index": 0,
+            }))
+            .unwrap();
+        assert_eq!(viewer.tabs.len(), 1);
+        assert_eq!(viewer.tabs[0].diff_base.as_deref(), Some("main"));
+        assert!(viewer.tabs[0].diff);
+        assert_eq!(viewer.tabs[0].diff_text.as_deref(), Some("-a\n+b\n"));
+
+        // Repeating the same base keeps the loaded diff.
+        viewer
+            .apply_open(&json!({
+                "items": [{"kind": "file", "path": path}],
+                "mode": "open",
+                "index": 0,
+                "diff_base": "main",
+            }))
+            .unwrap();
+        assert_eq!(viewer.tabs[0].diff_base.as_deref(), Some("main"));
+        assert_eq!(viewer.tabs[0].diff_text.as_deref(), Some("-a\n+b\n"));
+
+        // A different base replaces the base and invalidates the loaded diff.
+        viewer
+            .apply_open(&json!({
+                "items": [{"kind": "file", "path": path}],
+                "mode": "open",
+                "index": 0,
+                "diff_base": "feature",
+            }))
+            .unwrap();
+        assert_eq!(viewer.tabs[0].diff_base.as_deref(), Some("feature"));
+        assert!(viewer.tabs[0].diff);
+        assert!(viewer.tabs[0].diff_text.is_none());
+
+        // Explicit null clears the base and invalidates the diff.
+        viewer.tabs[0].diff_text = Some("loaded".into());
+        viewer
+            .apply_open(&json!({
+                "items": [{"kind": "file", "path": path}],
+                "mode": "open",
+                "index": 0,
+                "diff_base": null,
+            }))
+            .unwrap();
+        assert_eq!(viewer.tabs[0].diff_base, None);
+        assert!(viewer.tabs[0].diff);
+        assert!(viewer.tabs[0].diff_text.is_none());
+
+        // An empty string clears the base as well.
+        viewer.tabs[0].diff_base = Some("feature".into());
+        viewer.tabs[0].diff_text = Some("loaded".into());
+        viewer
+            .apply_open(&json!({
+                "items": [{"kind": "file", "path": path}],
+                "mode": "open",
+                "index": 0,
+                "diff_base": "  ",
+            }))
+            .unwrap();
+        assert_eq!(viewer.tabs[0].diff_base, None);
+        assert!(viewer.tabs[0].diff_text.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn diff_base_argument_sets_new_tabs_and_preview_promotion() {
+        let dir = temp_dir("new-base");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        let c = dir.join("c.txt");
+        let d = dir.join("d.txt");
+        for path in [&a, &b, &c, &d] {
+            std::fs::write(path, "x\n").unwrap();
+        }
+        let mut viewer = test_viewer(Some(dir.to_str().unwrap()));
+        let open = |viewer: &mut Viewer, path: &std::path::Path, extra: Value| {
+            let mut args = json!({
+                "items": [{"kind": "file", "path": path.to_str().unwrap()}],
+                "mode": "open",
+                "index": 0,
+                "diff": true,
+            });
+            if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
+                for (key, value) in extra {
+                    args.insert(key.clone(), value.clone());
+                }
+            }
+            viewer.apply_open(&args).unwrap();
+        };
+
+        open(&mut viewer, &a, json!({}));
+        assert_eq!(viewer.tabs[0].diff_base, None);
+        open(&mut viewer, &b, json!({"diff_base": "main"}));
+        assert_eq!(viewer.tabs[1].diff_base.as_deref(), Some("main"));
+        open(&mut viewer, &c, json!({"diff_base": null}));
+        assert_eq!(viewer.tabs[2].diff_base, None);
+
+        viewer
+            .apply_open(&json!({
+                "items": [{"kind": "file", "path": d.to_str().unwrap()}],
+                "mode": "preview",
+                "index": 0,
+                "diff": true,
+                "diff_base": "main",
+            }))
+            .unwrap();
+        let d_index = viewer.find_tab_by_path(d.to_str().unwrap()).unwrap();
+        assert_eq!(viewer.tabs[d_index].diff_base.as_deref(), Some("main"));
+        viewer.tabs[d_index].diff_text = Some("loaded".into());
+
+        // Promoting the preview tab without diff_base preserves its state.
+        viewer
+            .apply_open(&json!({
+                "items": [{"kind": "file", "path": d.to_str().unwrap()}],
+                "mode": "open",
+                "index": 0,
+            }))
+            .unwrap();
+        assert!(!viewer.tabs[d_index].preview);
+        assert_eq!(viewer.tabs[d_index].diff_base.as_deref(), Some("main"));
+        assert_eq!(viewer.tabs[d_index].diff_text.as_deref(), Some("loaded"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn branch_diff_base_shows_committed_and_deleted_files_in_viewer() {
+        let dir = git_repo("branch-base");
+        let kept = dir.join("f.txt");
+        let gone = dir.join("gone.txt");
+        std::fs::write(&kept, "one\n").unwrap();
+        std::fs::write(&gone, "bye\n").unwrap();
+        commit_all(&dir, "base");
+        git_run(&dir, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(&kept, "two\n").unwrap();
+        std::fs::remove_file(&gone).unwrap();
+        commit_all(&dir, "feature");
+
+        let report = git::load_status(dir.to_str().unwrap(), true).unwrap();
+        assert_eq!(report.base.as_deref(), Some("main"));
+        let merge_base = report.merge_base.clone().expect("merge base");
+        // Default HEAD diff sees neither committed feature change nor deletion.
+        let head_kept = load_diff(kept.to_str().unwrap(), None).unwrap();
+        assert!(head_kept["text"].as_str().unwrap().trim().is_empty());
+        let head_gone = load_diff(gone.to_str().unwrap(), None).unwrap();
+        assert!(head_gone["text"].as_str().unwrap().trim().is_empty());
+
+        let mut viewer = test_viewer(Some(dir.to_str().unwrap()));
+        viewer
+            .apply_open(&json!({
+                "items": [{"kind": "file", "path": kept}],
+                "mode": "open",
+                "index": 0,
+                "diff": true,
+                "diff_base": merge_base,
+            }))
+            .unwrap();
+        assert_eq!(
+            viewer.tabs[0].diff_base.as_deref(),
+            Some(merge_base.as_str())
+        );
+        let value = load_diff(kept.to_str().unwrap(), viewer.tabs[0].diff_base.as_deref()).unwrap();
+        assert!(value["text"].as_str().unwrap().contains("-one\n+two\n"));
+        assert!(!value["parsed"]["rows"].as_array().unwrap().is_empty());
+
+        viewer
+            .apply_open(&json!({
+                "items": [{"kind": "file", "path": gone}],
+                "mode": "open",
+                "index": 0,
+                "diff": true,
+                "diff_base": merge_base,
+            }))
+            .unwrap();
+        let gone_tab = viewer
+            .tabs
+            .iter()
+            .find(|tab| tab.path == gone.to_str().unwrap())
+            .expect("deleted tab");
+        assert_eq!(gone_tab.diff_base.as_deref(), Some(merge_base.as_str()));
+        let value = load_diff(gone.to_str().unwrap(), gone_tab.diff_base.as_deref()).unwrap();
+        let text = value["text"].as_str().unwrap();
+        assert!(text.contains("deleted file mode"));
+        assert!(text.contains("-bye\n"));
+        assert!(!value["parsed"]["rows"].as_array().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn viewer_diff_handles_untracked_binary_mode_only_and_clean_files() {
+        let dir = git_repo("diff-kinds");
+        let clean = dir.join("clean.txt");
+        let bin = dir.join("bin.dat");
+        let mode = dir.join("mode.sh");
+        let untracked = dir.join("untracked.txt");
+        let untracked_bin = dir.join("untracked.bin");
+        std::fs::write(&clean, "same\n").unwrap();
+        std::fs::write(&bin, [0u8, 1, 2, 3]).unwrap();
+        std::fs::write(&mode, "echo hi\n").unwrap();
+        commit_all(&dir, "base");
+        std::fs::write(&bin, [0u8, 1, 9, 3]).unwrap();
+        std::fs::write(&untracked, "hello\n").unwrap();
+        std::fs::write(&untracked_bin, [0u8, 0, 1, 2]).unwrap();
+
+        let value = load_diff(untracked.to_str().unwrap(), None).unwrap();
+        assert_eq!(value["untracked"], true);
+        assert!(value["text"].as_str().unwrap().contains("+hello\n"));
+        assert!(!value["parsed"]["rows"].as_array().unwrap().is_empty());
+
+        let value = load_diff(untracked_bin.to_str().unwrap(), None).unwrap();
+        assert_eq!(value["binary"], true);
+        assert!(value["text"].as_str().unwrap().contains("Binary files"));
+        assert!(!value["parsed"]["rows"].as_array().unwrap().is_empty());
+
+        let value = load_diff(bin.to_str().unwrap(), None).unwrap();
+        assert!(value["text"].as_str().unwrap().contains("Binary files"));
+        assert!(!value["parsed"]["rows"].as_array().unwrap().is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&mode).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&mode, perms).unwrap();
+            let value = load_diff(mode.to_str().unwrap(), None).unwrap();
+            let text = value["text"].as_str().unwrap();
+            assert!(text.contains("old mode"));
+            assert!(text.contains("new mode"));
+            assert!(!value["parsed"]["rows"].as_array().unwrap().is_empty());
+        }
+
+        let value = load_diff(clean.to_str().unwrap(), None).unwrap();
+        assert_eq!(value["text"], "");
+        assert_eq!(value["untracked"], false);
+        assert!(value["parsed"]["rows"].as_array().unwrap().is_empty());
+
+        // Viewer D on a no-hunk binary diff falls back to showing the in-block
+        // diff instead of leaving an empty "No diff".
+        let mut viewer = test_viewer(Some(dir.to_str().unwrap()));
+        viewer
+            .apply_open(&json!({
+                "items": [{"kind": "file", "path": untracked_bin}],
+                "index": 0,
+            }))
+            .unwrap();
+        assert!(!viewer.tabs[0].diff);
+        assert!(viewer.handle_handoff_outcome(0, &json!({"kind": "no_diff"})));
+        assert!(viewer.tabs[0].diff);
+        let fallback = load_diff(
+            untracked_bin.to_str().unwrap(),
+            viewer.tabs[0].diff_base.as_deref(),
+        )
+        .unwrap();
+        assert!(fallback["text"].as_str().unwrap().contains("Binary files"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

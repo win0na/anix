@@ -20,6 +20,9 @@ pub const MAX_BRANCH_DIFF_BYTES: usize = 4 * 1024 * 1024;
 const GIT_TIMEOUT: Duration = proc::GIT_TIMEOUT;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Marker appended by [`truncate_diff`] when a diff is cut short.
+pub const DIFF_TRUNCATED_MARKER: &str = "… diff truncated …";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HandoffPatch {
     NoDiff,
@@ -284,18 +287,114 @@ fn diff_args(base: Option<&str>, rel: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
+fn cached_diff_args(rel: &str) -> Vec<String> {
+    vec![
+        "diff".to_owned(),
+        "--no-color".to_owned(),
+        "--no-ext-diff".to_owned(),
+        "--no-textconv".to_owned(),
+        "--cached".to_owned(),
+        "--".to_owned(),
+        rel.to_owned(),
+    ]
+}
+
+fn has_head_commit(dir: &Path) -> bool {
+    run_git_probe(&["rev-parse", "--verify", "-q", "HEAD^{commit}"], dir, 4096).is_some()
+}
+
+/// Resolves the diff arguments against the requested base. Without an
+/// explicit base, compare the worktree (staged and unstaged changes) to HEAD;
+/// an unborn repository falls back to the index against the empty tree.
+fn resolve_diff_args(dir: &Path, base: Option<&str>, rel: &str) -> Result<Vec<String>, String> {
+    match base {
+        Some(base) => diff_args(Some(base), rel),
+        None if has_head_commit(dir) => diff_args(Some("HEAD"), rel),
+        None => Ok(cached_diff_args(rel)),
+    }
+}
+
 fn has_hunks(text: &str) -> bool {
     text.lines().any(|line| line.starts_with("@@"))
+}
+
+fn is_untracked_file(target: &Target) -> bool {
+    let listed_args = vec![
+        "ls-files".to_owned(),
+        "--others".to_owned(),
+        "--exclude-standard".to_owned(),
+        "--".to_owned(),
+        target.rel.clone(),
+    ];
+    match run_git(&listed_args, &target.cwd, 64 * 1024) {
+        Ok(listed) => {
+            listed.ok && !listed.timed_out && !listed.stdout_truncated && !listed.stdout.is_empty()
+        }
+        Err(_) => false,
+    }
+}
+
+/// Reads bounded UTF-8 text, returning `None` for binary data. Truncation is
+/// reported instead of failing on an incomplete trailing UTF-8 sequence.
+fn read_utf8_capped(path: &Path, cap: usize) -> Result<Option<(String, bool)>, String> {
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take((cap as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let truncated = bytes.len() > cap;
+    if truncated {
+        bytes.truncate(cap);
+    }
+    if bytes.contains(&0) {
+        return Ok(None);
+    }
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => Ok(Some((text.to_owned(), truncated))),
+        Err(error) if truncated && error.error_len().is_none() => {
+            let valid = &bytes[..error.valid_up_to()];
+            let text = std::str::from_utf8(valid)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .to_owned();
+            Ok(Some((text, true)))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+fn new_file_patch(target: &Target, max: usize) -> Result<HandoffPatch, String> {
+    if !target.absolute.is_file() || !is_untracked_file(target) {
+        return Ok(HandoffPatch::NoDiff);
+    }
+    let Some((content, read_truncated)) = read_utf8_capped(&target.absolute, max)? else {
+        return Ok(HandoffPatch::NoDiff);
+    };
+    if read_truncated {
+        return Ok(HandoffPatch::TooLarge);
+    }
+    let (text, wrote_truncated) = new_file_diff(&target.rel, &content, max);
+    if wrote_truncated {
+        return Ok(HandoffPatch::TooLarge);
+    }
+    Ok(HandoffPatch::Patch(text))
+}
+
+fn binary_diff_text(name: &str) -> String {
+    format!(
+        "diff --git a/{name} b/{name}\nnew file mode 100644\nBinary files /dev/null and b/{name} differ\n"
+    )
 }
 
 /// Hardened complete-hunk patch for the ttt diff handoff.
 ///
 /// Runs `git diff --no-color --no-ext-diff [base] -- <path>` from an existing
 /// directory near the file and returns `TooLarge` instead of a partial patch
-/// when the output does not fit in `max` bytes.
+/// when the output does not fit in `max` bytes. Without an explicit base this
+/// compares against HEAD (or the index in an unborn repository), so staged
+/// changes are included. Untracked UTF-8 text becomes a new-file diff.
 pub fn handoff_patch(path: &str, base: Option<&str>, max: usize) -> Result<HandoffPatch, String> {
     let target = locate_target(path)?;
-    let args = diff_args(base, &target.rel)?;
+    let args = resolve_diff_args(&target.cwd, base, &target.rel)?;
     let output = run_git(&args, &target.cwd, max)?;
     if output.timed_out {
         return Err("git diff timed out".into());
@@ -307,7 +406,7 @@ pub fn handoff_patch(path: &str, base: Option<&str>, max: usize) -> Result<Hando
         return Ok(HandoffPatch::TooLarge);
     }
     if !has_hunks(&output.stdout) {
-        return Ok(HandoffPatch::NoDiff);
+        return new_file_patch(&target, max);
     }
     Ok(HandoffPatch::Patch(output.stdout))
 }
@@ -325,10 +424,14 @@ pub fn parse_diff_stats(text: &str) -> DiffStats {
         added: 0,
         removed: 0,
     };
+    let mut in_hunk = false;
     for line in text.lines() {
         if line.starts_with("diff --git ") {
+            in_hunk = false;
             stats.files += 1;
-        } else if line.starts_with("+++ ") || line.starts_with("--- ") {
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+        } else if !in_hunk && (line.starts_with("+++ ") || line.starts_with("--- ")) {
             continue;
         } else if line.starts_with('+') {
             stats.added += 1;
@@ -345,7 +448,7 @@ pub fn truncate_diff(text: &str, max: usize) -> (String, bool) {
     if text.len() <= max {
         return (text.to_owned(), false);
     }
-    let marker = "\n… diff truncated …\n";
+    let marker = format!("\n{DIFF_TRUNCATED_MARKER}\n");
     if max <= marker.len() {
         return (marker.chars().take(max).collect(), true);
     }
@@ -355,7 +458,7 @@ pub fn truncate_diff(text: &str, max: usize) -> (String, bool) {
     }
     let mut out = String::with_capacity(cut + marker.len());
     out.push_str(&text[..cut]);
-    out.push_str(marker);
+    out.push_str(&marker);
     (out, true)
 }
 
@@ -382,25 +485,24 @@ pub fn new_file_diff(path: &str, content: &str, max: usize) -> (String, bool) {
     truncate_diff(&text, max)
 }
 
-fn read_lossy(path: &Path, cap: usize) -> Result<(String, bool), String> {
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut bytes = Vec::new();
-    file.take((cap as u64).saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let truncated = bytes.len() > cap;
-    if truncated {
-        bytes.truncate(cap);
-    }
-    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
-}
-
 /// Runs a bounded, hardened git diff for `path` on the worker. Non-repositories
 /// and untracked files become ordinary results or readable errors instead of
 /// panics.
+#[cfg(test)]
 pub fn diff_for_path(path: &str, max: usize) -> Result<Value, String> {
+    diff_for_path_with_base(path, None, max)
+}
+
+/// Like `diff_for_path`, but compares against an explicit branch base when
+/// one is supplied. Without a base this compares against HEAD (or the index in
+/// an unborn repository), so staged changes are visible.
+pub fn diff_for_path_with_base(
+    path: &str,
+    base: Option<&str>,
+    max: usize,
+) -> Result<Value, String> {
     let target = locate_target(path)?;
-    let args = diff_args(None, &target.rel)?;
+    let args = resolve_diff_args(&target.cwd, base, &target.rel)?;
     let mut output = run_git(&args, &target.cwd, max)?;
     if output.timed_out {
         return Err("git diff timed out".into());
@@ -412,28 +514,40 @@ pub fn diff_for_path(path: &str, max: usize) -> Result<Value, String> {
     }
 
     if output.stdout.trim().is_empty() {
-        let listed_args = vec![
-            "ls-files".to_owned(),
-            "--error-unmatch".to_owned(),
-            "--".to_owned(),
-            target.rel.clone(),
-        ];
-        let listed = run_git(&listed_args, &target.cwd, 64 * 1024)?;
-        if !listed.ok {
-            let file = Path::new(&target.absolute);
-            if file.is_file() {
-                let (content, read_truncated) = read_lossy(file, max)?;
-                let (text, wrote_truncated) = new_file_diff(path, &content, max);
-                let stats = parse_diff_stats(&text);
-                return Ok(json!({
-                    "path": path,
-                    "text": text,
-                    "truncated": read_truncated || wrote_truncated,
-                    "added": stats.added,
-                    "removed": stats.removed,
-                    "files": stats.files,
-                    "untracked": true,
-                }));
+        let file = &target.absolute;
+        if is_untracked_file(&target) && file.is_file() {
+            let name = Path::new(&target.rel)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| target.rel.clone());
+            match read_utf8_capped(file, max)? {
+                Some((content, read_truncated)) => {
+                    let (text, wrote_truncated) = new_file_diff(path, &content, max);
+                    let stats = parse_diff_stats(&text);
+                    return Ok(json!({
+                        "path": path,
+                        "text": text,
+                        "truncated": read_truncated || wrote_truncated,
+                        "added": stats.added,
+                        "removed": stats.removed,
+                        "files": stats.files,
+                        "untracked": true,
+                    }));
+                }
+                None => {
+                    let text = binary_diff_text(&name);
+                    let stats = parse_diff_stats(&text);
+                    return Ok(json!({
+                        "path": path,
+                        "text": text,
+                        "truncated": false,
+                        "added": stats.added,
+                        "removed": stats.removed,
+                        "files": stats.files,
+                        "untracked": true,
+                        "binary": true,
+                    }));
+                }
             }
         }
     }
@@ -817,6 +931,27 @@ index 111..222 100644
     }
 
     #[test]
+    fn counts_hunk_content_lines_that_start_with_dashes_or_pluses() {
+        let diff = "\
+diff --git a/q.sql b/q.sql
+index 111..222 100644
+--- a/q.sql
++++ b/q.sql
+@@ -1,2 +1,2 @@
+--- old comment
++++ new comment
+";
+        assert_eq!(
+            parse_diff_stats(diff),
+            DiffStats {
+                files: 1,
+                added: 1,
+                removed: 1
+            }
+        );
+    }
+
+    #[test]
     fn truncates_on_a_character_boundary() {
         let text = format!("0123456789{}", "é".repeat(20));
         let (short, cut) = truncate_diff(&text, 40);
@@ -1070,10 +1205,14 @@ index 111..222 100644
         };
         assert!(text.contains("@@ "));
         assert!(text.contains("-two\n+changed\n"));
-        assert_eq!(
-            handoff_patch(dir.join("untracked.txt").to_str().unwrap(), None, 4096).unwrap(),
-            HandoffPatch::NoDiff
-        );
+        let untracked =
+            handoff_patch(dir.join("untracked.txt").to_str().unwrap(), None, 4096).unwrap();
+        let HandoffPatch::Patch(text) = untracked else {
+            panic!("expected an untracked new-file patch, got {untracked:?}");
+        };
+        assert!(text.contains("new file mode 100644"));
+        assert!(text.contains("@@ -0,0 +1,1 @@"));
+        assert!(text.contains("+new\n"));
         assert_eq!(
             handoff_patch(dir.join("bin.dat").to_str().unwrap(), None, 4096).unwrap(),
             HandoffPatch::NoDiff
@@ -1148,6 +1287,44 @@ index 111..222 100644
     }
 
     #[test]
+    fn ignored_files_are_not_treated_as_untracked() {
+        let dir = temp_repo("ignored");
+        fs::write(dir.join(".gitignore"), "*.log\n*.bin\n").unwrap();
+        commit_all(&dir, "init");
+        let ignored_text = dir.join("secret.log");
+        let ignored_bin = dir.join("secret.bin");
+        let untracked = dir.join("real.txt");
+        fs::write(&ignored_text, "secret\n").unwrap();
+        fs::write(&ignored_bin, [0u8, 1, 2, 3]).unwrap();
+        fs::write(&untracked, "real\n").unwrap();
+
+        assert_eq!(
+            handoff_patch(ignored_text.to_str().unwrap(), None, 4096).unwrap(),
+            HandoffPatch::NoDiff
+        );
+        assert_eq!(
+            handoff_patch(ignored_bin.to_str().unwrap(), None, 4096).unwrap(),
+            HandoffPatch::NoDiff
+        );
+        let diff = diff_for_path_with_base(ignored_text.to_str().unwrap(), None, 4096).unwrap();
+        assert_eq!(diff["untracked"], false);
+        assert_eq!(diff["text"], "");
+        assert_eq!(diff["files"], 0);
+        let diff = diff_for_path_with_base(ignored_bin.to_str().unwrap(), None, 4096).unwrap();
+        assert_eq!(diff["untracked"], false);
+        assert_eq!(diff["text"], "");
+        assert_eq!(diff["files"], 0);
+
+        let patch = handoff_patch(untracked.to_str().unwrap(), None, 4096).unwrap();
+        assert!(matches!(patch, HandoffPatch::Patch(text) if text.contains("+real\n")));
+        let diff = diff_for_path_with_base(untracked.to_str().unwrap(), None, 4096).unwrap();
+        assert_eq!(diff["untracked"], true);
+        assert!(diff["text"].as_str().unwrap().contains("+real\n"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn diff_for_path_handles_untracked_and_tracked_files() {
         let dir = temp_repo("diff");
         fs::write(dir.join("tracked.txt"), "one\n").unwrap();
@@ -1172,6 +1349,205 @@ index 111..222 100644
         fs::write(dir.join("sub/a.txt"), "v2\n").unwrap();
         let subbed = diff_for_path(dir.join("sub/a.txt").to_str().unwrap(), 4096).unwrap();
         assert!(subbed["text"].as_str().unwrap().contains("-v1\n+v2\n"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_diff_base_includes_staged_changes_and_unborn_repos() {
+        let dir = temp_repo("staged");
+        fs::write(dir.join("mod.txt"), "old\n").unwrap();
+        fs::write(dir.join("partial.txt"), "one\ntwo\nthree\n").unwrap();
+        commit_all(&dir, "base");
+
+        // Staged modify: index differs from HEAD while the worktree matches it.
+        let mod_path = dir.join("mod.txt");
+        fs::write(&mod_path, "staged\n").unwrap();
+        git(&dir, &["add", "mod.txt"]);
+        let patch = handoff_patch(mod_path.to_str().unwrap(), None, 4096).unwrap();
+        let HandoffPatch::Patch(text) = patch else {
+            panic!("expected staged patch, got {patch:?}");
+        };
+        assert!(text.contains("-old\n+staged\n"), "{text}");
+        let diff = diff_for_path(mod_path.to_str().unwrap(), 4096).unwrap();
+        assert_eq!(diff["untracked"], false);
+        assert!(diff["text"].as_str().unwrap().contains("-old\n+staged\n"));
+
+        // Staged new file.
+        let new_path = dir.join("new.txt");
+        fs::write(&new_path, "fresh\n").unwrap();
+        git(&dir, &["add", "new.txt"]);
+        let patch = handoff_patch(new_path.to_str().unwrap(), None, 4096).unwrap();
+        let HandoffPatch::Patch(text) = patch else {
+            panic!("expected staged new-file patch, got {patch:?}");
+        };
+        assert!(text.contains("new file mode 100644"), "{text}");
+        assert!(text.contains("+fresh\n"), "{text}");
+        let diff = diff_for_path(new_path.to_str().unwrap(), 4096).unwrap();
+        assert!(diff["text"].as_str().unwrap().contains("+fresh\n"));
+
+        // Partially staged file: both the staged and unstaged changes appear.
+        let partial_path = dir.join("partial.txt");
+        fs::write(&partial_path, "one\nstaged\nthree\n").unwrap();
+        git(&dir, &["add", "partial.txt"]);
+        fs::write(&partial_path, "one\nstaged\nunstaged\n").unwrap();
+        let patch = handoff_patch(partial_path.to_str().unwrap(), None, 4096).unwrap();
+        let HandoffPatch::Patch(text) = patch else {
+            panic!("expected partial patch, got {patch:?}");
+        };
+        assert!(text.contains("-two\n"), "{text}");
+        assert!(text.contains("-three\n"), "{text}");
+        assert!(text.contains("+staged\n"), "{text}");
+        assert!(text.contains("+unstaged\n"), "{text}");
+        let diff = diff_for_path(partial_path.to_str().unwrap(), 4096).unwrap();
+        let text = diff["text"].as_str().unwrap();
+        assert!(text.contains("-two\n"), "{text}");
+        assert!(text.contains("-three\n"), "{text}");
+        assert!(text.contains("+staged\n"), "{text}");
+        assert!(text.contains("+unstaged\n"), "{text}");
+
+        // Unstaged changes and untracked text keep working.
+        fs::write(&mod_path, "unstaged\n").unwrap();
+        let patch = handoff_patch(mod_path.to_str().unwrap(), None, 4096).unwrap();
+        assert!(matches!(patch, HandoffPatch::Patch(text) if text.contains("-old\n+unstaged\n")));
+        let untracked_path = dir.join("untracked.txt");
+        fs::write(&untracked_path, "untracked\n").unwrap();
+        let patch = handoff_patch(untracked_path.to_str().unwrap(), None, 4096).unwrap();
+        assert!(matches!(patch, HandoffPatch::Patch(text) if text.contains("+untracked\n")));
+        let diff = diff_for_path(untracked_path.to_str().unwrap(), 4096).unwrap();
+        assert_eq!(diff["untracked"], true);
+        assert!(diff["text"].as_str().unwrap().contains("+untracked\n"));
+
+        // Unborn repository: staged new files compare against the empty tree.
+        let empty = temp_repo("unborn");
+        let first_path = empty.join("first.txt");
+        fs::write(&first_path, "hello\n").unwrap();
+        git(&empty, &["add", "first.txt"]);
+        let patch = handoff_patch(first_path.to_str().unwrap(), None, 4096).unwrap();
+        let HandoffPatch::Patch(text) = patch else {
+            panic!("expected unborn staged patch, got {patch:?}");
+        };
+        assert!(text.contains("new file mode 100644"), "{text}");
+        assert!(text.contains("@@ -0,0 +1"), "{text}");
+        assert!(text.contains("+hello\n"), "{text}");
+        let diff = diff_for_path(first_path.to_str().unwrap(), 4096).unwrap();
+        assert!(diff["text"].as_str().unwrap().contains("+hello\n"));
+
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(empty).unwrap();
+    }
+
+    #[test]
+    fn diff_for_path_with_base_shows_branch_commits_and_deletions() {
+        let dir = temp_repo("with-base");
+        fs::write(dir.join("f.txt"), "one\n").unwrap();
+        fs::write(dir.join("gone.txt"), "bye\n").unwrap();
+        commit_all(&dir, "base");
+        git(&dir, &["checkout", "-q", "-b", "feature"]);
+        fs::write(dir.join("f.txt"), "two\n").unwrap();
+        fs::remove_file(dir.join("gone.txt")).unwrap();
+        commit_all(&dir, "feature");
+
+        let f = dir.join("f.txt");
+        let gone = dir.join("gone.txt");
+        let default_f = diff_for_path(f.to_str().unwrap(), 4096).unwrap();
+        assert!(default_f["text"].as_str().unwrap().trim().is_empty());
+        let default_gone = diff_for_path(gone.to_str().unwrap(), 4096).unwrap();
+        assert!(default_gone["text"].as_str().unwrap().trim().is_empty());
+
+        let with_f = diff_for_path_with_base(f.to_str().unwrap(), Some("main"), 4096).unwrap();
+        assert!(with_f["text"].as_str().unwrap().contains("-one\n+two\n"));
+        let with_gone =
+            diff_for_path_with_base(gone.to_str().unwrap(), Some("main"), 4096).unwrap();
+        let text = with_gone["text"].as_str().unwrap();
+        assert!(text.contains("deleted file mode"), "{text}");
+        assert!(text.contains("-bye\n"), "{text}");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn untracked_binary_and_mode_only_diffs_are_clear_without_hunks() {
+        let dir = temp_repo("no-hunks");
+        let clean = dir.join("clean.txt");
+        let bin = dir.join("bin.dat");
+        let mode = dir.join("mode.sh");
+        fs::write(&clean, "same\n").unwrap();
+        fs::write(&bin, [0u8, 1, 2, 3]).unwrap();
+        fs::write(&mode, "echo hi\n").unwrap();
+        commit_all(&dir, "base");
+        fs::write(&bin, [0u8, 1, 9, 3]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&mode).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&mode, perms).unwrap();
+        }
+        let untracked = dir.join("untracked.txt");
+        let untracked_bin = dir.join("untracked.bin");
+        fs::write(&untracked, "hello\n").unwrap();
+        fs::write(&untracked_bin, [0u8, 0, 1, 2]).unwrap();
+
+        // Untracked text has a synthesized complete new-file patch.
+        let patch = handoff_patch(untracked.to_str().unwrap(), None, 4096).unwrap();
+        let HandoffPatch::Patch(text) = patch else {
+            panic!("expected untracked text patch, got {patch:?}");
+        };
+        assert!(text.contains("new file mode 100644"));
+        assert!(text.contains("@@ -0,0 +1,1 @@"));
+        assert!(text.contains("+hello\n"));
+        let diff = diff_for_path(untracked.to_str().unwrap(), 4096).unwrap();
+        assert_eq!(diff["untracked"], true);
+        assert!(diff["text"].as_str().unwrap().contains("+hello\n"));
+
+        // Untracked binary has no hunks and a clear binary message.
+        assert_eq!(
+            handoff_patch(untracked_bin.to_str().unwrap(), None, 4096).unwrap(),
+            HandoffPatch::NoDiff
+        );
+        let diff = diff_for_path(untracked_bin.to_str().unwrap(), 4096).unwrap();
+        assert_eq!(diff["untracked"], true);
+        assert_eq!(diff["binary"], true);
+        assert!(
+            diff["text"]
+                .as_str()
+                .unwrap()
+                .contains("Binary files /dev/null and b/untracked.bin differ")
+        );
+
+        // Tracked binary modification has no hunks but a clear binary message.
+        assert_eq!(
+            handoff_patch(bin.to_str().unwrap(), None, 4096).unwrap(),
+            HandoffPatch::NoDiff
+        );
+        let diff = diff_for_path(bin.to_str().unwrap(), 4096).unwrap();
+        assert_eq!(diff["untracked"], false);
+        assert!(diff["text"].as_str().unwrap().contains("Binary files"));
+        assert_eq!(diff["files"], 1);
+
+        // Mode-only change has no hunks but reports the mode lines.
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                handoff_patch(mode.to_str().unwrap(), None, 4096).unwrap(),
+                HandoffPatch::NoDiff
+            );
+            let diff = diff_for_path(mode.to_str().unwrap(), 4096).unwrap();
+            let text = diff["text"].as_str().unwrap();
+            assert!(text.contains("old mode"), "{text}");
+            assert!(text.contains("new mode"), "{text}");
+        }
+
+        // A clean tracked file has no diff and is not mistaken for untracked.
+        assert_eq!(
+            handoff_patch(clean.to_str().unwrap(), None, 4096).unwrap(),
+            HandoffPatch::NoDiff
+        );
+        let diff = diff_for_path(clean.to_str().unwrap(), 4096).unwrap();
+        assert_eq!(diff["untracked"], false);
+        assert_eq!(diff["text"], "");
+        assert_eq!(diff["files"], 0);
 
         fs::remove_dir_all(dir).unwrap();
     }

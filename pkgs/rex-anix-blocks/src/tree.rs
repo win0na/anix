@@ -45,6 +45,7 @@ pub struct TreeOptions {
     /// Accepted for compatibility with saved options and ignored. The runtime
     /// directory comes from the session and window at handoff time.
     #[serde(default)]
+    #[allow(dead_code)]
     pub runtime_dir: Option<String>,
 }
 
@@ -617,6 +618,28 @@ impl Tree {
         }
     }
 
+    fn open_request(
+        &self,
+        path: Option<String>,
+        name: Option<String>,
+        line: Option<u32>,
+        mode: &str,
+        diff: bool,
+        force: bool,
+        focus: bool,
+    ) -> ViewerRequest {
+        ViewerRequest {
+            path,
+            name,
+            line,
+            mode: mode.to_owned(),
+            diff,
+            force,
+            focus,
+            diff_base: self.diff_base(),
+        }
+    }
+
     fn open_file(
         &mut self,
         path: String,
@@ -626,18 +649,36 @@ impl Tree {
         focus: bool,
         cx: &mut Cx<'_>,
     ) {
-        let request = ViewerRequest {
-            path: Some(path),
-            name: (!name.is_empty()).then_some(name),
-            line: None,
-            mode: mode.to_owned(),
+        let request = self.open_request(
+            Some(path),
+            (!name.is_empty()).then_some(name),
+            None,
+            mode,
             diff,
-            force: false,
+            false,
             focus,
-        };
+        );
         let generation = self.next_generation();
         self.message = None;
         self.start_viewer_open(request, generation, cx);
+    }
+
+    fn activate_file_request(&mut self, row: TreeRow) -> Option<ViewerRequest> {
+        self.selection = Some(row.path.clone());
+        if row.deleted {
+            self.message = Some("file is deleted".into());
+            return None;
+        }
+        self.message = None;
+        Some(self.open_request(
+            Some(row.path),
+            Some(row.name),
+            None,
+            "open",
+            false,
+            false,
+            true,
+        ))
     }
 
     fn activate_selected(&mut self, cx: &mut Cx<'_>) {
@@ -652,8 +693,12 @@ impl Tree {
             self.request_scan(cx);
             cx.redraw();
         } else {
-            self.selection = Some(row.path.clone());
-            self.open_file(row.path, row.name, "open", false, true, cx);
+            let Some(request) = self.activate_file_request(row) else {
+                cx.redraw();
+                return;
+            };
+            let generation = self.next_generation();
+            self.start_viewer_open(request, generation, cx);
         }
     }
 
@@ -674,7 +719,7 @@ impl Tree {
             return;
         }
         self.selection = Some(row.path.clone());
-        let request = ViewerRequest::preview(row.path, Some(row.name));
+        let request = ViewerRequest::preview(row.path, Some(row.name), self.diff_base());
         let generation = self.next_generation();
         self.message = None;
         self.start_viewer_open(request, generation, cx);
@@ -721,6 +766,27 @@ impl Tree {
             .or_else(|| self.status.base.clone())
     }
 
+    fn row_has_changes(&self, rel: &str, deleted: bool) -> bool {
+        deleted
+            || matches!(
+                self.status.lookup(rel, false).0,
+                Some(kind) if kind != StatusKind::Ignored
+            )
+    }
+
+    fn viewer_diff_request(path: String, name: String, diff_base: Option<String>) -> ViewerRequest {
+        ViewerRequest {
+            path: Some(path),
+            name: Some(name),
+            line: None,
+            mode: "open".into(),
+            diff: true,
+            force: false,
+            focus: true,
+            diff_base,
+        }
+    }
+
     fn diff_selected(&mut self, cx: &mut Cx<'_>) {
         let Some(row) = self.current_row().cloned() else {
             self.message = Some("select a file for diff".into());
@@ -733,6 +799,8 @@ impl Tree {
             return;
         }
         let path = row.path.clone();
+        let rel = self.rel(&path);
+        let changed = self.row_has_changes(&rel, row.deleted);
         let title = if row.name.is_empty() {
             layout::basename(&path)
         } else {
@@ -749,9 +817,10 @@ impl Tree {
                 return Ok(json!({"outcome": "skipped", "generation": generation}));
             }
             let patch = git::handoff_patch(&path, base.as_deref(), git::MAX_HANDOFF_PATCH_BYTES)?;
-            let outcome = match patch {
+            let mut outcome = match patch {
                 HandoffPatch::NoDiff => json!({
-                    "outcome": "no_diff", "path": path, "name": title, "generation": generation
+                    "outcome": "no_diff", "path": path, "name": title, "generation": generation,
+                    "changed": changed
                 }),
                 HandoffPatch::TooLarge => json!({
                     "outcome": "too_large", "path": path, "name": title, "generation": generation
@@ -782,6 +851,7 @@ impl Tree {
                     }
                 }
             };
+            outcome["base"] = json!(base);
             Ok(outcome)
         });
         match started {
@@ -893,6 +963,9 @@ impl Tree {
             }
             self.request_scan(cx);
             cx.redraw();
+        } else if row.deleted {
+            self.message = Some("file is deleted".into());
+            cx.redraw();
         } else {
             self.open_file(row.path, row.name, "open", false, true, cx);
         }
@@ -1002,24 +1075,40 @@ impl Tree {
         self.apply_root(root, cx);
     }
 
+    fn open_selected_request(&mut self, focus: bool) -> Option<ViewerRequest> {
+        let row = self.current_row().cloned();
+        match row {
+            Some(row) if row.kind != "directory" => {
+                if row.deleted {
+                    self.message = Some("file is deleted".into());
+                    None
+                } else {
+                    self.message = None;
+                    Some(self.open_request(
+                        Some(row.path),
+                        Some(row.name),
+                        None,
+                        "open",
+                        false,
+                        false,
+                        focus,
+                    ))
+                }
+            }
+            _ => {
+                self.message = None;
+                Some(self.open_request(None, None, None, "open", false, false, focus))
+            }
+        }
+    }
+
     fn open_selected_method(&mut self, args: &Value, cx: &mut Cx<'_>) -> Result<Value, Error> {
         let focus = args.get("focus").and_then(Value::as_bool).unwrap_or(true);
-        let row = self.current_row().cloned();
-        let (path, name) = match row {
-            Some(row) if row.kind != "directory" => (Some(row.path), Some(row.name)),
-            _ => (None, None),
-        };
-        let request = ViewerRequest {
-            path,
-            name,
-            line: None,
-            mode: "open".into(),
-            diff: false,
-            force: false,
-            focus,
+        let Some(request) = self.open_selected_request(focus) else {
+            cx.redraw();
+            return Ok(json!({"queued": false, "deleted": true}));
         };
         let generation = self.next_generation();
-        self.message = None;
         if self.start_viewer_open(request, generation, cx).is_some() {
             Ok(json!({"queued": true}))
         } else {
@@ -1051,15 +1140,7 @@ impl Tree {
         let diff = args.get("diff").and_then(Value::as_bool).unwrap_or(false);
         let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
         let name = layout::basename(&path);
-        let request = ViewerRequest {
-            path: Some(path),
-            name: Some(name),
-            line,
-            mode,
-            diff,
-            force,
-            focus,
-        };
+        let request = self.open_request(Some(path), Some(name), line, &mode, diff, force, focus);
         let generation = self.next_generation();
         self.message = None;
         if self.start_viewer_open(request, generation, cx).is_some() {
@@ -1752,14 +1833,23 @@ impl Block for Tree {
                             let path = value["path"].as_str().unwrap_or_default().to_owned();
                             let name = value["name"].as_str().unwrap_or_default().to_owned();
                             let error = value["error"].as_str().unwrap_or_default().to_owned();
+                            let diff_base = value["base"].as_str().map(str::to_owned);
                             match outcome {
                                 "sent" => {
                                     self.message = Some(format!("sent diff: {name}"));
                                     cx.redraw();
                                 }
                                 "no_diff" => {
-                                    self.message = Some("no diff".into());
-                                    cx.redraw();
+                                    if value["changed"].as_bool() == Some(true) {
+                                        self.message =
+                                            Some("no diff hunks; opening diff in Viewer".into());
+                                        let request =
+                                            Self::viewer_diff_request(path, name, diff_base);
+                                        self.start_viewer_open(request, generation, cx);
+                                    } else {
+                                        self.message = Some("no diff".into());
+                                        cx.redraw();
+                                    }
                                 }
                                 "too_large" => {
                                     self.message = Some("diff too large for handoff".into());
@@ -1783,15 +1873,7 @@ impl Block for Tree {
                                     };
                                     self.message =
                                         Some(format!("{reason}; opening diff in Viewer"));
-                                    let request = ViewerRequest {
-                                        path: Some(path),
-                                        name: Some(name),
-                                        line: None,
-                                        mode: "open".into(),
-                                        diff: true,
-                                        force: false,
-                                        focus: true,
-                                    };
+                                    let request = Self::viewer_diff_request(path, name, diff_base);
                                     self.start_viewer_open(request, generation, cx);
                                 }
                                 _ => {}
@@ -2081,5 +2163,247 @@ mod tests {
         };
         assert!(tree.finder_hits().is_empty());
         assert_eq!(tree.selection_payload()["index"], -1);
+    }
+
+    #[test]
+    fn diff_fallback_tracks_changed_rows_and_branch_base() {
+        let tree = Tree {
+            id: "block:tree".into(),
+            session_id: "session:1".into(),
+            root: "/repo".into(),
+            selection: Some("/repo/mod.txt".into()),
+            expanded: BTreeSet::new(),
+            rows: Vec::new(),
+            truncated: false,
+            loading: false,
+            scan_error: None,
+            scan_wanted: 0,
+            scan_expanded: BTreeSet::new(),
+            scan_deleted: Vec::new(),
+            status: StatusReport {
+                is_repo: true,
+                base: Some("main".into()),
+                merge_base: Some("mb123".into()),
+                files: BTreeMap::from([
+                    (
+                        "mod.txt".into(),
+                        StatusEntry {
+                            kind: StatusKind::Modified,
+                            code: "M ".into(),
+                        },
+                    ),
+                    (
+                        "new.txt".into(),
+                        StatusEntry {
+                            kind: StatusKind::Unversioned,
+                            code: "??".into(),
+                        },
+                    ),
+                    (
+                        "gone.txt".into(),
+                        StatusEntry {
+                            kind: StatusKind::Deleted,
+                            code: "D ".into(),
+                        },
+                    ),
+                    (
+                        "ignored.txt".into(),
+                        StatusEntry {
+                            kind: StatusKind::Ignored,
+                            code: "!!".into(),
+                        },
+                    ),
+                ]),
+                ..StatusReport::default()
+            },
+            status_loading: false,
+            status_wanted: 0,
+            show_ignored: true,
+            changes_only: false,
+            branch_mode: true,
+            changes_before_branch: false,
+            message: None,
+            finder: None,
+            latest_generation: Arc::new(AtomicU64::new(0)),
+            open_wanted: 0,
+            diff_wanted: 0,
+            jobs: Jobs::default(),
+        };
+        assert_eq!(tree.diff_base().as_deref(), Some("mb123"));
+        assert!(tree.row_has_changes("mod.txt", false));
+        assert!(tree.row_has_changes("new.txt", false));
+        assert!(tree.row_has_changes("gone.txt", false));
+        assert!(!tree.row_has_changes("clean.txt", false));
+        assert!(!tree.row_has_changes("ignored.txt", false));
+        assert!(tree.row_has_changes("virtual.txt", true));
+        let request =
+            Tree::viewer_diff_request("/repo/mod.txt".into(), "mod.txt".into(), tree.diff_base());
+        assert!(request.diff);
+        assert_eq!(request.diff_base.as_deref(), Some("mb123"));
+        assert_eq!(request.path.as_deref(), Some("/repo/mod.txt"));
+    }
+
+    fn sample_repo_tree(
+        branch_mode: bool,
+        rows: Vec<TreeRow>,
+        selection: Option<String>,
+        files: BTreeMap<String, StatusEntry>,
+    ) -> Tree {
+        Tree {
+            id: "block:tree".into(),
+            session_id: "session:1".into(),
+            root: "/repo".into(),
+            selection,
+            expanded: BTreeSet::new(),
+            rows,
+            truncated: false,
+            loading: false,
+            scan_error: None,
+            scan_wanted: 0,
+            scan_expanded: BTreeSet::new(),
+            scan_deleted: Vec::new(),
+            status: StatusReport {
+                is_repo: true,
+                base: Some("main".into()),
+                merge_base: Some("mb123".into()),
+                files,
+                ..StatusReport::default()
+            },
+            status_loading: false,
+            status_wanted: 0,
+            show_ignored: true,
+            changes_only: false,
+            branch_mode,
+            changes_before_branch: false,
+            message: None,
+            finder: None,
+            latest_generation: Arc::new(AtomicU64::new(0)),
+            open_wanted: 0,
+            diff_wanted: 0,
+            jobs: Jobs::default(),
+        }
+    }
+
+    #[test]
+    fn open_requests_carry_branch_base_and_clear_it_when_branch_mode_is_off() {
+        let row = TreeRow {
+            path: "/repo/mod.txt".into(),
+            name: "mod.txt".into(),
+            kind: "file".into(),
+            depth: 0,
+            expanded: false,
+            deleted: false,
+        };
+        let mut tree = sample_repo_tree(
+            true,
+            vec![row.clone()],
+            Some("/repo/mod.txt".into()),
+            BTreeMap::from([(
+                "mod.txt".into(),
+                StatusEntry {
+                    kind: StatusKind::Modified,
+                    code: " M".into(),
+                },
+            )]),
+        );
+
+        let opened = tree.open_request(
+            Some("/repo/mod.txt".into()),
+            Some("mod.txt".into()),
+            None,
+            "open",
+            false,
+            false,
+            true,
+        );
+        assert_eq!(opened.diff_base.as_deref(), Some("mb123"));
+        assert_eq!(panel::open_args(&opened)["diff_base"], "mb123");
+
+        let preview = ViewerRequest::preview(
+            "/repo/mod.txt".into(),
+            Some("mod.txt".into()),
+            tree.diff_base(),
+        );
+        assert_eq!(panel::open_args(&preview)["diff_base"], "mb123");
+
+        let activated = tree.activate_file_request(row.clone()).unwrap();
+        assert_eq!(activated.diff_base.as_deref(), Some("mb123"));
+        assert_eq!(panel::open_args(&activated)["diff_base"], "mb123");
+
+        let selected = tree.open_selected_request(true).unwrap();
+        assert_eq!(selected.diff_base.as_deref(), Some("mb123"));
+        assert_eq!(panel::open_args(&selected)["diff_base"], "mb123");
+
+        tree.branch_mode = false;
+        let opened = tree.open_request(
+            Some("/repo/mod.txt".into()),
+            Some("mod.txt".into()),
+            None,
+            "open",
+            false,
+            false,
+            true,
+        );
+        assert_eq!(opened.diff_base, None);
+        let args = panel::open_args(&opened);
+        assert!(args.as_object().unwrap().contains_key("diff_base"));
+        assert_eq!(args["diff_base"], "");
+
+        let preview = ViewerRequest::preview("/repo/mod.txt".into(), None, tree.diff_base());
+        let args = panel::open_args(&preview);
+        assert!(args.as_object().unwrap().contains_key("diff_base"));
+        assert_eq!(args["diff_base"], "");
+
+        let selected = tree.open_selected_request(true).unwrap();
+        assert_eq!(selected.diff_base, None);
+        assert!(
+            panel::open_args(&selected)
+                .as_object()
+                .unwrap()
+                .contains_key("diff_base")
+        );
+    }
+
+    #[test]
+    fn deleted_ghost_rows_are_refused_with_a_message() {
+        let deleted = TreeRow {
+            path: "/repo/gone.txt".into(),
+            name: "gone.txt".into(),
+            kind: "file".into(),
+            depth: 0,
+            expanded: false,
+            deleted: true,
+        };
+        let mut tree = sample_repo_tree(
+            false,
+            vec![deleted.clone()],
+            Some("/repo/gone.txt".into()),
+            BTreeMap::new(),
+        );
+
+        assert!(tree.activate_file_request(deleted).is_none());
+        assert_eq!(tree.message.as_deref(), Some("file is deleted"));
+        assert_eq!(tree.selection.as_deref(), Some("/repo/gone.txt"));
+
+        tree.message = None;
+        assert!(tree.open_selected_request(true).is_none());
+        assert_eq!(tree.message.as_deref(), Some("file is deleted"));
+
+        let kept = TreeRow {
+            path: "/repo/kept.txt".into(),
+            name: "kept.txt".into(),
+            kind: "file".into(),
+            depth: 0,
+            expanded: false,
+            deleted: false,
+        };
+        tree.rows = vec![kept.clone()];
+        tree.selection = Some("/repo/kept.txt".into());
+        tree.message = None;
+        let request = tree.activate_file_request(kept).unwrap();
+        assert_eq!(request.path.as_deref(), Some("/repo/kept.txt"));
+        assert_eq!(tree.message, None);
+        let request = tree.open_selected_request(true).unwrap();
+        assert_eq!(request.path.as_deref(), Some("/repo/kept.txt"));
     }
 }

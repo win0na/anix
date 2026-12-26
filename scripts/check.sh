@@ -17,6 +17,7 @@ Validate the repository without installing anything:
   - parse install.ps1 with pwsh
   - run the brew-shim Rust tests
   - run the anix-cli Rust tests
+  - run the rex-anix-blocks Rust tests
   - compare docs/reference.md with `anix help --markdown`
   - check README.md and docs/*.md against the budgets in docs/writing.md
   - check README.md and docs/*.md with Vale at error level
@@ -78,7 +79,7 @@ cargo_cli() {
     cargo --version >/dev/null 2>&1; then
     cargo "$@"
   else
-    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#cargo" "${tool_nixpkgs}#rustc" "${tool_nixpkgs}#gcc" -c \
+    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#cargo" "${tool_nixpkgs}#rustc" "${tool_nixpkgs}#gcc" "${tool_nixpkgs}#git" -c \
       cargo "$@"
   fi
 }
@@ -898,6 +899,15 @@ cargo_cli test --quiet --manifest-path "$repo_root/pkgs/brew-shim/Cargo.toml" ||
 echo "==> cargo test pkgs/anix-cli"
 cargo_cli test --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" ||
   fail "anix-cli tests failed"
+
+echo "==> cargo test pkgs/rex-anix-blocks"
+cargo_cli test --quiet --manifest-path "$repo_root/pkgs/rex-anix-blocks/Cargo.toml" ||
+  fail "rex-anix-blocks tests failed"
+
+echo "==> cargo test pkgs/rex-anix-blocks/vendor/rex-block"
+CARGO_TARGET_DIR="$tmp_dir/rex-block-target" cargo_cli test --quiet --locked \
+  --manifest-path "$repo_root/pkgs/rex-anix-blocks/vendor/rex-block/Cargo.toml" ||
+  fail "rex-block tests failed"
 
 echo "==> docs/reference.md command block"
 cargo_cli run --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" -- help --markdown >"$tmp_dir/reference.generated" ||

@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::style::{SpanStyle, StyledColor};
+use crate::git::DIFF_TRUNCATED_MARKER;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,7 +70,6 @@ pub fn parse_diff(text: &str) -> DiffDoc {
     let mut next_new = 0u64;
 
     for line in text.lines() {
-        let trimmed = line.trim();
         if line.starts_with("diff --git ")
             || line.starts_with("diff --cc ")
             || line.starts_with("diff --combined ")
@@ -81,7 +81,7 @@ pub fn parse_diff(text: &str) -> DiffDoc {
                 kind: DiffKind::FileHeader,
                 text: line.to_owned(),
             });
-        } else if line.starts_with("--- ") || line.starts_with("+++ ") {
+        } else if !in_hunk && (line.starts_with("--- ") || line.starts_with("+++ ")) {
             in_hunk = false;
             rows.push(DiffRow {
                 old: None,
@@ -101,7 +101,7 @@ pub fn parse_diff(text: &str) -> DiffDoc {
                 kind: DiffKind::Hunk,
                 text: line.to_owned(),
             });
-        } else if trimmed.contains("diff truncated") {
+        } else if line == DIFF_TRUNCATED_MARKER {
             in_hunk = false;
             rows.push(DiffRow {
                 old: None,
@@ -242,8 +242,77 @@ index 111..222 100644
     }
 
     #[test]
+    fn treats_header_like_content_inside_hunks_as_changes() {
+        let text = "\
+diff --git a/q.sql b/q.sql
+--- a/q.sql
++++ b/q.sql
+@@ -1,3 +1,3 @@
+ keep
+--- old comment
++++ new comment
+ end
+";
+        let doc = parse_diff(text);
+        let kinds: Vec<DiffKind> = doc.rows.iter().map(|row| row.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                DiffKind::FileHeader,
+                DiffKind::FileHeader,
+                DiffKind::FileHeader,
+                DiffKind::Hunk,
+                DiffKind::Context,
+                DiffKind::Removed,
+                DiffKind::Added,
+                DiffKind::Context,
+            ]
+        );
+        assert_eq!(doc.rows[5].text, "--- old comment");
+        assert_eq!((doc.rows[5].old, doc.rows[5].new), (Some(2), None));
+        assert_eq!(doc.rows[6].text, "+++ new comment");
+        assert_eq!((doc.rows[6].old, doc.rows[6].new), (None, Some(2)));
+        assert_eq!((doc.rows[7].old, doc.rows[7].new), (Some(3), Some(3)));
+        assert_eq!(doc.max_line, 3);
+    }
+
+    #[test]
     fn marks_the_truncation_marker_as_a_row() {
         let doc = parse_diff("@@ -1 +1 @@\n-a\n+b\n… diff truncated …\n");
         assert_eq!(doc.rows.last().unwrap().kind, DiffKind::Truncated);
+    }
+
+    #[test]
+    fn keeps_truncation_like_hunk_content_as_changes() {
+        let text = "\
+diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1,3 +1,3 @@
+ diff truncated
++diff truncated
+-diff truncated
+";
+        let doc = parse_diff(text);
+        let kinds: Vec<DiffKind> = doc.rows.iter().map(|row| row.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                DiffKind::FileHeader,
+                DiffKind::FileHeader,
+                DiffKind::FileHeader,
+                DiffKind::Hunk,
+                DiffKind::Context,
+                DiffKind::Added,
+                DiffKind::Removed,
+            ]
+        );
+        assert_eq!(doc.rows[4].text, " diff truncated");
+        assert_eq!((doc.rows[4].old, doc.rows[4].new), (Some(1), Some(1)));
+        assert_eq!(doc.rows[5].text, "+diff truncated");
+        assert_eq!((doc.rows[5].old, doc.rows[5].new), (None, Some(2)));
+        assert_eq!(doc.rows[6].text, "-diff truncated");
+        assert_eq!((doc.rows[6].old, doc.rows[6].new), (Some(2), None));
+        assert_eq!(doc.max_line, 2);
     }
 }

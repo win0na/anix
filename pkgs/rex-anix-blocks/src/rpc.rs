@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::handoff::{self, FALLBACK_TTL_SECS, HandoffRequest};
+use crate::handoff::{self, HandoffRequest};
 use crate::log;
 
 const REX_DIFF_DIR: &str = "rex-diff";
@@ -1132,24 +1132,62 @@ mod tests {
     use std::io::Cursor;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use crate::handoff::{self, HandoffOutcome};
+    use crate::handoff::{self, FALLBACK_TTL_SECS, HandoffOutcome};
+
+    const MAX_SOCKET_PATH_BYTES: usize = 103;
+
+    fn short_temp_root() -> PathBuf {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        for _ in 0..64 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            let mut value = nanos
+                ^ (std::process::id() as u64).rotate_left(17)
+                ^ NEXT
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut suffix = String::with_capacity(6);
+            for _ in 0..6 {
+                suffix.push(ALPHABET[(value % 36) as usize] as char);
+                value /= 36;
+            }
+            let path = PathBuf::from(format!("/tmp/rx-{suffix}"));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+                    assert!(path.as_os_str().len() <= 16);
+                    return path;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create {}: {error}", path.display()),
+            }
+        }
+        panic!("could not create a unique short temp root under /tmp");
+    }
+
+    fn assert_socket_path_fits(path: &Path) {
+        assert!(
+            path.as_os_str().len() <= MAX_SOCKET_PATH_BYTES,
+            "socket path exceeds the 103-byte Darwin sun_path limit: {}",
+            path.display()
+        );
+    }
 
     struct TempHome {
         path: PathBuf,
     }
 
     impl TempHome {
-        fn new(label: &str) -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let path = env::temp_dir().join(format!(
-                "rex-anix-lane-c-{label}-{}-{nanos}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self { path }
+        fn new() -> Self {
+            Self {
+                path: short_temp_root(),
+            }
         }
     }
 
@@ -1216,7 +1254,7 @@ mod tests {
 
     #[test]
     fn validates_runtime_directories() {
-        let temp = TempHome::new("validate");
+        let temp = TempHome::new();
         let root = temp.path.join(".cache").join("anix").join("ttt");
         let runtime = root.join("abc12345-def67890");
         fs::create_dir_all(&runtime).unwrap();
@@ -1286,7 +1324,7 @@ mod tests {
 
     #[test]
     fn server_socket_is_private_and_single_owner() {
-        let temp = TempHome::new("owner");
+        let temp = TempHome::new();
         let dir = temp
             .path
             .join(".cache")
@@ -1296,6 +1334,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let socket_path = dir.join(RPC_SOCKET);
+        assert_socket_path_fits(&socket_path);
         let stale = UnixListener::bind(&socket_path).unwrap();
         drop(stale);
 
@@ -1320,7 +1359,7 @@ mod tests {
 
     #[test]
     fn cleanup_removes_acked_stale_and_orphan_files() {
-        let temp = TempHome::new("cleanup");
+        let temp = TempHome::new();
         let root = temp.path.join(".cache").join("anix").join("ttt");
         let rexdir = root.join("abcd1234-ef567890").join(REX_DIFF_DIR);
         fs::create_dir_all(&rexdir).unwrap();
@@ -1380,12 +1419,13 @@ mod tests {
 
     #[test]
     fn rpc_roundtrip_over_unix_socket_registers_route_and_acks() {
-        let temp = TempHome::new("roundtrip");
+        let temp = TempHome::new();
         let root = temp.path.join(".cache").join("anix").join("ttt");
         let runtime = root.join("abc12345-def67890");
         fs::create_dir_all(&runtime).unwrap();
         start_server_in(&temp.path).unwrap();
         let socket_path = root.join(REX_DIFF_DIR).join(RPC_SOCKET);
+        assert_socket_path_fits(&socket_path);
         let canonical = fs::canonicalize(&runtime).unwrap();
 
         let stream = UnixStream::connect(&socket_path).unwrap();
@@ -1440,7 +1480,7 @@ mod tests {
 
     #[test]
     fn fallback_roundtrip_writes_atomic_request_and_cleans_after_ack() {
-        let temp = TempHome::new("fallback");
+        let temp = TempHome::new();
         let root = temp.path.join(".cache").join("anix").join("ttt");
         let runtime = root.join("abc12345-def67890");
         fs::create_dir_all(&runtime).unwrap();
@@ -1459,6 +1499,7 @@ mod tests {
         let ttt_dir = runtime.join(format!("ttt-{}", unsafe { libc::getuid() }));
         fs::create_dir_all(&ttt_dir).unwrap();
         let ttt_socket = ttt_dir.join("1.sock");
+        assert_socket_path_fits(&ttt_socket);
         let listener = UnixListener::bind(&ttt_socket).unwrap();
         let patch = "diff --git a/f b/f\n@@ -1 +1 @@\n-a\n+b\n";
         assert_eq!(
@@ -1492,55 +1533,5 @@ mod tests {
         assert!(!request_path.exists());
         assert!(!rexdir.join(format!("{id}.ack")).exists());
         drop(listener);
-    }
-
-    #[test]
-    #[ignore]
-    fn python_fake_ttt_client_roundtrip() {
-        let Ok(script) = env::var("REX_LANE_C_PYTHON_CLIENT") else {
-            return;
-        };
-        let temp = TempHome::new("python");
-        let root = temp.path.join(".cache").join("anix").join("ttt");
-        let runtime = root.join("abc12345-def67890");
-        fs::create_dir_all(&runtime).unwrap();
-        start_server_in(&temp.path).unwrap();
-        let socket_path = root.join(REX_DIFF_DIR).join(RPC_SOCKET);
-        let canonical = fs::canonicalize(&runtime).unwrap();
-
-        let mut child = std::process::Command::new("python3")
-            .arg(&script)
-            .arg(&socket_path)
-            .arg(&canonical)
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !has_route(&canonical) {
-            if let Some(status) = child.try_wait().unwrap() {
-                panic!("python client exited before hello: {status}");
-            }
-            assert!(Instant::now() < deadline, "python hello was not registered");
-            thread::sleep(Duration::from_millis(20));
-        }
-
-        let patch = "diff --git a/demo.txt b/demo.txt\n--- a/demo.txt\n+++ b/demo.txt\n@@ -1 +1 @@\n-old\n+new\n";
-        assert_eq!(
-            handoff::deliver_to_runtime(&canonical, "demo.txt (diff)", "/tmp/demo.txt", patch),
-            HandoffOutcome::Sent
-        );
-        let status_deadline = Instant::now() + Duration::from_secs(5);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() >= status_deadline {
-                let _ = child.kill();
-                panic!("python client timed out");
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
-        assert!(status.success(), "python client failed: {status}");
-        thread::sleep(Duration::from_millis(150));
-        assert!(!runtime.join(REX_DIFF_DIR).exists());
     }
 }

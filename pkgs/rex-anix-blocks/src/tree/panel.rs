@@ -27,10 +27,11 @@ pub struct ViewerRequest {
     pub diff: bool,
     pub force: bool,
     pub focus: bool,
+    pub diff_base: Option<String>,
 }
 
 impl ViewerRequest {
-    pub fn preview(path: String, name: Option<String>) -> Self {
+    pub fn preview(path: String, name: Option<String>, diff_base: Option<String>) -> Self {
         Self {
             path: Some(path),
             name,
@@ -39,6 +40,7 @@ impl ViewerRequest {
             diff: false,
             force: false,
             focus: false,
+            diff_base,
         }
     }
 }
@@ -325,6 +327,12 @@ pub fn open_args(request: &ViewerRequest) -> Value {
     if request.force {
         args["force"] = json!(true);
     }
+    // Rex validates `diff_base` as a string; send an empty string to clear it
+    // instead of null, which the Viewer maps to the same Clear behavior.
+    args["diff_base"] = match &request.diff_base {
+        Some(base) => json!(base),
+        None => json!(""),
+    };
     args
 }
 
@@ -333,11 +341,17 @@ pub fn new_split_body(
     anchor: &Anchor,
     root: &str,
     path: Option<&str>,
+    mode: &str,
     focus: bool,
 ) -> Value {
     let mut options = serde_json::Map::new();
     options.insert("root".into(), json!(root));
-    if let Some(path) = path {
+    // A Viewer created with `options.path` starts with a normal tab. Preview
+    // opens leave the new Viewer empty so the follow-up open creates the
+    // preview tab.
+    if mode != "preview"
+        && let Some(path) = path
+    {
         options.insert("path".into(), json!(path));
     }
     let mut body = json!({
@@ -454,6 +468,7 @@ pub fn open_viewer_worker(
             &anchor,
             root,
             request.path.as_deref(),
+            &request.mode,
             focus_now,
         );
         let split = proc::api_call(session_id, "session.new_split", &body, "session.new_split")?;
@@ -651,22 +666,26 @@ mod tests {
             diff: true,
             force: true,
             focus: false,
+            diff_base: Some("abc123".into()),
         };
         let args = open_args(&request);
         assert_eq!(args["mode"], "preview");
         assert_eq!(args["index"], 0);
         assert_eq!(args["diff"], true);
         assert_eq!(args["force"], true);
+        assert_eq!(args["diff_base"], "abc123");
         assert_eq!(args["items"][0]["kind"], "file");
         assert_eq!(args["items"][0]["path"], "/tmp/a.txt");
         assert_eq!(args["items"][0]["name"], "a.txt");
         assert_eq!(args["items"][0]["line"], 12);
 
-        let plain = ViewerRequest::preview("/tmp/a.txt".into(), None);
+        let plain = ViewerRequest::preview("/tmp/a.txt".into(), None, None);
         let args = open_args(&plain);
         assert_eq!(args["mode"], "preview");
         assert!(args.get("diff").is_none());
         assert!(args.get("force").is_none());
+        assert!(args.get("diff_base").is_some());
+        assert_eq!(args["diff_base"], "");
         assert!(args["items"][0].get("line").is_none());
 
         let anchor = Anchor {
@@ -679,6 +698,7 @@ mod tests {
             &anchor,
             "/tmp/root",
             Some("/tmp/root/a.txt"),
+            "open",
             false,
         );
         assert_eq!(body["session_id"], "session:1");
@@ -693,12 +713,23 @@ mod tests {
         assert_eq!(block["options"]["root"], "/tmp/root");
         assert_eq!(block["options"]["path"], "/tmp/root/a.txt");
 
+        let preview = new_split_body(
+            "session:1",
+            &anchor,
+            "/tmp/root",
+            Some("/tmp/root/a.txt"),
+            "preview",
+            false,
+        );
+        assert_eq!(preview["layout"]["block"]["options"]["root"], "/tmp/root");
+        assert!(preview["layout"]["block"]["options"].get("path").is_none());
+
         let window_anchor = Anchor {
             anchor_id: None,
             window_id: Some("window:1".into()),
             kind: "window",
         };
-        let body = new_split_body("session:1", &window_anchor, "/tmp/root", None, true);
+        let body = new_split_body("session:1", &window_anchor, "/tmp/root", None, "open", true);
         assert!(body.get("anchor_id").is_none());
         assert_eq!(body["window_id"], "window:1");
         assert_eq!(body["focus"], true);

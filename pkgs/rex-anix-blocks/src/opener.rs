@@ -438,6 +438,66 @@ pub fn opener_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const MAX_SOCKET_PATH_BYTES: usize = 103;
+
+    fn short_temp_root() -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        for _ in 0..64 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            let mut value = nanos
+                ^ (std::process::id() as u64).rotate_left(17)
+                ^ NEXT
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut suffix = String::with_capacity(6);
+            for _ in 0..6 {
+                suffix.push(ALPHABET[(value % 36) as usize] as char);
+                value /= 36;
+            }
+            let path = PathBuf::from(format!("/tmp/rx-{suffix}"));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+                    assert!(path.as_os_str().len() <= 16);
+                    return path;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create {}: {error}", path.display()),
+            }
+        }
+        panic!("could not create a unique short temp root under /tmp");
+    }
+
+    fn assert_socket_path_fits(path: &Path) {
+        assert!(
+            path.as_os_str().len() <= MAX_SOCKET_PATH_BYTES,
+            "socket path exceeds the 103-byte Darwin sun_path limit: {}",
+            path.display()
+        );
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            Self(short_temp_root())
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn sample_view() -> Value {
         json!({
@@ -498,24 +558,18 @@ mod tests {
 
     #[test]
     fn probes_live_ttt_sockets() {
-        let dir = env::temp_dir().join(format!(
-            "rex-anix-opener-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let temp = TempDir::new();
+        let dir = &temp.0;
         let uid = unsafe { libc::getuid() };
         fs::create_dir_all(dir.join(format!("ttt-{uid}"))).unwrap();
-        assert!(!live_ttt_socket(&dir, uid));
+        assert!(!live_ttt_socket(dir, uid));
         let socket_path = dir.join(format!("ttt-{uid}/1.sock"));
+        assert_socket_path_fits(&socket_path);
         let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
-        assert!(live_ttt_socket(&dir, uid));
+        assert!(live_ttt_socket(dir, uid));
         drop(listener);
         fs::remove_file(&socket_path).unwrap();
-        fs::write(dir.join(format!("ttt-{uid}/1.sock")), "stale").unwrap();
-        assert!(!live_ttt_socket(&dir, uid));
-        fs::remove_dir_all(dir).unwrap();
+        fs::write(&socket_path, "stale").unwrap();
+        assert!(!live_ttt_socket(dir, uid));
     }
 }
