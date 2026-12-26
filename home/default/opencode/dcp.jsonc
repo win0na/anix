@@ -24,10 +24,9 @@
     "permission": "allow",
 
     // Absolute token limits keep the same ceiling on any model.
-    // 280k max / 220k min: mandatory max warnings start above 280k, softer
-    // reminders above 220k, leaving enough headroom for compression before
-    // native compaction at 400k.
-    "maxContextLimit": 280000,
+    // 500k max / 220k min: mandatory max warnings start above 500k, softer
+    // reminders above 220k.
+    "maxContextLimit": 500000,
     "minContextLimit": 220000,
 
     // Remind every 4th eligible message above the limit.
