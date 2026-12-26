@@ -7,6 +7,7 @@ final: prev:
   jadx-headless-mcp = final.callPackage ../pkgs/jadx-headless-mcp { };
   kuna = final.callPackage ../pkgs/kuna { };
   rea = final.callPackage ../pkgs/rea { };
+  rex-anix-blocks = final.callPackage ../pkgs/rex-anix-blocks { };
   # mitmproxy 12.3's TLS tests reject two expired vendor certificates when
   # built after 2026-12; skip the test suite so the package remains usable.
   mitmproxy = prev.mitmproxy.overrideAttrs (_: { doInstallCheck = false; });

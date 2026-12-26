@@ -313,6 +313,7 @@
           x86_64-linux.hcli = (pkgsFor nixpkgs "x86_64-linux").hcli;
           x86_64-linux.rea = (pkgsFor nixpkgs "x86_64-linux").rea;
           x86_64-linux.frex = (pkgsFor nixpkgs "x86_64-linux").frex;
+          x86_64-linux.rex-anix-blocks = (pkgsFor nixpkgs "x86_64-linux").rex-anix-blocks;
           x86_64-linux.herdr = (pkgsFor nixpkgs "x86_64-linux").herdr;
           x86_64-linux.herdr-bar = (pkgsFor nixpkgs "x86_64-linux").herdr-bar;
           x86_64-linux.herdr-sidebar = (pkgsFor nixpkgs "x86_64-linux").herdr-sidebar;
@@ -328,6 +329,7 @@
           aarch64-darwin.hcli = (pkgsFor nixpkgs-2605 "aarch64-darwin").hcli;
           aarch64-darwin.rea = (pkgsFor nixpkgs-2605 "aarch64-darwin").rea;
           aarch64-darwin.frex = (pkgsFor nixpkgs-2605 "aarch64-darwin").frex;
+          aarch64-darwin.rex-anix-blocks = (pkgsFor nixpkgs-2605 "aarch64-darwin").rex-anix-blocks;
           aarch64-darwin.herdr = (pkgsFor nixpkgs-2605 "aarch64-darwin").herdr;
           aarch64-darwin.herdr-sidebar = (pkgsFor nixpkgs-2605 "aarch64-darwin").herdr-sidebar;
           aarch64-darwin.ttt = (pkgsFor nixpkgs-2605 "aarch64-darwin").ttt;
@@ -339,6 +341,7 @@
           x86_64-darwin.hcli = (pkgsFor nixpkgs-2605 "x86_64-darwin").hcli;
           x86_64-darwin.rea = (pkgsFor nixpkgs-2605 "x86_64-darwin").rea;
           x86_64-darwin.frex = (pkgsFor nixpkgs-2605 "x86_64-darwin").frex;
+          x86_64-darwin.rex-anix-blocks = (pkgsFor nixpkgs-2605 "x86_64-darwin").rex-anix-blocks;
           x86_64-darwin.herdr = (pkgsFor nixpkgs-2605 "x86_64-darwin").herdr;
           x86_64-darwin.herdr-sidebar = (pkgsFor nixpkgs-2605 "x86_64-darwin").herdr-sidebar;
           x86_64-darwin.ttt = (pkgsFor nixpkgs-2605 "x86_64-darwin").ttt;

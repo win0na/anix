@@ -14,6 +14,21 @@ rex.set("resume.trust.ttt.env.TMPDIR", "keep")
 rex.set("resume.trust.ttt_dir", { command = { "ttt", rex.match.under("/") }, detect = true })
 rex.set("resume.trust.ttt_dir.env.TMPDIR", "keep")
 
+-- The external block plugin provides the tree, viewer, and opener flavors.
+-- Older servers (the stable macOS app and 1.0.1 CLI) have no rex.plugin.
+local HAS_BLOCK_PLUGINS = rex.plugin ~= nil
+if HAS_BLOCK_PLUGINS then
+  rex.plugin{
+    name = "anix.blocks",
+    command = { "@rexBlocks@" },
+    env = {
+      REX_ANIX_REX = "@rexCli@",
+      REX_ANIX_TTT = "@tttBin@/ttt",
+      REX_ANIX_GIT = "@gitBin@",
+    },
+  }
+end
+
 -- Loaded by an absolute path substituted at build time: require only resolves
 -- next to the script.
 local lib = dofile("@rexTttLib@")
@@ -26,6 +41,11 @@ local FREX_TREE = "@frexTree@"
 local MKDIR = "@mkdir@"
 local CHMOD = "@chmod@"
 local TEST = "@test@"
+-- Custom block plugin creators and flavors.
+local TREE_CREATOR = "com.winona.anix.tree"
+local TREE_FLAVOR = "com.winona.anix.tree.default"
+local VIEWER_FLAVOR = "com.winona.anix.viewer.default"
+
 -- Cancel a multi-line continuation, then clear the line, so a half-typed
 -- command cannot run in front of `exec opencode`.
 local CTRL_C = string.char(3)
@@ -147,102 +167,129 @@ local function clear_stale(session_id, blocks, labelled, live)
   return closed
 end
 
+local function run_block_editor(ctx)
+  local blocks = list_blocks(ctx.session_id)
+  local focused = block_of(blocks, ctx.block_id)
+  local window_id = window_of(focused)
+  local view = view_of(ctx.session_id)
+  local win = lib.window(view, window_id)
+  local cwd
+  if focused then
+    local direct = lib.cwd_of(ctx.session_id, focused.block_id)
+    if direct then
+      if direct:sub(1, 1) ~= "/" then
+        fail("working directory is not absolute: " .. direct)
+      end
+      cwd = direct
+    end
+  end
+  if not cwd then
+    cwd = lib.window_cwd(ctx.session_id, win, focused)
+  end
+  if not cwd then
+    fail("no working directory in this window")
+  end
+  local dir = runtime_dir(ctx.session_id, window_id)
+  local label = lib.label(lib.TTT_PREFIX, lib.repo_name(cwd))
+
+  -- Reuse a live ttt before splitting another. `ttt_ide` does the same
+  -- through `find_live_ttt`, so both entry points keep one editor per
+  -- window instead of stacking copies.
+  local existing = win and lib.find_live_ttt(ctx.session_id, lib.active(win))
+  if existing then
+    rex.session.focus_block{
+      session_id = ctx.session_id,
+      block_id = existing.block_id,
+    }
+    return {
+      block_id = existing.block_id,
+      window_id = window_id,
+      cwd = lib.cwd_of(ctx.session_id, existing.block_id) or cwd,
+    }
+  end
+
+  -- Rex keeps the label when a pane's program cannot resume, so a restored
+  -- ttt comes back as a shell named `ttt · repo`. Start ttt in that pane
+  -- instead of leaving it beside a second one. A shell the line does not
+  -- drive (fish, nu) is left alone and the split below takes the label.
+  if lib.is_ttt(focused) and not lib.live_ttt(ctx.session_id, focused) then
+    local process = lib.process(ctx.session_id, focused.block_id)
+    if process and lib.prompt_shell(process) then
+      if lib.is_posix_shell(process) then
+        local started, start_err = rex.call("block.method", {
+          session_id = ctx.session_id,
+          block_id = focused.block_id,
+          method = "write",
+          args = {
+            data = CTRL_C .. CTRL_U
+              .. "cd " .. lib.shell_quote(cwd) .. " && "
+              .. "exec env TMPDIR=" .. lib.shell_quote(dir) .. " "
+              .. lib.shell_quote(TTT_BIN .. "/ttt") .. "\n",
+          },
+        })
+        if started then
+          if focused.label ~= label then
+            rex.session.set_block_label{
+              session_id = ctx.session_id,
+              block_id = focused.block_id,
+              label = label,
+            }
+          end
+          return {
+            block_id = focused.block_id,
+            window_id = window_id,
+            cwd = cwd,
+          }
+        end
+        rex.log("ttt_open: could not start ttt in " .. focused.block_id .. ": " .. tostring(start_err))
+      else
+        rex.session.set_block_label{
+          session_id = ctx.session_id,
+          block_id = focused.block_id,
+          label = "shell",
+        }
+      end
+    end
+  end
+
+  -- Rex's ratio is the before part's share: the focused pane keeps 65% on
+  -- top and the new ttt block takes the lower 35%.
+  local result, err = rex.session.new_split{
+    session_id = ctx.session_id,
+    anchor_id = focused.block_id,
+    direction = "vertical",
+    side = "after",
+    ratio = 0.65,
+    focus = true,
+    layout = ttt_layout(cwd, label, dir),
+  }
+  if not result then
+    fail("split: " .. tostring(err))
+  end
+  return {
+    block_id = result.block_ids[1],
+    window_id = window_id,
+    cwd = cwd,
+  }
+end
+
 rex.action{
   name = "ttt_open",
   title = "Open ttt",
   description = "Split the focused terminal and open ttt at its working directory",
   keywords = "ttt editor terminal split open",
-  run = function(ctx)
-    local blocks = list_blocks(ctx.session_id)
-    local focused = block_of(blocks, ctx.block_id)
-    local window_id = window_of(focused)
-    local cwd = cwd_of(ctx.session_id, focused.block_id)
-    local dir = runtime_dir(ctx.session_id, window_id)
-    local label = lib.label(lib.TTT_PREFIX, lib.repo_name(cwd))
-
-    -- Reuse a live ttt before splitting another. `ttt_ide` does the same
-    -- through `find_live_ttt`, so both entry points keep one editor per
-    -- window instead of stacking copies.
-    local view = view_of(ctx.session_id)
-    local win = lib.window(view, window_id)
-    local existing = win and lib.find_live_ttt(ctx.session_id, lib.active(win))
-    if existing then
-      rex.session.focus_block{
-        session_id = ctx.session_id,
-        block_id = existing.block_id,
-      }
-      return {
-        block_id = existing.block_id,
-        window_id = window_id,
-        cwd = cwd_of(ctx.session_id, existing.block_id) or cwd,
-      }
-    end
-
-    -- Rex keeps the label when a pane's program cannot resume, so a restored
-    -- ttt comes back as a shell named `ttt · repo`. Start ttt in that pane
-    -- instead of leaving it beside a second one. A shell the line does not
-    -- drive (fish, nu) is left alone and the split below takes the label.
-    if lib.is_ttt(focused) and not lib.live_ttt(ctx.session_id, focused) then
-      local process = lib.process(ctx.session_id, focused.block_id)
-      if process and lib.prompt_shell(process) then
-        if lib.is_posix_shell(process) then
-          local started, start_err = rex.call("block.method", {
-            session_id = ctx.session_id,
-            block_id = focused.block_id,
-            method = "write",
-            args = {
-              data = CTRL_C .. CTRL_U
-                .. "cd " .. lib.shell_quote(cwd) .. " && "
-                .. "exec env TMPDIR=" .. lib.shell_quote(dir) .. " "
-                .. lib.shell_quote(TTT_BIN .. "/ttt") .. "\n",
-            },
-          })
-          if started then
-            if focused.label ~= label then
-              rex.session.set_block_label{
-                session_id = ctx.session_id,
-                block_id = focused.block_id,
-                label = label,
-              }
-            end
-            return {
-              block_id = focused.block_id,
-              window_id = window_id,
-              cwd = cwd,
-            }
-          end
-          rex.log("ttt_open: could not start ttt in " .. focused.block_id .. ": " .. tostring(start_err))
-        else
-          rex.session.set_block_label{
-            session_id = ctx.session_id,
-            block_id = focused.block_id,
-            label = "shell",
-          }
-        end
-      end
-    end
-
-    -- Rex's ratio is the before part's share: the focused pane keeps 65% on
-    -- top and the new ttt block takes the lower 35%.
-    local result, err = rex.session.new_split{
-      session_id = ctx.session_id,
-      anchor_id = focused.block_id,
-      direction = "vertical",
-      side = "after",
-      ratio = 0.65,
-      focus = true,
-      layout = ttt_layout(cwd, label, dir),
-    }
-    if not result then
-      fail("split: " .. tostring(err))
-    end
-    return {
-      block_id = result.block_ids[1],
-      window_id = window_id,
-      cwd = cwd,
-    }
-  end,
+  run = run_block_editor,
 }
+
+if HAS_BLOCK_PLUGINS then
+  rex.action{
+    name = "block_editor",
+    title = "Open ttt Editor",
+    description = "Split the focused terminal and open ttt at its working directory",
+    keywords = "block editor ttt terminal split open",
+    run = run_block_editor,
+  }
+end
 
 rex.action{
   name = "ttt_ide",
@@ -792,6 +839,236 @@ rex.action{
   end,
 }
 
+if HAS_BLOCK_PLUGINS then
+  rex.action{
+    name = "block_tree",
+    title = "Toggle Block Tree",
+  description = "Show, focus, or close the Tree block beside this terminal",
+  keywords = "block tree files sidebar toggle",
+  run = function(ctx)
+    local view = view_of(ctx.session_id)
+    local blocks = list_blocks(ctx.session_id)
+    local focused = ctx.block_id and lib.find(blocks, function(candidate)
+      return candidate.block_id == ctx.block_id
+    end) or nil
+    local window_id = (focused and focused.window_id) or view.active_window_id
+    if not window_id then
+      fail("no window")
+    end
+    local win = lib.window(view, window_id)
+    if not win then
+      fail("no window " .. tostring(window_id))
+    end
+
+    local function layout_scope()
+      if #win.tiled == 0 then
+        return lib.active(win)
+      end
+      return win.tiled
+    end
+    local tree = lib.find(layout_scope(), function(block)
+      return block.creator_name == TREE_CREATOR
+    end)
+    if tree then
+      if ctx.block_id == tree.block_id then
+        local result, err = rex.call("block.close", {
+          session_id = ctx.session_id,
+          block_id = tree.block_id,
+          keep_last = true,
+        })
+        if not result then
+          fail("close Tree: " .. tostring(err))
+        end
+        return { closed = tree.block_id }
+      end
+      rex.session.focus_block{
+        session_id = ctx.session_id,
+        block_id = tree.block_id,
+      }
+      return { focused = tree.block_id }
+    end
+
+    -- The new tree spans the window's tiled layout beside every pane, like
+    -- ttt_sidebar's frex tree. A floating-only window names the window so Rex
+    -- splits its focused floating block.
+    local anchor = lib.find(win.tiled, function(block)
+      return lib.live_agent(ctx.session_id, block)
+    end) or (focused and lib.find(win.tiled, function(block)
+      return block.block_id == focused.block_id
+    end)) or win.tiled[1]
+    local preferred
+    do
+      local active = lib.active(win)
+      preferred = anchor
+        or (focused and lib.find(active, function(block)
+          return block.block_id == focused.block_id
+        end))
+        or lib.find(active, function(block)
+          return block.layer ~= nil
+        end)
+    end
+    local cwd = lib.window_cwd(ctx.session_id, win, preferred)
+    if not cwd then
+      if not anchor then
+        fail("no tiled pane to anchor; float a pane back or open a terminal here")
+      end
+      fail("no working directory in this window")
+    end
+    local dir = runtime_dir(ctx.session_id, window_id)
+    local split = {
+      session_id = ctx.session_id,
+      direction = "horizontal",
+      side = "before",
+      ratio = 0.2,
+      focus = true,
+      layout = rex.layout.block{
+        flavor = TREE_FLAVOR,
+        label = "Tree",
+        options = { root = cwd, runtime_dir = dir },
+      },
+    }
+    if anchor then
+      split.anchor_id = win.root or anchor.block_id
+    else
+      split.window_id = window_id
+    end
+    local result, err = rex.session.new_split(split)
+    if not result then
+      if not anchor then
+        fail("no tiled pane to anchor; float a pane back or open a terminal here")
+      end
+      fail("tree split: " .. tostring(err))
+    end
+    return {
+      block_id = result.block_ids[1],
+      window_id = window_id,
+      cwd = cwd,
+    }
+  end,
+}
+
+rex.action{
+  name = "block_viewer",
+  title = "Open Block Viewer",
+  description = "Open a file or the Viewer block beside this terminal",
+  keywords = "block viewer preview file open",
+  run = function(ctx)
+    local view = view_of(ctx.session_id)
+    local blocks = list_blocks(ctx.session_id)
+    local focused = ctx.block_id and lib.find(blocks, function(candidate)
+      return candidate.block_id == ctx.block_id
+    end) or nil
+    local window_id = (focused and focused.window_id) or view.active_window_id
+    if not window_id then
+      fail("no window")
+    end
+    local win = lib.window(view, window_id)
+    if not win then
+      fail("no window " .. tostring(window_id))
+    end
+    if focused and focused.window_id ~= window_id then
+      focused = nil
+    end
+
+    if focused and focused.creator_name == TREE_CREATOR then
+      local selected, selected_err = rex.call("block.method", {
+        session_id = ctx.session_id,
+        block_id = focused.block_id,
+        method = "selected",
+        args = {},
+      })
+      if not selected then
+        rex.log("warn", "block_viewer: could not read Tree selection: " .. tostring(selected_err))
+      else
+        local sel = selected
+        if type(sel) == "table" and sel.kind == nil and sel.path == nil and sel.name == nil then
+          for _, key in ipairs({ "selected", "result", "value" }) do
+            if type(sel[key]) == "table" then
+              sel = sel[key]
+              break
+            end
+          end
+        end
+        if type(sel) ~= "table" then
+          rex.log("warn", "block_viewer: Tree selected returned " .. type(sel))
+        elseif sel.kind == "file" and type(sel.path) == "string" and sel.path ~= "" then
+          local item = { kind = "file", path = sel.path }
+          if type(sel.name) == "string" and sel.name ~= "" then
+            item.name = sel.name
+          end
+          local opened, open_err = rex.call("session.open_items", {
+            session_id = ctx.session_id,
+            opener = focused.block_id,
+            with = VIEWER_FLAVOR,
+            items = { item },
+          })
+          if not opened then
+            fail("open viewer: " .. tostring(open_err))
+          end
+          local block_id = opened.block_id
+            or (opened.block_ids and opened.block_ids[1])
+          if not block_id then
+            fail("open viewer: reply has no block id")
+          end
+          return {
+            block_id = block_id,
+            window_id = window_id,
+            path = sel.path,
+          }
+        elseif sel.kind ~= "directory" and next(sel) ~= nil then
+          rex.log("warn", "block_viewer: unexpected Tree selection (kind=" .. tostring(sel.kind) .. ")")
+        end
+      end
+    end
+
+    local cwd
+    if focused then
+      local direct = lib.cwd_of(ctx.session_id, focused.block_id)
+      if direct then
+        if direct:sub(1, 1) ~= "/" then
+          fail("working directory is not absolute: " .. direct)
+        end
+        cwd = direct
+      end
+    end
+    if not cwd then
+      cwd = lib.window_cwd(ctx.session_id, win, focused)
+    end
+    if not cwd then
+      fail("no working directory in this window")
+    end
+    local anchor_id = focused and focused.block_id or win.root
+    local split = {
+      session_id = ctx.session_id,
+      direction = "vertical",
+      side = "after",
+      ratio = 0.65,
+      focus = true,
+      layout = rex.layout.block{
+        flavor = VIEWER_FLAVOR,
+        label = "Viewer",
+        options = { root = cwd },
+      },
+    }
+    if anchor_id then
+      split.anchor_id = anchor_id
+    else
+      split.window_id = window_id
+    end
+    local result, err = rex.session.new_split(split)
+    if not result then
+      fail("viewer split: " .. tostring(err))
+    end
+    return {
+      block_id = result.block_ids[1],
+      window_id = window_id,
+      cwd = cwd,
+    }
+  end,
+}
+
+end
+
 -- A binding to a named action is only a name in the keymap: the client has to
 -- run that action itself. Some clients, the iOS app among them, drop a
 -- configuration action they do not own, so the key falls through to the
@@ -801,7 +1078,8 @@ rex.action{
 -- while making the key work everywhere. Every host and remote client uses the
 -- Ctrl+Shift single chords: clients cannot rely on multi-key sequences, the
 -- iOS app takes `cmd+e` for Find and `cmd+shift+i` for its composer, and both
--- hosts use the same config.
+-- hosts use the same config. The block shortcuts open the tree, viewer, and
+-- ttt editor; legacy ttt_open, ttt_ide, and ttt_sidebar stay callable by name.
 local function bind_action(key, name)
   rex.bind(key, function(ctx, ev)
     local _, err = rex.invoke(name)
@@ -812,6 +1090,12 @@ local function bind_action(key, name)
   end)
 end
 
-bind_action("ctrl+shift+e", "ttt_open")
-bind_action("ctrl+shift+i", "ttt_ide")
-bind_action("ctrl+shift+s", "ttt_sidebar")
+if HAS_BLOCK_PLUGINS then
+  bind_action("ctrl+shift+t", "block_tree")
+  bind_action("ctrl+shift+o", "block_viewer")
+  bind_action("ctrl+shift+e", "block_editor")
+else
+  bind_action("ctrl+shift+e", "ttt_open")
+  bind_action("ctrl+shift+i", "ttt_ide")
+  bind_action("ctrl+shift+s", "ttt_sidebar")
+end

@@ -5,6 +5,7 @@ extend-exclude = [
   "pkgs/herdr/patches/**",
   "home/default/ttt/plugins/**",
   "pkgs/opencode-dcp-fix/**",
+  "pkgs/rex-anix-blocks/vendor/**",
 ]
 
 [default.extend-words]

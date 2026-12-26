@@ -22,6 +22,9 @@ let
     opencode = "${pkgs.opencode-launcher}/bin/opencode";
     frexPython = "${pkgs.frex}/bin/frex-python";
     frexTree = "${pkgs.frex}/share/frex/frex/tree.py";
+    rexBlocks = "${pkgs.rex-anix-blocks}/bin/rex-anix-blocks";
+    rexCli = rexBin;
+    gitBin = "${pkgs.git}/bin/git";
     mkdir = "${pkgs.coreutils}/bin/mkdir";
     chmod = "${pkgs.coreutils}/bin/chmod";
     test = "${pkgs.coreutils}/bin/test";
