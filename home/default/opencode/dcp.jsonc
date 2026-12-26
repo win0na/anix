@@ -24,21 +24,24 @@
     "permission": "allow",
 
     // Absolute token limits keep the same ceiling on any model.
-    // 160k max / 120k min: mandatory max warnings start above 160k, softer
-    // reminders above 120k, leaving enough headroom for compression before
+    // 280k max / 220k min: mandatory max warnings start above 280k, softer
+    // reminders above 220k, leaving enough headroom for compression before
     // native compaction at 400k.
-    "maxContextLimit": 160000,
-    "minContextLimit": 120000,
+    "maxContextLimit": 280000,
+    "minContextLimit": 220000,
 
-    // Remind every 2nd eligible message above the limit.
-    "nudgeFrequency": 2,
-    // Iteration reminders after 30 messages without user input.
-    "iterationNudgeThreshold": 30,
+    // Remind every 4th eligible message above the limit.
+    "nudgeFrequency": 4,
+    // Iteration reminders after 60 messages without user input.
+    "iterationNudgeThreshold": 60,
     "nudgeForce": "soft",
 
-    // Summary tokens count toward context but do not raise the ceiling;
-    // the 160k target stays fixed instead of drifting upward.
-    "summaryBuffer": false,
+    // Active summary tokens extend the effective maximum so prior summaries
+    // do not immediately trigger another compression cycle.
+    "summaryBuffer": true,
+
+    // Preserve short <protect>...</protect> blocks of durable facts.
+    "protectTags": true,
     "protectUserMessages": false
   },
 

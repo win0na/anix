@@ -85,6 +85,7 @@ in
     # Rex resume/status files are installed as real files by the activation
     # below; per-file store symlinks break their ./ imports.
     "opencode/dcp-prompts".source = ./dcp-prompts;
+    "opencode/oh-my-opencode-slim".source = ./oh-my-opencode-slim;
   };
 
   # OpenCode and its plugins rewrite these files, so keep writable copies. A

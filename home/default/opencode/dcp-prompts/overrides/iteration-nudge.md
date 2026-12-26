@@ -1,5 +1,5 @@
-You have been iterating for a while without a user message. Context growth from repeated tool output is now the main risk.
+Soft iteration reminder, not a command to compress.
 
-If an eligible raw span of at least 20 messages or 20k removed tokens exists after the last active compressed block, call the `compress` tool on the widest closed span now before continuing. Compress even mid-task; a phase boundary is not required. Prefer one wide range and batch independent ranges in one call.
-
-Leave the active working set and newest raw tail uncompressed. Never start at, overlap, or include an existing compressed block. If no raw span meets the floor, continue working and keep new tool output small.
+You have been iterating without a user message. Repeated tool output is the main context risk, so use targeted reads, filtered searches, and saved scratch artifacts.
+Do not call `compress` on this reminder unless the context is close to the max limit or a large closed span of at least 60 messages or 60k removed tokens is clearly stale. Otherwise update your scratch notes and continue with small outputs.
+If you do compress, take one wide closed span after the last active compressed block and batch independent ranges in one call. Leave the active working set and newest raw tail uncompressed. Never start at, overlap, or include an existing compressed block.

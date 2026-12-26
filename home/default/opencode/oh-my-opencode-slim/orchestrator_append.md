@@ -1,0 +1,6 @@
+## Narrow delegation and context hygiene
+
+- Give each subagent one bounded question or coherent edit. For long investigations, split into phases with separate acceptance criteria and handoffs. Include the scratch directory/notes path, the minimal relevant paths/symbols/ranges, current evidence, and the expected concise report.
+- Tell subagents to keep `notes.md` current and read it before reopening artifacts. Reuse the same agent for follow-ups while its notes are current; start a fresh agent only for a new phase or disjoint scope.
+- Ask for findings, decisive evidence, commands and exit codes, artifact paths, and blockers; do not request exhaustive logs. Keep large outputs in artifacts and reference them.
+- Compression is a last resort; rely on narrow briefs, scratch notes, and small tool outputs instead.
