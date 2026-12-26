@@ -29,9 +29,6 @@ let
   };
   rexTtt = pkgs.replaceVars ../../modules/rex/ttt.lua {
     rexTttLib = "${rexTttLib}";
-    tttBin = "${pkgs.ttt}/bin";
-    mkdir = "${pkgs.coreutils}/bin/mkdir";
-    chmod = "${pkgs.coreutils}/bin/chmod";
   };
   rexFloatOmo = pkgs.replaceVars ../../modules/rex/float-omo.lua {
     opencode = "${pkgs.opencode-launcher}/bin/opencode";

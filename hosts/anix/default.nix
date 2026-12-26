@@ -45,9 +45,6 @@ let
   };
   rexTtt = pkgs.replaceVars ../../modules/rex/ttt.lua {
     rexTttLib = "/etc/rex/rex-ttt-lib.lua";
-    tttBin = "${pkgs.ttt}/bin";
-    mkdir = "${pkgs.coreutils}/bin/mkdir";
-    chmod = "${pkgs.coreutils}/bin/chmod";
   };
   rexTttLib = ../../modules/rex/ttt-lib.lua;
 in
