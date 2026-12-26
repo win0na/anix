@@ -136,6 +136,21 @@ fn normalize_kind(kind: &str, path: &str) -> String {
     }
 }
 
+/// Parses an item's optional 1-based `line` into a 0-based scroll target.
+/// Non-negative values below 1 clamp to the first line. Negative and
+/// non-integer values are ignored. The target is silently clamped to the
+/// loaded content length when applied.
+fn parse_item_line(object: &serde_json::Map<String, Value>) -> Option<usize> {
+    let raw = object.get("line")?;
+    let line = match raw {
+        Value::Number(number) => number.as_u64()?,
+        Value::String(text) => text.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    let zero_based = line.max(1).saturating_sub(1);
+    Some(usize::try_from(zero_based).unwrap_or(usize::MAX))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenMode {
     Tabs,
@@ -148,6 +163,7 @@ struct OpenItemIn {
     path: String,
     name: String,
     kind: String,
+    line: Option<usize>,
 }
 
 struct Tab {
@@ -156,6 +172,7 @@ struct Tab {
     name: String,
     kind: String,
     scroll: usize,
+    pending_line: Option<usize>,
     diff: bool,
     markdown: bool,
     preview: bool,
@@ -172,6 +189,8 @@ struct Tab {
     diff_stats: Option<DiffStats>,
     highlight: Option<highlight::Highlighted>,
     markdown_doc: Option<markdown::MarkdownDoc>,
+    message: Option<String>,
+    handoff: Option<String>,
     load_wanted: u64,
     diff_wanted: u64,
 }
@@ -194,6 +213,7 @@ impl Tab {
             name,
             kind,
             scroll,
+            pending_line: None,
             diff,
             markdown,
             preview,
@@ -210,6 +230,8 @@ impl Tab {
             diff_stats: None,
             highlight: None,
             markdown_doc: None,
+            message: None,
+            handoff: None,
             load_wanted: 0,
             diff_wanted: 0,
         }
@@ -231,6 +253,7 @@ impl Tab {
         self.name = name;
         self.kind = kind;
         self.scroll = 0;
+        self.pending_line = None;
         self.diff = diff;
         self.markdown = markdown;
         self.preview = preview;
@@ -241,6 +264,8 @@ impl Tab {
         self.bytes = 0;
         self.highlight = None;
         self.markdown_doc = None;
+        self.message = None;
+        self.handoff = None;
         self.load_wanted = 0;
         self.clear_diff();
     }
@@ -268,6 +293,13 @@ impl Tab {
     }
 }
 
+#[derive(Clone, Debug)]
+struct HandoffTarget {
+    tab_id: u64,
+    tab_index: usize,
+    path: String,
+}
+
 pub struct Viewer {
     id: String,
     session_id: String,
@@ -278,6 +310,7 @@ pub struct Viewer {
     handoff: Option<String>,
     next_tab_id: u64,
     handoff_wanted: u64,
+    handoff_target: Option<HandoffTarget>,
     jobs: Jobs,
 }
 
@@ -319,6 +352,38 @@ impl Viewer {
         self.active_tab()
             .map(Self::content_len_for_tab)
             .unwrap_or(0)
+    }
+
+    fn apply_pending_line(tab: &mut Tab) {
+        let Some(line) = tab.pending_line.take() else {
+            return;
+        };
+        let len = Self::content_len_for_tab(tab);
+        tab.scroll = line.min(len.saturating_sub(1));
+    }
+
+    fn set_item_line(&mut self, tab_index: usize, line: Option<usize>) {
+        let Some(line) = line else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(tab_index) else {
+            return;
+        };
+        tab.pending_line = Some(line);
+        if tab.loaded {
+            Self::apply_pending_line(tab);
+        }
+    }
+
+    fn sync_active_status(&mut self) {
+        let Some(index) = self.active_index() else {
+            self.message = None;
+            self.handoff = None;
+            return;
+        };
+        let tab = &self.tabs[index];
+        self.message = tab.message.clone();
+        self.handoff = tab.handoff.clone();
     }
 
     fn scroll_by(&mut self, delta: isize, cx: &mut Cx<'_>) {
@@ -435,8 +500,16 @@ impl Viewer {
             "diff_error": tab
                 .and_then(|t| t.diff_error.clone())
                 .unwrap_or_default(),
-            "handoff": self.handoff.clone().unwrap_or_default(),
-            "message": self.message.clone().unwrap_or_default(),
+            "handoff": self
+                .handoff
+                .clone()
+                .or_else(|| tab.and_then(|t| t.handoff.clone()))
+                .unwrap_or_default(),
+            "message": self
+                .message
+                .clone()
+                .or_else(|| tab.and_then(|t| t.message.clone()))
+                .unwrap_or_default(),
         })
     }
 
@@ -584,11 +657,13 @@ impl Viewer {
                         .filter(|name| !name.is_empty())
                         .map(str::to_owned)
                         .unwrap_or_else(|| layout::basename(raw_path));
+                    let line = parse_item_line(object);
                     accepted.push(OpenItemIn {
                         item_index,
                         path,
                         name,
                         kind,
+                        line,
                     });
                 }
                 (mode, accepted, requested_index, diff_arg)
@@ -765,6 +840,11 @@ impl Viewer {
                 mapping.push((item.item_index, tab_index));
             }
         }
+        for (item_index, tab_index) in &mapping {
+            if let Some(item) = accepted.iter().find(|item| item.item_index == *item_index) {
+                self.set_item_line(*tab_index, item.line);
+            }
+        }
         let selected = mapping
             .iter()
             .find(|(item_index, _)| *item_index == primary_item_index)
@@ -845,6 +925,7 @@ impl Viewer {
                 if let Some(tab) = self.tabs.get_mut(index) {
                     tab.loaded = true;
                     tab.load_error = Some("the worker is not running".into());
+                    tab.pending_line = None;
                 }
             }
         }
@@ -964,7 +1045,11 @@ impl Viewer {
         if index >= self.tabs.len() {
             return false;
         }
+        let changed = self.active != index;
         self.active = index;
+        if changed {
+            self.sync_active_status();
+        }
         true
     }
 
@@ -974,6 +1059,9 @@ impl Viewer {
         }
         let changed = self.active != index;
         self.active = index;
+        if changed {
+            self.sync_active_status();
+        }
         self.ensure_load(index, cx);
         self.ensure_diff(index, cx);
         self.emit_tabs_changed(cx);
@@ -991,6 +1079,11 @@ impl Viewer {
         let name = layout::basename(&path);
         let session_id = self.session_id.clone();
         let opener = self.id.clone();
+        if let Some(index) = self.active_index()
+            && let Some(tab) = self.tabs.get_mut(index)
+        {
+            tab.message = None;
+        }
         self.message = None;
         self.jobs.start(cx, "viewer_open_opener", move || {
             let items = json!([layout::file_item(&path, Some(&name))]);
@@ -1022,41 +1115,50 @@ impl Viewer {
 
     fn handle_handoff_outcome(&mut self, tab_index: usize, outcome: &Value) -> bool {
         let kind = outcome["kind"].as_str().unwrap_or("failed");
-        let reason = outcome["reason"].as_str().unwrap_or_default();
-        match kind {
-            "sent" => {
-                self.handoff = Some("sent".to_owned());
-                self.message = Some("Sent diff to ttt".to_owned());
-                false
-            }
-            "no_receiver" => {
-                self.handoff = Some("no_receiver".to_owned());
-                self.message = Some("No ttt receiver; showing diff".to_owned());
-                self.force_diff_on(tab_index)
-            }
+        let reason = proc::truncate_chars(outcome["reason"].as_str().unwrap_or_default(), 80);
+        let (handoff, message, need_diff) = match kind {
+            "sent" => (
+                Some("sent".to_owned()),
+                Some("Sent diff to ttt".to_owned()),
+                false,
+            ),
+            "no_receiver" => (
+                Some("no_receiver".to_owned()),
+                Some("No ttt receiver; showing diff".to_owned()),
+                true,
+            ),
             "failed" => {
-                self.handoff = Some("failed".to_owned());
-                let detail = if reason.is_empty() {
+                let message = if reason.is_empty() {
                     "Handoff failed; showing diff".to_owned()
                 } else {
-                    format!(
-                        "Handoff failed: {}; showing diff",
-                        proc::truncate_chars(reason, 80)
-                    )
+                    format!("Handoff failed: {reason}; showing diff")
                 };
-                self.message = Some(detail);
-                self.force_diff_on(tab_index)
+                (Some("failed".to_owned()), Some(message), true)
             }
-            "too_large" | "invalid" | "no_diff" => {
-                self.handoff = None;
-                self.message = None;
-                false
+            "no_diff" => (None, Some("No diff".to_owned()), false),
+            "too_large" => (None, Some("Diff too large".to_owned()), false),
+            "invalid" => {
+                let message = if reason.is_empty() {
+                    "Invalid diff".to_owned()
+                } else {
+                    format!("Invalid diff: {reason}")
+                };
+                (None, Some(message), false)
             }
-            _ => {
-                self.handoff = None;
-                self.message = None;
-                false
-            }
+            _ => (None, Some("Handoff failed".to_owned()), false),
+        };
+        if let Some(tab) = self.tabs.get_mut(tab_index) {
+            tab.handoff = handoff.clone();
+            tab.message = message.clone();
+        }
+        if self.active_index() == Some(tab_index) {
+            self.handoff = handoff;
+            self.message = message;
+        }
+        if need_diff {
+            self.force_diff_on(tab_index)
+        } else {
+            false
         }
     }
 
@@ -1071,26 +1173,43 @@ impl Viewer {
         } else {
             tab.name.clone()
         };
-        let tab_id = tab.id;
+        let target = HandoffTarget {
+            tab_id: tab.id,
+            tab_index: index,
+            path: path.clone(),
+        };
         let session_id = self.session_id.clone();
         let block_id = self.id.clone();
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.message = None;
+            tab.handoff = Some("queued".to_owned());
+        }
         self.message = None;
         self.handoff = Some("queued".to_owned());
+        let request_target = target.clone();
         let started = self.jobs.start(cx, "viewer_handoff", move || {
-            let outcome = run_handoff(&session_id, &block_id, &title, &path);
+            let outcome = run_handoff(&session_id, &block_id, &title, &request_target.path);
             Ok(json!({
-                "tab_id": tab_id,
-                "path": path,
+                "tab_id": request_target.tab_id,
+                "tab_index": request_target.tab_index,
+                "path": request_target.path,
                 "outcome": outcome,
             }))
         });
         match started {
             Some(seq) => {
                 self.handoff_wanted = seq;
+                self.handoff_target = Some(target);
                 cx.redraw();
                 Ok(())
             }
             None => {
+                self.handoff_wanted = 0;
+                self.handoff_target = None;
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.handoff = None;
+                    tab.message = Some("Handoff failed: the worker is not running".to_owned());
+                }
                 self.handoff = None;
                 self.message = Some("Handoff failed: the worker is not running".to_owned());
                 cx.redraw();
@@ -1099,20 +1218,17 @@ impl Viewer {
         }
     }
 
-    fn apply_load(&mut self, result: jobs::JobResult, cx: &mut Cx<'_>) {
-        let Some(index) = self
+    fn apply_load_result(&mut self, result: jobs::JobResult) -> Option<usize> {
+        let index = self
             .tabs
             .iter()
-            .position(|tab| tab.load_wanted == result.seq)
-        else {
-            return;
-        };
+            .position(|tab| tab.load_wanted == result.seq)?;
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.load_wanted = 0;
         }
         let path = self.tabs[index].path.clone();
         let active = index == self.active;
-        match result.result {
+        let redraw = match result.result {
             Ok(value) if value["path"].as_str() == Some(path.as_str()) => {
                 let lines: Vec<String> =
                     serde_json::from_value(value["lines"].clone()).unwrap_or_default();
@@ -1140,16 +1256,15 @@ impl Viewer {
                     tab.highlight = highlight;
                     let len = Self::content_len_for_tab(tab);
                     tab.scroll = tab.scroll.min(len.saturating_sub(1));
+                    Self::apply_pending_line(tab);
                 }
-                if active {
-                    self.emit_file_changed(cx);
-                    cx.redraw();
-                }
+                active
             }
             Ok(_) => {
                 if let Some(tab) = self.tabs.get_mut(index) {
                     tab.loaded = false;
                 }
+                false
             }
             Err(error) => {
                 {
@@ -1162,12 +1277,18 @@ impl Viewer {
                     tab.truncated = false;
                     tab.bytes = 0;
                     tab.scroll = 0;
+                    tab.pending_line = None;
                 }
-                if active {
-                    self.emit_file_changed(cx);
-                    cx.redraw();
-                }
+                active
             }
+        };
+        redraw.then_some(index)
+    }
+
+    fn apply_load(&mut self, result: jobs::JobResult, cx: &mut Cx<'_>) {
+        if self.apply_load_result(result).is_some() {
+            self.emit_file_changed(cx);
+            cx.redraw();
         }
     }
 
@@ -1257,35 +1378,80 @@ impl Viewer {
         }
     }
 
-    fn apply_handoff(&mut self, result: jobs::JobResult, cx: &mut Cx<'_>) {
+    fn handoff_target_from_value(value: &Value) -> Option<HandoffTarget> {
+        Some(HandoffTarget {
+            tab_id: value.get("tab_id")?.as_u64()?,
+            tab_index: value.get("tab_index").and_then(Value::as_u64).unwrap_or(0) as usize,
+            path: value.get("path")?.as_str()?.to_owned(),
+        })
+    }
+
+    fn find_handoff_tab(&self, target: &HandoffTarget) -> Option<usize> {
+        let _ = target.tab_index;
+        self.tabs
+            .iter()
+            .position(|tab| tab.id == target.tab_id && tab.path == target.path)
+    }
+
+    fn clear_queued_handoff(&mut self) {
+        if self.handoff.as_deref() == Some("queued") {
+            self.message = None;
+            self.handoff = None;
+        }
+        if let Some(index) = self.active_index()
+            && self.tabs[index].handoff.as_deref() == Some("queued")
+        {
+            self.tabs[index].handoff = None;
+        }
+    }
+
+    /// Applies a handoff job result only to the tab captured when the job
+    /// started. Returns `None` when the result is stale, or
+    /// `Some(Some(index))` when the fallback needs a diff requested for that
+    /// tab. `tab_index` is diagnostic only; id and path must still match.
+    fn apply_handoff_result(&mut self, result: jobs::JobResult) -> Option<Option<usize>> {
         if result.seq != self.handoff_wanted {
-            return;
+            return None;
         }
         self.handoff_wanted = 0;
+        let captured = self.handoff_target.take();
         match result.result {
             Ok(value) => {
-                let tab_id = value["tab_id"].as_u64();
-                let index = tab_id.and_then(|id| self.tabs.iter().position(|tab| tab.id == id));
-                if let Some(index) = index {
-                    let outcome = value["outcome"].clone();
+                let target = captured.or_else(|| Self::handoff_target_from_value(&value));
+                let Some(target) = target else {
+                    self.clear_queued_handoff();
+                    return Some(None);
+                };
+                if let Some(index) = self.find_handoff_tab(&target) {
+                    let outcome = value.get("outcome").cloned().unwrap_or(Value::Null);
                     let need_diff = self.handle_handoff_outcome(index, &outcome);
-                    if need_diff {
-                        self.request_diff(index, cx);
-                    }
+                    Some(need_diff.then_some(index))
                 } else {
-                    self.message = None;
-                    self.handoff = None;
+                    self.clear_queued_handoff();
+                    Some(None)
                 }
             }
             Err(error) => {
-                if let Some(index) = self.active_index() {
+                if let Some(target) = captured
+                    && let Some(index) = self.find_handoff_tab(&target)
+                {
                     let outcome = json!({"kind": "failed", "reason": error});
                     let need_diff = self.handle_handoff_outcome(index, &outcome);
-                    if need_diff {
-                        self.request_diff(index, cx);
-                    }
+                    Some(need_diff.then_some(index))
+                } else {
+                    self.clear_queued_handoff();
+                    Some(None)
                 }
             }
+        }
+    }
+
+    fn apply_handoff(&mut self, result: jobs::JobResult, cx: &mut Cx<'_>) {
+        let Some(need_diff) = self.apply_handoff_result(result) else {
+            return;
+        };
+        if let Some(index) = need_diff {
+            self.request_diff(index, cx);
         }
         cx.redraw();
     }
@@ -1328,7 +1494,10 @@ impl Block for Viewer {
         }))
         .open(json!([{"types": ["text/*"], "rank": "default", "many": true}]))
         .method(
-            Method::new("open", "Open items in tabs, or as a normal/preview tab.")
+            Method::new(
+                "open",
+                "Open items in tabs, or as a normal/preview tab. Item line is 1-based and clamped to the file.",
+            )
                 .args(json!({
                     "items": {"type": "array"},
                     "index": {"type": "integer"},
@@ -1478,6 +1647,7 @@ impl Block for Viewer {
             handoff: None,
             next_tab_id: next_id,
             handoff_wanted: 0,
+            handoff_target: None,
             jobs: Jobs::default(),
         };
         if let Some(index) = viewer.active_index() {
@@ -1785,6 +1955,10 @@ impl Block for Viewer {
                 let Some(index) = self.apply_open(&args)? else {
                     return Ok(json!({"declined": true}));
                 };
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.message = None;
+                    tab.handoff = None;
+                }
                 self.message = None;
                 self.handoff = None;
                 self.ensure_load(index, cx);
@@ -1962,6 +2136,7 @@ mod tests {
             handoff: None,
             next_tab_id: 0,
             handoff_wanted: 0,
+            handoff_target: None,
             jobs: Jobs::default(),
         }
     }
@@ -2265,12 +2440,32 @@ mod tests {
 
         viewer.tabs[0].diff = true;
         assert!(!viewer.handle_handoff_outcome(0, &json!({"kind": "no_diff"})));
-        assert_eq!(viewer.message, None);
+        assert_eq!(viewer.message.as_deref(), Some("No diff"));
         assert_eq!(viewer.handoff, None);
+        assert_eq!(viewer.tabs[0].message.as_deref(), Some("No diff"));
+
+        viewer.tabs[0].diff = false;
+        assert!(viewer.handle_handoff_outcome(0, &json!({"kind": "no_receiver"})));
+        assert!(viewer.tabs[0].diff);
+        assert_eq!(viewer.handoff.as_deref(), Some("no_receiver"));
+        assert!(
+            viewer
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("No ttt receiver")
+        );
 
         viewer.message = Some("old".into());
         assert!(!viewer.handle_handoff_outcome(0, &json!({"kind": "too_large"})));
-        assert_eq!(viewer.message, None);
+        assert_eq!(viewer.message.as_deref(), Some("Diff too large"));
+        assert_eq!(viewer.handoff, None);
+
+        viewer.message = Some("old".into());
+        assert!(
+            !viewer.handle_handoff_outcome(0, &json!({"kind": "invalid", "reason": "bad patch"}))
+        );
+        assert_eq!(viewer.message.as_deref(), Some("Invalid diff: bad patch"));
         assert_eq!(viewer.handoff, None);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2318,5 +2513,202 @@ mod tests {
         assert_eq!(back.tabs.len(), 2);
         assert!(back.tabs[1].preview);
         assert!(back.tabs[1].markdown);
+    }
+
+    #[test]
+    fn open_item_line_scrolls_and_clamps_after_load() {
+        let dir = temp_dir("line");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        let path = file.to_str().unwrap();
+        let mut viewer = test_viewer(Some(dir.to_str().unwrap()));
+        let args = |line: Value| {
+            json!({
+                "items": [{"kind": "file", "path": path, "line": line}],
+                "index": 0,
+            })
+        };
+
+        viewer.apply_open(&args(json!(2))).unwrap();
+        assert_eq!(viewer.tabs[0].scroll, 0);
+        assert_eq!(viewer.tabs[0].pending_line, Some(1));
+        viewer.tabs[0].load_wanted = 1;
+        let loaded = viewer.apply_load_result(jobs::JobResult {
+            tag: "viewer_load",
+            seq: 1,
+            result: Ok(json!({
+                "path": path,
+                "lines": ["one", "two", "three", "four", "five"],
+                "truncated": false,
+                "bytes": 24,
+                "markdown": null,
+                "highlight": null,
+            })),
+        });
+        assert_eq!(loaded, Some(0));
+        assert_eq!(viewer.tabs[0].scroll, 1);
+        assert_eq!(viewer.tabs[0].pending_line, None);
+        assert_eq!(
+            viewer.line_range(&json!({"start": 2, "count": 2}))["lines"][0]["text"],
+            "two"
+        );
+
+        viewer.apply_open(&args(json!(5))).unwrap();
+        assert_eq!(viewer.tabs[0].scroll, 4);
+        viewer.apply_open(&args(json!(99))).unwrap();
+        assert_eq!(viewer.tabs[0].scroll, 4);
+        viewer.apply_open(&args(json!(0))).unwrap();
+        assert_eq!(viewer.tabs[0].scroll, 0);
+        viewer.apply_open(&args(json!(-3))).unwrap();
+        assert_eq!(viewer.tabs[0].scroll, 0);
+        viewer.apply_open(&args(json!("4"))).unwrap();
+        assert_eq!(viewer.tabs[0].scroll, 3);
+        viewer.apply_open(&args(json!("bad"))).unwrap();
+        assert_eq!(viewer.tabs[0].scroll, 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn handoff_worker_error_targets_original_tab_without_switching_active() {
+        let dir = temp_dir("handoff-target");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "one\n").unwrap();
+        std::fs::write(&b, "two\n").unwrap();
+        let mut viewer = test_viewer(Some(dir.to_str().unwrap()));
+        viewer
+            .apply_open(&json!({
+                "items": [{"kind": "file", "path": a.to_str().unwrap()}],
+                "index": 0,
+            }))
+            .unwrap();
+        viewer
+            .apply_open(&json!({
+                "items": [{"kind": "file", "path": b.to_str().unwrap()}],
+                "index": 0,
+            }))
+            .unwrap();
+        assert_eq!(viewer.active, 1);
+        viewer.select_tab_plain(0);
+        let target = HandoffTarget {
+            tab_id: viewer.tabs[0].id,
+            tab_index: 0,
+            path: viewer.tabs[0].path.clone(),
+        };
+        viewer.handoff_wanted = 7;
+        viewer.handoff_target = Some(target);
+        viewer.handoff = Some("queued".into());
+        assert!(viewer.select_tab_plain(1));
+        assert_eq!(viewer.active, 1);
+
+        let applied = viewer.apply_handoff_result(jobs::JobResult {
+            tag: "viewer_handoff",
+            seq: 7,
+            result: Err("worker exploded".into()),
+        });
+        assert_eq!(applied, Some(Some(0)));
+        assert_eq!(viewer.active, 1);
+        assert!(viewer.tabs[0].diff);
+        assert!(!viewer.tabs[1].diff);
+        assert_eq!(viewer.tabs[0].handoff.as_deref(), Some("failed"));
+        assert!(
+            viewer.tabs[0]
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("worker exploded")
+        );
+        assert!(viewer.tabs[1].message.is_none());
+        assert!(viewer.message.is_none());
+        assert!(viewer.handoff.is_none());
+        let payload = viewer.selection_payload();
+        assert_eq!(payload["message"], "");
+        assert_eq!(payload["handoff"], "");
+
+        assert!(viewer.select_tab_plain(0));
+        assert_eq!(viewer.message, viewer.tabs[0].message);
+        assert_eq!(viewer.handoff.as_deref(), Some("failed"));
+        assert_eq!(viewer.active, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn handoff_outcome_messages_and_missing_target() {
+        let dir = temp_dir("handoff-missing");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "one\n").unwrap();
+        std::fs::write(&b, "two\n").unwrap();
+        let mut viewer = test_viewer(Some(dir.to_str().unwrap()));
+        viewer
+            .apply_open(&json!({
+                "items": [{"kind": "file", "path": a.to_str().unwrap()}],
+                "index": 0,
+            }))
+            .unwrap();
+        viewer
+            .apply_open(&json!({
+                "items": [{"kind": "file", "path": b.to_str().unwrap()}],
+                "index": 0,
+            }))
+            .unwrap();
+        let target = HandoffTarget {
+            tab_id: viewer.tabs[0].id,
+            tab_index: 0,
+            path: viewer.tabs[0].path.clone(),
+        };
+        viewer.select_tab_plain(0);
+        viewer.handoff_wanted = 3;
+        viewer.handoff_target = Some(target.clone());
+        viewer.select_tab_plain(1);
+        let applied = viewer.apply_handoff_result(jobs::JobResult {
+            tag: "viewer_handoff",
+            seq: 3,
+            result: Ok(json!({
+                "tab_id": target.tab_id,
+                "tab_index": 0,
+                "path": target.path,
+                "outcome": {"kind": "no_diff"},
+            })),
+        });
+        assert_eq!(applied, Some(None));
+        assert_eq!(viewer.active, 1);
+        assert_eq!(viewer.tabs[0].message.as_deref(), Some("No diff"));
+        assert!(viewer.tabs[1].message.is_none());
+        assert!(viewer.message.is_none());
+
+        // Replacing the original tab removes its id/path identity; a late
+        // result must not touch the now-active tab.
+        viewer.select_tab_plain(0);
+        let old_target = HandoffTarget {
+            tab_id: viewer.tabs[0].id,
+            tab_index: 0,
+            path: viewer.tabs[0].path.clone(),
+        };
+        let id = viewer.next_tab_id();
+        viewer.tabs[0].replace(
+            id,
+            b.to_str().unwrap().into(),
+            "b.txt".into(),
+            "file".into(),
+            false,
+            false,
+            false,
+        );
+        viewer.select_tab_plain(1);
+        viewer.handoff_wanted = 4;
+        viewer.handoff_target = Some(old_target);
+        let applied = viewer.apply_handoff_result(jobs::JobResult {
+            tag: "viewer_handoff",
+            seq: 4,
+            result: Err("late error".into()),
+        });
+        assert_eq!(applied, Some(None));
+        assert_eq!(viewer.active, 1);
+        assert!(!viewer.tabs[0].diff);
+        assert!(!viewer.tabs[1].diff);
+        assert!(viewer.tabs[0].message.is_none());
+        assert!(viewer.tabs[1].message.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -144,7 +144,7 @@ while OpenCode reports working and blocked. A restart relaunches only a trusted,
 chosen record.
 
 Rex detects `ttt` and `ttt <dir>` and keeps `TMPDIR`. `rex-ttt` labels ttt
-blocks and rebuilds a missing frex tree every 3 seconds.
+blocks and corrects their pane share.
 
 `BROWSER` points at the vendored `xdg-open`, which intercepts only HTTP(S) under
 Rootshell, Herdr, or Mosh. `rootshell-open` picks the clipboard path or an

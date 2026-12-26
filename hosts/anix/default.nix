@@ -36,8 +36,6 @@ let
     rexTttLib = "/etc/rex/rex-ttt-lib.lua";
     tttBin = "${pkgs.ttt}/bin";
     opencode = "${pkgs.opencode-launcher}/bin/opencode";
-    frexPython = "${pkgs.frex}/bin/frex-python";
-    frexTree = "${pkgs.frex}/share/frex/frex/tree.py";
     rexBlocks = "${pkgs.rex-anix-blocks}/bin/rex-anix-blocks";
     rexCli = lib.getExe config.services.rex.package;
     gitBin = "${pkgs.git}/bin/git";
@@ -47,8 +45,6 @@ let
   };
   rexTtt = pkgs.replaceVars ../../modules/rex/ttt.lua {
     rexTttLib = "/etc/rex/rex-ttt-lib.lua";
-    frexPython = "${pkgs.frex}/bin/frex-python";
-    frexTree = "${pkgs.frex}/share/frex/frex/tree.py";
     tttBin = "${pkgs.ttt}/bin";
     mkdir = "${pkgs.coreutils}/bin/mkdir";
     chmod = "${pkgs.coreutils}/bin/chmod";
@@ -73,7 +69,6 @@ in
     (import ../../overlays/herdr-plugins.nix {
       inherit (inputs) herdr-bar-src ttt-editor-src;
     })
-    (import ../../overlays/frex.nix { src = inputs.frex-src; })
     (import ../../overlays/default.nix)
   ];
 
@@ -146,9 +141,9 @@ in
     };
   };
 
-  # Each window gets a runtime directory for ttt and frex sockets; programs
-  # also write temp files there. Drop the ones a window stopped updating for
-  # three months, so the cache does not grow without bound.
+  # Each window gets a runtime directory for ttt sockets; programs also write
+  # temp files there. Drop the ones a window stopped updating for three
+  # months, so the cache does not grow without bound.
   systemd.user.tmpfiles.rules = lib.mkIf rexEnabled [
     "e %h/.cache/anix/ttt - - - 90d"
   ];

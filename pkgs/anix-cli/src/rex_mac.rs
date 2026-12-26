@@ -2736,11 +2736,11 @@ mod tests {
             program: "rex".to_string(),
         };
         assert_eq!(
-            rex.args(&["do", "ttt_ide", "cwd=/tmp/proj"]),
+            rex.args(&["do", "block_ide", "cwd=/tmp/proj"]),
             vec![
                 "--autostart=false",
                 "do",
-                "ttt_ide",
+                "block_ide",
                 "cwd=/tmp/proj"
             ]
         );

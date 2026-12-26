@@ -1,7 +1,8 @@
 # Herdr
 
 Herdr runs the terminal workspace, ttt opens files, and Rootshell is the iOS and
-iPadOS client. Rex serves the same layout and keys. See [Rex](rex.md#editor).
+iPadOS client. Rex provides a block tree and viewer with its own keys; see
+[Rex](rex.md#editor).
 
 ## Keys
 
@@ -53,8 +54,6 @@ ignores `~/.ssh/password`. Use `ssh` for scripts and builds.
 - `anix ttt open PATH[:LINE[:COL]]` forwards to ttt in this window on Linux and
   refuses without one. `--new-window` starts a window; elsewhere the command
   starts ttt.
-- `Enter` and double-click in frex open ttt. `d` opens ttt's diff through the
-  Rex plugin, or the viewer below when ttt cannot.
 - `anix ttt handoff vscode <PATH> [LINE] [COL]` opens a file in VS Code on the
   Mac. It exits 2 outside the root and 1 when either side is missing.
 

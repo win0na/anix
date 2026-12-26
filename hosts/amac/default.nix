@@ -20,8 +20,6 @@ let
     rexTttLib = "${rexTttLib}";
     tttBin = "${pkgs.ttt}/bin";
     opencode = "${pkgs.opencode-launcher}/bin/opencode";
-    frexPython = "${pkgs.frex}/bin/frex-python";
-    frexTree = "${pkgs.frex}/share/frex/frex/tree.py";
     rexBlocks = "${pkgs.rex-anix-blocks}/bin/rex-anix-blocks";
     rexCli = rexBin;
     gitBin = "${pkgs.git}/bin/git";
@@ -31,8 +29,6 @@ let
   };
   rexTtt = pkgs.replaceVars ../../modules/rex/ttt.lua {
     rexTttLib = "${rexTttLib}";
-    frexPython = "${pkgs.frex}/bin/frex-python";
-    frexTree = "${pkgs.frex}/share/frex/frex/tree.py";
     tttBin = "${pkgs.ttt}/bin";
     mkdir = "${pkgs.coreutils}/bin/mkdir";
     chmod = "${pkgs.coreutils}/bin/chmod";
@@ -143,7 +139,6 @@ in
     (import ../../overlays/herdr-plugins.nix {
       inherit (inputs) herdr-bar-src ttt-editor-src;
     })
-    (import ../../overlays/frex.nix { src = inputs.frex-src; })
     (import ../../overlays/default.nix)
   ];
 

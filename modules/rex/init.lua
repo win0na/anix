@@ -36,8 +36,6 @@ local lib = dofile("@rexTttLib@")
 local TTT = "ttt" -- by name, so the detect rule sees the command it trusts
 local TTT_BIN = "@tttBin@"
 local OPENCODE = "@opencode@"
-local FREX_PYTHON = "@frexPython@"
-local FREX_TREE = "@frexTree@"
 local MKDIR = "@mkdir@"
 local CHMOD = "@chmod@"
 local TEST = "@test@"
@@ -116,10 +114,6 @@ local function ttt_layout(cwd, label, dir)
   return lib.terminal_layout({ TTT }, cwd, label, lib.ttt_env(dir), { TTT_BIN })
 end
 
-local function tree_layout(cwd, dir, follow)
-  return lib.tree_layout(FREX_PYTHON, FREX_TREE, cwd, lib.tree_env(dir), follow, 0.2, { TTT_BIN })
-end
-
 -- True when `below` shares `above`'s column and starts lower in it. The
 -- rectangles come from `lib.rect`; a floating or detached block has none.
 local function is_below(above, below)
@@ -131,13 +125,12 @@ local function is_below(above, below)
 end
 
 -- A label outlives the program it named: Rex restores a pane whose program
--- could not resume as a shell and keeps the label, so a stale ttt or Files
--- pane still occupies space. Close it instead of relabelling, with the same
--- guards the daemon uses: re-read the process immediately before the close,
--- and only while the pane is provably dead. A pane running another program,
--- or one whose process cannot be read, keeps its label and stays put. Returns
--- the number closed so callers can refresh a window whose split may have
--- collapsed.
+-- could not resume as a shell and keeps the label, so a stale ttt pane still
+-- occupies space. Close it instead of relabelling: re-read the process
+-- immediately before the close, and only while the pane is provably dead. A
+-- pane running another program, or one whose process cannot be read, keeps
+-- its label and stays put. Returns the number closed so callers can refresh a
+-- window whose split may have collapsed.
 local function clear_stale(session_id, blocks, labelled, live)
   local remaining = #(blocks or {})
   local closed = 0
@@ -193,7 +186,7 @@ local function run_block_editor(ctx)
   local dir = runtime_dir(ctx.session_id, window_id)
   local label = lib.label(lib.TTT_PREFIX, lib.repo_name(cwd))
 
-  -- Reuse a live ttt before splitting another. `ttt_ide` does the same
+  -- Reuse a live ttt before splitting another. `block_ide` does the same
   -- through `find_live_ttt`, so both entry points keep one editor per
   -- window instead of stacking copies.
   local existing = win and lib.find_live_ttt(ctx.session_id, lib.active(win))
@@ -292,12 +285,11 @@ if HAS_BLOCK_PLUGINS then
   }
 end
 
--- Build the agent, ttt, and tree layout. Legacy ttt_ide uses the frex Files
--- tree; block_ide uses the custom Tree block from the block plugin. Both
--- share agent adoption, labels, ttt reuse, and geometry.
-local function run_ide(ctx, args, tree_mode)
-  local block_mode = tree_mode == "block"
-  local action_name = block_mode and "block_ide" or "ttt_ide"
+-- Build the agent, ttt, and Tree block layout. block_ide uses the custom
+-- Tree block from the block plugin and shares agent adoption, labels, ttt
+-- reuse, and geometry.
+local function run_block_ide(ctx, args)
+  local action_name = "block_ide"
   local view = view_of(ctx.session_id)
   local blocks = list_blocks(ctx.session_id)
   local focused = ctx.block_id and lib.find(blocks, function(candidate)
@@ -324,7 +316,7 @@ local function run_ide(ctx, args, tree_mode)
   end)) or win.tiled[1]
   -- A window with only floating panes has nothing tiled to anchor on, but
   -- the focused floating pane is still the pane the person invoked the
-  -- action on. Adopt a shell there so `ttt_ide` replaces it instead of
+  -- action on. Adopt a shell there so `block_ide` replaces it instead of
   -- failing for want of a tiled anchor. A minimized floating layer is put
   -- away, so it is never an adoption target or an agent source.
   local active = lib.active(win)
@@ -529,145 +521,54 @@ local function run_ide(ctx, args, tree_mode)
     end
   end
 
-  local tree
-  local tree_label
-  if block_mode then
-    tree_label = "Tree"
-    -- Reuse the custom Tree block in this layout. Match by creator, not label,
-    -- so a relabelled or restored Tree pane still counts.
+  local tree_label = "Tree"
+  -- Reuse the custom Tree block in this layout. Match by creator, not label,
+  -- so a relabelled or restored Tree pane still counts.
+  local tree = lib.find(layout_scope(win), function(block)
+    return block.creator_name == TREE_CREATOR
+  end)
+  if not tree then
+    local split = {
+      session_id = ctx.session_id,
+      direction = "horizontal",
+      side = "before",
+      ratio = 0.2,
+      focus = false,
+      layout = rex.layout.block{
+        flavor = TREE_FLAVOR,
+        label = "Tree",
+        options = { root = agent_cwd, runtime_dir = dir },
+      },
+    }
+    if #win.tiled == 0 then
+      split.window_id = window_id
+    else
+      split.anchor_id = win.root or agent.block_id
+    end
+    local result, err = rex.session.new_split(split)
+    if not result then
+      if #win.tiled == 0 then
+        fail("no tiled pane to anchor; float a pane back or open a terminal here")
+      end
+      fail("tree split: " .. tostring(err))
+    end
+    local created = result.block_ids[1]
+    view = view_of(ctx.session_id)
+    win = lib.window(view, window_id)
+    if not win then
+      fail("tree left the window")
+    end
     tree = lib.find(layout_scope(win), function(block)
-      return block.creator_name == TREE_CREATOR
+      return block.block_id == created
     end)
     if not tree then
-      local split = {
-        session_id = ctx.session_id,
-        direction = "horizontal",
-        side = "before",
-        ratio = 0.2,
-        focus = false,
-        layout = rex.layout.block{
-          flavor = TREE_FLAVOR,
-          label = "Tree",
-          options = { root = agent_cwd, runtime_dir = dir },
-        },
-      }
-      if #win.tiled == 0 then
-        split.window_id = window_id
-      else
-        split.anchor_id = win.root or agent.block_id
-      end
-      local result, err = rex.session.new_split(split)
-      if not result then
-        if #win.tiled == 0 then
-          fail("no tiled pane to anchor; float a pane back or open a terminal here")
-        end
-        fail("tree split: " .. tostring(err))
-      end
-      local created = result.block_ids[1]
-      view = view_of(ctx.session_id)
-      win = lib.window(view, window_id)
-      if not win then
-        fail("tree left the window")
-      end
       tree = lib.find(layout_scope(win), function(block)
-        return block.block_id == created
+        return block.creator_name == TREE_CREATOR
       end)
-      if not tree then
-        tree = lib.find(layout_scope(win), function(block)
-          return block.creator_name == TREE_CREATOR
-        end)
-      end
-      if not tree then
-        fail("tree split: no Tree pane remains in this window")
-      end
     end
-  else
-    tree_label = "Files"
-    local files = lib.find(layout_scope(win), function(block)
-      return lib.live_files(ctx.session_id, block)
-    end)
-    if not files then
-      if clear_stale(ctx.session_id, lib.visible(win), lib.is_files, lib.live_files) > 0 then
-        view = view_of(ctx.session_id)
-        win = lib.window(view, window_id)
-        if not win then
-          fail("files left the window")
-        end
-      end
-      local split = {
-        session_id = ctx.session_id,
-        direction = "horizontal",
-        side = "before",
-        ratio = 0.2,
-        focus = false,
-        layout = tree_layout(agent_cwd, dir, agent.block_id),
-      }
-      if #win.tiled == 0 then
-        split.window_id = window_id
-      else
-        split.anchor_id = win.root or agent.block_id
-      end
-      local result, err = rex.session.new_split(split)
-      if not result then
-        if #win.tiled == 0 then
-          fail("no tiled pane to anchor; float a pane back or open a terminal here")
-        end
-        fail("file tree split: " .. tostring(err))
-      end
-      local created = result.block_ids[1]
-      -- The daemon may have split its own tree in the same pass. Re-read and
-      -- keep the oldest Files pane in each layer, so the two creators converge.
-      view = view_of(ctx.session_id)
-      win = lib.window(view, window_id)
-      if not win then
-        fail("file tree left the window")
-      end
-      local removed, dedupe_err = lib.dedupe_files(ctx.session_id, win)
-      if dedupe_err then
-        rex.log(action_name .. ": could not close a duplicate Files pane: " .. tostring(dedupe_err))
-      end
-      if removed and removed > 0 then
-        view = view_of(ctx.session_id)
-        win = lib.window(view, window_id)
-        if not win then
-          fail("file tree left the window")
-        end
-      end
-      -- Re-resolve the pane after dedupe. The keeper can be an older pane the
-      -- daemon created, and dedupe may have closed this action's pane under a
-      -- live keeper: return the surviving tree in the same layer rather than
-      -- a closed block id.
-      files = lib.find(layout_scope(win), function(block)
-        return block.block_id == created
-      end)
-      if not files then
-        files = lib.find(layout_scope(win), function(block)
-          return lib.is_files(block) and lib.live_files(ctx.session_id, block)
-        end)
-      end
-      if not files then
-        fail("file tree split: no Files pane remains in this window")
-      end
-      -- Opening the tree clears the hide marker, so the daemon resumes
-      -- rebuilding it if it dies while this IDE layout is wanted.
-      local shown, show_err = lib.show_tree(dir, MKDIR)
-      if not shown then
-        rex.log(action_name .. ": could not clear the hidden-tree marker: " .. tostring(show_err))
-      end
-    else
-      -- A live tree makes the hide marker stale: the person opened the tree
-      -- again, or a close failed after the marker was written. Clear it so the
-      -- daemon keeps rebuilding this tree when it dies.
-      if lib.tree_hidden(dir, MKDIR) then
-        local shown, show_err = lib.show_tree(dir, MKDIR)
-        if shown then
-          rex.log(action_name .. ": cleared the stale hidden-tree marker beside live Files " .. files.block_id)
-        else
-          rex.log(action_name .. ": could not clear the hidden-tree marker: " .. tostring(show_err))
-        end
-      end
+    if not tree then
+      fail("tree split: no Tree pane remains in this window")
     end
-    tree = files
   end
 
   -- Reshape a layout the person already had: the tree left at 20%, agent above
@@ -698,213 +599,10 @@ local function run_ide(ctx, args, tree_mode)
     agent = agent.block_id,
     ttt = ttt.block_id,
     files = tree.block_id,
-    tree = block_mode and tree.block_id or nil,
+    tree = tree.block_id,
     cwd = agent_cwd,
   }
 end
-
-rex.action{
-  name = "ttt_ide",
-  title = "Open ttt IDE",
-  description = "Build the agent, ttt, and file tree layout in this tab",
-  keywords = "ttt ide agent opencode files tree layout",
-  args = { cwd = "string?" },
-  run = function(ctx, args)
-    return run_ide(ctx, args, "frex")
-  end,
-}
-
-rex.action{
-  name = "ttt_sidebar",
-  title = "Toggle ttt File Tree",
-  description = "Show, focus, or close the frex Files tree beside this terminal",
-  keywords = "ttt files tree sidebar frex toggle",
-  run = function(ctx)
-    local view = view_of(ctx.session_id)
-    local blocks = list_blocks(ctx.session_id)
-    local focused = ctx.block_id and lib.find(blocks, function(candidate)
-      return candidate.block_id == ctx.block_id
-    end) or nil
-    local window_id = (focused and focused.window_id) or view.active_window_id
-    if not window_id then
-      fail("no window")
-    end
-    local win = lib.window(view, window_id)
-    if not win then
-      fail("no window " .. tostring(window_id))
-    end
-
-    -- Like frex's Cmd+Shift+E: focus the tree, close it when focused, open it
-    -- when absent. A label alone is not a tree: Rex restores a tree whose
-    -- program did not resume as a shell under the Files label, and the toggle
-    -- must not focus or close that shell. A closed tree is cheap to recreate;
-    -- a new split at the window root keeps it full height beside every pane.
-    -- A window with only floating panes has no tiled tree; when this action
-    -- built one there, look at the active layers so a minimized pane is not
-    -- focused or mistaken for the tree on screen.
-    local function layout_scope()
-      if #win.tiled == 0 then
-        return lib.active(win)
-      end
-      return win.tiled
-    end
-    local files = lib.find(layout_scope(), function(block)
-      return lib.live_files(ctx.session_id, block)
-    end)
-    if files then
-      if ctx.block_id == files.block_id then
-        -- The daemon rebuilds a missing tree within one tick. Record the
-        -- person's choice first: a directory marker in the runtime directory
-        -- says this window's tree was hidden on purpose, so only an explicit
-        -- open (this action or ttt_ide) recreates it.
-        local dir = runtime_dir(ctx.session_id, window_id)
-        local hidden, hide_err = lib.hide_tree(dir, MKDIR)
-        if not hidden then
-          fail("hide the tree: " .. tostring(hide_err))
-        end
-        -- keep_last refuses to close the window's only block, so a tree alone
-        -- in its window cannot close the window and strand the marker.
-        local result, err = rex.call("block.close", {
-          session_id = ctx.session_id,
-          block_id = files.block_id,
-          keep_last = true,
-        })
-        if not result then
-          -- The tree is still up, so the hide did not happen either.
-          lib.show_tree(dir, MKDIR)
-          fail("close Files: " .. tostring(err))
-        end
-        -- A daemon tick between the hide and the close can still see the live
-        -- tree and clear the marker as stale. Write it again after the close,
-        -- where the tree is gone, so that race cannot undo the hide. Hiding
-        -- twice is harmless: the marker is already there.
-        local rehidden, rehide_err = lib.hide_tree(dir, MKDIR)
-        if not rehidden then
-          rex.log("ttt_sidebar: could not re-assert the hidden-tree marker: " .. tostring(rehide_err))
-        end
-        -- A daemon tick can also leave the target tree up in the gap between
-        -- the hide and this point. Re-read the window and close that same
-        -- block again; the close names one id, so it cannot take out another
-        -- Files pane the daemon may have built in the same gap.
-        local fresh = view_of(ctx.session_id)
-        local here = lib.window(fresh, window_id)
-        local again = here and lib.find(lib.visible(here), function(block)
-          return block.block_id == files.block_id
-        end)
-        if again then
-          local closed, close_err = rex.call("block.close", {
-            session_id = ctx.session_id,
-            block_id = files.block_id,
-            keep_last = true,
-          })
-          if not closed then
-            lib.show_tree(dir, MKDIR)
-            fail("close Files: " .. tostring(close_err))
-          end
-        end
-        return { closed = files.block_id }
-      end
-      -- A live tree makes any hide marker stale: the person opened it again,
-      -- or a close failed after the marker was written. Clear it so the daemon
-      -- keeps rebuilding this tree when it dies.
-      local dir = lib.runtime_dir(ctx.session_id, window_id)
-      if dir and lib.tree_hidden(dir, MKDIR) then
-        local shown, show_err = lib.show_tree(dir, MKDIR)
-        if shown then
-          rex.log("ttt_sidebar: cleared the stale hidden-tree marker beside live Files " .. files.block_id)
-        else
-          rex.log("ttt_sidebar: could not clear the hidden-tree marker: " .. tostring(show_err))
-        end
-      end
-      rex.session.focus_block{
-        session_id = ctx.session_id,
-        block_id = files.block_id,
-      }
-      return { focused = files.block_id }
-    end
-
-    -- Close stale Files panes before choosing an anchor: one of them may be
-    -- the block this toggle was invoked from, and closing it can collapse the
-    -- split the anchor belongs to.
-    if clear_stale(ctx.session_id, lib.visible(win), lib.is_files, lib.live_files) > 0 then
-      view = view_of(ctx.session_id)
-      win = lib.window(view, window_id)
-      if not win then
-        fail("no window " .. tostring(window_id))
-      end
-    end
-    local anchor = lib.find(win.tiled, function(block)
-      return lib.live_agent(ctx.session_id, block)
-    end) or (focused and lib.find(win.tiled, function(block)
-      return block.block_id == focused.block_id
-    end)) or win.tiled[1]
-    local preferred
-    do
-      local active = lib.active(win)
-      preferred = anchor
-        or (focused and lib.find(active, function(block)
-          return block.block_id == focused.block_id
-        end))
-        or lib.find(active, function(block)
-          return block.layer ~= nil
-        end)
-    end
-    local cwd = lib.window_cwd(ctx.session_id, win, preferred)
-    if not cwd then
-      if not anchor then
-        fail("no tiled pane to anchor; float a pane back or open a terminal here")
-      end
-      fail("no working directory in this window")
-    end
-    local dir = runtime_dir(ctx.session_id, window_id)
-    local split = {
-      session_id = ctx.session_id,
-      direction = "horizontal",
-      side = "before",
-      ratio = 0.2,
-      focus = true,
-      layout = tree_layout(cwd, dir, preferred and preferred.block_id),
-    }
-    if anchor then
-      split.anchor_id = win.root or anchor.block_id
-    else
-      -- A floating-only window has no tiled block or split to anchor on.
-      -- Naming the window lets Rex split its focused floating block.
-      split.window_id = window_id
-    end
-    local result, err = rex.session.new_split(split)
-    if not result then
-      if not anchor then
-        fail("no tiled pane to anchor; float a pane back or open a terminal here")
-      end
-      fail("file tree split: " .. tostring(err))
-    end
-    local shown, show_err = lib.show_tree(dir, MKDIR)
-    if not shown then
-      rex.log("ttt_sidebar: could not clear the hidden-tree marker: " .. tostring(show_err))
-    end
-    -- The daemon can close the pane as a duplicate before this action returns.
-    -- Return only a block the window still holds, so the caller never gets a
-    -- dead id. If dedupe closed this pane under a live keeper, return that
-    -- surviving tree in the layer the split targeted.
-    local created = result.block_ids[1]
-    local fresh = view_of(ctx.session_id)
-    local here = lib.window(fresh, window_id)
-    local opened = here and lib.find(lib.visible(here), function(block)
-      return block.block_id == created
-    end)
-    if not opened and here then
-      local scope = anchor and here.tiled or lib.active(here)
-      opened = lib.find(scope, function(block)
-        return lib.is_files(block) and lib.live_files(ctx.session_id, block)
-      end)
-    end
-    if not opened then
-      fail("file tree split: no Files pane remains in this window")
-    end
-    return { opened = opened.block_id }
-  end,
-}
 
 if HAS_BLOCK_PLUGINS then
   rex.action{
@@ -914,7 +612,7 @@ if HAS_BLOCK_PLUGINS then
     keywords = "block ide ttt agent opencode tree layout",
     args = { cwd = "string?" },
     run = function(ctx, args)
-      return run_ide(ctx, args, "block")
+      return run_block_ide(ctx, args)
     end,
   }
 
@@ -966,9 +664,9 @@ if HAS_BLOCK_PLUGINS then
       return { focused = tree.block_id }
     end
 
-    -- The new tree spans the window's tiled layout beside every pane, like
-    -- ttt_sidebar's frex tree. A floating-only window names the window so Rex
-    -- splits its focused floating block.
+    -- The new tree spans the window's tiled layout beside every pane. A
+    -- floating-only window names the window so Rex splits its focused
+    -- floating block.
     local anchor = lib.find(win.tiled, function(block)
       return lib.live_agent(ctx.session_id, block)
     end) or (focused and lib.find(win.tiled, function(block)
@@ -1220,8 +918,8 @@ end
 -- Ctrl+Shift single chords: clients cannot rely on multi-key sequences, the
 -- iOS app takes `cmd+e` for Find and `cmd+shift+i` for its composer, and both
 -- hosts use the same config. The block shortcuts open the tree, viewer, ttt
--- editor, and IDE layout; legacy ttt_open, ttt_ide, and ttt_sidebar stay
--- callable by name.
+-- editor, and IDE layout; ttt_open stays callable by name and is the
+-- ctrl+shift+e binding on servers without block plugins.
 local function bind_action(key, name)
   rex.bind(key, function(ctx, ev)
     local _, err = rex.invoke(name)
@@ -1239,6 +937,4 @@ if HAS_BLOCK_PLUGINS then
   bind_action("ctrl+shift+w", "block_ide")
 else
   bind_action("ctrl+shift+e", "ttt_open")
-  bind_action("ctrl+shift+i", "ttt_ide")
-  bind_action("ctrl+shift+s", "ttt_sidebar")
 end

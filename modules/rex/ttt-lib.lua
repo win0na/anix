@@ -8,9 +8,6 @@ local M = {}
 
 M.SHELL = "com.superlogical.terminal.shell"
 M.TERMINAL = "com.superlogical.terminal"
-M.FILES = "Files"
-M.TREE_CREATOR = "com.winona.anix.tree"
-M.VIEWER_CREATOR = "com.winona.anix.viewer"
 M.TTT_PREFIX = "ttt · "
 M.AGENT_PREFIX = "agent · "
 
@@ -95,20 +92,6 @@ function M.is_ttt(block)
   return block ~= nil and M.has_prefix(block.label, M.TTT_PREFIX)
 end
 
-function M.is_files(block)
-  return block ~= nil and block.label == M.FILES
-end
-
--- The custom block plugin's Tree is identified by its creator, not its label,
--- so a restored or relabelled pane still counts as the window's tree.
-function M.is_block_tree(block)
-  return block ~= nil and block.creator_name == M.TREE_CREATOR
-end
-
-function M.is_block_viewer(block)
-  return block ~= nil and block.creator_name == M.VIEWER_CREATOR
-end
-
 -- A label survives a restart; the process does not. Rex restores a pane whose
 -- program could not resume as a plain shell and keeps the old label, so the
 -- label alone proves nothing. The process is the authority, and an opencode
@@ -125,8 +108,8 @@ function M.live_agent(session_id, block)
   return M.is_agent(block)
 end
 
--- frex's viewer starts ttt under Rex's default label, so the process is the
--- authority. The label is only a fallback while the process cannot be read.
+-- The process is the authority for ttt, and the label is the fallback only
+-- while the process cannot be read.
 function M.live_ttt(session_id, block)
   if not block or not block.block_id then
     return false
@@ -136,20 +119,6 @@ function M.live_ttt(session_id, block)
     return M.program_is(process, "ttt")
   end
   return M.is_ttt(block)
-end
-
--- The daemon leaves a Files pane it cannot inspect, or one running another
--- program, alone: a live tree may be behind either. Only a shell in front
--- proves that the tree is gone.
-function M.live_files(session_id, block)
-  if not M.is_files(block) then
-    return false
-  end
-  local process = M.process(session_id, block.block_id)
-  if not process then
-    return true
-  end
-  return M.runs_tree(process) or (process.foreground ~= nil and not M.is_shell(process))
 end
 
 function M.find(blocks, predicate)
@@ -162,7 +131,7 @@ function M.find(blocks, predicate)
 end
 
 -- The first pane in `blocks` that is actually running ttt. `ttt_open` and
--- `ttt_ide` share this so a second ttt never hides behind the first.
+-- `block_ide` share this so a second ttt never hides behind the first.
 function M.find_live_ttt(session_id, blocks)
   return M.find(blocks, function(block)
     return M.live_ttt(session_id, block)
@@ -311,106 +280,6 @@ function M.active(window)
   return blocks
 end
 
--- ttt_ide and the daemon can each decide to split a Files pane in the same
--- moment. A block id carries a UUIDv7, so lexical order is creation order:
--- keep the oldest pane and close the rest, within each layer. A tiled Files
--- pane and a floating one are both wanted: the tiled one is the window's
--- layout, the floating one belongs to a floating layer, and neither may close
--- the other just for being newer.
---
--- The keeper must itself be a live tree before a live duplicate is closed:
--- otherwise the close could take the only working tree and leave a dead pane
--- behind. When the keeper is dead, it is closed instead and the next pass
--- decides again; when it is unreadable, every candidate is unknown and nothing
--- is closed. A loser is closed only when its own process is readable and
--- proves it is a dead pane or a duplicate tree; an unreadable loser is
--- unknown, not dead, and is retried on the next tick. Returns the number
--- closed, an error (nil when every requested close worked), and the ids of
--- the panes this call closed.
-function M.dedupe_files(session_id, window)
-  local groups, order = {}, {}
-  local function collect(block, key)
-    if not M.is_files(block) then
-      return
-    end
-    local group = groups[key]
-    if not group then
-      group = {}
-      groups[key] = group
-      order[#order + 1] = key
-    end
-    group[#group + 1] = block
-  end
-  for _, block in ipairs(window and window.tiled or {}) do
-    collect(block, "tiled")
-  end
-  for _, block in ipairs(window and window.floating or {}) do
-    local layer = block.layer
-    collect(block, layer and layer.layer_id or "floating")
-  end
-
-  local closed = {}
-  local function close(block)
-    local result, err = rex.call("block.close", {
-      session_id = session_id,
-      block_id = block.block_id,
-      undoable = false,
-      keep_last = true,
-    })
-    if not result then
-      return nil, tostring(err or "unknown error")
-    end
-    closed[#closed + 1] = block.block_id
-    return true
-  end
-
-  local function converge(panes)
-    if #panes < 2 then
-      return nil
-    end
-    table.sort(panes, function(a, b)
-      return a.block_id < b.block_id
-    end)
-    local keeper = panes[1]
-    local keeper_process = M.process(session_id, keeper.block_id)
-    if not (keeper_process and M.runs_tree(keeper_process)) then
-      -- The keeper is not a live tree. Close it only when its death is proven;
-      -- closing any other candidate could remove the only working tree.
-      if keeper_process and M.dead_pane(keeper_process) then
-        local ok, err = close(keeper)
-        if not ok then
-          return err
-        end
-      end
-      return nil
-    end
-
-    for index = 2, #panes do
-      local block = panes[index]
-      local process = M.process(session_id, block.block_id)
-      -- Only what the process proves is closed: a dead pane, or a live tree
-      -- that duplicates the keeper. An unreadable loser is unknown and is
-      -- left for the next tick; a readable pane running another program
-      -- stays.
-      if process and (M.dead_pane(process) or M.runs_tree(process)) then
-        local ok, err = close(block)
-        if not ok then
-          return err
-        end
-      end
-    end
-    return nil
-  end
-
-  for _, key in ipairs(order) do
-    local err = converge(groups[key])
-    if err then
-      return #closed, err, closed
-    end
-  end
-  return #closed, nil, closed
-end
-
 function M.process(session_id, block_id)
   local ok, result, err = pcall(rex.call, "block.method", {
     session_id = session_id,
@@ -505,19 +374,6 @@ function M.program_is(process, wanted)
     or program_name(foreground.name) == wanted
 end
 
--- frex's tree runs as `python .../tree.py`, or through a frex-python wrapper.
-function M.runs_tree(process)
-  local foreground = process and process.foreground
-  if not foreground then
-    return false
-  end
-  if type(foreground.script) == "string" and foreground.script:match("tree%.py$") then
-    return true
-  end
-  return program_name(foreground.argv0) == "frex-python"
-    or program_name(foreground.name) == "frex-python"
-end
-
 local SHELLS = {
   ash = true,
   bash = true,
@@ -547,18 +403,6 @@ local POSIX_SHELLS = {
   yash = true,
   zsh = true,
 }
-
--- Rex restores a pane whose program cannot resume as a plain shell, keeping
--- its label. A Files block with a shell in front is a leftover, not frex.
-function M.is_shell(process)
-  local foreground = process and process.foreground
-  if not foreground then
-    return false
-  end
-  return SHELLS[program_name(foreground.argv0) or ""]
-    or SHELLS[program_name(foreground.name) or ""]
-    or false
-end
 
 -- A shell at its prompt has no script of its own. `bash /path/script.sh`
 -- reports the shell as the foreground program and the script beside it, so a
@@ -598,9 +442,9 @@ function M.is_posix_shell(process)
     or false
 end
 
--- Unix sockets cap the whole path at about 107 bytes, and ttt and frex both
--- put sockets under TMPDIR. Keep the directory short but stable: the daemon
--- derives it again after a restart, so it must not depend on time or pid.
+-- Unix sockets cap the whole path at about 107 bytes, and ttt puts sockets
+-- under TMPDIR. Keep the directory short but stable: the daemon derives it
+-- again after a restart, so it must not depend on time or pid.
 local function path_token(value)
   local text = tostring(value)
   -- Take the random tail of a UUID: the leading groups are a timestamp, and a
@@ -630,72 +474,6 @@ function M.runtime_dir(session_id, window_id)
     return nil
   end
   return home .. "/.cache/anix/ttt/" .. path_token(session_id) .. "-" .. path_token(window_id)
-end
-
--- The person can hide the tree with ttt_sidebar, but the daemon cannot tell
--- that from a crashed tree and would rebuild it within one tick. A directory
--- named `no-tree` in the window's runtime directory records the choice: mkdir
--- creates it and rmdir removes it, so no extra placeholder is needed. The
--- daemon skips a rebuild while the marker exists; ttt_sidebar removes the
--- marker when it opens the tree again.
-function M.tree_marker(dir)
-  if not dir then
-    return nil
-  end
-  return dir .. "/no-tree"
-end
-
--- The coreutils sibling of a substituted absolute path. Nix gives the scripts
--- mkdir's store path; test and rmdir live beside it.
-local function coreutils_bin(program, name)
-  return (tostring(program):gsub("[^/]+$", name))
-end
-
-function M.tree_hidden(dir, mkdir)
-  local marker = M.tree_marker(dir)
-  if not marker or not mkdir then
-    return false
-  end
-  local result = rex.exec({ coreutils_bin(mkdir, "test"), "-d", marker })
-  return result ~= nil and result.ok == true
-end
-
-function M.hide_tree(dir, mkdir)
-  local marker = M.tree_marker(dir)
-  if not marker then
-    return nil, "no runtime directory"
-  end
-  local result, err = rex.exec({ mkdir, marker })
-  if not result then
-    return nil, err
-  end
-  if result.ok then
-    return true
-  end
-  -- Hiding twice is harmless: the marker is already there.
-  if M.tree_hidden(dir, mkdir) then
-    return true
-  end
-  return nil, (result.stderr ~= "" and result.stderr or ("exit " .. tostring(result.code)))
-end
-
-function M.show_tree(dir, mkdir)
-  local marker = M.tree_marker(dir)
-  if not marker then
-    return nil, "no runtime directory"
-  end
-  local result, err = rex.exec({ coreutils_bin(mkdir, "rmdir"), marker })
-  if not result then
-    return nil, err
-  end
-  if result.ok then
-    return true
-  end
-  -- A missing marker means the tree is already visible.
-  if not M.tree_hidden(dir, mkdir) then
-    return true
-  end
-  return nil, (result.stderr ~= "" and result.stderr or ("exit " .. tostring(result.code)))
 end
 
 function M.ensure_dir(dir, mkdir, chmod)
@@ -733,15 +511,6 @@ function M.ttt_env(dir)
   return { TMPDIR = dir }
 end
 
-function M.tree_env(dir)
-  return {
-    TMPDIR = dir,
-    -- Rex overwrites EDITOR with the server's own, so frex gets its own name.
-    FREX_EDITOR = "ttt",
-    FREX_EXTERNAL_EDITOR = "1",
-  }
-end
-
 function M.terminal_layout(command, cwd, label, env, path_prepend)
   local options = { command = command, cwd = cwd }
   if env then
@@ -755,16 +524,6 @@ function M.terminal_layout(command, cwd, label, env, path_prepend)
     label = label,
     options = options,
   }
-end
-
-function M.tree_layout(python, script, cwd, env, follow, width, path_prepend)
-  local command = { python, script, "--width", tostring(width or 0.2) }
-  if follow then
-    command[#command + 1] = "--follow"
-    command[#command + 1] = follow
-  end
-  command[#command + 1] = cwd
-  return M.terminal_layout(command, cwd, M.FILES, env, path_prepend)
 end
 
 return M

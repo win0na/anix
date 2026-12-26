@@ -72,22 +72,32 @@ The first enrollment reads `tailscale-authkey` from
 
 ## Editor
 
-On Linux and macOS, and on remote clients such as Rex on iPad, `ctrl+shift+e`
-runs `ttt_open`: focus an existing ttt, or split one below, with the label
-`ttt · <repo>`. `ctrl+shift+i` runs `ttt_ide`, which puts `Files` at 20% beside
-an agent over ttt. `ctrl+shift+s` runs `ttt_sidebar`, a tree at the window root.
-Herdr uses the same chords.
+Rex blocks provide the file tree, viewer, and diff handoff. `ctrl+shift+t`
+toggles the Tree at 20% on the left, `ctrl+shift+o` opens or focuses the Viewer,
+`ctrl+shift+e` focuses ttt or splits one below with the label `ttt · <repo>`,
+and `ctrl+shift+w` builds the Tree beside an agent over ttt. `ttt_open` remains an
+action alias.
 
-`anix rex ide [--session ID] [--cwd DIR]` builds the layout. The session comes
+In the Tree, `Enter` opens the selected file in the Viewer, `o` previews it
+without moving focus, `e` opens ttt, and `d` sends the diff to ttt with the
+Viewer as fallback. The Viewer has tabs, syntax highlighting, markdown preview,
+in-block diffs, and `D` for ttt diff handoff.
+
+`anix rex ide [--session ID] [--cwd DIR]` runs `block_ide`. The session comes
 from `--session`, the pane (`REX_BLOCK`), `REX_SESSION`, or `rex whoami`, and
 `--cwd` defaults to `.`. It reuses an agent or ttt, or replaces a focused shell
 at its prompt with `exec opencode`. `--dry-run` prints the command.
 
 Rex trusts `ttt` and `ttt <absolute dir>`, and keeps `TMPDIR`. The `rex-ttt`
-service labels ttt blocks, rebuilds a missing tree, and closes a tree restored
-as a shell. The `rex-diff` plugin opens frex diffs in ttt's native diff tab.
+service labels ttt blocks and keeps their pane share. The `rex-diff` plugin
+opens Tree and Viewer diffs in ttt's native diff tab through `ttt.rpc`, with a
+fallback when RPC is unavailable.
 
 ## Limits
+
+Block tree, viewer, and IDE need Rex `1.1.0-preview.4` or newer. The Mac app
+still bundles Rex 1.0.1, so these need a preview server there; `ctrl+shift+e`
+still opens ttt.
 
 Host Tailscale is how the Mac reaches NFS and SSH. Disabling it during a tailnet
 SSH session can lock you out, so disconnect first or keep a local session. On

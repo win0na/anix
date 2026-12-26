@@ -72,7 +72,7 @@ pub enum Command {
     Hosts(HostsArgs),
     /// Check or reload the Rex server config.
     Config(ConfigArgs),
-    /// Build the ttt IDE layout in a Rex session.
+    /// Build the block IDE layout in a Rex session.
     Ide(IdeArgs),
     /// Check Rex, tsnet, groups, and host Tailscale.
     Doctor,
@@ -476,7 +476,7 @@ fn ide_target(
     }
 }
 
-/// The `rex do` arguments for the `ttt_ide` action. The caller prepends the
+/// The `rex do` arguments for the `block_ide` action. The caller prepends the
 /// platform's global flags and server target. Rex only appends its JSON
 /// document when the caller asked for one.
 pub(crate) fn ide_tail(options: &IdeArgs, json: bool) -> Result<Vec<String>> {
@@ -511,7 +511,7 @@ fn ide_tail_with(
         tail.push("-s".to_string());
         tail.push(session);
     }
-    tail.push("ttt_ide".to_string());
+    tail.push("block_ide".to_string());
     tail.push(format!("cwd={}", cwd.display()));
     if json {
         tail.push("--json".to_string());
@@ -2240,7 +2240,7 @@ mod tests {
         };
         assert_eq!(
             ide_tail(&options, false).unwrap(),
-            vec!["do", "-s", "s1", "ttt_ide", "cwd=/tmp/proj"]
+            vec!["do", "-s", "s1", "block_ide", "cwd=/tmp/proj"]
         );
     }
 
@@ -2252,7 +2252,7 @@ mod tests {
         };
         assert_eq!(
             ide_tail(&options, true).unwrap(),
-            vec!["do", "-s", "s1", "ttt_ide", "cwd=/tmp/proj", "--json"]
+            vec!["do", "-s", "s1", "block_ide", "cwd=/tmp/proj", "--json"]
         );
     }
 
@@ -2389,7 +2389,7 @@ mod tests {
             panic!("a pane needs no whoami lookup")
         })
         .unwrap();
-        assert_eq!(tail, vec!["do", "ttt_ide", "cwd=/tmp/proj"]);
+        assert_eq!(tail, vec!["do", "block_ide", "cwd=/tmp/proj"]);
         assert!(!tail.iter().any(|arg| arg == "-s"));
     }
 
@@ -2424,7 +2424,7 @@ mod tests {
                 "do",
                 "-s",
                 "s1",
-                "ttt_ide",
+                "block_ide",
                 "cwd=/tmp/proj"
             ]
         );

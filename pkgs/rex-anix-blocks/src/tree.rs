@@ -42,6 +42,8 @@ const HIDDEN_NAMES: [&str; 2] = [".git", ".DS_Store"];
 pub struct TreeOptions {
     #[serde(default)]
     pub root: Option<String>,
+    /// Accepted for compatibility with saved options and ignored. The runtime
+    /// directory comes from the session and window at handoff time.
     #[serde(default)]
     pub runtime_dir: Option<String>,
 }
@@ -322,7 +324,6 @@ struct Finder {
 pub struct Tree {
     id: String,
     session_id: String,
-    _runtime_dir: Option<String>,
     root: String,
     selection: Option<String>,
     expanded: BTreeSet<String>,
@@ -1415,7 +1416,10 @@ impl Block for Tree {
         )
         .options(json!({
             "root": {"type": "string", "description": "Directory shown first."},
-            "runtime_dir": {"type": "string"},
+            "runtime_dir": {
+                "type": "string",
+                "description": "Accepted for compatibility and ignored; the runtime directory comes from the session and window.",
+            },
         }))
         .open(json!([{"types": ["inode/directory"], "rank": "default"}]))
         .method(
@@ -1480,7 +1484,7 @@ impl Block for Tree {
     }
 
     fn new(options: TreeOptions, saved: Option<TreeState>, cx: &mut Cx<'_>) -> Result<Self, Error> {
-        let TreeOptions { root, runtime_dir } = options;
+        let TreeOptions { root, .. } = options;
         let saved = saved.unwrap_or_default();
         let root = saved
             .root
@@ -1493,7 +1497,6 @@ impl Block for Tree {
         let mut tree = Self {
             id,
             session_id: cx.session_id().to_owned(),
-            _runtime_dir: runtime_dir,
             root,
             selection: saved.selection,
             expanded: saved.expanded,
@@ -1840,6 +1843,11 @@ mod tests {
             json["flavors"][0]["open"],
             json!([{"types": ["inode/directory"], "rank": "default"}])
         );
+        let runtime_description = json["flavors"][0]["options_schema"]["properties"]["runtime_dir"]
+            ["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(runtime_description.contains("ignored"));
         for method in [
             "open",
             "selected",
@@ -1961,7 +1969,6 @@ mod tests {
         let tree = Tree {
             id: "block:tree".into(),
             session_id: "session:1".into(),
-            _runtime_dir: None,
             root: "/repo".into(),
             selection: Some("/repo/b.txt".into()),
             expanded: BTreeSet::new(),
@@ -2048,7 +2055,6 @@ mod tests {
         let tree = Tree {
             id: "block:tree".into(),
             session_id: "session:1".into(),
-            _runtime_dir: None,
             root: "/repo".into(),
             selection: None,
             expanded: BTreeSet::new(),

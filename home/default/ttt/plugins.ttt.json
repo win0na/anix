@@ -46,6 +46,7 @@
   {
     "name": "rex-diff",
     "displayName": "Rex Diff",
+    "description": "Open diffs in ttt's native diff tab",
     "repo": "",
     "path": "rex-diff",
     "version": "0.1.0",

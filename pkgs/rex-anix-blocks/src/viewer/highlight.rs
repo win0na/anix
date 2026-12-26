@@ -87,7 +87,7 @@ pub fn highlight_lines(path: &str, lines: &[String]) -> Option<Highlighted> {
             break;
         }
         let next = bytes.saturating_add(line.len().saturating_add(1));
-        if !out.is_empty() && next > MAX_HIGHLIGHT_BYTES {
+        if next > MAX_HIGHLIGHT_BYTES {
             truncated = true;
             break;
         }
@@ -165,5 +165,30 @@ mod tests {
         let highlighted = highlight_lines("big.py", &lines).unwrap();
         assert!(highlighted.truncated);
         assert_eq!(highlighted.lines.len(), MAX_HIGHLIGHT_LINES);
+    }
+
+    #[test]
+    fn caps_many_lines_by_bytes_before_highlighting() {
+        let line = "x".repeat(1024);
+        let count = MAX_HIGHLIGHT_BYTES / (line.len() + 1) + 5;
+        assert!(count < MAX_HIGHLIGHT_LINES);
+        let lines = vec![line; count];
+        let highlighted = highlight_lines("big.rs", &lines).unwrap();
+        assert!(highlighted.truncated);
+        assert!(highlighted.lines.len() < lines.len());
+        let total: usize = highlighted
+            .lines
+            .iter()
+            .map(|line| line_text(line).len() + 1)
+            .sum();
+        assert!(total <= MAX_HIGHLIGHT_BYTES);
+    }
+
+    #[test]
+    fn rejects_single_huge_line_before_highlighting() {
+        let lines = vec!["x".repeat(MAX_HIGHLIGHT_BYTES + 1)];
+        let highlighted = highlight_lines("huge.rs", &lines).unwrap();
+        assert!(highlighted.truncated);
+        assert!(highlighted.lines.is_empty());
     }
 }
