@@ -460,6 +460,55 @@ SH
   [[ ! -e "$XDG_STATE_HOME/anix" ]] || { echo "dry run created a state directory"; return 1; }
 }
 
+@test "rebuild --host wins over ANIX_HOST" {
+  export XDG_STATE_HOME=$BATS_TEST_TMPDIR/state
+  e2e_run_split env ANIX_HOST=anix "$ANIX_CLI" rebuild --host amac --dry-run
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "would rebuild amac"
+  # The Linux local plan must not run when the Mac was selected.
+  [[ $stderr != *"nixos-rebuild switch"* ]] || { echo "$stderr" >&2; return 1; }
+}
+
+@test "an empty ANIX_HOST is ignored by rebuild" {
+  export XDG_STATE_HOME=$BATS_TEST_TMPDIR/state
+  e2e_run_split env ANIX_HOST= "$ANIX_CLI" rebuild --dry-run
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "nixos-rebuild switch"
+}
+
+@test "an invalid host name is rejected before a rebuild" {
+  export XDG_STATE_HOME=$BATS_TEST_TMPDIR/state
+  e2e_run_json env ANIX_HOST=1phone "$ANIX_CLI" rebuild --json
+  [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and .exit_code == 2
+    and (.message | contains("invalid host name"))' <<<"$output" >/dev/null
+
+  e2e_run_json "$ANIX_CLI" rebuild --host 1phone --json
+  [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and .exit_code == 2' <<<"$output" >/dev/null
+}
+
+@test "doctor --host reports a mismatch and rejects an invalid name" {
+  e2e_run_json "$ANIX_CLI" doctor --host amac --json
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  jq -e 'any(.checks[]; .id == "host" and .status == "warn"
+    and (.summary | contains("requested amac")))' <<<"$output" >/dev/null
+
+  e2e_run_json env ANIX_HOST=1phone "$ANIX_CLI" doctor --json
+  [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and .exit_code == 2' <<<"$output" >/dev/null
+}
+
+@test "mac --host selects the Mac in a dry run" {
+  e2e_run_split "$ANIX_CLI" mac --host amac --dry-run
+  [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "Mac host amac, user $E2E_USER"
+
+  e2e_run_split "$ANIX_CLI" mac --host 1phone --dry-run
+  [ "$status" -eq 2 ] || { echo "$stderr" >&2; return 1; }
+  assert_contains "$stderr" "invalid host name"
+}
+
 @test "mount-src --dry-run plans without creating the mount point" {
   export ANIX_MOUNT_POINT=$BATS_TEST_TMPDIR/mnt
   e2e_run_split "$ANIX_CLI" mount-src --dry-run
@@ -498,24 +547,152 @@ SH
   assert_contains "$stderr" "would cache one Windows elevation"
 }
 
-@test "an ios command refuses off macOS" {
-  if [[ $(uname -s) == Darwin ]]; then
-    skip "anix ios is allowed on macOS"
-  fi
-  e2e_run_split "$ANIX_CLI" ios build --dry-run
-  [ "$status" -eq 2 ] || { echo "$stderr"; return 1; }
-  [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
-  assert_contains "$stderr" "anix ios runs on macOS"
-  assert_contains "$stderr" "xcodebuild"
+@test "the dev command groups the gate and CI helpers" {
+  e2e_run_split "$ANIX_CLI" dev --help
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  for sub in check ci logs artifacts build; do
+    assert_contains "$output" "$sub"
+  done
 }
 
-@test "an ios JSON command reports the macOS-only error off macOS" {
-  if [[ $(uname -s) == Darwin ]]; then
-    skip "anix ios is allowed on macOS"
-  fi
-  e2e_run_json "$ANIX_CLI" ios doctor --json
+@test "a dev check dry run plans the gate without running it" {
+  e2e_run_split "$ANIX_CLI" dev check --fast --dry-run
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
+  assert_contains "$stderr" "would run bash scripts/check.sh --fast"
+}
+
+@test "dev build reports a missing xtool" {
+  mkdir -p "$BATS_TEST_TMPDIR/empty"
+  e2e_run_json env PATH="$BATS_TEST_TMPDIR/empty" "$ANIX_CLI" dev build --json
+  [ "$status" -eq 3 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and .command == "dev build" and .error.code == "unavailable"
+    and (.error.message | contains("xtool"))' <<<"$output" >/dev/null
+}
+
+@test "dev ci reports a missing gh" {
+  mkdir -p "$BATS_TEST_TMPDIR/empty"
+  e2e_run_json env PATH="$BATS_TEST_TMPDIR/empty" "$ANIX_CLI" dev ci --json
+  [ "$status" -eq 3 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and .command == "dev ci" and .error.code == "unavailable"
+    and (.error.message | contains("gh"))' <<<"$output" >/dev/null
+}
+
+@test "the ios command is device management, not a simulator driver" {
+  e2e_run_split "$ANIX_CLI" ios --help
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  for sub in pair provision bootstrap config status; do
+    assert_contains "$output" "$sub"
+  done
+}
+
+@test "the removed ios simulator subcommands are rejected" {
+  for old in doctor devices boot build test run shot stop; do
+    e2e_run_split "$ANIX_CLI" ios "$old"
+    [ "$status" -eq 2 ] || { echo "anix ios $old exited $status"; return 1; }
+  done
+}
+
+@test "an ios device command needs the app off iOS" {
+  e2e_run_json "$ANIX_CLI" ios pair --host aphone --json
+  [ "$status" -eq 3 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and .command == "ios pair" and .error.code == "unavailable"
+    and (.error.message | contains("requires the anix iOS app"))
+    and .data.host == "aphone"' <<<"$output" >/dev/null
+}
+
+@test "an invalid ios host name is a usage error" {
+  e2e_run_json "$ANIX_CLI" ios status --host 1phone --json
   [ "$status" -eq 2 ] || { echo "$output"; return 1; }
-  jq -e '.ok == false and (.error | contains("anix ios runs on macOS"))' <<<"$output" >/dev/null
+  jq -e '.ok == false and .command == "ios status" and .error.code == "usage"' <<<"$output" >/dev/null
+}
+
+@test "ios config show reports the repository and inventory" {
+  e2e_run_json "$ANIX_CLI" ios config show --repo "$(e2e_repo)" --json
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  jq -e --arg repo "$(e2e_repo)" '.ok == true and .command == "ios config show"
+    and .data.repo == $repo and .data.inventory.exists == false' <<<"$output" >/dev/null
+
+  mkdir -p "$(e2e_repo)/hosts"
+  printf 'version = 1\n' >"$(e2e_repo)/hosts/inventory.toml"
+  e2e_run_json "$ANIX_CLI" ios config show --repo "$(e2e_repo)" --json
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  jq -e '.ok == true and .data.inventory.exists == true
+    and .data.hosts == [] and .data.error == null' <<<"$output" >/dev/null
+}
+
+@test "ios config validate parses the inventory and rejects a broken one" {
+  mkdir -p "$(e2e_repo)/hosts"
+  cat >"$(e2e_repo)/hosts/inventory.toml" <<'TOML'
+version = 1
+
+[[hosts]]
+name = "aphone"
+class = "ios"
+system = "aarch64-linux"
+roles = []
+TOML
+
+  e2e_run_json "$ANIX_CLI" ios config validate --host aphone --json
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  jq -e '.ok == true and .data.hosts == ["aphone"]' <<<"$output" >/dev/null
+
+  e2e_run_json "$ANIX_CLI" ios config validate --host apad --json
+  [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and .error.code == "usage"' <<<"$output" >/dev/null
+
+  printf '[[hosts]\n' >"$(e2e_repo)/hosts/inventory.toml"
+  e2e_run_json "$ANIX_CLI" ios config validate --json
+  [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and (.error.message | contains("TOML"))' <<<"$output" >/dev/null
+}
+
+@test "ios config validate merges the local layer and rejects the reserved name" {
+  mkdir -p "$(e2e_repo)/hosts" "$(e2e_repo)/local"
+  cat >"$(e2e_repo)/hosts/inventory.toml" <<'TOML'
+version = 1
+
+[[hosts]]
+name = "aphone"
+class = "ios"
+system = "aarch64-linux"
+roles = []
+TOML
+  cat >"$(e2e_repo)/local/inventory.toml" <<'TOML'
+version = 1
+
+[[hosts]]
+name = "aphone"
+class = "ios"
+system = "aarch64-linux"
+roles = []
+tags = ["local"]
+
+[[hosts]]
+name = "apad"
+class = "ios"
+system = "aarch64-linux"
+roles = []
+TOML
+
+  e2e_run_json "$ANIX_CLI" ios config validate --host apad --json
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  jq -e '.ok == true and .data.hosts == ["aphone", "apad"]
+    and (.data.layers | length) == 2' <<<"$output" >/dev/null
+
+  cat >"$(e2e_repo)/hosts/inventory.toml" <<'TOML'
+version = 1
+
+[[hosts]]
+name = "anix"
+class = "nixos"
+system = "x86_64-linux"
+roles = []
+TOML
+  rm "$(e2e_repo)/local/inventory.toml"
+  e2e_run_json "$ANIX_CLI" ios config validate --json
+  [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+  jq -e '.ok == false and (.error.message | contains("reserved"))' <<<"$output" >/dev/null
 }
 
 

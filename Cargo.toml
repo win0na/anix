@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/anix",
+  "crates/anix-host",
+  "crates/anix-emu",
+  "crates/anix-ios",
+]
+# Tool crates under pkgs/ keep their own standalone Cargo projects.
+exclude = ["pkgs"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

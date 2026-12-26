@@ -22,12 +22,13 @@ anix [OPTIONS] <COMMAND>
 
 | Argument | Default | What it does |
 | --- | --- | --- |
+| `--config-dir <DIR>` |  | Config checkout to read or update. ANIX_CONFIG_DIR sets the same value when the flag is absent; the flag wins. The default is ~/.config/anix-config. |
 | `--yes` |  | Accept defaults and never prompt |
 | `--dry-run` |  | Print the plan without changing anything |
 | `-q, --quiet` | `0` | Reduce narration. Repeat to hide warnings too. ANIX_QUIET sets the same count when the flag is absent. Quiet wins when both quiet and verbose are set. |
 | `-v, --verbose` | `0` | Add detail. The flag is still a count for compatibility, but levels above one add no detail. ANIX_VERBOSE sets the count when the flag is absent. Quiet wins when both quiet and verbose are set. |
 | `--no-progress` |  | Disable spinners and rom |
-| `--json` |  | Print machine-readable JSON on stdout (doctor, ios doctor, ios devices, tailscale status, rex status, rex ide, rea status, rebuild); other commands reject it |
+| `--json` |  | Print machine-readable JSON on stdout (doctor, dev, ios, tailscale status, rex status, rex ide, rea status, rebuild); other commands reject it |
 | `--color <COLOR>` | `auto` | When to color output [possible values: auto, always, never] |
 
 Every subcommand accepts these options.
@@ -50,7 +51,8 @@ Every subcommand accepts these options.
 | `anix mount-src` | Mount the anix project root over NFS (macOS) |
 | `anix projects` | Move home directories under the shared project root |
 | `anix cache` | Build the CLI and push it to the binary cache |
-| `anix ios` | Build, test, and run an iOS simulator app on macOS |
+| `anix dev` | Run the local gate and GitHub Actions helpers |
+| `anix ios` | Manage iOS devices, apps, and the config repository |
 
 ### `anix version`
 
@@ -68,6 +70,7 @@ Install or update this host
 | `--tailscale` |  | Enable host Tailscale. A fresh install also enables Rex |
 | `--no-tailscale` |  | Leave host Tailscale and Rex off (CI/scratch only; implies --no-mac) |
 | `--provision-user <NAME>` |  | Provision the first non-root user in a fresh NixOS-WSL image (root only) |
+| `--host <NAME>` |  | Host to install, declared in the config repository's inventory |
 
 ### `anix mac`
 
@@ -75,6 +78,7 @@ Prepare the Mac over SSH and start its first switch (run on anix)
 
 | Argument | Default | What it does |
 | --- | --- | --- |
+| `--host <NAME>` |  | Mac host name, overriding ANIX_HOST and macHost |
 | `--no-first-switch` |  | Prepare the Mac and add its host key, then stop before the first switch |
 | `--keep-filevault` |  | Keep FileVault on. The default disables it so auto-login can work |
 | `--minimal` |  | Set Tailscale and Rex off; enable them after the host boots |
@@ -91,6 +95,7 @@ Inspect or toggle Screen Sharing on the Mac (run on anix)
 | --- | --- | --- |
 | `--enable` |  | Enable Screen Sharing |
 | `--disable` |  | Stop and disable Screen Sharing |
+| `--host <NAME>` |  | Mac host name, overriding ANIX_HOST and macHost |
 
 ### `anix apw`
 
@@ -275,6 +280,7 @@ Check this machine and report what is missing
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `[host]` |  | Machine to inspect. Defaults to the detected machine [possible values: anix, amac] |
+| `--host <NAME>` |  | Host name to inspect, overriding the positional host and ANIX_HOST |
 
 ### `anix tailscale`
 
@@ -468,6 +474,7 @@ Rebuild a host
 | Argument | Default | What it does |
 | --- | --- | --- |
 | `[host]` |  | Host to rebuild: anix or amac. Defaults to this machine |
+| `--host <NAME>` |  | Host to rebuild, overriding the positional host and ANIX_HOST |
 | `--update` |  | Update every flake input, then rebuild the host |
 
 ### `anix mount-src`
@@ -494,85 +501,144 @@ Build the CLI and push it to the binary cache
 
 Build this system's CLI and push it to the cache
 
-### `anix ios`
+### `anix dev`
 
-Build, test, and run an iOS simulator app on macOS
+Run the local gate and GitHub Actions helpers
 
 | Command | What it does |
 | --- | --- |
-| `anix ios doctor` | Check Xcode, the simulator runtimes, and the project |
-| `anix ios build` | Build the app for a simulator |
-| `anix ios test` | Run the tests on a simulator |
-| `anix ios run` | Build, install, and launch the app on a simulator |
-| `anix ios devices` | List simulator devices |
-| `anix ios boot` | Boot a simulator |
-| `anix ios stop` | Stop a simulator |
-| `anix ios shot` | Capture a simulator screenshot |
+| `anix dev check` | Run the local check gate |
+| `anix dev ci` | Dispatch a GitHub Actions workflow |
+| `anix dev logs` | Stream the logs of a workflow run |
+| `anix dev artifacts` | Download the artifacts of a workflow run |
+| `anix dev build` | Compile-check the current package with a local SDK through xtool |
 
-### `anix ios doctor`
+### `anix dev check`
 
-Check Xcode, the simulator runtimes, and the project
-
-### `anix ios build`
-
-Build the app for a simulator
+Run the local check gate
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `--device <NAME>` |  | Simulator device name, such as "iPhone 16" |
-| `--scheme <NAME>` |  | Xcode scheme |
-| `--release` |  | Build in the Release configuration |
+| `--fast` |  | Run the fast iteration gate instead of the full one |
 
-### `anix ios test`
+### `anix dev ci`
 
-Run the tests on a simulator
+Dispatch a GitHub Actions workflow
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `--device <NAME>` |  | Simulator device name, such as "iPhone 16" |
-| `--scheme <NAME>` |  | Xcode scheme |
-| `--release` |  | Build in the Release configuration |
+| `--workflow <NAME>` | `ci` | Workflow file name or ID |
+| `--ref <REF>` |  | Branch or SHA to dispatch |
+| `--watch` |  | Follow the dispatched run until it finishes |
 
-### `anix ios run`
+### `anix dev logs`
 
-Build, install, and launch the app on a simulator
-
-| Argument | Default | What it does |
-| --- | --- | --- |
-| `--device <NAME>` |  | Simulator device name, such as "iPhone 16" |
-| `--scheme <NAME>` |  | Xcode scheme |
-| `--release` |  | Build in the Release configuration |
-| `--no-build` |  | Reuse the last build instead of rebuilding |
-
-### `anix ios devices`
-
-List simulator devices
-
-### `anix ios boot`
-
-Boot a simulator
+Stream the logs of a workflow run
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `<device>` |  | Simulator device name |
+| `<run_id>` |  | Workflow run ID |
+| `--job <NAME>` |  | Job name or ID |
+| `--follow` |  | Wait for the run to finish before showing its logs |
 
-### `anix ios stop`
+### `anix dev artifacts`
 
-Stop a simulator
-
-| Argument | Default | What it does |
-| --- | --- | --- |
-| `<device>` |  | Simulator device name |
-
-### `anix ios shot`
-
-Capture a simulator screenshot
+Download the artifacts of a workflow run
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `<device>` |  | Simulator device name |
-| `--out <PATH>` |  | Output PNG path |
+| `<run_id>` |  | Workflow run ID |
+| `--out <DIR>` |  | Directory to download into |
 
+### `anix dev build`
+
+Compile-check the current package with a local SDK through xtool
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--sdk <PATH>` |  | Local iOS SDK directory |
+
+### `anix ios`
+
+Manage iOS devices, apps, and the config repository
+
+| Command | What it does |
+| --- | --- |
+| `anix ios pair` | Pair this device with the anix iOS app |
+| `anix ios provision` | Install the device identity on a host |
+| `anix ios bootstrap` | Bootstrap a device from an image |
+| `anix ios config` | Inspect, validate, or sync the config repository |
+| `anix ios status` | Report the device and app status |
+
+### `anix ios pair`
+
+Pair this device with the anix iOS app
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--host <NAME>` |  | Host name, such as aphone |
+| `--code <VALUE>` |  | Pairing code shown by the app |
+
+### `anix ios provision`
+
+Install the device identity on a host
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--host <NAME>` |  | Host name, such as aphone |
+| `--method <METHOD>` |  | Where the device identity comes from [possible values: github, local] |
+
+### `anix ios bootstrap`
+
+Bootstrap a device from an image
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--host <NAME>` |  | Host name, such as aphone |
+| `--image <PATH>` |  | Local image to install |
+
+### `anix ios config`
+
+Inspect, validate, or sync the config repository
+
+| Command | What it does |
+| --- | --- |
+| `anix ios config show` | Show the resolved config repository and inventory |
+| `anix ios config validate` | Validate the host inventory |
+| `anix ios config sync` | Sync the config repository to the app |
+
+### `anix ios config show`
+
+Show the resolved config repository and inventory
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--repo <PATH>` |  | Config repository. Defaults to the anix checkout |
+
+### `anix ios config validate`
+
+Validate the host inventory
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--host <NAME>` |  | Host name to resolve in the inventory |
+
+### `anix ios config sync`
+
+Sync the config repository to the app
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--repo <PATH>` |  | Config repository. Defaults to the anix checkout |
+| `--host <NAME>` |  | Host name, such as aphone |
+
+### `anix ios status`
+
+Report the device and app status
+
+| Argument | Default | What it does |
+| --- | --- | --- |
+| `--host <NAME>` |  | Host name, such as aphone |
 <!-- cli:end -->
 
 ## Configuration

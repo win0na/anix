@@ -1,0 +1,12 @@
+# Copy to .sops.yaml and replace both placeholders with real age recipients:
+#   age-keygen -y <key file>
+# Never put a private key in this file or in the repository.
+keys:
+  host: &host age1placeholderhostrecipient
+  recovery: &recovery age1placeholderrecoveryrecipient
+
+creation_rules:
+  - path_regex: ^secrets/[^/]+\.yaml$
+    age:
+      - *host
+      - *recovery

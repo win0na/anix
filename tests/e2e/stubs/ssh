@@ -59,7 +59,7 @@ case "$cmd" in
     exit 0
     ;;
   "test -x /nix/var/nix/profiles/default/bin/nix") exit 0 ;;
-  'test -e "$HOME/.config/anix/.git"'|"test -e \$HOME/.config/anix/.git") [[ -e $mac/.config/anix/.git ]]; exit ;;
+  'test -e "$HOME/.config/anix-config/.git"'|"test -e \$HOME/.config/anix-config/.git") [[ -e $mac/.config/anix-config/.git ]]; exit ;;
   "cat /etc/ssh/ssh_host_ed25519_key.pub") cat "$msys/etc/ssh/ssh_host_ed25519_key.pub"; exit 0 ;;
   *"base64 -w0 /etc/ssh/ssh_host_ed25519_key.pub"*)
     base64 <"$msys/etc/ssh/ssh_host_ed25519_key.pub" | tr -d '\n'

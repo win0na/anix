@@ -16,12 +16,13 @@ Validate the repository without installing anything:
   - run bash -n and shellcheck on install.sh
   - parse install.ps1 with pwsh
   - run the brew-shim Rust tests
-  - run the anix-cli Rust tests
+  - run the anix Rust tests
   - compare docs/reference.md with `anix help --markdown`
   - check README.md and docs/*.md against the budgets in docs/writing.md
   - check README.md and docs/*.md with Vale at error level
-  - run the opencode-dcp-fix Node tests
+  - check the opencode-dcp-fix Node tests
   - run the OpenCode Rex plugin tests in tests/opencode
+  - check the anix-ios C header against the Rust exports
   - syntax-check and shellcheck the Darwin activation fragments
   - run the apw adapter self-test through the CLI
   - run typos over the repository when typos is on PATH
@@ -32,7 +33,7 @@ Validate the repository without installing anything:
   `./tests/e2e/run.sh tests/e2e/cli.bats tests/e2e/mac.bats`.
 
 Options:
-  --fast       Run only the brew-shim and anix-cli cargo tests and both Node
+  --fast       Run only the brew-shim and anix cargo tests and both Node
                suites. Skips the system evaluations, the docs drift, budget and
                voice checks, shell and PowerShell lint, typos, the apw self-test,
                and all e2e tests.
@@ -105,9 +106,9 @@ if (( fast )); then
   echo "==> fast: cargo test pkgs/brew-shim"
   cargo_cli test --quiet --manifest-path "$repo_root/pkgs/brew-shim/Cargo.toml" ||
     fail "brew-shim tests failed"
-  echo "==> fast: cargo test pkgs/anix-cli"
-  cargo_cli test --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" ||
-    fail "anix-cli tests failed"
+  echo "==> fast: cargo test anix"
+  cargo_cli test --quiet --manifest-path "$repo_root/Cargo.toml" --workspace -- --test-threads=1 ||
+    fail "anix tests failed"
 
   echo "==> fast: node tests"
   if command -v node >/dev/null 2>&1; then
@@ -442,7 +443,7 @@ jq_cli -r '.anix.resolvedDns[]' "$values_on" >"$tmp_dir/dns.json" ||
   fail "could not evaluate the flags-on resolved DNS"
 grep -q '10.255.255.254' "$tmp_dir/dns.json" ||
   fail "flags-on anix does not use the WSL DNS-tunnelling gateway"
-grep -Eq '^const HOSTNAME: &str = "rex-amac";$' "$repo_root/pkgs/anix-cli/src/rex_mac.rs" ||
+grep -Eq '^const HOSTNAME: &str = "rex-amac";$' "$repo_root/crates/anix/src/rex_mac.rs" ||
   fail "rex_mac HOSTNAME is not rex-amac"
 [[ $(jq_cli -r '.anix.rex.allowAnonymous' "$values_on") == false ]] ||
   fail "flags-on anix allows anonymous Rex clients"
@@ -618,7 +619,7 @@ done
 
 echo "==> host.toml key list"
 allowed=$(sed -n '/allowed = \[/,/\];/p' "$repo_root/flake.nix")
-struct=$(sed -n '/pub struct HostFlags/,/^}/p' "$repo_root/pkgs/anix-cli/src/host.rs")
+struct=$(sed -n '/pub struct HostFlags/,/^}/p' "$repo_root/crates/anix/src/host.rs")
 [[ -n $allowed && -n $struct ]] || fail "could not read the host flag definitions"
 for key in tailscale rex; do
   grep -q "\"$key\"" <<<"$allowed" ||
@@ -630,7 +631,7 @@ done
 echo "==> Rex build number"
 rex_build=$(sed -n 's/.*version = ".*-\([0-9][0-9]*\)";/\1/p' "$repo_root/pkgs/rex-app/default.nix" | head -n 1)
 [[ -n $rex_build ]] || fail "could not read the pinned Rex build from pkgs/rex-app/default.nix"
-grep -Eq "const MIN_VERSION: u(32|64) = $rex_build;" "$repo_root/pkgs/anix-cli/src/rex_mac.rs" ||
+grep -Eq "const MIN_VERSION: u(32|64) = $rex_build;" "$repo_root/crates/anix/src/rex_mac.rs" ||
   fail "pkgs/rex-app is build $rex_build but MIN_VERSION does not match"
 
 check_fragment() {
@@ -818,6 +819,9 @@ while IFS= read -r -d '' file; do
   fi
 done < <(find "$repo_root/scripts" -maxdepth 2 -type f ! -name '*.ps1' ! -name '*.nix' -print0)
 
+echo "==> ffi header"
+bash "$repo_root/scripts/check-ffi.sh" || fail "the anix-ios C header drifted from the Rust exports"
+
 echo "==> bash -n install.sh"
 bash -n "$repo_root/install.sh" || fail "syntax error in install.sh"
 
@@ -878,9 +882,9 @@ grep -Fq "if (\$NoTailscale) { \$install += '--no-tailscale' }" "$repo_root/inst
 grep -Fq '$installEnv += "ANIX_TAILSCALE_KEY_FILE=' "$repo_root/install.ps1" ||
   fail "install.ps1 drops -AuthKeyFile from the install command"
 image_url=$(grep -o 'https://github.com/nix-community/NixOS-WSL/releases/download/[^"]*' \
-  "$repo_root/pkgs/anix-cli/src/wsl.rs" | head -1 || true)
+  "$repo_root/crates/anix/src/wsl.rs" | head -1 || true)
 image_sha=$(sed -n 's/.*const IMAGE_SHA: &str = "\([0-9a-f]*\)".*/\1/p' \
-  "$repo_root/pkgs/anix-cli/src/wsl.rs" || true)
+  "$repo_root/crates/anix/src/wsl.rs" || true)
 [[ -n $image_url && -n $image_sha ]] || fail "wsl.rs image pin is missing"
 grep -Fq "$image_url" "$repo_root/install.ps1" ||
   fail "install.ps1 image URL drifts from wsl.rs"
@@ -895,12 +899,12 @@ echo "==> cargo test pkgs/brew-shim"
 cargo_cli test --quiet --manifest-path "$repo_root/pkgs/brew-shim/Cargo.toml" ||
   fail "brew-shim tests failed"
 
-echo "==> cargo test pkgs/anix-cli"
-cargo_cli test --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" ||
-  fail "anix-cli tests failed"
+echo "==> cargo test anix"
+cargo_cli test --quiet --manifest-path "$repo_root/Cargo.toml" --workspace -- --test-threads=1 ||
+  fail "anix tests failed"
 
 echo "==> docs/reference.md command block"
-cargo_cli run --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" -- help --markdown >"$tmp_dir/reference.generated" ||
+cargo_cli run --quiet --manifest-path "$repo_root/Cargo.toml" -p anix -- help --markdown >"$tmp_dir/reference.generated" ||
   fail "anix help --markdown failed"
 sed -n '/<!-- cli:start -->/,/<!-- cli:end -->/p' "$repo_root/docs/reference.md" |
   sed '1d;$d' | grep -v '^$' >"$tmp_dir/reference.embedded"
@@ -909,6 +913,8 @@ diff -u "$tmp_dir/reference.embedded" "$tmp_dir/reference.generated.trim" ||
   fail "docs/reference.md drifted; replace the cli block with anix help --markdown"
 
 echo "==> docs budgets"
+# docs/ios-rescope-plan.md is an active working plan with no budget entry;
+# the Vale voice gate and typo checks still cover it.
 while read -r doc max_lines max_words; do
   [ -n "$doc" ] || continue
   actual_lines=$(wc -l <"$repo_root/$doc")
@@ -920,6 +926,7 @@ README.md 60 300
 docs/install.md 70 450
 docs/operate.md 85 500
 docs/herdr.md 75 450
+docs/ios.md 85 480
 docs/troubleshooting.md 115 660
 docs/how-it-works.md 190 1350
 docs/rex.md 140 950
@@ -971,7 +978,7 @@ else
 fi
 
 echo "==> apw adapter self-test"
-cargo_cli run --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" -- apw self-test ||
+cargo_cli run --quiet --manifest-path "$repo_root/Cargo.toml" -p anix -- apw self-test ||
   fail "apw adapter self-test failed"
 
 echo "==> typos"

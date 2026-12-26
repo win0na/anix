@@ -1,7 +1,8 @@
 # Operate
 
-Run these from the checkout at `~/.config/anix`. [Reference](reference.md) has
-flags and exit codes, and [How it works](how-it-works.md) has the behavior
+Run these from the config checkout, `~/.config/anix-config` unless
+`--config-dir` or `ANIX_CONFIG_DIR` says otherwise. [Reference](reference.md)
+has flags and exit codes, and [How it works](how-it-works.md) has the behavior
 behind each command.
 
 ## Rebuild
@@ -31,9 +32,10 @@ Rebuild both hosts after you change `local/anix.toml` or a shared module.
 
 ## iOS
 
-- `anix ios` runs on the Mac only; run `anix ios doctor` there to check Xcode
-  and the simulator runtimes.
-- [iOS](ios.md) covers builds, tests, launches, screenshots, and devices.
+- `anix dev` runs the local gate and the GitHub Actions helpers on Linux or
+  macOS.
+- `anix ios` manages devices, apps, and the config repository.
+- [iOS](ios.md) covers both command groups, the JSON envelope, and exit codes.
 
 ## Services
 

@@ -1,0 +1,61 @@
+# The committed host manifest. Each [[hosts]] entry is self-contained and the
+# [hosts.deploy] table that follows configures it. An optional gitignored
+# local/inventory.toml merges over this file. Rename the atemplate-* examples
+# to your own hosts.
+version = 1
+
+# Secrets are optional. Once a host has a key, add its tracked sops file to
+# .sops.yaml and list it here, for example:
+#   secrets = ["secrets/<host>.yaml"]
+
+[[hosts]]
+name = "atemplate-nixos"
+class = "nixos"
+system = "x86_64-linux"
+roles = ["dev", "desktop"]
+tags = ["template"]
+modules = ["base", "desktop"]
+
+[hosts.deploy]
+transport = "ssh"
+port = 22
+user = "anix"
+
+[[hosts]]
+name = "atemplate-wsl"
+class = "nixos-wsl"
+system = "x86_64-linux"
+roles = ["dev", "wsl"]
+tags = ["template"]
+modules = ["base", "dev"]
+
+[hosts.deploy]
+transport = "ssh"
+port = 4597
+
+[[hosts]]
+name = "atemplate-darwin"
+class = "darwin"
+system = "aarch64-darwin"
+roles = ["desktop"]
+tags = ["template"]
+modules = ["base", "desktop"]
+
+[hosts.deploy]
+transport = "ssh"
+user = "anix"
+
+[[hosts]]
+name = "atemplate-ios"
+class = "ios"
+system = "aarch64-linux"
+roles = ["ios-userland"]
+tags = ["template"]
+modules = ["base", "ios-userland"]
+
+[[hosts]]
+name = "atemplate-windows"
+class = "windows"
+roles = ["tailscale-endpoint"]
+tags = ["template"]
+modules = []

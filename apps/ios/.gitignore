@@ -1,0 +1,12 @@
+# XcodeGen output
+*.xcodeproj
+
+# Xcode build output
+DerivedData/
+build/
+*.xcresult
+xcuserdata/
+
+# Rust static libraries staged by CI
+RustLib/*.a
+RustLib/*.dylib

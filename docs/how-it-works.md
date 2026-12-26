@@ -1,32 +1,33 @@
 # How it works
 
 This page holds the behavior behind the task pages. [Reference](reference.md)
-has flags, paths, and exit codes, and [Rex](rex.md) has Rex's service, app, and
+has flags, paths, and exit codes; [Rex](rex.md) has Rex's service, app, and
 OpenCode hooks.
 
 ## Install and first switch
 
 ### Shell installer
 
-`install.sh` runs on Linux, WSL, and macOS. It refuses root, because sudo would
-put the checkout, keys, and secrets under `/root`. It stops on plain Linux
-without `/etc/NIXOS` and on WSL1 before Nix runs, and on WSL2 without systemd.
+`install.sh` runs on Linux, WSL, and macOS. It refuses root: sudo would put the
+checkout, keys, and secrets under `/root`. It stops on plain Linux without
+`/etc/NIXOS`, on WSL1 before Nix runs, and on WSL2 without systemd.
 On macOS it installs the Command Line Tools when they are missing.
 
 It finds Nix on `PATH` or in the three profile locations, and installs it with
-the anix cachix substituter when missing. It strips any `#...` from `ANIX_FLAKE`
-and runs `nix run "$flake#anix" -- install`.
+the cachix substituter when missing. It clones the config repository from
+`ANIX_CONFIG_REPO` (or `--config-repo`) and runs `nix run "$checkout#anix" --
+install`. `ANIX_FLAKE` remains a deprecated override.
 
 ### CLI install
 
 `anix install` repeats the root and platform checks. On Ubuntu WSL it checks
-interop before Nix and exits 3 when interop is not elevated. A bare NixOS
-refuses, because only NixOS-WSL is supported.
+interop before Nix, exiting 3 when interop is not elevated. A bare NixOS
+refuses; only NixOS-WSL is supported.
 
-The checkout is `~/.config/anix`. `ANIX_ROOT` wins when it looks like a
-checkout. The command writes `local/host.toml` with the host flags, then
-`local/anix.toml` atomically with mode 0600, where Linux reads `cfg.anix` and
-macOS reads `cfg.amac`. On WSL it checks `.wslconfig` before the switch and
+The checkout is `~/.config/anix-config`, or `ANIX_CONFIG_DIR`/`--config-dir`.
+`ANIX_ROOT` wins when it looks like a checkout. The command writes
+`local/host.toml` with the host flags, then `local/anix.toml` atomically with
+mode 0600, where Linux reads `cfg.anix` and macOS `cfg.amac`. On WSL it checks `.wslconfig` before the switch and
 stops at exit 3 when `wsl --shutdown` is needed.
 
 The guided path detects the user and time zone, defaults the project root and
@@ -38,8 +39,8 @@ one WSL tolerates, such as `getty@tty1` or `nfs-server`. On a Mac the switch
 uses `amac` or `amac-intel`. The first Mac switch moves six `/etc` files aside
 as `.before-nix-darwin`, then runs nix-darwin 26.05's `darwin-rebuild switch`.
 
-Install offers `anix mac` unless `--no-mac` or a dry run. With `--yes` and no
-stored password it warns and skips the Mac.
+Install offers `anix mac` unless `--no-mac` or dry run. With `--yes` and no
+stored password, it warns and skips.
 
 ### Windows installer
 

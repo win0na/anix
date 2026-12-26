@@ -146,11 +146,11 @@ mac() {
   # the existing-checkout-without-host.toml test below.
   printf 'tailscale = true\nrex = false\n' >local/host.toml
   printf '{"version":1,"hostname":"source-rex"}\n' >local/rex-enrol.json
-  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local" \
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix-config/local" \
     "$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin"
-  printf 'tailscale = false\nrex = true\n' >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  printf 'tailscale = false\nrex = true\n' >"$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
   printf '{"version":1,"hostname":"rex-amac","attempts":2}\n' \
-    >"$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json"
+    >"$ANIX_E2E_MAC_HOME/.config/anix-config/local/rex-enrol.json"
   cat >"$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin/anix" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>"$ANIX_E2E_MAC_HOME/anix-calls.log"
@@ -165,36 +165,36 @@ EOF
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "Mac host flags preserved"
   assert_contains "$output" "Mac Rex enrolment state preserved"
-  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = $'tailscale = false\nrex = true' ]
-  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json")" = '{"version":1,"hostname":"rex-amac","attempts":2}' ]
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml")" = $'tailscale = false\nrex = true' ]
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix-config/local/rex-enrol.json")" = '{"version":1,"hostname":"rex-amac","attempts":2}' ]
   grep -q '^rex repair --login$' "$ANIX_E2E_MAC_HOME/anix-calls.log"
 }
 
 @test "an external symlinked Mac host.toml survives as a symlink" {
-  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local" \
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix-config/local" \
     "$ANIX_E2E_MAC_HOME/dotfiles"
   printf 'tailscale = false\nrex = true\n' \
     >"$ANIX_E2E_MAC_HOME/dotfiles/host.toml"
   ln -s "$ANIX_E2E_MAC_HOME/dotfiles/host.toml" \
-    "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+    "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
   run mac --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  [ -L "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
-  [ "$(readlink "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = \
+  [ -L "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml" ]
+  [ "$(readlink "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml")" = \
     "$ANIX_E2E_MAC_HOME/dotfiles/host.toml" ]
-  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = \
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml")" = \
     $'tailscale = false\nrex = true' ]
 }
 
 @test "a symlink into the old checkout becomes a regular host.toml" {
-  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix-config/local"
   printf 'tailscale = false\nrex = true\n' \
-    >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.local"
-  ln -s host.local "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+    >"$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.local"
+  ln -s host.local "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
   run mac --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  [ ! -L "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
-  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = \
+  [ ! -L "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml" ]
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml")" = \
     $'tailscale = false\nrex = true' ]
 }
 
@@ -203,16 +203,16 @@ EOF
   # the tar excludes and the pre-switch recipient update.
   printf 'tailscale = true\nrex = false\n' >local/host.toml
   printf '{"version":1,"hostname":"source-rex"}\n' >local/rex-enrol.json
-  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix-config/local"
   printf 'tailscale = false\nrex = true\n' \
-    >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+    >"$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
   printf '{"version":1,"hostname":"rex-amac","attempts":2}\n' \
-    >"$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json"
+    >"$ANIX_E2E_MAC_HOME/.config/anix-config/local/rex-enrol.json"
   run "$ANIX_CLI" rebuild amac
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = \
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml")" = \
     $'tailscale = false\nrex = true' ]
-  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json")" = \
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix-config/local/rex-enrol.json")" = \
     '{"version":1,"hostname":"rex-amac","attempts":2}' ]
   recipient=$(ssh-to-age <"$ANIX_E2E_MAC_SYSTEM/etc/ssh/ssh_host_ed25519_key.pub")
   grep -q "$recipient" local/.sops.yaml
@@ -296,52 +296,52 @@ EOF
   # The exclusion matters here: an existing Mac with no host.toml must not
   # inherit the source checkout's true/true file.
   printf 'tailscale = true\nrex = true\n' >local/host.toml
-  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix-config/local"
   run mac --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  [[ ! -e "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]]
+  [[ ! -e "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml" ]]
 }
 
 @test "an empty Mac host.toml survives as empty" {
-  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
-  : >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix-config/local"
+  : >"$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
   run mac --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  [ -f "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
-  [ ! -s "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
+  [ -f "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml" ]
+  [ ! -s "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml" ]
 }
 
 @test "a fresh Mac seeds both host flags" {
-  rm -rf "$ANIX_E2E_MAC_HOME/.config/anix"
+  rm -rf "$ANIX_E2E_MAC_HOME/.config/anix-config"
   run mac --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "Mac host flags seeded"
-  [ -f "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
-  grep -q '^tailscale = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
-  grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  [ -f "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml" ]
+  grep -q '^tailscale = true$' "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
+  grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
 }
 
 @test "an empty Mac config directory still seeds both host flags" {
-  rm -rf "$ANIX_E2E_MAC_HOME/.config/anix"
-  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix"
+  rm -rf "$ANIX_E2E_MAC_HOME/.config/anix-config"
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix-config"
   run mac --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "Mac host flags seeded"
-  [ -f "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
-  grep -q '^tailscale = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
-  grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  [ -f "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml" ]
+  grep -q '^tailscale = true$' "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
+  grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
 }
 
 @test "--minimal seeds both host flags off and skips the service bring-up" {
-  rm -rf "$ANIX_E2E_MAC_HOME/.config/anix"
+  rm -rf "$ANIX_E2E_MAC_HOME/.config/anix-config"
   rm -f "$ANIX_E2E_MAC_HOME/anix-calls.log"
-  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix"
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix-config"
   run mac --yes --minimal
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "minimal first switch"
-  [ -f "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml" ]
-  grep -q '^tailscale = false$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
-  grep -q '^rex = false$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  [ -f "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml" ]
+  grep -q '^tailscale = false$' "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
+  grep -q '^rex = false$' "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
   if [ -f "$ANIX_E2E_MAC_HOME/anix-calls.log" ]; then
     ! grep -q 'tailscale enable' "$ANIX_E2E_MAC_HOME/anix-calls.log"
     ! grep -q 'rex repair' "$ANIX_E2E_MAC_HOME/anix-calls.log"
@@ -349,17 +349,17 @@ EOF
 }
 
 @test "--minimal overrides an existing host.toml" {
-  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix-config/local"
   printf 'tailscale = true\nrex = true\n' \
-    >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+    >"$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
   run mac --yes --minimal
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  grep -q '^tailscale = false$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
-  grep -q '^rex = false$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  grep -q '^tailscale = false$' "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
+  grep -q '^rex = false$' "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
 }
 
 @test "a fresh Mac brings up host Tailscale and Rex after the first switch" {
-  rm -rf "$ANIX_E2E_MAC_HOME/.config/anix"
+  rm -rf "$ANIX_E2E_MAC_HOME/.config/anix-config"
   mkdir -p "$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin"
   cat >"$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin/anix" <<'EOF'
 #!/bin/sh
@@ -369,28 +369,28 @@ EOF
   chmod +x "$ANIX_E2E_PROFILE_ROOT/etc/profiles/per-user/$E2E_USER/bin/anix"
   run "$ANIX_CLI" mac --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  grep -q '^tailscale = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
-  grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  grep -q '^tailscale = true$' "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
+  grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
   grep -q '^no-switch=1 tailscale enable$' "$ANIX_E2E_MAC_HOME/anix-calls.log"
   grep -q '^no-switch= rex repair --login$' "$ANIX_E2E_MAC_HOME/anix-calls.log"
 }
 
 @test "a stuck Rex agent stops before the checkout swap" {
   export ANIX_E2E_LAUNCHCTL_STUCK=1
-  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix-config/local"
   printf 'tailscale = false\nrex = true\n' \
-    >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+    >"$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
   printf '{"version":1,"hostname":"rex-amac","attempts":2}\n' \
-    >"$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json"
+    >"$ANIX_E2E_MAC_HOME/.config/anix-config/local/rex-enrol.json"
   run mac --yes
   [ "$status" -ne 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "could not stop the Rex LaunchAgents"
-  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml")" = \
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml")" = \
     $'tailscale = false\nrex = true' ]
-  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix/local/rex-enrol.json")" = \
+  [ "$(cat "$ANIX_E2E_MAC_HOME/.config/anix-config/local/rex-enrol.json")" = \
     '{"version":1,"hostname":"rex-amac","attempts":2}' ]
-  [[ ! -e "$ANIX_E2E_MAC_HOME/.config/anix.new" ]]
-  [[ -z $(compgen -G "$ANIX_E2E_MAC_HOME/.config/anix.bak.*" || true) ]]
+  [[ ! -e "$ANIX_E2E_MAC_HOME/.config/anix-config.new" ]]
+  [[ -z $(compgen -G "$ANIX_E2E_MAC_HOME/.config/anix-config.bak.*" || true) ]]
 }
 
 @test "a dry run prints the plan without keys or secrets" {
@@ -400,13 +400,13 @@ EOF
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "Mac host amac, user $E2E_USER"
   assert_contains "$output" "enable Screen Sharing"
-  [[ ! -e "$ANIX_E2E_MAC_HOME/.config/anix" ]]
+  [[ ! -e "$ANIX_E2E_MAC_HOME/.config/anix-config" ]]
 }
 
 @test "a failed local flag parse reloads the Rex agents" {
-  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local" \
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix-config/local" \
     "$ANIX_E2E_MAC_HOME/Library/LaunchAgents"
-  printf 'not a flag = true\n' >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  printf 'not a flag = true\n' >"$ANIX_E2E_MAC_HOME/.config/anix-config/local/host.toml"
   touch "$ANIX_E2E_MAC_HOME/Library/LaunchAgents/anix-rex-login.plist" \
     "$ANIX_E2E_MAC_HOME/Library/LaunchAgents/anix-rex-retry.plist"
   run mac --yes
