@@ -9,6 +9,7 @@
   "permissions": {
     "fs.read": ["~/.cache/anix/ttt"],
     "fs.write": ["~/.cache/anix/ttt"],
+    "network.rpc": ["unix:~/.cache/anix/ttt/rex-diff/rpc.sock"],
     "system.env": true
   }
 }

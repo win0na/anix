@@ -9,12 +9,18 @@
 -- pause, and a tree that closes is rebuilt while an agent is still in the
 -- window. A window whose tree the person hid with ttt_sidebar carries a
 -- `no-tree` marker in its runtime directory; the daemon leaves that tree
--- alone.
+-- alone. On servers with block plugins the custom Tree block owns the tree, so
+-- this script never rebuilds frex Files; old servers keep the rebuild.
 --
 -- Run with: rex do --all --autostart=false /etc/rex/ttt.lua on Linux, or the
 -- generated store path on the Mac.
 
 local lib = dofile("@rexTttLib@")
+
+-- Preview servers expose rex.plugin and own the file tree through the block
+-- plugin's Tree. Older servers (the stable macOS app and 1.0.1 CLI) have no
+-- rex.plugin and keep the frex Files tree rebuild below.
+local HAS_BLOCK_PLUGINS = rex.plugin ~= nil and rex.plugin ~= false
 
 local FREX_PYTHON = "@frexPython@"
 local FREX_TREE = "@frexTree@"
@@ -121,6 +127,12 @@ end
 -- keeps the oldest Files pane and closes the rest; a close made here belongs to
 -- that repair, not to the tree dying, so mark it before the event can arrive.
 local function dedupe_files(session_id, window)
+  -- On a server with block plugins the daemon no longer manages frex Files.
+  -- Leave any tree created by legacy ttt_ide alone instead of deduping or
+  -- closing it from a background tick.
+  if HAS_BLOCK_PLUGINS then
+    return 0
+  end
   local count, err, ids = lib.dedupe_files(session_id, window)
   local key = key_of(session_id, window.id)
   for _, block_id in ipairs(ids or {}) do
@@ -160,7 +172,7 @@ local function close_stale_viewer(session_id, window)
   local remaining = #lib.visible(window)
   local closed_any = false
   for _, block in ipairs(lib.visible(window)) do
-    if block.label == VIEWER then
+    if block.label == VIEWER and not lib.is_block_viewer(block) then
       local process = lib.process(session_id, block.block_id)
       if lib.dead_pane(process) then
         if remaining <= 1 then
@@ -230,6 +242,11 @@ end
 -- one. A tree whose process cannot be read, or whose program is not a tree.py,
 -- is left alone.
 local function replace_stale_tree(session_id, window)
+  -- frex is not the window's tree on a block-plugin server. Do not close a
+  -- legacy frex tree the person opened with the rollback action.
+  if HAS_BLOCK_PLUGINS then
+    return false
+  end
   local key = key_of(session_id, window.id)
   local remaining = #lib.visible(window)
   for _, block in ipairs(lib.visible(window)) do
@@ -317,6 +334,21 @@ end
 
 local function rebuild_tree(session_id, window)
   local key = key_of(session_id, window.id)
+
+  -- On a server with block plugins the custom Tree block owns the tree. Never
+  -- rebuild frex Files here: opening or closing Tree must not respawn frex
+  -- beside it. Note a live custom Tree only so block_closed bookkeeping has
+  -- the same latch, and keep the ttt share and labels above working.
+  if HAS_BLOCK_PLUGINS then
+    local custom = lib.find(lib.visible(window), lib.is_block_tree)
+    if custom then
+      trees[key] = { block_id = custom.block_id, session_id = session_id, window_id = window.id }
+    elseif trees[key] then
+      trees[key] = nil
+    end
+    clear_retry(key)
+    return
+  end
 
   local cwd, agent = agent_cwd(session_id, window)
   if not agent then

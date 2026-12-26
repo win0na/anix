@@ -9,6 +9,8 @@ local M = {}
 M.SHELL = "com.superlogical.terminal.shell"
 M.TERMINAL = "com.superlogical.terminal"
 M.FILES = "Files"
+M.TREE_CREATOR = "com.winona.anix.tree"
+M.VIEWER_CREATOR = "com.winona.anix.viewer"
 M.TTT_PREFIX = "ttt · "
 M.AGENT_PREFIX = "agent · "
 
@@ -95,6 +97,16 @@ end
 
 function M.is_files(block)
   return block ~= nil and block.label == M.FILES
+end
+
+-- The custom block plugin's Tree is identified by its creator, not its label,
+-- so a restored or relabelled pane still counts as the window's tree.
+function M.is_block_tree(block)
+  return block ~= nil and block.creator_name == M.TREE_CREATOR
+end
+
+function M.is_block_viewer(block)
+  return block ~= nil and block.creator_name == M.VIEWER_CREATOR
 end
 
 -- A label survives a restart; the process does not. Rex restores a pane whose

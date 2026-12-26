@@ -1,4 +1,4 @@
-{ lib, rustPlatform }:
+{ lib, rustPlatform, git }:
 
 rustPlatform.buildRustPackage {
   pname = "rex-anix-blocks";
@@ -11,6 +11,8 @@ rustPlatform.buildRustPackage {
       && builtins.baseNameOf (toString path) != "target";
   };
   cargoLock.lockFile = ./Cargo.lock;
+
+  nativeCheckInputs = [ git ];
 
   meta = with lib; {
     description = "Rex block plugin for anix: tree, viewer, and opener proxy";
