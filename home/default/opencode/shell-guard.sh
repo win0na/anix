@@ -92,44 +92,17 @@ cgroup_path_is_opencode() {
   return 1
 }
 
-# Own processes sharing a live opencode/opencode-pty cgroup even after the
-# environment markers and ancestor chain disappear.
+# Own processes in the dedicated OpenCode service cgroup after the
+# environment markers and ancestor chain disappear. Shared terminal/TUI
+# cgroups are not owned even when an opencode client runs in them.
 has_opencode_cgroup() {
-  local pid="$1" path live_pid live_comm live_exe live_path
-  local -a target_paths=()
+  local pid="$1" path
   while IFS= read -r path; do
     [ -n "$path" ] || continue
-    target_paths+=("$path")
-  done < <(process_cgroup_paths "$pid")
-  if [ "${#target_paths[@]}" -eq 0 ]; then
-    return 1
-  fi
-  for path in "${target_paths[@]}"; do
     if cgroup_path_is_opencode "$path"; then
       return 0
     fi
-  done
-  for live_pid in /proc/[0-9]*; do
-    live_pid="${live_pid#/proc/}"
-    live_comm="$(cat "/proc/$live_pid/comm" 2>/dev/null || true)"
-    case "$live_comm" in
-    opencode | opencode-pty) ;;
-    *)
-      live_exe="$(readlink "/proc/$live_pid/exe" 2>/dev/null || true)"
-      case "$live_exe" in
-      *"/opencode/bin/opencode"* | *"opencode-pty"*) ;;
-      *) continue ;;
-      esac
-      ;;
-    esac
-    while IFS= read -r live_path; do
-      for path in "${target_paths[@]}"; do
-        if [ "$live_path" = "$path" ]; then
-          return 0
-        fi
-      done
-    done < <(process_cgroup_paths "$live_pid")
-  done
+  done < <(process_cgroup_paths "$pid")
   return 1
 }
 
@@ -150,12 +123,103 @@ grep_directories_recurse() {
   is_prefix_of "$value" "recurse"
 }
 
+# GNU grep long options as name:alias-group:kind where kind is noarg,
+# opt (optional arg, only via =), arg (required arg), dir (required arg with
+# recurse value semantics), or rec (recursive). Aliases sharing a getopt value
+# (color/colour, fixed-regexp/fixed-strings, quiet/silent) form one group so
+# prefixes matching only that group remain unambiguous.
+grep_long_options=(
+  "after-context:after-context:arg"
+  "basic-regexp:basic-regexp:noarg"
+  "before-context:before-context:arg"
+  "binary:binary:noarg"
+  "binary-files:binary-files:arg"
+  "byte-offset:byte-offset:noarg"
+  "color:color:opt"
+  "colour:color:opt"
+  "context:context:arg"
+  "count:count:noarg"
+  "dereference-recursive:dereference-recursive:rec"
+  "devices:devices:arg"
+  "directories:directories:dir"
+  "exclude:exclude:arg"
+  "exclude-dir:exclude-dir:arg"
+  "exclude-from:exclude-from:arg"
+  "extended-regexp:extended-regexp:noarg"
+  "file:file:arg"
+  "files-with-matches:files-with-matches:noarg"
+  "files-without-match:files-without-match:noarg"
+  "fixed-regexp:fixed:noarg"
+  "fixed-strings:fixed:noarg"
+  "group-separator:group-separator:arg"
+  "help:help:noarg"
+  "ignore-case:ignore-case:noarg"
+  "include:include:arg"
+  "initial-tab:initial-tab:noarg"
+  "invert-match:invert-match:noarg"
+  "label:label:arg"
+  "line-buffered:line-buffered:noarg"
+  "line-number:line-number:noarg"
+  "line-regexp:line-regexp:noarg"
+  "max-count:max-count:arg"
+  "no-filename:no-filename:noarg"
+  "no-group-separator:no-group-separator:noarg"
+  "no-ignore-case:no-ignore-case:noarg"
+  "no-messages:no-messages:noarg"
+  "null:null:noarg"
+  "null-data:null-data:noarg"
+  "only-matching:only-matching:noarg"
+  "perl-regexp:perl-regexp:noarg"
+  "quiet:quiet:noarg"
+  "recursive:recursive:rec"
+  "regexp:regexp:arg"
+  "silent:quiet:noarg"
+  "text:text:noarg"
+  "version:version:noarg"
+  "with-filename:with-filename:noarg"
+  "word-regexp:word-regexp:noarg"
+)
+
+# Resolve an exact long option or an unambiguous GNU getopt prefix to its
+# kind. Ambiguous or unknown names return failure (fail safe: no recursion).
+grep_resolve_long_option() {
+  local optname="$1" entry name rest group kind count=0
+  local matched_group="" first_kind=""
+  for entry in "${grep_long_options[@]}"; do
+    name="${entry%%:*}"
+    if [ "$name" = "$optname" ]; then
+      printf '%s\n' "${entry##*:}"
+      return 0
+    fi
+  done
+  for entry in "${grep_long_options[@]}"; do
+    name="${entry%%:*}"
+    case "$name" in
+    "$optname"*) ;;
+    *) continue ;;
+    esac
+    rest="${entry#*:}"
+    group="${rest%%:*}"
+    kind="${entry##*:}"
+    if [ "$count" -eq 0 ]; then
+      matched_group="$group"
+      first_kind="$kind"
+      count=1
+    elif [ "$group" != "$matched_group" ]; then
+      return 1
+    fi
+  done
+  [ "$count" -gt 0 ] || return 1
+  printf '%s\n' "$first_kind"
+  return 0
+}
+
 # Parse GNU grep/egrep/fgrep options before --. Recursive flags in a short
 # cluster or as long options (including GNU getopt long-option prefixes)
 # count; option arguments are skipped so patterns such as -e -r do not match.
 grep_is_recursive() {
   local -a args=("$@")
-  local i=0 arg name optname value has_value rest short j
+  local i=0 arg name optname value has_value rest short j resolved
   while [ "$i" -lt "${#args[@]}" ]; do
     arg="${args[$i]}"
     case "$arg" in
@@ -169,18 +233,15 @@ grep_is_recursive() {
       case "$arg" in
       *=*) has_value=1 ;;
       esac
-      # Unique GNU getopt prefixes: --rec.. -> --recursive (min 3),
-      # --der.. -> --dereference-recursive (min 3), --di.. ->
-      # --directories (min 2); shorter prefixes are ambiguous.
-      if [ "${#optname}" -ge 3 ]; then
-        if is_prefix_of "$optname" "recursive" ||
-          is_prefix_of "$optname" "dereference-recursive"; then
-          if [ "$has_value" -eq 0 ]; then
-            return 0
-          fi
+      resolved="$(grep_resolve_long_option "$optname" 2>/dev/null || true)"
+      case "$resolved" in
+      rec)
+        if [ "$has_value" -eq 1 ]; then
+          return 1
         fi
-      fi
-      if [ "${#optname}" -ge 2 ] && is_prefix_of "$optname" "directories"; then
+        return 0
+        ;;
+      dir)
         if [ "$has_value" -eq 1 ]; then
           value="${arg#*=}"
           if grep_directories_recurse "$value"; then
@@ -193,13 +254,15 @@ grep_is_recursive() {
             return 0
           fi
         fi
-      fi
-      case "$name" in
-      --regexp | --file | --max-count | --after-context | --before-context | --context | --devices | --include | --exclude | --exclude-dir | --exclude-from | --label | --binary-files | --group-separator)
-        case "$arg" in
-        *=*) ;;
-        *) i=$((i + 1)) ;;
-        esac
+        ;;
+      arg)
+        if [ "$has_value" -eq 0 ]; then
+          i=$((i + 1))
+        fi
+        ;;
+      noarg | opt) ;;
+      *)
+        return 1
         ;;
       esac
       ;;
