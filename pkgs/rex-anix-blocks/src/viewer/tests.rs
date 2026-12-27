@@ -2127,25 +2127,32 @@
             rex_block::ratatui::layout::Rect::new(0, 2, 80, 21)
         );
         assert_eq!((picture.width, picture.height), (640, 336));
-        let frame = pane.call("current_file", json!({})).unwrap()["frame"].clone();
 
         pane.key("2");
         pane.wait(|pane| {
             pane.call("current_file", json!({}))
                 .is_ok_and(|current| current["tab_index"] == 1 && current["image"] == false)
         });
-        assert!(pane.picture().is_none());
+        pane.wait(|pane| pane.picture().is_none());
         pane.wait_for("notes");
         std::thread::sleep(std::time::Duration::from_millis(700));
+        assert!(pane.picture().is_none());
 
         pane.key("1");
         let current = wait_current(&pane, |current| {
-            current["tab_index"] == 0 && current["image"] == true && current["rendered"] == true
+            current["tab_index"] == 0
+                && current["image"] == true
+                && current["rendered"] == true
+                && current["frame"] == 0
         });
-        assert_eq!(current["frame"], frame, "frame advanced while inactive");
-        pane.wait(|pane| {
-            pane.call("current_file", json!({}))
-                .is_ok_and(|current| current["frame"] != frame)
+        assert_eq!(
+            current["frame"], 0,
+            "returning to an inactive tab must start from frame 0"
+        );
+        wait_current(&pane, |current| {
+            current["tab_index"] == 0
+                && current["rendered"] == true
+                && current["frame"] != 0
         });
         let _ = rex;
     }

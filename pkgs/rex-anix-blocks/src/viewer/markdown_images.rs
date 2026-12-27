@@ -130,6 +130,30 @@ fn authority_has_host_marker(authority: &str) -> bool {
     authority.contains('.') || authority.contains('[') || authority.contains(']')
 }
 
+fn authority_is_safe_host_port(authority: &str) -> bool {
+    if authority.starts_with('[') {
+        let Some(close) = authority.find(']') else {
+            return false;
+        };
+        let rest = &authority[close + 1..];
+        return rest.is_empty()
+            || rest.strip_prefix(':').is_some_and(|port| {
+                !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit())
+            });
+    }
+    if !authority_has_host_marker(authority) {
+        return false;
+    }
+    match authority.rsplit_once(':') {
+        None => true,
+        Some((host, port)) => {
+            !host.is_empty()
+                && !port.is_empty()
+                && port.chars().all(|ch| ch.is_ascii_digit())
+        }
+    }
+}
+
 fn render_redacted(scheme: &str, slash: &str, clean: &str) -> String {
     if clean.is_empty() || clean.starts_with('/') || clean.starts_with('\\') {
         return format!("{scheme}:<redacted>");
@@ -154,15 +178,15 @@ fn redact_hierarchical(scheme: &str, slash: &str, after: &str) -> String {
         if !rest_head.contains('@') {
             return render_redacted(scheme, slash, strip_query_fragment(after));
         }
-        if !authority.contains(':') {
-            if !authority_has_host_marker(authority) {
-                return if slash == "//" {
-                    format!("{scheme}://<redacted>")
-                } else {
-                    format!("{scheme}:<redacted>")
-                };
-            }
+        if authority_is_safe_host_port(authority) {
             return render_redacted(scheme, slash, strip_query_fragment(after));
+        }
+        if !authority.contains(':') {
+            return if slash == "//" {
+                format!("{scheme}://<redacted>")
+            } else {
+                format!("{scheme}:<redacted>")
+            };
         }
         let immediate = rest_head.starts_with("?@") || rest_head.starts_with("#@");
         let credential_like = authority.rsplit_once(':').is_some_and(|(host, port)| {
@@ -2445,6 +2469,18 @@ mod tests {
             "ftp:<redacted>"
         );
         assert_eq!(
+            redacted_source("ftp://[::1]?token=abc@secret"),
+            "ftp://[::1]"
+        );
+        assert_eq!(
+            redacted_source("ftp://[::1]:8080?token=abc@secret"),
+            "ftp://[::1]:8080"
+        );
+        assert_eq!(
+            redacted_source("ftp://example.com:8080?token=abc@secret"),
+            "ftp://example.com:8080"
+        );
+        assert_eq!(
             redacted_source("ftp://example.com:bad?token=abc@secret"),
             "ftp:<redacted>"
         );
@@ -2468,6 +2504,30 @@ mod tests {
             redacted_source("javascript:alert(1)"),
             "javascript:<redacted>"
         );
+    }
+
+    #[test]
+    fn unsupported_bracketed_and_port_authorities_preserve_host() {
+        for (source, expected) in [
+            (
+                "ftp://[::1]?token=abc@secret",
+                "ftp://[::1]",
+            ),
+            (
+                "ftp://[::1]:8080?token=abc@secret",
+                "ftp://[::1]:8080",
+            ),
+            (
+                "ftp://example.com:8080?token=abc@secret",
+                "ftp://example.com:8080",
+            ),
+        ] {
+            let redacted = redacted_source(source);
+            assert_eq!(redacted, expected, "{source}");
+            for secret in ["token", "abc", "secret"] {
+                assert!(!redacted.contains(secret), "{source}: {redacted}");
+            }
+        }
     }
 
     #[test]
