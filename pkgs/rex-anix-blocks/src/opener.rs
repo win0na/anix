@@ -558,6 +558,11 @@ pub(crate) fn open_from_tree(
                             "{tree_id}: could not focus ttt block {existing}: {error}"
                         ));
                     }
+                    if let Err(error) =
+                        crate::tree::panel::assist_ipados_focus(session_id, tree_id, &existing)
+                    {
+                        log::line(&format!("{tree_id}: ipados focus assist failed: {error}"));
+                    }
                     return Ok(json!({
                         "reused": true,
                         "target": existing,
@@ -604,6 +609,11 @@ pub(crate) fn open_from_tree(
         log::line(&format!(
             "{tree_id}: could not focus ttt block {target_id}: {error}"
         ));
+    }
+    if let Err(error) =
+        crate::tree::panel::assist_ipados_focus(session_id, tree_id, &target_id)
+    {
+        log::line(&format!("{tree_id}: ipados focus assist failed: {error}"));
     }
     Ok(json!({
         "reused": false,

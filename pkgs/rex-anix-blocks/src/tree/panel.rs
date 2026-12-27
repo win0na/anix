@@ -1,7 +1,10 @@
 //! Viewer panel discovery, split anchoring, and the worker open flow shared by
 //! every tree action that opens or previews a file.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -154,6 +157,259 @@ fn focus_viewer(
     }
     focus().map_err(|error| format!("could not focus viewer: {error}"))?;
     Ok(true)
+}
+
+const IPC_FOCUS_MAX_STEPS: usize = 8;
+const IPC_FOCUS_POLL_ATTEMPTS: usize = 5;
+const IPC_FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const CLIENT_PERFORM_TIMEOUT_MS: u64 = 2000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl PaneDirection {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Left => "pane.focus.left",
+            Self::Right => "pane.focus.right",
+            Self::Up => "pane.focus.up",
+            Self::Down => "pane.focus.down",
+        }
+    }
+}
+
+/// Ordered pane.focus directions that move from `current` toward `target`.
+/// Horizontal directions are preferred; the vertical direction is the
+/// alternate when both axes differ.
+fn direction_candidates(target: [f64; 4], current: [f64; 4]) -> Vec<PaneDirection> {
+    let center_x = target[0] + target[2] / 2.0;
+    let center_y = target[1] + target[3] / 2.0;
+    let mut out = Vec::new();
+    if center_x > current[0] + current[2] {
+        out.push(PaneDirection::Right);
+    } else if center_x < current[0] {
+        out.push(PaneDirection::Left);
+    }
+    if center_y > current[1] + current[3] {
+        out.push(PaneDirection::Down);
+    } else if center_y < current[1] {
+        out.push(PaneDirection::Up);
+    }
+    out
+}
+
+fn client_perform_body(client_id: &str, action: &str, session_id: &str) -> Value {
+    json!({
+        "client_id": client_id,
+        "action": action,
+        "session_id": session_id,
+        "timeout_ms": CLIENT_PERFORM_TIMEOUT_MS,
+    })
+}
+
+/// Extracts client ids for app clients on iPadOS attached to `session_id`.
+/// Tolerates the observed `{"clients": [...]}` shape as well as a top-level
+/// array, a `result.clients` wrapper, flat kind/platform fields, and either
+/// `client_id` or `id`.
+fn ios_client_ids(response: &Value, session_id: &str) -> Vec<String> {
+    let clients = response
+        .get("clients")
+        .and_then(Value::as_array)
+        .or_else(|| response.as_array())
+        .or_else(|| {
+            response
+                .get("result")
+                .and_then(|result| result.get("clients"))
+                .and_then(Value::as_array)
+        });
+    let Some(clients) = clients else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for client in clients {
+        let info = client.get("info").unwrap_or(client);
+        let kind = info
+            .get("kind")
+            .and_then(Value::as_str)
+            .or_else(|| client.get("kind").and_then(Value::as_str));
+        let platform = info
+            .get("platform")
+            .and_then(Value::as_str)
+            .or_else(|| client.get("platform").and_then(Value::as_str));
+        if kind != Some("app") || platform != Some("ios") {
+            continue;
+        }
+        let sessions = client
+            .get("session_ids")
+            .and_then(Value::as_array)
+            .or_else(|| info.get("session_ids").and_then(Value::as_array))
+            .or_else(|| client.get("sessions").and_then(Value::as_array));
+        let attached = sessions.is_some_and(|sessions| {
+            sessions.iter().any(|entry| {
+                entry.as_str() == Some(session_id)
+                    || entry.get("session_id").and_then(Value::as_str) == Some(session_id)
+            })
+        }) || client.get("session_id").and_then(Value::as_str) == Some(session_id);
+        if !attached {
+            continue;
+        }
+        let id = client
+            .get("client_id")
+            .and_then(Value::as_str)
+            .or_else(|| client.get("id").and_then(Value::as_str))
+            .or_else(|| info.get("client_id").and_then(Value::as_str))
+            .or_else(|| info.get("id").and_then(Value::as_str));
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            ids.push(id.to_owned());
+        }
+    }
+    ids
+}
+
+fn focus_assist_window<'a>(
+    view: &'a Value,
+    target_id: &str,
+    current_id: &str,
+    origin_id: &str,
+) -> Option<&'a Value> {
+    let windows = view["windows"].as_array()?;
+    let has = |window: &Value, block_id: &str| {
+        window["layers"].as_array().is_some_and(|layers| {
+            layers
+                .iter()
+                .any(|layer| layout_contains_block(&layer["layout"], block_id))
+        })
+    };
+    windows
+        .iter()
+        .find(|window| has(window, target_id) && has(window, current_id))
+        .or_else(|| windows.iter().find(|window| has(window, target_id) && has(window, origin_id)))
+        .or_else(|| windows.iter().find(|window| has(window, target_id)))
+        .or_else(|| windows.iter().find(|window| has(window, current_id)))
+}
+
+fn reported_focus(view: &Value, window_id: Option<&str>) -> Option<String> {
+    if let Some(window_id) = window_id
+        && let Some(focused) = focused_block_id(view, window_id)
+    {
+        return Some(focused);
+    }
+    if let Some(active) = view["active_window_id"].as_str()
+        && let Some(focused) = focused_block_id(view, active)
+    {
+        return Some(focused);
+    }
+    view["windows"].as_array()?.iter().find_map(|window| {
+        window["focused_block_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+fn poll_focus_after_action(
+    session_id: &str,
+    window_id: &str,
+    target_id: &str,
+) -> Result<Option<String>, String> {
+    let mut last = None;
+    for attempt in 0..IPC_FOCUS_POLL_ATTEMPTS {
+        let view = proc::session_view(session_id)?;
+        let focused = reported_focus(&view, (!window_id.is_empty()).then_some(window_id));
+        if focused.as_deref() == Some(target_id) {
+            return Ok(focused);
+        }
+        last = focused;
+        if attempt + 1 < IPC_FOCUS_POLL_ATTEMPTS {
+            thread::sleep(IPC_FOCUS_POLL_INTERVAL);
+        }
+    }
+    Ok(last)
+}
+
+/// Best-effort visual focus assist for iPadOS app clients, whose UI does not
+/// follow server focus changes. Drives `client.perform` pane.focus actions from
+/// `origin_id` toward `target_id`, which the caller just focused on the server.
+/// Returns whether the target focus was observed, or Ok(false) when no unique
+/// iPadOS client, blocks, or route are available. Errors are returned for the
+/// caller to log and must never fail the open operation.
+pub(crate) fn assist_ipados_focus(
+    session_id: &str,
+    origin_id: &str,
+    target_id: &str,
+) -> Result<bool, String> {
+    let response = proc::api_call(session_id, "client.list", &json!({}), "client.list")?;
+    let mut ids = ios_client_ids(&response, session_id);
+    if ids.len() > 1 {
+        log::line(&format!(
+            "ipados focus assist: {} ios clients attached to {session_id}; skipping",
+            ids.len()
+        ));
+        return Ok(false);
+    }
+    let Some(client_id) = ids.pop() else {
+        return Ok(false);
+    };
+    if origin_id == target_id {
+        return Ok(true);
+    }
+
+    let mut current = origin_id.to_owned();
+    let mut visited = HashSet::new();
+    visited.insert(current.clone());
+    let mut steps = 0usize;
+
+    while steps < IPC_FOCUS_MAX_STEPS {
+        let view = proc::session_view(session_id)?;
+        let Some(window) = focus_assist_window(&view, target_id, &current, origin_id) else {
+            return Ok(false);
+        };
+        let window_id = window["window_id"].as_str().unwrap_or_default().to_owned();
+        let (Some(target_rect), Some(current_rect)) = (
+            block_rect_in_window(window, target_id),
+            block_rect_in_window(window, &current),
+        ) else {
+            return Ok(false);
+        };
+        let candidates = direction_candidates(target_rect, current_rect);
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        let before = current.clone();
+        let mut advanced = false;
+        for direction in candidates {
+            if steps >= IPC_FOCUS_MAX_STEPS {
+                break;
+            }
+            steps += 1;
+            let body = client_perform_body(&client_id, direction.action(), session_id);
+            proc::api_call(session_id, "client.perform", &body, "client.perform")?;
+            let reported = poll_focus_after_action(session_id, &window_id, target_id)?;
+            if let Some(focus) = reported {
+                if focus == target_id {
+                    return Ok(true);
+                }
+                if focus != before {
+                    current = focus;
+                    advanced = true;
+                    break;
+                }
+            }
+            // No focus change: try the alternate direction if one exists.
+        }
+        if !advanced {
+            break;
+        }
+        if !visited.insert(current.clone()) {
+            break;
+        }
+    }
+    Ok(false)
 }
 
 fn collect_layout_blocks(node: &Value, out: &mut Vec<String>) {
@@ -535,12 +791,18 @@ pub fn open_viewer_worker(
     }
 
     let viewer = viewer_id.expect("viewer id was found or created");
-    focus_viewer(
+    let focused = focus_viewer(
         request.focus,
         latest_generation.load(Ordering::SeqCst),
         generation,
         || proc::focus_block(session_id, &viewer),
     )?;
+    if focused
+        && latest_generation.load(Ordering::SeqCst) == generation
+        && let Err(error) = assist_ipados_focus(session_id, tree_id, &viewer)
+    {
+        log::line(&format!("{tree_id}: ipados focus assist failed: {error}"));
+    }
     Ok(json!({
         "viewer_id": viewer,
         "reused": reused,
@@ -881,5 +1143,100 @@ mod tests {
         assert_eq!(value, json!({"skipped": true}));
         assert!(!is_stale(5, 5));
         assert!(is_stale(6, 5));
+    }
+
+    #[test]
+    fn selects_only_ipados_app_clients_attached_to_the_session() {
+        let response = json!({
+            "clients": [
+                {"client_id": "client:ipad", "info": {"kind": "app", "platform": "ios"}, "session_ids": ["session:1", "session:2"]},
+                {"client_id": "client:mac", "info": {"kind": "app", "platform": "macos"}, "session_ids": ["session:1"]},
+                {"client_id": "client:cli", "info": {"kind": "cli", "platform": "ios"}, "session_ids": ["session:1"]},
+                {"client_id": "client:other", "info": {"kind": "app", "platform": "ios"}, "session_ids": ["session:2"]},
+            ]
+        });
+        assert_eq!(ios_client_ids(&response, "session:1"), vec!["client:ipad"]);
+        assert!(ios_client_ids(&response, "session:3").is_empty());
+        assert!(ios_client_ids(&json!({"clients": []}), "session:1").is_empty());
+
+        // Tolerant shapes: top-level array, result wrapper, flat fields, id
+        // alias, singular session_id, and object session entries.
+        let flat = json!([{
+            "id": "client:flat",
+            "kind": "app",
+            "platform": "ios",
+            "session_id": "session:1",
+        }]);
+        assert_eq!(ios_client_ids(&flat, "session:1"), vec!["client:flat"]);
+        let wrapped = json!({
+            "result": {"clients": [{
+                "client_id": "client:wrapped",
+                "info": {"kind": "app", "platform": "ios"},
+                "session_ids": [{"session_id": "session:1"}],
+            }]}
+        });
+        assert_eq!(ios_client_ids(&wrapped, "session:1"), vec!["client:wrapped"]);
+        let multiple = json!({"clients": [
+            {"client_id": "a", "info": {"kind": "app", "platform": "ios"}, "session_ids": ["session:1"]},
+            {"client_id": "b", "info": {"kind": "app", "platform": "ios"}, "session_ids": ["session:1"]},
+        ]});
+        assert_eq!(ios_client_ids(&multiple, "session:1"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn chooses_pane_focus_directions_for_the_tree_shell_viewer_layout() {
+        let tree = [0.0, 0.0, 0.2, 1.0];
+        let shell = [0.2, 0.0, 0.8, 0.65];
+        let viewer = [0.2, 0.65, 0.8, 0.35];
+        // From Tree, visually pressing right lands on the agent shell; from the
+        // shell, pressing down lands on the Viewer.
+        assert_eq!(
+            direction_candidates(viewer, tree),
+            vec![PaneDirection::Right]
+        );
+        assert_eq!(
+            direction_candidates(viewer, shell),
+            vec![PaneDirection::Down]
+        );
+        // Both axes differ: horizontal is preferred, vertical is the alternate.
+        assert_eq!(
+            direction_candidates([0.5, 0.5, 0.5, 0.5], [0.0, 0.0, 0.5, 0.5]),
+            vec![PaneDirection::Right, PaneDirection::Down]
+        );
+        assert_eq!(
+            direction_candidates([0.0, 0.0, 0.5, 0.5], [0.5, 0.5, 0.5, 0.5]),
+            vec![PaneDirection::Left, PaneDirection::Up]
+        );
+        assert_eq!(
+            direction_candidates([0.0, 0.0, 0.2, 1.0], [0.2, 0.0, 0.8, 1.0]),
+            vec![PaneDirection::Left]
+        );
+        assert_eq!(
+            direction_candidates([0.2, 0.0, 0.8, 0.65], [0.2, 0.65, 0.8, 0.35]),
+            vec![PaneDirection::Up]
+        );
+        assert!(direction_candidates(tree, tree).is_empty());
+    }
+
+    #[test]
+    fn builds_client_perform_bodies_for_pane_focus_actions() {
+        for (direction, action) in [
+            (PaneDirection::Left, "pane.focus.left"),
+            (PaneDirection::Right, "pane.focus.right"),
+            (PaneDirection::Up, "pane.focus.up"),
+            (PaneDirection::Down, "pane.focus.down"),
+        ] {
+            assert_eq!(direction.action(), action);
+            let body = client_perform_body("client:ipad", action, "session:1");
+            assert_eq!(
+                body,
+                json!({
+                    "client_id": "client:ipad",
+                    "action": action,
+                    "session_id": "session:1",
+                    "timeout_ms": 2000,
+                })
+            );
+        }
     }
 }
