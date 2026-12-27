@@ -61,7 +61,10 @@ let
   );
 in
 {
-  imports = [ ./service.nix ];
+  imports = [
+    ./service.nix
+    ./shell-guard.nix
+  ];
 
   xdg.enable = true;
 

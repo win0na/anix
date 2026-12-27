@@ -11,6 +11,21 @@ unavailable, or for paths outside the git-indexed directory.
 Include the known directory or module in the first search. Use definitions_only
 for declarations. Read more source only when the returned lines need context.
 
+## Shell commands and long scans
+
+Never run unbounded recursive searches or dumps. Do not use `grep -R` or
+`find -L` over `/tmp/opencode`, `/tmp`, `/home`, `/`, or a repository root. Use
+the fff tools or `rg` with an explicit directory and file filter. Fall back to
+`timeout -k 5s 30s ...` and a narrow path for any search that can walk a large
+tree.
+
+Wrap potentially long commands, disassembly, and artifact reads in
+`timeout -k 5s <seconds> ...`. Bound stdout with `head`, a scoped `sed` range,
+or a small scratch report. Never dump a whole disassembly, binary, or broad log
+to stdout; keep large output in a scratch file and print only a summary. Do not
+background jobs (`&`) or leave polling loops running. Check the exit code and
+stop a command that is producing unexpected output.
+
 ## Blacklisted files
 
 Never create `i-didnt-check-my-work.md` in any repository, in any directory, under

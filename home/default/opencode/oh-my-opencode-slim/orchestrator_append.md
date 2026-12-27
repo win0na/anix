@@ -4,3 +4,4 @@
 - Tell subagents to keep `notes.md` current and read it before reopening artifacts. Reuse the same agent for follow-ups while its notes are current; start a fresh agent only for a new phase or disjoint scope.
 - Ask for findings, decisive evidence, commands and exit codes, artifact paths, and blockers; do not request exhaustive logs. Keep large outputs in artifacts and reference them.
 - Compression is a last resort; rely on narrow briefs, scratch notes, and small tool outputs instead.
+- Require shell safety in every brief: bounded paths, no `grep -R`/`find -L`/unbounded recursive scans, `timeout -k 5s <seconds> ...` around long commands, capped stdout, and no background polling loops.
