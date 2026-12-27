@@ -63,12 +63,99 @@ has_opencode_env_marker() {
   return 1
 }
 
+# Extract cgroup paths from /proc/<pid>/cgroup (v1 and v2 layouts). Read a
+# bounded prefix; fail closed (no paths) when unreadable.
+process_cgroup_paths() {
+  local pid="$1" line rest
+  [ -r "/proc/$pid/cgroup" ] || return 1
+  while IFS= read -r line; do
+    case "$line" in
+    *:*:*)
+      rest="${line#*:}"
+      rest="${rest#*:}"
+      if [ -n "$rest" ]; then
+        printf '%s\n' "$rest"
+      fi
+      ;;
+    esac
+  done < <(head -c 65536 "/proc/$pid/cgroup" 2>/dev/null || true)
+  return 0
+}
+
+# Match the systemd opencode service cgroup or children below it.
+cgroup_path_is_opencode() {
+  case "$1" in
+  /opencode.service | /opencode.service/* | */opencode.service | */opencode.service/* | opencode.service | opencode.service/*)
+    return 0
+    ;;
+  esac
+  return 1
+}
+
+# Own processes sharing a live opencode/opencode-pty cgroup even after the
+# environment markers and ancestor chain disappear.
+has_opencode_cgroup() {
+  local pid="$1" path live_pid live_comm live_exe live_path
+  local -a target_paths=()
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    target_paths+=("$path")
+  done < <(process_cgroup_paths "$pid")
+  if [ "${#target_paths[@]}" -eq 0 ]; then
+    return 1
+  fi
+  for path in "${target_paths[@]}"; do
+    if cgroup_path_is_opencode "$path"; then
+      return 0
+    fi
+  done
+  for live_pid in /proc/[0-9]*; do
+    live_pid="${live_pid#/proc/}"
+    live_comm="$(cat "/proc/$live_pid/comm" 2>/dev/null || true)"
+    case "$live_comm" in
+    opencode | opencode-pty) ;;
+    *)
+      live_exe="$(readlink "/proc/$live_pid/exe" 2>/dev/null || true)"
+      case "$live_exe" in
+      *"/opencode/bin/opencode"* | *"opencode-pty"*) ;;
+      *) continue ;;
+      esac
+      ;;
+    esac
+    while IFS= read -r live_path; do
+      for path in "${target_paths[@]}"; do
+        if [ "$live_path" = "$path" ]; then
+          return 0
+        fi
+      done
+    done < <(process_cgroup_paths "$live_pid")
+  done
+  return 1
+}
+
+is_prefix_of() {
+  local prefix="$1" full="$2"
+  [ -n "$prefix" ] || return 1
+  case "$full" in
+  "$prefix"*) return 0 ;;
+  esac
+  return 1
+}
+
+# GNU grep accepts unique prefixes of the --directories argument, shortest
+# being "rec"; "r" and "re" are ambiguous with "read".
+grep_directories_recurse() {
+  local value="$1"
+  [ "${#value}" -ge 3 ] || return 1
+  is_prefix_of "$value" "recurse"
+}
+
 # Parse GNU grep/egrep/fgrep options before --. Recursive flags in a short
-# cluster or as long options count; option arguments are skipped so patterns
-# such as -e -r do not match.
+# cluster or as long options (including GNU getopt long-option prefixes)
+# count; option arguments are skipped so patterns such as -e -r do not match.
 grep_is_recursive() {
   local -a args=("$@")
-  local i=0 arg rest short j
+  local i=0 arg name optname value has_value rest short j
   while [ "$i" -lt "${#args[@]}" ]; do
     arg="${args[$i]}"
     case "$arg" in
@@ -76,11 +163,39 @@ grep_is_recursive() {
       return 1
       ;;
     --*)
-      case "${arg%%=*}" in
-      --recursive | --dereference-recursive)
-        return 0
-        ;;
-      --regexp | --file | --max-count | --after-context | --before-context | --context | --devices | --directories | --include | --exclude | --exclude-dir | --exclude-from | --label | --binary-files | --group-separator)
+      name="${arg%%=*}"
+      optname="${name#--}"
+      has_value=0
+      case "$arg" in
+      *=*) has_value=1 ;;
+      esac
+      # Unique GNU getopt prefixes: --rec.. -> --recursive (min 3),
+      # --der.. -> --dereference-recursive (min 3), --di.. ->
+      # --directories (min 2); shorter prefixes are ambiguous.
+      if [ "${#optname}" -ge 3 ]; then
+        if is_prefix_of "$optname" "recursive" ||
+          is_prefix_of "$optname" "dereference-recursive"; then
+          if [ "$has_value" -eq 0 ]; then
+            return 0
+          fi
+        fi
+      fi
+      if [ "${#optname}" -ge 2 ] && is_prefix_of "$optname" "directories"; then
+        if [ "$has_value" -eq 1 ]; then
+          value="${arg#*=}"
+          if grep_directories_recurse "$value"; then
+            return 0
+          fi
+        else
+          i=$((i + 1))
+          if [ "$i" -lt "${#args[@]}" ] &&
+            grep_directories_recurse "${args[$i]}"; then
+            return 0
+          fi
+        fi
+      fi
+      case "$name" in
+      --regexp | --file | --max-count | --after-context | --before-context | --context | --devices | --include | --exclude | --exclude-dir | --exclude-from | --label | --binary-files | --group-separator)
         case "$arg" in
         *=*) ;;
         *) i=$((i + 1)) ;;
@@ -96,7 +211,20 @@ grep_is_recursive() {
         r | R)
           return 0
           ;;
-        e | f | m | A | B | C | D | d)
+        d)
+          rest="${short:$((j + 1))}"
+          if [ -z "$rest" ]; then
+            i=$((i + 1))
+            if [ "$i" -lt "${#args[@]}" ] &&
+              grep_directories_recurse "${args[$i]}"; then
+              return 0
+            fi
+          elif grep_directories_recurse "$rest"; then
+            return 0
+          fi
+          break
+          ;;
+        e | f | m | A | B | C | D)
           rest="${short:$((j + 1))}"
           if [ -z "$rest" ]; then
             i=$((i + 1))
@@ -111,6 +239,34 @@ grep_is_recursive() {
     i=$((i + 1))
   done
   return 1
+}
+
+# Test whether an absolute path normalizes to / (collapse duplicate
+# slashes, ".", and clamped ".."). Relative paths never count as root.
+is_root_path() {
+  local path="$1" seg last
+  case "$path" in
+  /*) ;;
+  *) return 1 ;;
+  esac
+  local -a stack=() parts=()
+  local IFS=/
+  read -r -a parts <<<"$path"
+  for seg in "${parts[@]}"; do
+    case "$seg" in
+    "" | .) ;;
+    ..)
+      if [ "${#stack[@]}" -gt 0 ]; then
+        last=$((${#stack[@]} - 1))
+        unset "stack[$last]"
+      fi
+      ;;
+    *)
+      stack+=("$seg")
+      ;;
+    esac
+  done
+  [ "${#stack[@]}" -eq 0 ]
 }
 
 # Flag symlink-following find and searches rooted at /. Skip option
@@ -131,7 +287,7 @@ find_is_suspicious() {
     --)
       i=$((i + 1))
       while [ "$i" -lt "${#args[@]}" ]; do
-        if [ "${args[$i]}" = "/" ]; then
+        if is_root_path "${args[$i]}"; then
           return 0
         fi
         i=$((i + 1))
@@ -141,8 +297,10 @@ find_is_suspicious() {
     -L | -follow)
       return 0
       ;;
-    /)
-      return 0
+    /*)
+      if is_root_path "$arg"; then
+        return 0
+      fi
       ;;
     -exec | -execdir | -ok | -okdir)
       skip_exec=1
@@ -177,7 +335,14 @@ is_suspicious_argv() {
     return 0
     ;;
   esac
+  # Symlinked argv0 (for example gg -> grep) still resolves exe to grep/find.
   case "$exe_base" in
+  grep | egrep | fgrep)
+    if grep_is_recursive "${argv[@]:1}"; then return 0; fi
+    ;;
+  find)
+    if find_is_suspicious "${argv[@]:1}"; then return 0; fi
+    ;;
   objdump | cr_all_dis | CameraRaw.dll)
     return 0
     ;;
@@ -226,6 +391,8 @@ watchdog() {
       attached=true
       owned=true
     elif has_opencode_env_marker "$pid"; then
+      owned=true
+    elif has_opencode_cgroup "$pid"; then
       owned=true
     fi
     [ "$owned" = true ] || continue
