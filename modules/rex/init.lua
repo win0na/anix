@@ -623,9 +623,9 @@ if HAS_BLOCK_PLUGINS then
 
   rex.action{
     name = "block_tree",
-    title = "Toggle Block Tree",
-  description = "Show, focus, or close the Tree block beside this terminal",
-  keywords = "block tree files sidebar toggle",
+    title = "Reset Block Tree Width",
+  description = "Show the Tree at 20% beside this terminal or reset its pane width to 20%",
+  keywords = "block tree files sidebar toggle reset width",
   run = function(ctx)
     local view = view_of(ctx.session_id)
     local blocks = list_blocks(ctx.session_id)
@@ -651,22 +651,34 @@ if HAS_BLOCK_PLUGINS then
       return block.creator_name == TREE_CREATOR
     end)
     if tree then
-      if ctx.block_id == tree.block_id then
-        local result, err = rex.call("block.close", {
+      local fresh = view_of(ctx.session_id)
+      local fresh_win = lib.window(fresh, window_id)
+      if fresh_win then
+        local right = lib.find(fresh_win.tiled, function(block)
+          return block.block_id ~= tree.block_id and lib.live_agent(ctx.session_id, block)
+        end) or lib.find(fresh_win.tiled, function(block)
+          return block.block_id ~= tree.block_id
+        end)
+        if right then
+          local resized, resize_err = rex.call("session.resize_pane", {
+            session_id = ctx.session_id,
+            direction = "horizontal",
+            before_block_id = tree.block_id,
+            after_block_id = right.block_id,
+            ratio = 0.2,
+          })
+          if not resized then
+            fail("resize Tree: " .. tostring(resize_err))
+          end
+        end
+      end
+      if ctx.block_id ~= tree.block_id then
+        rex.session.focus_block{
           session_id = ctx.session_id,
           block_id = tree.block_id,
-          keep_last = true,
-        })
-        if not result then
-          fail("close Tree: " .. tostring(err))
-        end
-        return { closed = tree.block_id }
+        }
       end
-      rex.session.focus_block{
-        session_id = ctx.session_id,
-        block_id = tree.block_id,
-      }
-      return { focused = tree.block_id }
+      return { resized = tree.block_id }
     end
 
     -- The new tree spans the window's tiled layout beside every pane. A

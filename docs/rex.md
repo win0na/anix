@@ -73,14 +73,15 @@ The first enrollment reads `tailscale-authkey` from
 ## Editor
 
 Rex blocks provide the file tree, viewer, and diff handoff. `ctrl+shift+t`
-toggles the Tree at 20% on the left, `ctrl+shift+o` opens or focuses the Viewer,
+shows the Tree at 20% on the left or resets its pane to 20%, `ctrl+shift+o`
+opens or focuses the Viewer,
 `ctrl+shift+e` focuses ttt or splits one below with the label `ttt · <repo>`,
 and `ctrl+shift+w` builds the Tree beside an agent over ttt. `ttt_open` remains an
 action alias.
 
 In the Tree, `Enter` opens the selected file in the Viewer, `o` previews it
-without moving focus, `e` opens ttt, and `d` sends the diff to ttt with the
-Viewer as fallback. The Viewer has tabs, syntax highlighting, markdown preview,
+without moving focus, `Esc` closes the preview, `e` opens ttt, and `d` sends the
+diff to ttt with the Viewer as fallback. The Viewer has tabs, syntax highlighting, markdown preview,
 in-block diffs, and `D` for ttt diff handoff.
 
 `anix rex ide [--session ID] [--cwd DIR]` runs `block_ide`. The session comes
