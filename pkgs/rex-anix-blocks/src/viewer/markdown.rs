@@ -7,17 +7,36 @@ use super::style::{SpanStyle, StyledColor, StyledLine, StyledSpan, line_text, pu
 
 pub const MAX_MARKDOWN_BYTES: usize = 512 * 1024;
 pub const MAX_MARKDOWN_LINES: usize = 4000;
+pub const MAX_IMAGES_PER_DOC: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkdownImage {
+    pub id: usize,
+    pub alt: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub line: usize,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkdownDoc {
     pub lines: Vec<StyledLine>,
     pub truncated: bool,
+    #[serde(default)]
+    pub images: Vec<MarkdownImage>,
 }
 
 #[derive(Default)]
 struct ListState {
     ordered: bool,
     next: u64,
+}
+
+struct ImageCapture {
+    source: String,
+    title: Option<String>,
+    alt: String,
 }
 
 struct Renderer {
@@ -33,6 +52,8 @@ struct Renderer {
     emphasis: usize,
     strike: usize,
     links: Vec<String>,
+    images: Vec<MarkdownImage>,
+    image_stack: Vec<ImageCapture>,
     in_code_block: bool,
     table_cells: usize,
 }
@@ -52,6 +73,8 @@ impl Renderer {
             emphasis: 0,
             strike: 0,
             links: Vec::new(),
+            images: Vec::new(),
+            image_stack: Vec::new(),
             in_code_block: false,
             table_cells: 0,
         }
@@ -133,6 +156,46 @@ impl Renderer {
         push_span(&mut self.current, text, style);
     }
 
+    fn start_image(&mut self, dest_url: &str, title: &str) {
+        self.flush();
+        self.image_stack.push(ImageCapture {
+            source: dest_url.to_owned(),
+            title: (!title.is_empty()).then(|| title.to_owned()),
+            alt: String::new(),
+        });
+    }
+
+    fn finish_image(&mut self) {
+        let Some(capture) = self.image_stack.pop() else {
+            return;
+        };
+        self.flush();
+        if self.images.len() < MAX_IMAGES_PER_DOC {
+            let alt = capture.alt.trim().to_owned();
+            let text = format!("[image: {alt}]");
+            let line = self.lines.len();
+            self.open();
+            push_span(&mut self.current, &text, SpanStyle::new().dim());
+            self.flush();
+            let id = self.images.len();
+            self.images.push(MarkdownImage {
+                id,
+                alt,
+                source: capture.source,
+                title: capture.title,
+                line,
+            });
+        } else {
+            self.open();
+            push_span(
+                &mut self.current,
+                "[image limit reached]",
+                SpanStyle::new().dim(),
+            );
+            self.flush();
+        }
+    }
+
     fn code_block_text(&mut self, text: &str) {
         let style = SpanStyle::fg(StyledColor::Cyan);
         let parts: Vec<&str> = text.split('\n').collect();
@@ -192,10 +255,13 @@ impl Renderer {
         while self.lines.last().is_some_and(|line| line.is_empty()) {
             self.lines.pop();
         }
+        if truncated && self.lines.len() >= MAX_MARKDOWN_LINES {
+            self.lines.truncate(MAX_MARKDOWN_LINES - 1);
+        }
+        let line_count = self.lines.len();
+        let mut images = std::mem::take(&mut self.images);
+        images.retain(|image| image.line < line_count);
         if truncated {
-            if self.lines.len() >= MAX_MARKDOWN_LINES {
-                self.lines.truncate(MAX_MARKDOWN_LINES - 1);
-            }
             self.lines.push(vec![StyledSpan::styled(
                 "… markdown preview truncated …",
                 SpanStyle::new().dim(),
@@ -204,6 +270,7 @@ impl Renderer {
         MarkdownDoc {
             lines: self.lines,
             truncated,
+            images,
         }
     }
 }
@@ -260,8 +327,13 @@ pub fn render_markdown(text: &str) -> MarkdownDoc {
                 Tag::Emphasis => renderer.emphasis = renderer.emphasis.saturating_add(1),
                 Tag::Strong => renderer.strong = renderer.strong.saturating_add(1),
                 Tag::Strikethrough => renderer.strike = renderer.strike.saturating_add(1),
-                Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
+                Tag::Link { dest_url, .. } => {
                     renderer.links.push(dest_url.to_string());
+                }
+                Tag::Image {
+                    dest_url, title, ..
+                } => {
+                    renderer.start_image(&dest_url, &title);
                 }
                 Tag::Table(_) => {
                     renderer.separate();
@@ -312,7 +384,8 @@ pub fn render_markdown(text: &str) -> MarkdownDoc {
                 TagEnd::Strikethrough => {
                     renderer.strike = renderer.strike.saturating_sub(1);
                 }
-                TagEnd::Link | TagEnd::Image => renderer.close_link(),
+                TagEnd::Link => renderer.close_link(),
+                TagEnd::Image => renderer.finish_image(),
                 TagEnd::TableRow | TagEnd::TableHead => renderer.flush(),
                 TagEnd::Table => {
                     renderer.flush();
@@ -321,34 +394,46 @@ pub fn render_markdown(text: &str) -> MarkdownDoc {
                 _ => {}
             },
             Event::Text(text) => {
-                if renderer.in_code_block {
+                if let Some(capture) = renderer.image_stack.last_mut() {
+                    capture.alt.push_str(&text);
+                } else if renderer.in_code_block {
                     renderer.code_block_text(&text);
                 } else {
                     renderer.append_text(&text);
                 }
             }
             Event::Code(code) => {
-                renderer.open();
-                push_span(
-                    &mut renderer.current,
-                    &format!("`{code}`"),
-                    SpanStyle::fg(StyledColor::Cyan),
-                );
+                if let Some(capture) = renderer.image_stack.last_mut() {
+                    capture.alt.push_str(&code);
+                } else {
+                    renderer.open();
+                    push_span(
+                        &mut renderer.current,
+                        &format!("`{code}`"),
+                        SpanStyle::fg(StyledColor::Cyan),
+                    );
+                }
             }
             Event::InlineMath(text) | Event::DisplayMath(text) => {
-                renderer.open();
-                push_span(
-                    &mut renderer.current,
-                    &text.to_string(),
-                    SpanStyle::fg(StyledColor::Magenta),
-                );
+                if let Some(capture) = renderer.image_stack.last_mut() {
+                    capture.alt.push_str(&text);
+                } else {
+                    renderer.open();
+                    push_span(
+                        &mut renderer.current,
+                        &text.to_string(),
+                        SpanStyle::fg(StyledColor::Magenta),
+                    );
+                }
             }
             Event::Html(html) | Event::InlineHtml(html) => {
-                renderer.open();
-                let trimmed = html.trim_end_matches(['\r', '\n']);
-                push_span(&mut renderer.current, trimmed, SpanStyle::new().dim());
-                if html.ends_with('\n') {
-                    renderer.flush();
+                if renderer.image_stack.is_empty() {
+                    renderer.open();
+                    let trimmed = html.trim_end_matches(['\r', '\n']);
+                    push_span(&mut renderer.current, trimmed, SpanStyle::new().dim());
+                    if html.ends_with('\n') {
+                        renderer.flush();
+                    }
                 }
             }
             Event::FootnoteReference(label) => {
@@ -360,10 +445,20 @@ pub fn render_markdown(text: &str) -> MarkdownDoc {
                 );
             }
             Event::SoftBreak => {
-                renderer.open();
-                push_span(&mut renderer.current, " ", SpanStyle::new());
+                if let Some(capture) = renderer.image_stack.last_mut() {
+                    capture.alt.push(' ');
+                } else {
+                    renderer.open();
+                    push_span(&mut renderer.current, " ", SpanStyle::new());
+                }
             }
-            Event::HardBreak => renderer.flush(),
+            Event::HardBreak => {
+                if let Some(capture) = renderer.image_stack.last_mut() {
+                    capture.alt.push(' ');
+                } else {
+                    renderer.flush();
+                }
+            }
             Event::Rule => {
                 renderer.separate();
                 renderer.open();
@@ -490,5 +585,114 @@ fn main() {}
         let doc = render_markdown(&source);
         assert!(doc.truncated);
         assert!(!doc.lines.is_empty());
+    }
+
+    #[test]
+    fn captures_image_alt_source_title_and_placeholder_without_link_style() {
+        let source = "before ![alt *em* `code`](img.png \"Title\") after\n";
+        let doc = render_markdown(source);
+        assert_eq!(doc.images.len(), 1);
+        let image = &doc.images[0];
+        assert_eq!(image.id, 0);
+        assert_eq!(image.alt, "alt em code");
+        assert_eq!(image.source, "img.png");
+        assert_eq!(image.title.as_deref(), Some("Title"));
+        assert!(image.line < doc.lines.len());
+
+        let text = markdown_text(&doc);
+        assert!(text.contains("[image: alt em code]"), "{text}");
+        assert!(!text.contains("img.png"), "no url suffix: {text}");
+        let placeholder = &doc.lines[image.line];
+        let placeholder_text = line_text(placeholder);
+        assert!(placeholder_text.contains("[image: alt em code]"));
+        for span in placeholder {
+            assert!(span.style.dim);
+            assert!(!span.style.underline);
+            assert!(span.style.fg.is_none());
+        }
+    }
+
+    #[test]
+    fn images_use_dedicated_prefixed_placeholder_lines() {
+        let source = "> ![quoted](q.png)\n\n- ![item](i.png)\n";
+        let doc = render_markdown(source);
+        assert_eq!(doc.images.len(), 2);
+        let text = markdown_text(&doc);
+        assert!(text.contains("│ [image: quoted]"), "{text}");
+        assert!(text.contains("• [image: item]"), "{text}");
+        for image in &doc.images {
+            assert!(line_text(&doc.lines[image.line]).contains("[image:"));
+        }
+    }
+
+    #[test]
+    fn caps_images_per_document_and_marks_extra_lines() {
+        let mut source = String::new();
+        for index in 0..=MAX_IMAGES_PER_DOC {
+            source.push_str(&format!("![img{index}](p{index}.png)\n\n"));
+        }
+        let doc = render_markdown(&source);
+        assert_eq!(doc.images.len(), MAX_IMAGES_PER_DOC);
+        for (index, image) in doc.images.iter().enumerate() {
+            assert_eq!(image.id, index);
+            assert_eq!(image.alt, format!("img{index}"));
+        }
+        let text = markdown_text(&doc);
+        assert!(text.contains("[image: img0]"));
+        assert!(text.contains("[image: img31]"));
+        assert!(!text.contains("[image: img32]"));
+        assert!(text.contains("[image limit reached]"), "{text}");
+        assert!(doc.lines.iter().all(|line| line.len() <= 1));
+    }
+
+    #[test]
+    fn drops_images_whose_placeholder_lines_are_truncated_away() {
+        let mut renderer = Renderer::new();
+        renderer.lines = vec![
+            vec![StyledSpan::plain("[image: kept]")],
+            vec![StyledSpan::plain("[image: gone]")],
+        ];
+        renderer.images = vec![
+            MarkdownImage {
+                id: 0,
+                alt: "kept".into(),
+                source: "a.png".into(),
+                title: None,
+                line: 0,
+            },
+            MarkdownImage {
+                id: 1,
+                alt: "gone".into(),
+                source: "b.png".into(),
+                title: None,
+                line: 5,
+            },
+        ];
+        let doc = renderer.finish(false);
+        assert_eq!(doc.images.len(), 1);
+        assert_eq!(doc.images[0].alt, "kept");
+
+        let source = format!(
+            "{}![late](late.png)\n",
+            "line\n\n".repeat(MAX_MARKDOWN_LINES)
+        );
+        let doc = render_markdown(&source);
+        assert!(doc.truncated);
+        assert!(
+            doc.images
+                .iter()
+                .all(|image| image.line < doc.lines.len())
+        );
+        assert!(
+            doc.images
+                .iter()
+                .all(|image| !line_text(&doc.lines[image.line]).contains("truncated"))
+        );
+    }
+
+    #[test]
+    fn markdown_text_keeps_image_placeholder_alt_text() {
+        let doc = render_markdown("![diagram](https://example.com/diagram.svg)\n");
+        assert_eq!(markdown_text(&doc), "[image: diagram]");
     }
 }

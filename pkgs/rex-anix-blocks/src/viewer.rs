@@ -9,20 +9,24 @@ use std::time::{Duration, Instant};
 
 use rex_block::ratatui::buffer::Buffer;
 use rex_block::ratatui::style::{Color, Modifier, Style};
-use rex_block::{Block, Cx, Error, Event, Method, Picture, Room, Spec};
+use rex_block::{
+    Block, Cx, Error, Event, GraphicImage, Graphics, Method, Picture, Placement, Room, Spec,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::git::{self, DiffStats};
 use crate::handoff::{self, HandoffOutcome};
+use crate::imaging::fetch::{self, FetchJobs};
 use crate::imaging::{self, Background, Jobs as ImageJobs, ViewSpec};
 use crate::jobs::Jobs;
 use crate::{jobs, layout, log, proc};
 
 mod diff;
 mod highlight;
-mod image_tab;
+pub(crate) mod image_tab;
 mod markdown;
+mod markdown_images;
 mod style;
 
 pub use image_tab::{ImageView, ImageViewState};
@@ -31,13 +35,72 @@ pub const CREATOR: &str = "com.winona.anix.viewer";
 pub const OPENER_FLAVOR: &str = "com.winona.anix.opener.default";
 pub const MAX_VIEW_BYTES: usize = 2 << 20;
 
-#[derive(Debug, Default, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewerOptions {
     #[serde(default)]
     pub root: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default = "default_true")]
+    pub images: bool,
+    #[serde(default = "default_true")]
+    pub remote_images: bool,
+}
+
+impl Default for ViewerOptions {
+    fn default() -> Self {
+        Self {
+            root: None,
+            path: None,
+            images: true,
+            remote_images: true,
+        }
+    }
+}
+
+fn disabled_env_value(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+/// Pure option and environment parser for inline Markdown images. The option
+/// `false` always disables; an environment value of `0`, `false`, `no` or
+/// `off` (trimmed, case-insensitive) disables; any other value leaves images
+/// enabled.
+pub fn images_enabled_with(option: bool, env_value: Option<&str>) -> bool {
+    if !option {
+        return false;
+    }
+    !env_value.is_some_and(disabled_env_value)
+}
+
+/// Pure option and environment parser for remote Markdown images.
+pub fn remote_images_enabled_with(option: bool, env_value: Option<&str>) -> bool {
+    if !option {
+        return false;
+    }
+    !env_value.is_some_and(disabled_env_value)
+}
+
+/// Whether inline Markdown images are enabled for `option`, honoring
+/// `REX_ANIX_IMAGES`.
+pub fn images_enabled(option: bool) -> bool {
+    let value = std::env::var("REX_ANIX_IMAGES").ok();
+    images_enabled_with(option, value.as_deref())
+}
+
+/// Whether remote Markdown images are enabled for `option`, honoring
+/// `REX_ANIX_REMOTE_IMAGES`.
+pub fn remote_images_enabled(option: bool) -> bool {
+    let value = std::env::var("REX_ANIX_REMOTE_IMAGES").ok();
+    remote_images_enabled_with(option, value.as_deref())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -207,6 +270,7 @@ struct Tab {
     diff_stats: Option<DiffStats>,
     highlight: Option<highlight::Highlighted>,
     markdown_doc: Option<markdown::MarkdownDoc>,
+    markdown_images: Option<markdown_images::MarkdownImagesState>,
     message: Option<String>,
     handoff: Option<String>,
     handoff_seq: u64,
@@ -252,6 +316,7 @@ impl Tab {
             diff_stats: None,
             highlight: None,
             markdown_doc: None,
+            markdown_images: None,
             message: None,
             handoff: None,
             handoff_seq: 0,
@@ -293,6 +358,7 @@ impl Tab {
         self.bytes = 0;
         self.highlight = None;
         self.markdown_doc = None;
+        self.markdown_images = None;
         self.message = None;
         self.handoff = None;
         self.handoff_seq = 0;
@@ -320,6 +386,7 @@ impl Tab {
         self.bytes = 0;
         self.highlight = None;
         self.markdown_doc = None;
+        self.markdown_images = None;
         self.load_wanted = 0;
         self.clear_diff();
         let mut image = image_tab::ImageTab::new(view);
@@ -396,6 +463,11 @@ pub struct Viewer {
     epoch: u64,
     image_jobs: ImageJobs,
     next_image_generation: u64,
+    fetch_epoch: u64,
+    fetch_jobs: FetchJobs,
+    next_image_stream: u64,
+    images_enabled: bool,
+    remote_images_enabled: bool,
     room: Option<Room>,
     shown: bool,
     closed: bool,
@@ -430,7 +502,10 @@ impl Viewer {
         } else if tab.markdown && tab.is_markdown() {
             tab.markdown_doc
                 .as_ref()
-                .map(|doc| doc.lines.len())
+                .map(|doc| {
+                    markdown_images::MarkdownLayout::compute(doc, tab.markdown_images.as_ref())
+                        .content_len
+                })
                 .unwrap_or(tab.lines.len())
         } else {
             tab.lines.len()
@@ -568,36 +643,42 @@ impl Viewer {
             }
             None => {
                 self.next_image_generation = candidate;
-                let message = "image render queue is full".to_owned();
-                let retry_due = Instant::now() + imaging::POLL;
-                if let Some(tab) = self.tabs.get_mut(index) {
-                    let keeps_rendered = tab
-                        .image
-                        .as_ref()
-                        .is_some_and(|img| img.rendered.is_some());
-                    if let Some(img) = tab.image.as_mut() {
-                        img.generation = candidate;
-                        img.requested = None;
-                        img.retry_due = Some(retry_due);
-                        if !keeps_rendered {
-                            img.set_error(message.clone());
-                            img.set_retry(retry_due);
-                        }
-                    }
-                    if !keeps_rendered {
-                        tab.loaded = true;
-                        tab.load_error = Some(message);
-                        tab.bytes = 0;
-                        tab.lines.clear();
-                        tab.highlight = None;
-                        tab.markdown_doc = None;
-                        tab.truncated = false;
-                        tab.scroll = 0;
-                        tab.pending_line = None;
-                    }
-                }
+                self.defer_image_render_retry(index, candidate, Instant::now() + imaging::POLL);
                 cx.redraw();
             }
+        }
+    }
+
+    /// Handles a full imaging queue as a transient retry: keep any old
+    /// rendered frame and Ready status, otherwise stay in Loading without
+    /// surfacing a user-visible error, and retry after `retry_due`.
+    fn defer_image_render_retry(&mut self, index: usize, generation: u64, retry_due: Instant) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let keeps_rendered = tab
+            .image
+            .as_ref()
+            .is_some_and(|img| img.rendered.is_some());
+        if let Some(img) = tab.image.as_mut() {
+            img.generation = generation;
+            img.requested = None;
+            img.set_retry(retry_due);
+            if !keeps_rendered {
+                img.status = image_tab::ImageStatus::Loading;
+                img.next_frame_due = None;
+            }
+        }
+        if !keeps_rendered {
+            tab.loaded = false;
+            tab.load_error = None;
+            tab.bytes = 0;
+            tab.lines.clear();
+            tab.highlight = None;
+            tab.markdown_doc = None;
+            tab.truncated = false;
+            tab.scroll = 0;
+            tab.pending_line = None;
         }
     }
 
@@ -609,7 +690,7 @@ impl Viewer {
             if let Some(img) = tab.image.as_mut()
                 && Some(index) != active
             {
-                img.next_frame_due = None;
+                deactivate_image_tab(img);
             }
         }
         let Some(index) = active else {
@@ -709,8 +790,21 @@ impl Viewer {
                 None => at,
             });
         };
-        if self.text_jobs_pending > 0 || self.image_jobs.pending() > 0 {
+        if self.text_jobs_pending > 0
+            || self.image_jobs.pending() > 0
+            || self.fetch_jobs.pending() > 0
+        {
             consider(now + imaging::POLL);
+        }
+        if let Some(tab) = self.active_tab()
+            && Self::markdown_tab_eligible(tab)
+            && let Some(state) = tab.markdown_images.as_ref()
+        {
+            for slot in state.slots.values() {
+                if let Some(retry) = slot.retry_due {
+                    consider(retry);
+                }
+            }
         }
         if let Some(index) = self.active_image_index()
             && let Some(img) = self.tabs[index].image.as_ref()
@@ -740,7 +834,12 @@ impl Viewer {
         }) else {
             return;
         };
-        let active = index == self.active;
+        // Late outcomes must not repopulate an inactive image tab; its
+        // rendered data and request were dropped when it lost focus.
+        if index != self.active {
+            return;
+        }
+        let active = true;
         match outcome.result {
             Ok(rendered) => {
                 let view = self.tabs[index].image.as_ref().and_then(|img| {
@@ -784,6 +883,14 @@ impl Viewer {
                 }
             }
             Err(error) => {
+                let matches = self.tabs[index].image.as_ref().is_some_and(|img| {
+                    img.requested.as_ref().is_some_and(|request| {
+                        request.generation == outcome.generation && request.seq == outcome.seq
+                    })
+                });
+                if !matches {
+                    return;
+                }
                 if let Some(tab) = self.tabs.get_mut(index) {
                     if let Some(img) = tab.image.as_mut() {
                         img.set_error(error.clone());
@@ -937,6 +1044,176 @@ impl Viewer {
             }
         }
         self.sync_image_focus(cx);
+        self.sync_markdown_images(cx);
+    }
+
+    fn markdown_tab_eligible(tab: &Tab) -> bool {
+        !tab.is_image() && tab.is_markdown() && tab.markdown && !tab.diff
+    }
+
+    fn markdown_geometry(&self) -> Option<markdown_images::MarkdownGeometry> {
+        let room = self.room?;
+        if room.columns == 0
+            || room.rows == 0
+            || room.cell_width == 0
+            || room.cell_height == 0
+        {
+            return None;
+        }
+        let layout = image_tab::viewer_layout(room.columns, room.rows, self.tabs.len(), false);
+        let content_rows = room.rows.saturating_sub(layout.content_start);
+        if content_rows == 0 {
+            return None;
+        }
+        Some(markdown_images::MarkdownGeometry {
+            content_start: layout.content_start,
+            content_cols: room.columns,
+            content_rows,
+            cell_width: room.cell_width,
+            cell_height: room.cell_height,
+        })
+    }
+
+    fn sync_markdown_images(&mut self, cx: &mut Cx<'_>) {
+        let active = self.active_index();
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let eligible = Some(index) == active && Self::markdown_tab_eligible(tab);
+            if !eligible
+                && let Some(state) = tab.markdown_images.as_mut()
+            {
+                state.deactivate();
+            }
+        }
+        if !self.images_enabled {
+            return;
+        }
+        let Some(index) = active else {
+            return;
+        };
+        let room = self.room;
+        let root = self.root.clone();
+        let tab_count = self.tabs.len();
+        let geometry = room.and_then(|room| {
+            if room.columns == 0
+                || room.rows == 0
+                || room.cell_width == 0
+                || room.cell_height == 0
+            {
+                return None;
+            }
+            let layout = image_tab::viewer_layout(room.columns, room.rows, tab_count, false);
+            let content_rows = room.rows.saturating_sub(layout.content_start);
+            if content_rows == 0 {
+                return None;
+            }
+            Some(markdown_images::MarkdownGeometry {
+                content_start: layout.content_start,
+                content_cols: room.columns,
+                content_rows,
+                cell_width: room.cell_width,
+                cell_height: room.cell_height,
+            })
+        });
+        let tab = &mut self.tabs[index];
+        if !Self::markdown_tab_eligible(tab) {
+            return;
+        }
+        let Some(doc) = tab.markdown_doc.as_ref() else {
+            if let Some(state) = tab.markdown_images.as_mut() {
+                state.deactivate();
+            }
+            return;
+        };
+        if doc.images.is_empty() {
+            if let Some(state) = tab.markdown_images.as_mut() {
+                state.deactivate();
+            }
+            return;
+        }
+        let mut state = tab
+            .markdown_images
+            .take()
+            .unwrap_or_else(markdown_images::MarkdownImagesState::new);
+        let old_scroll = tab.scroll;
+        let mut scroll = old_scroll;
+        let now = Instant::now();
+        let changed = markdown_images::sync_markdown_images(
+            &mut state,
+            cx,
+            markdown_images::MarkdownSync {
+                doc,
+                geometry,
+                tab_path: &tab.path,
+                root: root.as_deref(),
+                remote_enabled: self.remote_images_enabled,
+                scroll: &mut scroll,
+                next_stream: &mut self.next_image_stream,
+                image_jobs: &mut self.image_jobs,
+                fetch_jobs: &mut self.fetch_jobs,
+                now,
+            },
+        );
+        tab.scroll = scroll;
+        tab.markdown_images = Some(state);
+        if changed || scroll != old_scroll {
+            cx.redraw();
+        }
+    }
+
+    fn enforce_markdown_budget(&mut self) -> bool {
+        if !self.images_enabled {
+            return false;
+        }
+        let Some(index) = self.active_index() else {
+            return false;
+        };
+        let tab = &mut self.tabs[index];
+        if !Self::markdown_tab_eligible(tab) {
+            return false;
+        }
+        let Some(state) = tab.markdown_images.as_mut() else {
+            return false;
+        };
+        state.enforce_budget()
+    }
+
+    fn apply_markdown_fetch_outcome(&mut self, outcome: &fetch::FetchOutcome) -> bool {
+        if outcome.epoch != self.fetch_epoch || !self.images_enabled {
+            return false;
+        }
+        let Some(index) = self.active_index() else {
+            return false;
+        };
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return false;
+        };
+        if !Self::markdown_tab_eligible(tab) {
+            return false;
+        }
+        let Some(state) = tab.markdown_images.as_mut() else {
+            return false;
+        };
+        state.apply_fetch_outcome(outcome)
+    }
+
+    fn apply_markdown_graphic_outcome(&mut self, outcome: &imaging::GraphicOutcome) -> bool {
+        if outcome.epoch != self.epoch || !self.images_enabled {
+            return false;
+        }
+        let geometry = self.markdown_geometry();
+        let Some(index) = self.active_index() else {
+            return false;
+        };
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return false;
+        };
+        if !Self::markdown_tab_eligible(tab) {
+            return false;
+        }
+        let Some(state) = tab.markdown_images.as_mut() else {
+            return false;
+        };
+        state.apply_graphic_outcome(outcome, geometry)
     }
 
     fn apply_pending_line(tab: &mut Tab) {
@@ -985,6 +1262,7 @@ impl Viewer {
             tab.scroll = next;
             cx.redraw();
         }
+        self.sync_markdown_images(cx);
     }
 
     fn scroll_to(&mut self, target: usize, cx: &mut Cx<'_>) {
@@ -1000,6 +1278,7 @@ impl Viewer {
             tab.scroll = target;
             cx.redraw();
         }
+        self.sync_markdown_images(cx);
     }
 
     fn line_range(&self, args: &Value) -> Value {
@@ -1683,6 +1962,7 @@ impl Viewer {
         if on {
             self.request_diff(index, cx);
         }
+        self.sync_markdown_images(cx);
         cx.redraw();
     }
 
@@ -1711,6 +1991,7 @@ impl Viewer {
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.scroll = tab.scroll.min(max);
         }
+        self.sync_markdown_images(cx);
         cx.redraw();
     }
 
@@ -1740,6 +2021,7 @@ impl Viewer {
             tab.lines.clear();
             tab.highlight = None;
             tab.markdown_doc = None;
+            tab.markdown_images = None;
             tab.truncated = false;
             tab.bytes = 0;
             if tab.diff {
@@ -1751,6 +2033,7 @@ impl Viewer {
             self.request_diff(index, cx);
         }
         self.sync_image_focus(cx);
+        self.sync_markdown_images(cx);
         cx.redraw();
     }
 
@@ -1804,6 +2087,7 @@ impl Viewer {
         self.ensure_load(index, cx);
         self.ensure_diff(index, cx);
         self.sync_image_focus(cx);
+        self.sync_markdown_images(cx);
         self.emit_tabs_changed(cx);
         if changed || self.tabs[index].loaded {
             self.emit_file_changed(cx);
@@ -2004,6 +2288,7 @@ impl Viewer {
                     tab.loaded = true;
                     tab.load_error = None;
                     tab.markdown_doc = markdown_doc;
+                    tab.markdown_images = None;
                     tab.highlight = highlight;
                     let len = Self::content_len_for_tab(tab);
                     tab.scroll = tab.scroll.min(len.saturating_sub(1));
@@ -2023,6 +2308,7 @@ impl Viewer {
                     tab.lines.clear();
                     tab.highlight = None;
                     tab.markdown_doc = None;
+                    tab.markdown_images = None;
                     tab.loaded = true;
                     tab.load_error = Some(error);
                     tab.truncated = false;
@@ -2037,7 +2323,9 @@ impl Viewer {
     }
 
     fn apply_load(&mut self, result: jobs::JobResult, cx: &mut Cx<'_>) {
-        if self.apply_load_result(result).is_some() {
+        let applied = self.apply_load_result(result).is_some();
+        self.sync_markdown_images(cx);
+        if applied {
             self.emit_file_changed(cx);
             cx.redraw();
         }
@@ -2260,6 +2548,16 @@ impl Block for Viewer {
         .options(json!({
             "root": {"type": "string", "description": "Base directory for relative paths."},
             "path": {"type": "string", "description": "File to open first."},
+            "images": {
+                "type": "boolean",
+                "default": true,
+                "description": "Render inline Markdown images. REX_ANIX_IMAGES=0 disables them."
+            },
+            "remote_images": {
+                "type": "boolean",
+                "default": true,
+                "description": "Allow remote HTTP(S) Markdown images. REX_ANIX_REMOTE_IMAGES=0 disables them."
+            },
         }))
         .open(json!([
             {"types": ["text/*"], "rank": "default", "many": true},
@@ -2360,7 +2658,14 @@ impl Block for Viewer {
         saved: Option<ViewerState>,
         cx: &mut Cx<'_>,
     ) -> Result<Self, Error> {
-        let ViewerOptions { root, path } = options;
+        let ViewerOptions {
+            root,
+            path,
+            images,
+            remote_images,
+        } = options;
+        let images_on = images_enabled(images);
+        let remote_on = images_on && remote_images_enabled(remote_images);
         let ViewerState {
             path: saved_path,
             scroll: saved_scroll,
@@ -2371,6 +2676,7 @@ impl Block for Viewer {
         let id = cx.id().to_owned();
         jobs::register(&id);
         let epoch = imaging::register(&id);
+        let fetch_epoch = fetch::register(&id);
         let mut tabs = Vec::new();
         let mut next_id = 0u64;
         let resolved_root = root.clone();
@@ -2450,6 +2756,11 @@ impl Block for Viewer {
             epoch,
             image_jobs: ImageJobs::new(epoch),
             next_image_generation: 0,
+            fetch_epoch,
+            fetch_jobs: FetchJobs::new(fetch_epoch),
+            next_image_stream: 0,
+            images_enabled: images_on,
+            remote_images_enabled: remote_on,
             room: None,
             shown: true,
             closed: false,
@@ -2528,6 +2839,84 @@ impl Block for Viewer {
         ))
     }
 
+    fn graphics(&self, room: Room) -> Option<Graphics> {
+        if !self.images_enabled {
+            return None;
+        }
+        let tab = self.active_tab()?;
+        if !Self::markdown_tab_eligible(tab) {
+            return None;
+        }
+        let doc = tab.markdown_doc.as_ref()?;
+        let states = tab.markdown_images.as_ref()?;
+        if room.columns == 0
+            || room.rows == 0
+            || room.cell_width == 0
+            || room.cell_height == 0
+        {
+            return None;
+        }
+        let viewer_layout =
+            image_tab::viewer_layout(room.columns, room.rows, self.tabs.len(), false);
+        let content_start = viewer_layout.content_start;
+        let content_rows = room.rows.saturating_sub(content_start);
+        if content_rows == 0 {
+            return None;
+        }
+        let layout = markdown_images::MarkdownLayout::compute(doc, Some(states));
+        let mut images = Vec::new();
+        let mut placements = Vec::new();
+        for slot in states.slots.values() {
+            if !matches!(slot.status, markdown_images::InlineStatus::Ready) {
+                continue;
+            }
+            let Some(rendered) = slot.rendered.as_ref() else {
+                continue;
+            };
+            if rendered.width == 0 || rendered.height == 0 {
+                continue;
+            }
+            let expected = (rendered.width as usize)
+                .checked_mul(rendered.height as usize)
+                .and_then(|pixels| pixels.checked_mul(4));
+            if expected != Some(rendered.rgba.len()) {
+                continue;
+            }
+            let Ok(image_id) = u32::try_from(slot.id.saturating_add(1)) else {
+                continue;
+            };
+            images.push(GraphicImage {
+                id: image_id,
+                version: slot.rendered_version,
+                width: rendered.width,
+                height: rendered.height,
+                rgba: rendered.rgba.clone(),
+            });
+            if let Some(slot_layout) = slot.layout
+                && rendered.width == slot_layout.width_px
+                && rendered.height == slot_layout.height_px
+                && let Some(area) = layout.placement_area(
+                    slot.id,
+                    tab.scroll,
+                    content_start,
+                    room.columns,
+                    content_rows,
+                )
+            {
+                placements.push(Placement {
+                    image: image_id,
+                    placement: image_id,
+                    area,
+                    z: -1,
+                });
+            }
+        }
+        if images.is_empty() {
+            return None;
+        }
+        Some(Graphics { images, placements })
+    }
+
     fn resized(&mut self, room: Room, cx: &mut Cx<'_>) {
         self.room = Some(room);
         for tab in &mut self.tabs {
@@ -2536,12 +2925,18 @@ impl Block for Viewer {
             }
         }
         self.sync_image_focus(cx);
+        self.sync_markdown_images(cx);
         self.schedule_wake(cx);
     }
 
     fn call(&mut self, method: &str, args: Value, cx: &mut Cx<'_>) -> Result<Value, Error> {
         let result = self.call_inner(method, args, cx);
-        self.schedule_wake(cx);
+        // Read-only inspection calls must not postpone an already armed wake
+        // timer; polling `current_file` while a fetch/render is pending would
+        // otherwise keep pushing the POLL timer forward.
+        if !matches!(method, "current_file" | "line_range") {
+            self.schedule_wake(cx);
+        }
         result
     }
 
@@ -2573,14 +2968,49 @@ impl Block for Viewer {
                 _ => {}
             }
         }
-        let outcomes = imaging::take_results(&self.id, self.epoch);
-        for outcome in outcomes {
-            self.image_jobs.finish();
-            self.apply_image_outcome(outcome, cx);
+        let mut markdown_changed = self.enforce_markdown_budget();
+        let fetch_outcomes = fetch::take_results(&self.id, self.fetch_epoch);
+        for outcome in fetch_outcomes {
+            self.fetch_jobs.finish();
+            if self.apply_markdown_fetch_outcome(&outcome) {
+                markdown_changed = true;
+            }
         }
+        enum ImageOutcome {
+            Image(imaging::Outcome),
+            Graphic(imaging::GraphicOutcome),
+        }
+        let mut combined: Vec<(u64, ImageOutcome)> =
+            imaging::take_results(&self.id, self.epoch)
+                .into_iter()
+                .map(|outcome| (outcome.seq, ImageOutcome::Image(outcome)))
+                .collect();
+        combined.extend(
+            imaging::take_graphic_results(&self.id, self.epoch)
+                .into_iter()
+                .map(|outcome| (outcome.seq, ImageOutcome::Graphic(outcome))),
+        );
+
+        combined.sort_by_key(|(seq, _)| *seq);
+        for (_, outcome) in combined {
+            self.image_jobs.finish();
+            match outcome {
+                ImageOutcome::Image(outcome) => self.apply_image_outcome(outcome, cx),
+                ImageOutcome::Graphic(outcome) => {
+                    if self.apply_markdown_graphic_outcome(&outcome) {
+                        markdown_changed = true;
+                    }
+                }
+            }
+        }
+        markdown_changed |= self.enforce_markdown_budget();
         self.process_image_retry(now, cx);
         self.sync_image_focus(cx);
         self.advance_image_animation(now, cx);
+        self.sync_markdown_images(cx);
+        if markdown_changed {
+            cx.redraw();
+        }
         self.schedule_wake(cx);
     }
 
@@ -2594,6 +3024,7 @@ impl Drop for Viewer {
     fn drop(&mut self) {
         jobs::unregister(&self.id);
         imaging::unregister(&self.id);
+        fetch::unregister(&self.id);
     }
 }
 
@@ -2638,6 +3069,13 @@ impl Viewer {
                     if tab.is_markdown() {
                         if tab.markdown {
                             header.push_str("  [markdown]");
+                            if let Some(summary) = tab
+                                .markdown_images
+                                .as_ref()
+                                .and_then(|state| state.summary())
+                            {
+                                header.push_str(&format!("  [{summary}]"));
+                            }
                         } else {
                             header.push_str("  [markdown source]");
                         }
@@ -2877,14 +3315,64 @@ impl Viewer {
                 );
                 return;
             }
-            let offset = tab.scroll.min(doc.lines.len().saturating_sub(1));
+            let states = tab.markdown_images.as_ref();
+            let layout = markdown_images::MarkdownLayout::compute(doc, states);
+            let offset = tab.scroll.min(layout.content_len.saturating_sub(1));
             for line in 0..visible {
                 let index = offset + line;
-                let Some(styled) = doc.lines.get(index) else {
+                let Some(display) = layout.rows.get(index) else {
                     break;
                 };
-                if area.width > 1 {
-                    style::draw_line(buffer, 1, row(line), styled, area.width - 1);
+                let y = row(line);
+                match display {
+                    markdown_images::LayoutRow::Doc { line: doc_line } => {
+                        if area.width > 1
+                            && let Some(styled) = doc.lines.get(*doc_line)
+                        {
+                            style::draw_line(buffer, 1, y, styled, area.width - 1);
+                        }
+                    }
+                    markdown_images::LayoutRow::Placeholder { text, .. } => {
+                        draw_dim_markdown_text(
+                            buffer,
+                            1,
+                            y,
+                            text,
+                            area.width.saturating_sub(1),
+                        );
+                    }
+                    markdown_images::LayoutRow::Reserved { id, row: row_offset } => {
+                        let Some(slot) = states.and_then(|states| states.slots.get(id)) else {
+                            continue;
+                        };
+                        if screen {
+                            if *row_offset == 0 {
+                                let caption = slot.caption_text();
+                                draw_dim_markdown_text(
+                                    buffer,
+                                    1,
+                                    y,
+                                    &caption,
+                                    area.width.saturating_sub(1),
+                                );
+                            }
+                        } else if !layout.slot_fully_visible(*id, offset, visible) {
+                            let first_visible_row = layout
+                                .slot_display_lines
+                                .get(id)
+                                .map(|slot| slot.display_line.max(offset));
+                            if first_visible_row == Some(index) {
+                                let text = format!("[image: {}]", slot.alt);
+                                draw_dim_markdown_text(
+                                    buffer,
+                                    1,
+                                    y,
+                                    &text,
+                                    area.width.saturating_sub(1),
+                                );
+                            }
+                        }
+                    }
                 }
             }
             return;
@@ -2941,6 +3429,7 @@ impl Viewer {
                 self.ensure_load(index, cx);
                 self.ensure_diff(index, cx);
                 self.sync_image_focus(cx);
+                self.sync_markdown_images(cx);
                 self.emit_tabs_changed(cx);
                 if self.tabs.get(index).is_some_and(|tab| tab.loaded) {
                     self.emit_file_changed(cx);
@@ -3121,6 +3610,43 @@ impl Viewer {
     }
 }
 
+fn draw_dim_markdown_text(buffer: &mut Buffer, x: u16, y: u16, text: &str, width: u16) {
+    if width == 0 {
+        return;
+    }
+    buffer.set_stringn(
+        x,
+        y,
+        text,
+        usize::from(width),
+        Style::default().add_modifier(Modifier::DIM),
+    );
+}
+
+/// Drops pixels, metadata and in-flight requests for an Image tab that is not
+/// focused. The view transform and pause flag are kept; switching back
+/// submits a fresh render.
+fn deactivate_image_tab(img: &mut image_tab::ImageTab) {
+    if img.rendered.is_none()
+        && img.rendered_view.is_none()
+        && img.requested.is_none()
+        && img.meta.is_none()
+        && matches!(img.status, image_tab::ImageStatus::Loading)
+        && img.next_frame_due.is_none()
+        && img.retry_due.is_none()
+    {
+        return;
+    }
+    img.rendered = None;
+    img.rendered_view = None;
+    img.requested = None;
+    img.meta = None;
+    img.frame = 0;
+    img.next_frame_due = None;
+    img.retry_due = None;
+    img.status = image_tab::ImageStatus::Loading;
+}
+
 fn draw_image_fallback(
     buffer: &mut Buffer,
     content: rex_block::ratatui::layout::Rect,
@@ -3247,6 +3773,60 @@ mod tests {
             .unwrap();
     }
 
+    fn write_rgba_png(
+        path: &std::path::Path,
+        width: u32,
+        height: u32,
+        color: impl Fn(u32, u32) -> [u8; 4],
+    ) {
+        use image::ImageEncoder as _;
+        let mut image = image::RgbaImage::new(width, height);
+        for (x, y, pixel) in image.enumerate_pixels_mut() {
+            *pixel = image::Rgba(color(x, y));
+        }
+        let file = File::create(path).unwrap();
+        image::codecs::png::PngEncoder::new(file)
+            .write_image(
+                image.as_raw(),
+                width,
+                height,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+    }
+
+    fn open_markdown_pane(
+        rex: &Rex,
+        dir: &std::path::Path,
+        markdown: &std::path::Path,
+    ) -> Pane {
+        rex.open(
+            CREATOR,
+            json!({
+                "root": dir.to_str().unwrap(),
+                "path": markdown.to_str().unwrap(),
+            }),
+        )
+    }
+
+    fn upload_count(pane: &Pane) -> usize {
+        pane.graphics_commands()
+            .into_iter()
+            .filter(|command| command.keys.contains("a=t"))
+            .count()
+    }
+
+    fn placement_count(pane: &Pane) -> usize {
+        pane.graphics().map_or(0, |graphics| graphics.placements.len())
+    }
+
+    fn screen_lines(pane: &Pane) -> Vec<String> {
+        let screen = pane
+            .call("screen", json!({"columns": 80, "rows": 24}))
+            .unwrap();
+        serde_json::from_value(screen["lines"].clone()).unwrap()
+    }
+
     fn write_gif(path: &std::path::Path, frames: &[([u8; 3], u32)]) {
         let file = File::create(path).unwrap();
         let mut encoder = image::codecs::gif::GifEncoder::new(file);
@@ -3314,6 +3894,11 @@ mod tests {
             epoch: 0,
             image_jobs: ImageJobs::new(0),
             next_image_generation: 0,
+            fetch_epoch: 0,
+            fetch_jobs: FetchJobs::new(0),
+            next_image_stream: 0,
+            images_enabled: true,
+            remote_images_enabled: true,
             room: None,
             shown: true,
             closed: false,
@@ -3380,6 +3965,7 @@ mod tests {
 
     #[test]
     fn reads_options_strictly() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let options: ViewerOptions =
             serde_json::from_value(json!({"root": "/work", "path": "a.txt"})).unwrap();
         assert_eq!(options.root.as_deref(), Some("/work"));
@@ -3389,6 +3975,7 @@ mod tests {
 
     #[test]
     fn advertises_viewer_claims_and_methods() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let json = <Viewer as Block>::spec().to_json();
         assert_eq!(json["name"], CREATOR);
         assert_eq!(
@@ -3417,6 +4004,7 @@ mod tests {
 
     #[test]
     fn reads_capped_lossy_text() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = temp_dir("cap");
         let file = dir.join("a.txt");
         std::fs::write(&file, "héllo\r\nworld\n").unwrap();
@@ -3433,6 +4021,7 @@ mod tests {
 
     #[test]
     fn resolves_relative_paths_under_root() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         assert_eq!(resolve_path(Some("/r"), "a.txt"), "/r/a.txt");
         assert_eq!(resolve_path(Some("/r"), "/tmp/a.txt"), "/tmp/a.txt");
         assert_eq!(resolve_path(None, "a.txt"), "a.txt");
@@ -3440,6 +4029,7 @@ mod tests {
 
     #[test]
     fn opens_tabs_and_dedupes_paths() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = temp_dir("tabs");
         let a = dir.join("a.txt");
         let b = dir.join("b.txt");
@@ -3485,6 +4075,7 @@ mod tests {
 
     #[test]
     fn preview_replaces_promotes_and_open_promotes() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = temp_dir("preview");
         let a = dir.join("a.txt");
         let b = dir.join("b.txt");
@@ -3536,6 +4127,7 @@ mod tests {
 
     #[test]
     fn preview_in_new_viewer_creates_and_replaces_preview_tab() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = temp_dir("new-preview");
         let a = dir.join("a.txt");
         let b = dir.join("b.txt");
@@ -3583,6 +4175,7 @@ mod tests {
 
     #[test]
     fn declines_directories_and_invalid_kinds_unless_forced() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = temp_dir("decline");
         let file = dir.join("a.txt");
         std::fs::write(&file, "a\n").unwrap();
@@ -3619,6 +4212,7 @@ mod tests {
 
     #[test]
     fn line_range_and_current_file_have_expected_shapes() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = temp_dir("shapes");
         let file = dir.join("a.txt");
         std::fs::write(&file, "one\ntwo\nthree\nfour\n").unwrap();
@@ -3678,6 +4272,7 @@ mod tests {
 
     #[test]
     fn handoff_fallback_uses_in_block_diff_on_failure() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = temp_dir("handoff");
         let file = dir.join("a.txt");
         std::fs::write(&file, "one\n").unwrap();
@@ -3753,6 +4348,7 @@ mod tests {
 
     #[test]
     fn state_round_trips_tabs_and_legacy_paths() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let legacy: ViewerState = serde_json::from_value(json!({
             "path": "/tmp/a.txt",
             "scroll": 3,
@@ -3803,6 +4399,7 @@ mod tests {
 
     #[test]
     fn open_item_line_scrolls_and_clamps_after_load() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = temp_dir("line");
         let file = dir.join("a.txt");
         std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\n").unwrap();
@@ -3856,6 +4453,7 @@ mod tests {
 
     #[test]
     fn handoff_worker_error_targets_original_tab_without_switching_active() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = temp_dir("handoff-target");
         let a = dir.join("a.txt");
         let b = dir.join("b.txt");
@@ -3920,6 +4518,7 @@ mod tests {
 
     #[test]
     fn handoff_outcome_messages_and_missing_target() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = temp_dir("handoff-missing");
         let a = dir.join("a.txt");
         let b = dir.join("b.txt");
@@ -4002,6 +4601,7 @@ mod tests {
 
     #[test]
     fn concurrent_handoffs_clear_each_target_in_either_result_order() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         for a_first in [true, false] {
             let dir = temp_dir(if a_first {
                 "handoff-order-ab"
@@ -4119,6 +4719,7 @@ mod tests {
 
     #[test]
     fn open_without_diff_base_key_preserves_existing_base_and_loaded_diff() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = temp_dir("preserve-base");
         let file = dir.join("a.txt");
         std::fs::write(&file, "a\n").unwrap();
@@ -4207,6 +4808,7 @@ mod tests {
 
     #[test]
     fn diff_base_argument_sets_new_tabs_and_preview_promotion() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = temp_dir("new-base");
         let a = dir.join("a.txt");
         let b = dir.join("b.txt");
@@ -4267,6 +4869,7 @@ mod tests {
 
     #[test]
     fn branch_diff_base_shows_committed_and_deleted_files_in_viewer() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = git_repo("branch-base");
         let kept = dir.join("f.txt");
         let gone = dir.join("gone.txt");
@@ -4330,6 +4933,7 @@ mod tests {
 
     #[test]
     fn viewer_diff_handles_untracked_binary_mode_only_and_clean_files() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = git_repo("diff-kinds");
         let clean = dir.join("clean.txt");
         let bin = dir.join("bin.dat");
@@ -4398,6 +5002,7 @@ mod tests {
     }
     #[test]
     fn opens_png_with_picture_content_blank_and_screen_text() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("image-open");
         let file = dir.join("shape.png");
@@ -4477,6 +5082,7 @@ mod tests {
 
     #[test]
     fn image_keys_zoom_pan_rotate_and_fit_update_picture() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("image-keys");
         let file = dir.join("bars.png");
@@ -4544,6 +5150,7 @@ mod tests {
 
     #[test]
     fn bad_image_with_image_extension_shows_error_and_text_still_opens() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("image-error");
         let bad = dir.join("broken.png");
@@ -4586,6 +5193,7 @@ mod tests {
 
     #[test]
     fn resize_resubmits_picture_for_new_content_area() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("image-resize");
         let file = dir.join("resize.png");
@@ -4616,6 +5224,7 @@ mod tests {
 
     #[test]
     fn animated_gif_advances_frames_and_pauses_resumes_by_key_visibility() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("image-anim");
         let file = dir.join("anim.gif");
@@ -4679,6 +5288,7 @@ mod tests {
 
     #[test]
     fn closing_and_undoing_pane_pauses_and_resumes_animation() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("image-close");
         let file = dir.join("close.gif");
@@ -4726,6 +5336,7 @@ mod tests {
 
     #[test]
     fn inactive_image_tab_pauses_animation_and_switching_back_resumes() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("image-tabs");
         let gif = dir.join("tabs.gif");
@@ -4777,6 +5388,7 @@ mod tests {
 
     #[test]
     fn ctrl_r_reloads_image_and_ctrl_r_key_name_changes_rendered_data() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("image-reload");
         let file = dir.join("reload.png");
@@ -4807,6 +5419,7 @@ mod tests {
 
     #[test]
     fn image_view_state_round_trips_without_pixels() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let legacy: TabState = serde_json::from_value(json!({
             "path": "/tmp/a.png",
             "kind": "image",
@@ -4851,6 +5464,7 @@ mod tests {
 
     #[test]
     fn restart_restores_image_tab_and_view_transform() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("image-restart");
         let file = dir.join("restart.png");
@@ -4881,6 +5495,7 @@ mod tests {
 
     #[test]
     fn tiny_room_drops_picture_without_panic_and_resize_back_restores_it() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("image-tiny");
         let file = dir.join("tiny.png");
@@ -4904,6 +5519,530 @@ mod tests {
             })
         });
         let _ = rex;
+    }
+
+    #[test]
+    fn viewer_options_image_defaults_env_parsers_and_schema() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let defaults = ViewerOptions::default();
+        assert!(defaults.images);
+        assert!(defaults.remote_images);
+        let from_empty: ViewerOptions = serde_json::from_value(json!({})).unwrap();
+        assert!(from_empty.images);
+        assert!(from_empty.remote_images);
+        let disabled: ViewerOptions =
+            serde_json::from_value(json!({"images": false, "remote_images": false})).unwrap();
+        assert!(!disabled.images);
+        assert!(!disabled.remote_images);
+        assert!(serde_json::from_value::<ViewerOptions>(json!({"images": "yes"})).is_err());
+        assert!(serde_json::from_value::<ViewerOptions>(json!({"extra": true})).is_err());
+
+        for disabled in ["0", "false", "FALSE", " False ", "no", "NO", "off", " Off\n"] {
+            assert!(!images_enabled_with(true, Some(disabled)), "{disabled:?}");
+            assert!(!remote_images_enabled_with(true, Some(disabled)), "{disabled:?}");
+        }
+        for enabled in [None, Some(""), Some("1"), Some("true"), Some("on"), Some("yes"), Some("2")] {
+            assert!(images_enabled_with(true, enabled), "{enabled:?}");
+            assert!(remote_images_enabled_with(true, enabled), "{enabled:?}");
+        }
+        // The option false always wins over any environment value.
+        assert!(!images_enabled_with(false, None));
+        assert!(!images_enabled_with(false, Some("1")));
+        assert!(!remote_images_enabled_with(false, None));
+        assert!(!remote_images_enabled_with(false, Some("true")));
+
+        let schema = <Viewer as Block>::spec().to_json();
+        let properties = &schema["flavors"][0]["options_schema"]["properties"];
+        assert_eq!(properties["images"]["type"], "boolean");
+        assert_eq!(properties["images"]["default"], true);
+        assert!(
+            properties["images"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("REX_ANIX_IMAGES")
+        );
+        assert_eq!(properties["remote_images"]["type"], "boolean");
+        assert_eq!(properties["remote_images"]["default"], true);
+        assert!(
+            properties["remote_images"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("REX_ANIX_REMOTE_IMAGES")
+        );
+    }
+
+    #[test]
+    fn markdown_local_png_placeholder_becomes_ready_graphic_with_alpha() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-local");
+        let image = dir.join("shape.png");
+        write_rgba_png(&image, 16, 16, |x, _| {
+            if x < 8 {
+                [255, 0, 0, 128]
+            } else {
+                [0, 0, 255, 255]
+            }
+        });
+        let markdown = dir.join("doc.md");
+        std::fs::write(&markdown, "![pic](shape.png)\n").unwrap();
+        let rex = start_viewer();
+        let pane = open_markdown_pane(&rex, &dir, &markdown);
+        pane.wait(|pane| placement_count(pane) == 1);
+        let graphics = pane.graphics().unwrap();
+        assert_eq!(graphics.images.len(), 1);
+        assert_eq!(graphics.placements.len(), 1);
+        let seen = &graphics.images[0];
+        assert_eq!((seen.width, seen.height), (16, 16));
+        assert_eq!(seen.rgba.len(), 16 * 16 * 4);
+        assert_eq!(&seen.rgba[0..4], &[255, 0, 0, 128]);
+        let right = (8 * 4) as usize;
+        assert_eq!(&seen.rgba[right..right + 4], &[0, 0, 255, 255]);
+        let placement = &graphics.placements[0];
+        assert_eq!(placement.area, rex_block::ratatui::layout::Rect::new(1, 1, 2, 1));
+        assert_eq!(placement.z, -1);
+        assert_eq!(placement.image, seen.id);
+
+        let lines = screen_lines(&pane);
+        assert!(
+            lines.iter().any(|line| line.contains("[image: pic — 16x16 png]")),
+            "{lines:?}"
+        );
+        let _ = rex;
+    }
+
+    #[test]
+    fn markdown_two_images_have_non_overlapping_placements() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-two");
+        write_png(&dir.join("a.png"), 16, 16, |_, _| [220, 20, 20]);
+        write_png(&dir.join("b.png"), 16, 16, |_, _| [20, 20, 220]);
+        let markdown = dir.join("doc.md");
+        std::fs::write(&markdown, "![a](a.png)\n\n![b](b.png)\n").unwrap();
+        let rex = start_viewer();
+        let pane = open_markdown_pane(&rex, &dir, &markdown);
+        pane.wait(|pane| placement_count(pane) == 2);
+        let graphics = pane.graphics().unwrap();
+        assert_eq!(graphics.images.len(), 2);
+        let mut areas: Vec<_> = graphics
+            .placements
+            .iter()
+            .map(|placement| placement.area)
+            .collect();
+        areas.sort_by_key(|area| area.y);
+        assert_eq!(areas[0], rex_block::ratatui::layout::Rect::new(1, 1, 2, 1));
+        assert_eq!(areas[1], rex_block::ratatui::layout::Rect::new(1, 3, 2, 1));
+        assert!(areas[0].bottom() <= areas[1].top());
+        for placement in &graphics.placements {
+            let image = graphics
+                .images
+                .iter()
+                .find(|image| image.id == placement.image)
+                .unwrap();
+            assert_eq!((image.width, image.height), (16, 16));
+            assert_eq!(image.rgba.len(), 16 * 16 * 4);
+        }
+        let _ = rex;
+    }
+
+    #[test]
+    fn markdown_scroll_moves_placement_without_upload_and_scroll_out_removes_it() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-scroll");
+        write_png(&dir.join("shape.png"), 16, 16, |_, _| [10, 200, 10]);
+        let markdown = dir.join("doc.md");
+        let mut text = String::from("line one\n\nline two\n\nline three\n\n![pic](shape.png)\n\n");
+        for index in 0..30 {
+            text.push_str(&format!("end {index}\n\n"));
+        }
+        std::fs::write(&markdown, text).unwrap();
+        let rex = start_viewer();
+        let pane = open_markdown_pane(&rex, &dir, &markdown);
+        pane.wait(|pane| {
+            pane.graphics().is_some_and(|graphics| {
+                graphics.placements.len() == 1
+                    && graphics.placements[0].area
+                        == rex_block::ratatui::layout::Rect::new(1, 7, 2, 1)
+            })
+        });
+        let before = pane.graphics().unwrap();
+        let image_id = before.images[0].id;
+        let uploads = upload_count(&pane);
+
+        pane.key("j");
+        pane.wait(|pane| {
+            pane.graphics().is_some_and(|graphics| {
+                graphics.placements.len() == 1
+                    && graphics.placements[0].area
+                        == rex_block::ratatui::layout::Rect::new(1, 6, 2, 1)
+            })
+        });
+        let moved = pane.graphics().unwrap();
+        assert_eq!(moved.images.len(), 1);
+        assert_eq!(moved.images[0].id, image_id);
+        assert_eq!(moved.images[0].rgba, before.images[0].rgba);
+        assert_eq!(upload_count(&pane), uploads, "scroll must not reupload image");
+
+        pane.key("G");
+        pane.wait(|pane| {
+            pane.graphics()
+                .is_none_or(|graphics| graphics.placements.is_empty())
+        });
+        let end = pane.graphics();
+        assert!(end.is_none_or(|graphics| graphics.placements.is_empty()));
+        let _ = rex;
+    }
+
+    #[test]
+    fn markdown_resize_changes_layout_and_box() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-resize");
+        write_png(&dir.join("big.png"), 320, 320, |_, _| [40, 90, 180]);
+        let markdown = dir.join("doc.md");
+        std::fs::write(&markdown, "![big](big.png)\n").unwrap();
+        let rex = start_viewer();
+        let pane = open_markdown_pane(&rex, &dir, &markdown);
+        pane.wait(|pane| {
+            pane.graphics().is_some_and(|graphics| {
+                graphics.placements.len() == 1
+                    && graphics.placements[0].area
+                        == rex_block::ratatui::layout::Rect::new(1, 1, 40, 20)
+                    && graphics.images.len() == 1
+                    && (graphics.images[0].width, graphics.images[0].height) == (320, 320)
+            })
+        });
+
+        pane.resize(40, 12);
+        pane.wait(|pane| {
+            pane.graphics().is_some_and(|graphics| {
+                graphics.placements.len() == 1
+                    && graphics.placements[0].area
+                        == rex_block::ratatui::layout::Rect::new(1, 1, 22, 11)
+                    && graphics.images.len() == 1
+                    && (graphics.images[0].width, graphics.images[0].height) == (176, 176)
+            })
+        });
+        let _ = rex;
+    }
+
+    #[test]
+    fn markdown_missing_image_shows_error_placeholder() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-missing");
+        let markdown = dir.join("doc.md");
+        std::fs::write(&markdown, "![missing](nope.png)\n").unwrap();
+        let rex = start_viewer();
+        let pane = open_markdown_pane(&rex, &dir, &markdown);
+        pane.wait(|pane| {
+            let text = pane.text();
+            text.contains("[image: missing — ") && text.contains("nope.png")
+        });
+        assert!(pane.graphics().is_none());
+        let _ = rex;
+    }
+
+    #[test]
+    fn markdown_images_false_shows_text_placeholder_only() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-images-off");
+        write_png(&dir.join("shape.png"), 16, 16, |_, _| [1, 2, 3]);
+        let markdown = dir.join("doc.md");
+        std::fs::write(&markdown, "![pic](shape.png)\n").unwrap();
+        let rex = start_viewer();
+        let pane = rex.open(
+            CREATOR,
+            json!({
+                "root": dir.to_str().unwrap(),
+                "path": markdown.to_str().unwrap(),
+                "images": false,
+            }),
+        );
+        pane.wait_for("[image: pic]");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let text = pane.text();
+        assert!(text.contains("[image: pic]"), "{text}");
+        assert!(!text.contains("16x16"), "{text}");
+        assert!(pane.graphics().is_none());
+        assert_eq!(upload_count(&pane), 0);
+        let _ = rex;
+    }
+
+    #[test]
+    fn remote_images_false_shows_reason_while_local_image_works() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-remote-off");
+        write_png(&dir.join("local.png"), 16, 16, |_, _| [200, 100, 50]);
+        let markdown = dir.join("doc.md");
+        std::fs::write(
+            &markdown,
+            "![local](local.png)\n\n![remote](https://example.com/pic.png?token=secret)\n",
+        )
+        .unwrap();
+        let rex = start_viewer();
+        let pane = rex.open(
+            CREATOR,
+            json!({
+                "root": dir.to_str().unwrap(),
+                "path": markdown.to_str().unwrap(),
+                "remote_images": false,
+            }),
+        );
+        pane.wait(|pane| placement_count(pane) == 1);
+        pane.wait_for("remote images disabled");
+        let text = pane.text();
+        assert!(
+            text.contains("[image: remote — remote images disabled]"),
+            "{text}"
+        );
+        assert!(!text.contains("secret"), "{text}");
+        let graphics = pane.graphics().unwrap();
+        assert_eq!(graphics.images.len(), 1);
+        assert_eq!(graphics.placements.len(), 1);
+        let _ = rex;
+    }
+
+    #[test]
+    fn markdown_reload_restarts_image_state_and_renders_new_bytes() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-reload");
+        let image = dir.join("shape.png");
+        write_rgba_png(&image, 16, 16, |_, _| [255, 0, 0, 255]);
+        let markdown = dir.join("doc.md");
+        std::fs::write(&markdown, "![pic](shape.png)\n").unwrap();
+        let rex = start_viewer();
+        let pane = open_markdown_pane(&rex, &dir, &markdown);
+        pane.wait(|pane| {
+            pane.graphics().is_some_and(|graphics| {
+                graphics.placements.len() == 1
+                    && graphics.images.len() == 1
+                    && &graphics.images[0].rgba[0..4] == &[255, 0, 0, 255]
+            })
+        });
+        let uploads = upload_count(&pane);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_rgba_png(&image, 16, 16, |_, _| [0, 0, 255, 255]);
+        pane.key("r");
+        pane.wait(|pane| {
+            pane.graphics().is_some_and(|graphics| {
+                graphics.placements.len() == 1
+                    && graphics.images.len() == 1
+                    && &graphics.images[0].rgba[0..4] == &[0, 0, 255, 255]
+            })
+        });
+        assert!(upload_count(&pane) > uploads, "reload must re-render image");
+        let _ = rex;
+    }
+
+    #[test]
+    fn inactive_markdown_tab_drops_images_and_rerenders_on_return() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-tabs");
+        write_png(&dir.join("shape.png"), 16, 16, |_, _| [180, 60, 220]);
+        let markdown = dir.join("doc.md");
+        let text = dir.join("notes.txt");
+        std::fs::write(&markdown, "![pic](shape.png)\n").unwrap();
+        std::fs::write(&text, "notes body\n").unwrap();
+        let rex = start_viewer();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.call(
+            "open",
+            json!({
+                "items": [
+                    {"kind": "file", "path": markdown.to_str().unwrap()},
+                    {"kind": "file", "path": text.to_str().unwrap()}
+                ],
+                "index": 0,
+            }),
+        )
+        .unwrap();
+        pane.wait(|pane| placement_count(pane) == 1);
+        let uploads = upload_count(&pane);
+        pane.key("2");
+        pane.wait(|pane| {
+            pane.call("current_file", json!({}))
+                .is_ok_and(|current| current["tab_index"] == 1)
+        });
+        pane.wait_for("notes body");
+        pane.wait(|pane| pane.graphics().is_none());
+        pane.key("1");
+        pane.wait(|pane| placement_count(pane) == 1);
+        assert!(
+            upload_count(&pane) > uploads,
+            "returning to markdown must re-render dropped image"
+        );
+        let _ = rex;
+    }
+
+    #[test]
+    fn markdown_budget_evicts_lru_and_rerenders_when_visible_again() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-budget");
+        let mut markdown = String::new();
+        for index in 0..11u8 {
+            let file = dir.join(format!("i{index}.png"));
+            write_png(&file, 16, 16, move |_, _| [index * 20, 40, 240 - index * 20]);
+            markdown.push_str(&format!("![i{index}](i{index}.png)\n\n"));
+        }
+        let doc = dir.join("doc.md");
+        std::fs::write(&doc, markdown).unwrap();
+        let rex = start_viewer();
+        let pane = open_markdown_pane(&rex, &dir, &doc);
+        pane.wait(|pane| placement_count(pane) == 8);
+        let uploads_at_top = upload_count(&pane);
+        assert!(uploads_at_top >= 8);
+
+        pane.key("G");
+        pane.wait(|pane| {
+            placement_count(pane) == 1 && upload_count(pane) > uploads_at_top
+        });
+        let uploads_at_bottom = upload_count(&pane);
+
+        pane.key("g");
+        pane.wait(|pane| {
+            placement_count(pane) == 8 && upload_count(pane) > uploads_at_bottom
+        });
+        let _ = rex;
+    }
+
+    #[test]
+    fn deactivate_image_tab_drops_pixels_and_requests_but_keeps_view() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let mut tab = image_tab::ImageTab::new(image_tab::ImageView::default());
+        let meta = imaging::Meta {
+            format: "png".into(),
+            width: 4,
+            height: 4,
+            frames: 1,
+            animated: false,
+            bytes: 20,
+        };
+        let view = ViewSpec {
+            width: 4,
+            height: 4,
+            zoom: 1.0,
+            center_x: 0.5,
+            center_y: 0.5,
+            angle: 0,
+            background: imaging::Background::Checkerboard,
+        };
+        tab.status = image_tab::ImageStatus::Ready;
+        tab.meta = Some(meta.clone());
+        tab.rendered = Some(std::sync::Arc::new(imaging::Rendered {
+            meta,
+            frames: std::sync::Arc::new(Vec::new()),
+            width: 4,
+            height: 4,
+        }));
+        tab.rendered_view = Some(view.clone());
+        tab.requested = Some(image_tab::ImageRequest {
+            generation: 3,
+            seq: 9,
+            view,
+        });
+        tab.frame = 2;
+        tab.view.zoom = 2.0;
+        tab.view.angle = 90;
+        tab.next_frame_due = Some(Instant::now());
+        tab.retry_due = Some(Instant::now());
+
+        deactivate_image_tab(&mut tab);
+        assert!(matches!(tab.status, image_tab::ImageStatus::Loading));
+        assert!(tab.meta.is_none());
+        assert!(tab.rendered.is_none());
+        assert!(tab.rendered_view.is_none());
+        assert!(tab.requested.is_none());
+        assert_eq!(tab.frame, 0);
+        assert!(tab.next_frame_due.is_none());
+        assert!(tab.retry_due.is_none());
+        assert_eq!(tab.view.zoom, 2.0);
+        assert_eq!(tab.view.angle, 90);
+    }
+
+    #[test]
+    fn image_render_queue_full_defers_as_transient_retry_without_error() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let mut viewer = test_viewer(None);
+        let tab = Tab::fresh(
+            1,
+            "/tmp/picture.png".into(),
+            "picture.png".into(),
+            "image".into(),
+            0,
+            false,
+            false,
+            false,
+        );
+        viewer.tabs.push(tab);
+        viewer.active = 0;
+        let due = Instant::now() + imaging::POLL;
+        viewer.defer_image_render_retry(0, 7, due);
+        {
+            let tab = &viewer.tabs[0];
+            let img = tab.image.as_ref().unwrap();
+            assert!(matches!(img.status, image_tab::ImageStatus::Loading));
+            assert!(img.error().is_none());
+            assert!(img.rendered.is_none());
+            assert!(img.requested.is_none());
+            assert_eq!(img.generation, 7);
+            assert_eq!(img.retry_due, Some(due));
+            assert!(!tab.loaded);
+            assert!(tab.load_error.is_none());
+        }
+        let payload = viewer.selection_payload();
+        assert_eq!(payload["error"], "");
+        assert_eq!(payload["loading"], true);
+        assert_eq!(payload["rendered"], false);
+
+        // With an old frame, the Ready status and pixels are retained while
+        // the retry is deferred.
+        let meta = imaging::Meta {
+            format: "png".into(),
+            width: 4,
+            height: 4,
+            frames: 1,
+            animated: false,
+            bytes: 20,
+        };
+        let view = ViewSpec {
+            width: 4,
+            height: 4,
+            zoom: 1.0,
+            center_x: 0.5,
+            center_y: 0.5,
+            angle: 0,
+            background: imaging::Background::Checkerboard,
+        };
+        let rendered = std::sync::Arc::new(imaging::Rendered {
+            meta,
+            frames: std::sync::Arc::new(Vec::new()),
+            width: 4,
+            height: 4,
+        });
+        {
+            let tab = &mut viewer.tabs[0];
+            tab.loaded = true;
+            tab.image.as_mut().unwrap().set_rendered(rendered, view);
+        }
+        let due = Instant::now() + imaging::POLL;
+        viewer.defer_image_render_retry(0, 8, due);
+        let tab = &viewer.tabs[0];
+        let img = tab.image.as_ref().unwrap();
+        assert!(matches!(img.status, image_tab::ImageStatus::Ready));
+        assert!(img.error().is_none());
+        assert!(img.rendered.is_some());
+        assert!(img.requested.is_none());
+        assert_eq!(img.generation, 8);
+        assert_eq!(img.retry_due, Some(due));
+        assert!(tab.loaded);
     }
 
 }
