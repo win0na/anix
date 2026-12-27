@@ -7,12 +7,18 @@ mode="${1:-all}"
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/anix"
 log_file="$state_dir/opencode-shell-guard.log"
 lock_file="$state_dir/opencode-shell-guard.lock"
-shell_dir="$HOME/.local/share/opencode/shell"
+data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+while [ "${data_home%/}" != "$data_home" ]; do
+  data_home="${data_home%/}"
+done
+shell_dir="${data_home%/}/opencode/shell"
+tmp_dir="${TMPDIR:-/tmp}"
+while [ "${tmp_dir%/}" != "$tmp_dir" ]; do
+  tmp_dir="${tmp_dir%/}"
+done
 now="$(date +%s)"
 min_orphan_elapsed="${OPENCODE_SHELL_GUARD_MIN_ELAPSED:-600}"
 declare -A in_use=()
-
-mkdir -p "$state_dir"
 
 log() {
   printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$log_file"
@@ -43,16 +49,136 @@ is_excluded_process() {
   return 1
 }
 
-is_suspicious_command() {
-  local cmd="$1"
-  case "$cmd" in
-  *"grep -R"* | *"grep --dereference-recursive"* | *"grep --recursive"* | *"grep -r"*)
+# OpenCode-spawned shells inherit these markers. Read a bounded prefix of
+# environ; fail closed (not owned) when it is unreadable.
+has_opencode_env_marker() {
+  local pid="$1" entry
+  [ -r "/proc/$pid/environ" ] || return 1
+  while IFS= read -r -d '' entry; do
+    case "$entry" in
+    OPENCODE=1) return 0 ;;
+    OPENCODE_SESSION_ID=?*) return 0 ;;
+    esac
+  done < <(head -c 262144 "/proc/$pid/environ" 2>/dev/null || true)
+  return 1
+}
+
+# Parse GNU grep/egrep/fgrep options before --. Recursive flags in a short
+# cluster or as long options count; option arguments are skipped so patterns
+# such as -e -r do not match.
+grep_is_recursive() {
+  local -a args=("$@")
+  local i=0 arg rest short j
+  while [ "$i" -lt "${#args[@]}" ]; do
+    arg="${args[$i]}"
+    case "$arg" in
+    --)
+      return 1
+      ;;
+    --*)
+      case "${arg%%=*}" in
+      --recursive | --dereference-recursive)
+        return 0
+        ;;
+      --regexp | --file | --max-count | --after-context | --before-context | --context | --devices | --directories | --include | --exclude | --exclude-dir | --exclude-from | --label | --binary-files | --group-separator)
+        case "$arg" in
+        *=*) ;;
+        *) i=$((i + 1)) ;;
+        esac
+        ;;
+      esac
+      ;;
+    -?*)
+      short="${arg#-}"
+      j=0
+      while [ "$j" -lt "${#short}" ]; do
+        case "${short:$j:1}" in
+        r | R)
+          return 0
+          ;;
+        e | f | m | A | B | C | D | d)
+          rest="${short:$((j + 1))}"
+          if [ -z "$rest" ]; then
+            i=$((i + 1))
+          fi
+          break
+          ;;
+        esac
+        j=$((j + 1))
+      done
+      ;;
+    esac
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# Flag symlink-following find and searches rooted at /. Skip option
+# arguments and -exec command tails to avoid matching literal data.
+find_is_suspicious() {
+  local -a args=("$@")
+  local i=0 arg skip_exec=0
+  while [ "$i" -lt "${#args[@]}" ]; do
+    arg="${args[$i]}"
+    if [ "$skip_exec" -eq 1 ]; then
+      case "$arg" in
+      ";" | +) skip_exec=0 ;;
+      esac
+      i=$((i + 1))
+      continue
+    fi
+    case "$arg" in
+    --)
+      i=$((i + 1))
+      while [ "$i" -lt "${#args[@]}" ]; do
+        if [ "${args[$i]}" = "/" ]; then
+          return 0
+        fi
+        i=$((i + 1))
+      done
+      return 1
+      ;;
+    -L | -follow)
+      return 0
+      ;;
+    /)
+      return 0
+      ;;
+    -exec | -execdir | -ok | -okdir)
+      skip_exec=1
+      ;;
+    -name | -iname | -path | -ipath | -regex | -iregex | -lname | -ilname | -wholename | -iwholename | -type | -xtype | -perm | -user | -group | -uid | -gid | -size | -mtime | -atime | -ctime | -mmin | -amin | -cmin | -newer | -anewer | -cnewer | -used | -inum | -links | -samefile | -maxdepth | -mindepth | -printf | -fprintf | -ls | -fls | -fprint | -fprint0 | -regextype | -context)
+      i=$((i + 1))
+      ;;
+    esac
+    i=$((i + 1))
+  done
+  return 1
+}
+
+is_suspicious_argv() {
+  local exe="$1"
+  shift
+  local -a argv=("$@")
+  local base="" exe_base=""
+  [ "${#argv[@]}" -gt 0 ] || return 1
+  base="$(basename -- "${argv[0]}" 2>/dev/null || true)"
+  if [ -n "$exe" ]; then
+    exe_base="$(basename -- "$exe" 2>/dev/null || true)"
+  fi
+  case "$base" in
+  grep | egrep | fgrep)
+    if grep_is_recursive "${argv[@]:1}"; then return 0; fi
+    ;;
+  find)
+    if find_is_suspicious "${argv[@]:1}"; then return 0; fi
+    ;;
+  objdump | cr_all_dis | CameraRaw.dll)
     return 0
     ;;
-  *"find /"*)
-    return 0
-    ;;
-  *"cr_all_dis"* | *"CameraRaw.dll"* | *"objdump"*)
+  esac
+  case "$exe_base" in
+  objdump | cr_all_dis | CameraRaw.dll)
     return 0
     ;;
   esac
@@ -81,7 +207,8 @@ has_opencode_ancestor() {
 }
 
 watchdog() {
-  local pid elapsed cpu exe comm cmd attached
+  local pid elapsed cpu exe comm cmd attached owned
+  local -a argv
   ps -eo pid=,etimes=,pcpu= | while read -r pid elapsed cpu; do
     [ -n "$pid" ] || continue
     [ "$pid" = "$$" ] && continue
@@ -89,13 +216,20 @@ watchdog() {
     exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
     comm="$(cat "/proc/$pid/comm" 2>/dev/null || true)"
     is_excluded_process "$comm" "$exe" && continue
-    cmd="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)"
-    [ -n "$cmd" ] || continue
-    is_suspicious_command "$cmd" || continue
+    argv=()
+    mapfile -d '' -t argv <"/proc/$pid/cmdline" 2>/dev/null || continue
+    [ "${#argv[@]}" -gt 0 ] || continue
+    is_suspicious_argv "$exe" "${argv[@]}" || continue
     attached=false
+    owned=false
     if has_opencode_ancestor "$pid"; then
       attached=true
+      owned=true
+    elif has_opencode_env_marker "$pid"; then
+      owned=true
     fi
+    [ "$owned" = true ] || continue
+    cmd="${argv[*]}"
     if [ "$attached" = false ] && [ "$elapsed" -ge "$min_orphan_elapsed" ]; then
       log "watchdog terminating orphan pid=$pid elapsed=${elapsed}s cpu=${cpu}% cmd=${cmd:0:240}"
       kill -TERM "$pid" 2>/dev/null || true
@@ -119,7 +253,7 @@ collect_in_use() {
     [ -L "$link" ] || continue
     target="$(readlink "$link" 2>/dev/null || true)"
     case "$target" in
-    "$shell_dir"/* | /tmp/bats-run-*) in_use["$target"]=1 ;;
+    "$shell_dir"/* | "$tmp_dir"/bats-run-*) in_use["$target"]=1 ;;
     esac
   done
 }
@@ -160,7 +294,7 @@ cleanup() {
     done < <(find "$shell_dir" -xdev -type f -size +50M -print0 2>/dev/null)
   fi
 
-  for dir in /tmp/bats-run-*; do
+  for dir in "$tmp_dir"/bats-run-*; do
     [ -d "$dir" ] || continue
     mtime="$(stat -c %Y "$dir" 2>/dev/null || echo "$now")"
     age=$((now - mtime))
@@ -173,22 +307,26 @@ cleanup() {
   rotate_log
 }
 
-case "$mode" in
-watch | cleanup | all) ;;
-*)
-  printf 'usage: %s [watch|cleanup|all]\n' "$0" >&2
-  exit 2
-  ;;
-esac
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  case "$mode" in
+  watch | cleanup | all) ;;
+  *)
+    printf 'usage: %s [watch|cleanup|all]\n' "$0" >&2
+    exit 2
+    ;;
+  esac
 
-exec 9>"$lock_file"
-flock -n 9 || exit 0
+  mkdir -p "$state_dir"
 
-case "$mode" in
-watch) watchdog ;;
-cleanup) cleanup ;;
-all)
-  watchdog
-  cleanup
-  ;;
-esac
+  exec 9>"$lock_file"
+  flock -n 9 || exit 0
+
+  case "$mode" in
+  watch) watchdog ;;
+  cleanup) cleanup ;;
+  all)
+    watchdog
+    cleanup
+    ;;
+  esac
+fi
