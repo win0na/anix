@@ -244,6 +244,77 @@ pub fn find_window_ttt_block(view: &Value, window_id: &str) -> Option<String> {
     None
 }
 
+fn is_below(above: [f64; 4], below: [f64; 4]) -> bool {
+    (below[0] - above[0]).abs() < 0.001
+        && (below[2] - above[2]).abs() < 0.001
+        && below[1] > above[1]
+}
+
+/// The main pane to split for a new editor: the largest block that is not the
+/// opener placeholder, the Tree, or an existing ttt pane.
+fn best_ttt_anchor(window: &Value, placeholder: &str) -> Option<String> {
+    let mut best: Option<(f64, String)> = None;
+    for layer in window["layers"].as_array()? {
+        let Some(blocks) = layer["blocks"].as_array() else {
+            continue;
+        };
+        for block in blocks {
+            let Some(id) = block["block_id"].as_str().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            if id == placeholder
+                || block["creator_name"].as_str() == Some(crate::tree::CREATOR)
+                || is_ttt_label(block["label"].as_str().unwrap_or_default())
+            {
+                continue;
+            }
+            let Some(rect) = crate::tree::panel::block_rect_in_window(window, id) else {
+                continue;
+            };
+            let area = rect[2] * rect[3];
+            if area > 0.0 && best.as_ref().is_none_or(|(best_area, _)| area > *best_area) {
+                best = Some((area, id.to_owned()));
+            }
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn move_ttt_body(session_id: &str, ttt: &str, anchor: &str) -> Value {
+    json!({
+        "session_id": session_id,
+        "block_id": ttt,
+        "anchor_block_id": anchor,
+        "direction": "vertical",
+        "side": "after",
+        "ratio": 0.65,
+    })
+}
+
+/// Keeps an existing ttt below the main pane instead of beside or below the
+/// Tree. Returns whether a move was attempted.
+fn move_ttt_below(session_id: &str, window: &Value, ttt: &str, anchor: &str) -> bool {
+    let (Some(agent_rect), Some(ttt_rect)) = (
+        crate::tree::panel::block_rect_in_window(window, anchor),
+        crate::tree::panel::block_rect_in_window(window, ttt),
+    ) else {
+        return false;
+    };
+    if is_below(agent_rect, ttt_rect) {
+        return false;
+    }
+    let body = move_ttt_body(session_id, ttt, anchor);
+    match proc::api_call(session_id, "session.move_block", &body, "session.move_block") {
+        Ok(_) => true,
+        Err(error) => {
+            log::line(&format!(
+                "{ttt}: could not move ttt below {anchor}: {error}"
+            ));
+            false
+        }
+    }
+}
+
 fn live_ttt_socket(runtime_dir: &Path, uid: u32) -> bool {
     let socket_dir = runtime_dir.join(format!("ttt-{uid}"));
     let Ok(entries) = fs::read_dir(&socket_dir) else {
@@ -365,6 +436,13 @@ pub fn opener_worker(
                         .is_some_and(|window| window_has_block(window, &existing))
                 });
                 if verified {
+                    if let Some(anchor) = find_window(&view, &window_id)
+                        .and_then(|window| best_ttt_anchor(window, placeholder))
+                    {
+                        if let Some(window) = find_window(&view, &window_id) {
+                            move_ttt_below(session_id, window, &existing, &anchor);
+                        }
+                    }
                     let close_error = match close_placeholder(session_id, placeholder) {
                         Ok(()) => None,
                         Err(error) => {
@@ -398,9 +476,12 @@ pub fn opener_worker(
     }
 
     let ttt_dir = ttt_bin_dir(&ttt);
+    let anchor = find_window(&view, &window_id)
+        .and_then(|window| best_ttt_anchor(window, placeholder))
+        .unwrap_or_else(|| placeholder.to_owned());
     let body = layout::new_split_body(
         session_id,
-        placeholder,
+        &anchor,
         &target,
         &cwd,
         &runtime_dir,
@@ -520,6 +601,106 @@ mod tests {
                 }]
             }]
         })
+    }
+
+    fn layout_view() -> Value {
+        json!({
+            "windows": [{
+                "window_id": "window:w1",
+                "layers": [{
+                    "kind": "tiled",
+                    "layout": {
+                        "rect": [0, 0, 1, 1],
+                        "split": {
+                            "direction": "horizontal",
+                            "ratio": 0.2,
+                            "before": {
+                                "rect": [0, 0, 0.2, 1],
+                                "split": {
+                                    "direction": "vertical",
+                                    "ratio": 0.65,
+                                    "before": {
+                                        "rect": [0, 0, 0.2, 0.65],
+                                        "block_id": "block:tree"
+                                    },
+                                    "after": {
+                                        "rect": [0, 0.65, 0.2, 0.35],
+                                        "block_id": "block:placeholder"
+                                    }
+                                }
+                            },
+                            "after": {
+                                "rect": [0.2, 0, 0.8, 1],
+                                "split": {
+                                    "direction": "vertical",
+                                    "ratio": 0.65,
+                                    "before": {
+                                        "rect": [0.2, 0, 0.8, 0.65],
+                                        "block_id": "block:agent"
+                                    },
+                                    "after": {
+                                        "rect": [0.2, 0.65, 0.8, 0.35],
+                                        "block_id": "block:ttt"
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "blocks": [
+                        {"block_id": "block:tree", "label": "Tree", "creator_name": "com.winona.anix.tree"},
+                        {"block_id": "block:placeholder", "label": "Opener", "creator_name": "com.winona.anix.opener"},
+                        {"block_id": "block:agent", "label": "shell", "creator_name": "com.superlogical.terminal"},
+                        {"block_id": "block:ttt", "label": "ttt · anix", "creator_name": "com.superlogical.terminal"}
+                    ]
+                }]
+            }]
+        })
+    }
+
+    #[test]
+    fn chooses_the_agent_pane_not_the_tree_or_ttt() {
+        let view = layout_view();
+        let window = find_window(&view, "window:w1").unwrap();
+        assert_eq!(
+            best_ttt_anchor(window, "block:placeholder").as_deref(),
+            Some("block:agent")
+        );
+        let only_tree = json!({
+            "layers": [{
+                "layout": {
+                    "rect": [0, 0, 1, 1],
+                    "split": {
+                        "direction": "vertical",
+                        "before": {"rect": [0, 0, 1, 0.65], "block_id": "block:tree"},
+                        "after": {"rect": [0, 0.65, 1, 0.35], "block_id": "block:placeholder"}
+                    }
+                },
+                "blocks": [
+                    {"block_id": "block:tree", "label": "Tree", "creator_name": "com.winona.anix.tree"},
+                    {"block_id": "block:placeholder", "label": "Opener", "creator_name": "com.winona.anix.opener"}
+                ]
+            }]
+        });
+        assert_eq!(best_ttt_anchor(&only_tree, "block:placeholder"), None);
+    }
+
+    #[test]
+    fn detects_when_ttt_is_not_below_the_agent() {
+        let agent = [0.2, 0.0, 0.8, 0.65];
+        assert!(is_below(agent, [0.2, 0.65, 0.8, 0.35]));
+        assert!(!is_below(
+            [0.2, 0.0, 0.8, 1.0],
+            [0.0, 0.65, 0.2, 0.35]
+        ));
+        assert!(!is_below(agent, [0.2, 0.0, 0.8, 0.35]));
+        assert!(!is_below(agent, [0.25, 0.65, 0.75, 0.35]));
+        let body = move_ttt_body("session:1", "block:ttt", "block:agent");
+        assert_eq!(body["session_id"], "session:1");
+        assert_eq!(body["block_id"], "block:ttt");
+        assert_eq!(body["anchor_block_id"], "block:agent");
+        assert_eq!(body["direction"], "vertical");
+        assert_eq!(body["side"], "after");
+        assert_eq!(body["ratio"], 0.65);
     }
 
     #[test]

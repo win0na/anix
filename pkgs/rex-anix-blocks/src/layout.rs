@@ -150,8 +150,9 @@ pub fn new_split_body(
     json!({
         "session_id": session_id,
         "anchor_id": anchor_id,
-        "direction": "horizontal",
+        "direction": "vertical",
         "side": "after",
+        "ratio": 0.65,
         "focus": true,
         "layout": {
             "block": {
@@ -235,8 +236,9 @@ mod tests {
         );
         assert_eq!(split["session_id"], "session:1");
         assert_eq!(split["anchor_id"], "block:2");
-        assert_eq!(split["direction"], "horizontal");
+        assert_eq!(split["direction"], "vertical");
         assert_eq!(split["side"], "after");
+        assert_eq!(split["ratio"], 0.65);
         assert_eq!(split["focus"], true);
         let block = &split["layout"]["block"];
         assert_eq!(block["flavor"], SHELL_FLAVOR);

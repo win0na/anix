@@ -33,7 +33,7 @@ use crate::{jobs, layout, log, proc};
 
 mod filter;
 mod fuzzy;
-mod panel;
+pub(crate) mod panel;
 mod preview;
 
 pub const CREATOR: &str = "com.winona.anix.tree";
