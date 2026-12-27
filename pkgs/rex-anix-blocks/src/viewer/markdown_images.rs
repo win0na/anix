@@ -199,6 +199,32 @@ fn redact_raw(input: &str) -> String {
     redacted.chars().take(MAX_URL_LEN).collect()
 }
 
+/// Pathless HTTP(S) URLs whose raw query/fragment contains `@` can hide
+/// credentials after a single-label host or host:port prefix (for example
+/// `http://user:123#@example.com/path`). Parsing accepts the prefix as a host
+/// and would display it, so ambiguous forms get a conservative redacted label.
+fn raw_http_has_ambiguous_credentials(input: &str) -> bool {
+    let Some((_, rest)) = input.split_once("://") else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.contains('@') {
+        return false;
+    }
+    let Some(delimiter) = rest[authority_end..].chars().next() else {
+        return false;
+    };
+    if !matches!(delimiter, '?' | '#') {
+        return false;
+    }
+    let tail = &rest[authority_end + delimiter.len_utf8()..];
+    if !tail.contains('@') {
+        return false;
+    }
+    !authority.contains('.') && !authority.contains('[') && !authority.contains(']')
+}
+
 /// Normalizes a remote URL for job correlation the same way the fetch worker
 /// reports `FetchOutcome::url`: parsed HTTP(S) URLs lose their fragment and
 /// invalid or non-HTTP inputs are stripped of userinfo, query and fragment.
@@ -250,6 +276,9 @@ pub fn redacted_source(source: &str) -> String {
     if let Ok(url) = url::Url::parse(trimmed)
         && matches!(url.scheme(), "http" | "https")
     {
+        if raw_http_has_ambiguous_credentials(trimmed) {
+            return format!("{}://<redacted>", url.scheme());
+        }
         return redact_url(&url);
     }
     redact_raw(trimmed)
@@ -2375,7 +2404,7 @@ mod tests {
         );
         assert_eq!(
             redacted_source("http://user:123#@example.com/path"),
-            "http://user:123/"
+            "http://<redacted>"
         );
         assert_eq!(
             redacted_source("ftp://example.com?token=abc@secret"),
@@ -2409,6 +2438,42 @@ mod tests {
             redacted_source("javascript:alert(1)"),
             "javascript:<redacted>"
         );
+    }
+
+    #[test]
+    fn parsed_http_ambiguous_trailing_credentials_are_redacted() {
+        for source in [
+            "http://user:123#@example.com/path",
+            "http://user:123?@example.com/path",
+            "http://user?@example.com/path",
+            "http://token#@example.com/path",
+        ] {
+            let redacted = redacted_source(source);
+            assert_eq!(redacted, "http://<redacted>", "{source}");
+            for secret in ["user", "123", "token"] {
+                assert!(!redacted.contains(secret), "{source}: {redacted}");
+            }
+        }
+        for (source, expected) in [
+            (
+                "https://example.com?token=abc@secret",
+                "https://example.com/",
+            ),
+            (
+                "https://example.com#contact@secret.example",
+                "https://example.com/",
+            ),
+            (
+                "https://user:pass@example.com?email=a@b",
+                "https://example.com/",
+            ),
+        ] {
+            let redacted = redacted_source(source);
+            assert_eq!(redacted, expected, "{source}");
+            for secret in ["user", "pass", "token", "secret", "contact"] {
+                assert!(!redacted.contains(secret), "{source}: {redacted}");
+            }
+        }
     }
 
     #[test]
