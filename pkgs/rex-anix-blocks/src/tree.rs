@@ -7,27 +7,34 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use rex_block::ratatui::buffer::Buffer;
+use rex_block::ratatui::layout::Rect;
 use rex_block::ratatui::style::{Color, Modifier, Style};
 use rex_block::ratatui::text::Span;
-use rex_block::{Block, Cx, Error, Event, Method, Spec};
+use rex_block::{
+    Block, Cx, Error, Event, GraphicImage, Graphics, Method, Placement, Room, Spec,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::git::{self, HandoffPatch, StatusKind, StatusReport};
 use crate::handoff::{self, HandoffOutcome};
 use crate::icons;
+use crate::imaging;
 use crate::jobs::Jobs;
 use crate::tree::filter::{
     effective_visible_pos, finder_hits, normalized_selection, rel_path, visible_indices,
 };
 use crate::tree::panel::{ViewerRequest, open_viewer_worker};
+use crate::viewer::image_tab;
 use crate::{jobs, layout, log, proc};
 
 mod filter;
 mod fuzzy;
 mod panel;
+mod preview;
 
 pub const CREATOR: &str = "com.winona.anix.tree";
 #[allow(dead_code)]
@@ -56,6 +63,10 @@ pub struct TreeOptions {
     /// Show file type icons; environment variables can also disable them.
     #[serde(default = "default_true")]
     pub icons: bool,
+    /// Show a thumbnail preview pane for the selected image; the
+    /// `REX_ANIX_THUMBNAILS` environment variable can also disable it.
+    #[serde(default = "default_true")]
+    pub thumbnails: bool,
 }
 
 impl Default for TreeOptions {
@@ -64,8 +75,31 @@ impl Default for TreeOptions {
             root: None,
             runtime_dir: None,
             icons: true,
+            thumbnails: true,
         }
     }
+}
+
+fn disabled_value(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+/// Pure option and environment parser for the thumbnail preview pane. The
+/// option `false` disables it; an environment value of `0`, `false`, `no` or
+/// `off` (trimmed, case-insensitive) disables it; anything else, including an
+/// invalid value, leaves it enabled.
+pub fn thumbnails_enabled_with(option: bool, env_get: impl Fn(&str) -> Option<String>) -> bool {
+    if !option {
+        return false;
+    }
+    !env_get("REX_ANIX_THUMBNAILS").is_some_and(|value| disabled_value(&value))
+}
+
+fn thumbnails_enabled(option: bool) -> bool {
+    thumbnails_enabled_with(option, |name| env::var(name).ok())
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -362,17 +396,208 @@ pub struct Tree {
     branch_mode: bool,
     changes_before_branch: bool,
     icons_enabled: bool,
+    thumbnails_enabled: bool,
     message: Option<String>,
     finder: Option<Finder>,
     latest_generation: Arc<AtomicU64>,
     open_wanted: u64,
     diff_wanted: u64,
     jobs: Jobs,
+    imaging_epoch: u64,
+    image_jobs: imaging::Jobs,
+    next_image_generation: u64,
+    thumbnail: Option<preview::ThumbnailState>,
+    room: Option<Room>,
+    shown: bool,
+    closed: bool,
 }
 
 impl Tree {
     fn next_generation(&mut self) -> u64 {
         self.latest_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn preview_target(&self, room: Option<Room>) -> Option<(TreeRow, preview::Layout)> {
+        if !self.thumbnails_enabled || self.finder.is_some() {
+            return None;
+        }
+        let room = room?;
+        let layout = preview::layout(room)?;
+        let row = self.current_row()?;
+        if row.kind != "file" || row.deleted || !image_tab::is_image_path(&row.path) {
+            return None;
+        }
+        Some((row.clone(), layout))
+    }
+
+    /// Keeps the thumbnail state aimed at the selected image and its current
+    /// pixel box, and clears it when the preview should be hidden.
+    fn sync_thumbnail(&mut self, cx: &mut Cx<'_>) {
+        let Some((row, layout)) = self.preview_target(self.room) else {
+            if self.thumbnail.take().is_some() {
+                cx.redraw();
+            }
+            return;
+        };
+        if !self.shown || self.closed {
+            return;
+        }
+        let room = self.room.expect("preview target needs a room");
+        let (width, height) = preview::pixel_box(layout, room);
+        let error = preview::box_error(width, height);
+        let matches = self.thumbnail.as_ref().is_some_and(|state| {
+            state.path == row.path && state.width == width && state.height == height
+        });
+        if !matches {
+            let previous = self.thumbnail.take();
+            let status = match (previous, &error) {
+                (_, Some(message)) => preview::ThumbnailStatus::Error(message.clone()),
+                (Some(old), None) if old.path == row.path => old.status,
+                (_, None) => preview::ThumbnailStatus::Loading,
+            };
+            self.thumbnail = Some(preview::ThumbnailState {
+                path: row.path.clone(),
+                width,
+                height,
+                generation: 0,
+                seq: None,
+                status,
+                retry_due: None,
+            });
+            cx.redraw();
+            if error.is_none() {
+                self.submit_thumbnail(cx, &row.path, width, height);
+            }
+            return;
+        }
+        if error.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        enum Action {
+            Idle,
+            Wait(Instant),
+            Submit,
+        }
+        let action = {
+            let Some(state) = self.thumbnail.as_ref() else {
+                return;
+            };
+            match &state.status {
+                preview::ThumbnailStatus::Loading if state.seq.is_some() => Action::Idle,
+                _ => match state.retry_due {
+                    Some(due) if due > now => Action::Wait(due),
+                    Some(_) => Action::Submit,
+                    None if matches!(state.status, preview::ThumbnailStatus::Loading) => {
+                        Action::Submit
+                    }
+                    None => Action::Idle,
+                },
+            }
+        };
+        match action {
+            Action::Idle => {}
+            Action::Wait(due) => cx.wake_in(due.saturating_duration_since(now)),
+            Action::Submit => {
+                if let Some(state) = self.thumbnail.as_mut() {
+                    state.retry_due = None;
+                }
+                self.submit_thumbnail(cx, &row.path, width, height);
+            }
+        }
+    }
+
+    fn submit_thumbnail(&mut self, cx: &mut Cx<'_>, path: &str, width: u32, height: u32) {
+        let generation = match self.next_image_generation.wrapping_add(1) {
+            0 => 1,
+            next => next,
+        };
+        self.next_image_generation = generation;
+        let source = imaging::GraphicSource::Local(path.to_owned());
+        let seq = self
+            .image_jobs
+            .render_graphic(cx, 0, generation, &source, width, height);
+        let now = Instant::now();
+        if let Some(state) = self.thumbnail.as_mut() {
+            state.generation = generation;
+            match seq {
+                Some(seq) => {
+                    state.seq = Some(seq);
+                    state.status = preview::ThumbnailStatus::Loading;
+                    state.retry_due = None;
+                }
+                None => {
+                    state.seq = None;
+                    state.retry_due = Some(now + imaging::POLL);
+                }
+            }
+        }
+        match seq {
+            Some(_) => cx.redraw(),
+            None => cx.wake_in(imaging::POLL),
+        }
+    }
+
+    /// Applies one graphic outcome; returns whether the preview changed.
+    fn apply_thumbnail_outcome(&mut self, outcome: imaging::GraphicOutcome) -> bool {
+        if outcome.epoch != self.imaging_epoch || outcome.stream != 0 {
+            return false;
+        }
+        let Some(state) = self.thumbnail.as_mut() else {
+            return false;
+        };
+        if state.generation != outcome.generation || state.seq != Some(outcome.seq) {
+            return false;
+        }
+        state.seq = None;
+        match outcome.result {
+            Ok(rendered) => {
+                let expected = (state.width as usize)
+                    .checked_mul(state.height as usize)
+                    .and_then(|pixels| pixels.checked_mul(4));
+                if rendered.width != state.width
+                    || rendered.height != state.height
+                    || expected != Some(rendered.rgba.len())
+                {
+                    state.status = preview::ThumbnailStatus::Error(
+                        "thumbnail size does not match the preview pane".into(),
+                    );
+                } else {
+                    state.status = preview::ThumbnailStatus::Ready(rendered);
+                }
+                state.retry_due = None;
+                true
+            }
+            Err(error) if error == "superseded" => {
+                state.retry_due = Some(Instant::now() + imaging::POLL);
+                false
+            }
+            Err(error) => {
+                state.status = preview::ThumbnailStatus::Error(error);
+                state.retry_due = None;
+                true
+            }
+        }
+    }
+
+    fn schedule_thumbnail_wake(&self, cx: &mut Cx<'_>) {
+        if !self.shown || self.closed {
+            return;
+        }
+        let Some(due) = self
+            .thumbnail
+            .as_ref()
+            .and_then(|state| state.retry_due)
+        else {
+            return;
+        };
+        let wait = due.saturating_duration_since(Instant::now());
+        let wait = if self.image_jobs.pending() > 0 {
+            wait.min(imaging::POLL)
+        } else {
+            wait
+        };
+        cx.wake_in(wait);
     }
 
     fn rel(&self, path: &str) -> String {
@@ -1246,13 +1471,54 @@ fn put_line(buffer: &mut Buffer, x: u16, y: u16, text: &str, style: Style) -> u1
     x.saturating_add(drawn)
 }
 
-fn draw_spans(buffer: &mut Buffer, x: u16, y: u16, spans: &[(String, Style)]) {
-    let mut x = x;
+/// Like [`put_line`], also clipping to `max` columns from `x`.
+fn put_line_max(buffer: &mut Buffer, x: u16, y: u16, text: &str, style: Style, max: usize) -> u16 {
+    let area = buffer.area;
+    if y >= area.bottom() || x >= area.right() || max == 0 {
+        return x;
+    }
+    let room = max.min((area.right() - x) as usize);
+    if room == 0 {
+        return x;
+    }
+    let text = clip_chars(text, room);
+    let drawn = text_width(&text) as u16;
+    buffer.set_string(x, y, &text, style);
+    x.saturating_add(drawn)
+}
+
+fn draw_spans_width(
+    buffer: &mut Buffer,
+    x0: u16,
+    y: u16,
+    spans: &[(String, Style)],
+    max: usize,
+) {
+    let area = buffer.area;
+    if max == 0 || y >= area.bottom() || x0 >= area.right() {
+        return;
+    }
+    let limit = max.min((area.right() - x0) as usize);
+    let mut x = x0;
+    let mut remaining = limit;
     for (text, style) in spans {
-        if x >= buffer.area.right() || y >= buffer.area.bottom() {
+        if remaining == 0 {
             break;
         }
-        x = put_line(buffer, x, y, text, *style);
+        let width = text_width(text);
+        let clipped;
+        let piece = if width <= remaining {
+            text.as_str()
+        } else {
+            clipped = clip_chars(text, remaining);
+            clipped.as_str()
+        };
+        let drawn = text_width(piece);
+        x = put_line(buffer, x, y, piece, *style);
+        remaining = remaining.saturating_sub(drawn);
+        if width > drawn {
+            break;
+        }
     }
 }
 
@@ -1297,7 +1563,7 @@ fn icon_style(rgb: (u8, u8, u8), selected: bool) -> Style {
 }
 
 impl Tree {
-    fn draw_header(&self, buffer: &mut Buffer) {
+    fn draw_header(&self, buffer: &mut Buffer, width: usize) {
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let dim = Style::default().add_modifier(Modifier::DIM);
         let mut spans: Vec<(String, Style)> =
@@ -1355,13 +1621,13 @@ impl Tree {
         if !flags.is_empty() {
             spans.push((flags, dim));
         }
-        draw_spans(buffer, 0, 0, &spans);
+        draw_spans_width(buffer, 0, 0, &spans, width);
     }
 
     fn draw_footer(&self, buffer: &mut Buffer, y: u16, width: u16) {
         let dim = Style::default().add_modifier(Modifier::DIM);
         if let Some(message) = &self.message {
-            put_line(
+            put_line_max(
                 buffer,
                 0,
                 y,
@@ -1369,6 +1635,7 @@ impl Tree {
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
+                width as usize,
             );
             return;
         }
@@ -1402,8 +1669,23 @@ impl Tree {
         put_line(buffer, 0, y, &text, dim);
     }
 
+    #[cfg(test)]
     fn draw_row(&self, buffer: &mut Buffer, y: u16, row: &TreeRow, selected: bool) {
-        let area = buffer.area;
+        self.draw_row_width(buffer, y, row, selected, buffer.area.width as usize);
+    }
+
+    fn draw_row_width(
+        &self,
+        buffer: &mut Buffer,
+        y: u16,
+        row: &TreeRow,
+        selected: bool,
+        width: usize,
+    ) {
+        let width = width.min(buffer.area.width as usize);
+        if width == 0 {
+            return;
+        }
         let rel = self.rel(&row.path);
         let is_dir = row.kind == "directory";
         let (kind, code) = self.status.lookup(&rel, is_dir);
@@ -1445,12 +1727,8 @@ impl Tree {
         } else {
             code_chars + 1
         };
-        let name_room = (area.width as usize).saturating_sub(code_width.saturating_add(1));
-        let room = if name_room == 0 {
-            area.width as usize
-        } else {
-            name_room
-        };
+        let name_room = width.saturating_sub(code_width.saturating_add(1));
+        let room = if name_room == 0 { width } else { name_room };
         let mut spans: Vec<(String, Style)> = Vec::with_capacity(8);
         spans.push((" ".into(), style));
         spans.push((indent, style));
@@ -1461,9 +1739,9 @@ impl Tree {
         }
         spans.push((format!("{}{suffix}", row.name), style));
         draw_spans_room(buffer, y, &spans, room);
-        if !code_text.is_empty() && area.width as usize > code_chars + 1 {
-            let x = (area.width as usize - code_chars - 1) as u16;
-            put_line(buffer, x, y, &code_text, style);
+        if !code_text.is_empty() && width > code_chars + 1 {
+            let x = (width - code_chars - 1) as u16;
+            put_line_max(buffer, x, y, &code_text, style, width - x as usize);
         }
     }
 
@@ -1588,6 +1866,174 @@ impl Tree {
             dim,
         );
     }
+
+    fn draw_impl(&self, buffer: &mut Buffer, screen: bool, room: Option<Room>) {
+        let area = buffer.area;
+        if area.height == 0 {
+            return;
+        }
+        if self.finder.is_some() {
+            self.draw_finder(buffer);
+            return;
+        }
+        let preview = self.preview_target(room);
+        let width = preview.as_ref().map_or(area.width as usize, |(_, layout)| {
+            usize::from(layout.left_width).min(area.width as usize)
+        });
+        self.draw_header(buffer, width);
+        let (list_top, list_height, footer_y) = if area.height >= 3 {
+            (1u16, (area.height - 2) as usize, Some(area.height - 1))
+        } else if area.height == 2 {
+            (1u16, 1usize, None)
+        } else {
+            (1u16, 0usize, None)
+        };
+        let visible = self.visible_indices();
+        if visible.is_empty() {
+            if list_height > 0 {
+                let text = if self.loading {
+                    " Loading…".to_owned()
+                } else if self.scan_error.is_some() {
+                    " (no entries)".to_owned()
+                } else if self.changes_only {
+                    if self.branch_mode && self.status.base.is_some() {
+                        " no changes against base".to_owned()
+                    } else {
+                        " no changes".to_owned()
+                    }
+                } else {
+                    " (empty)".to_owned()
+                };
+                put_line_max(
+                    buffer,
+                    0,
+                    list_top,
+                    &text,
+                    Style::default().add_modifier(Modifier::DIM),
+                    width,
+                );
+            }
+        } else {
+            let selected =
+                effective_visible_pos(&self.rows, &visible, self.selection.as_deref()).unwrap_or(0);
+            let offset = if selected >= list_height {
+                selected + 1 - list_height
+            } else {
+                0
+            };
+            for line in 0..list_height {
+                let natural = offset + line;
+                let Some(&row_index) = visible.get(natural) else {
+                    break;
+                };
+                let Some(row) = self.rows.get(row_index) else {
+                    continue;
+                };
+                self.draw_row_width(
+                    buffer,
+                    list_top + line as u16,
+                    row,
+                    natural == selected,
+                    width,
+                );
+            }
+        }
+        if let Some(y) = footer_y {
+            self.draw_footer(buffer, y, width as u16);
+        }
+        if let Some((row, layout)) = &preview {
+            self.draw_preview(buffer, row, *layout, screen);
+        }
+    }
+
+    fn draw_preview(
+        &self,
+        buffer: &mut Buffer,
+        row: &TreeRow,
+        layout: preview::Layout,
+        screen: bool,
+    ) {
+        let area = buffer.area;
+        if layout.thumb_y >= area.height || layout.pane_x >= area.width {
+            return;
+        }
+        let dim = Style::default().add_modifier(Modifier::DIM);
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let pane_cols = usize::from(layout.pane_cols.min(area.width.saturating_sub(layout.pane_x)));
+        if pane_cols == 0 {
+            return;
+        }
+        if layout.separator_x < area.width {
+            for y in 1..area.height.saturating_sub(1) {
+                buffer.set_string(layout.separator_x, y, "│", dim);
+            }
+        }
+        put_line_max(
+            buffer,
+            layout.pane_x,
+            layout.caption_y,
+            &format!(" {}", row.name),
+            bold,
+            pane_cols,
+        );
+        let status = self
+            .thumbnail
+            .as_ref()
+            .filter(|state| state.path == row.path)
+            .map(|state| &state.status);
+        match status {
+            Some(preview::ThumbnailStatus::Ready(rendered)) => {
+                if screen {
+                    let meta = &rendered.meta;
+                    let frames = if meta.frames == 1 {
+                        "1 frame".to_owned()
+                    } else {
+                        format!("{} frames", meta.frames)
+                    };
+                    let title = format!(
+                        " {}x{} {} {}",
+                        meta.width, meta.height, meta.format, frames
+                    );
+                    put_line_max(
+                        buffer,
+                        layout.pane_x,
+                        layout.thumb_y,
+                        &title,
+                        dim,
+                        pane_cols,
+                    );
+                    put_line_max(
+                        buffer,
+                        layout.pane_x,
+                        layout.thumb_y + 1,
+                        &format!(" {}x{} px", rendered.width, rendered.height),
+                        dim,
+                        pane_cols,
+                    );
+                }
+            }
+            Some(preview::ThumbnailStatus::Loading) | None => {
+                put_line_max(
+                    buffer,
+                    layout.pane_x,
+                    layout.thumb_y,
+                    " Loading…",
+                    dim,
+                    pane_cols,
+                );
+            }
+            Some(preview::ThumbnailStatus::Error(error)) => {
+                put_line_max(
+                    buffer,
+                    layout.pane_x,
+                    layout.thumb_y,
+                    &format!(" error: {error}"),
+                    Style::default().fg(Color::Red),
+                    pane_cols,
+                );
+            }
+        }
+    }
 }
 
 impl Block for Tree {
@@ -1610,6 +2056,11 @@ impl Block for Tree {
                 "type": "boolean",
                 "default": true,
                 "description": "Show file type icons in the tree and finder.",
+            },
+            "thumbnails": {
+                "type": "boolean",
+                "default": true,
+                "description": "Show a preview pane with a thumbnail of the selected image.",
             },
         }))
         .open(json!([{"types": ["inode/directory"], "rank": "default"}]))
@@ -1675,8 +2126,14 @@ impl Block for Tree {
     }
 
     fn new(options: TreeOptions, saved: Option<TreeState>, cx: &mut Cx<'_>) -> Result<Self, Error> {
-        let TreeOptions { root, icons, .. } = options;
+        let TreeOptions {
+            root,
+            icons,
+            thumbnails,
+            ..
+        } = options;
         let icons_enabled = icons::enabled(icons);
+        let thumbnails_enabled = thumbnails_enabled(thumbnails);
         let saved = saved.unwrap_or_default();
         let root = saved
             .root
@@ -1686,6 +2143,7 @@ impl Block for Tree {
             .unwrap_or_else(|| "/".into());
         let id = cx.id().to_owned();
         jobs::register(&id);
+        let imaging_epoch = imaging::register(&id);
         let mut tree = Self {
             id,
             session_id: cx.session_id().to_owned(),
@@ -1707,12 +2165,20 @@ impl Block for Tree {
             branch_mode: false,
             changes_before_branch: false,
             icons_enabled,
+            thumbnails_enabled,
             message: None,
             finder: None,
             latest_generation: Arc::new(AtomicU64::new(0)),
             open_wanted: 0,
             diff_wanted: 0,
             jobs: Jobs::default(),
+            imaging_epoch,
+            image_jobs: imaging::Jobs::new(imaging_epoch),
+            next_image_generation: 0,
+            thumbnail: None,
+            room: None,
+            shown: true,
+            closed: false,
         };
         tree.request_scan(cx);
         tree.request_status(cx);
@@ -1728,72 +2194,69 @@ impl Block for Tree {
     }
 
     fn draw(&self, buffer: &mut Buffer) {
-        let area = buffer.area;
-        if area.height == 0 {
-            return;
+        self.draw_impl(buffer, false, self.room);
+    }
+
+    fn draw_room(&self, buffer: &mut Buffer, room: Room) {
+        self.draw_impl(buffer, false, Some(room));
+    }
+
+    fn draw_screen(&self, buffer: &mut Buffer) {
+        self.draw_impl(buffer, true, self.room);
+    }
+
+    fn graphics(&self, room: Room) -> Option<Graphics> {
+        let (row, layout) = self.preview_target(Some(room))?;
+        let state = self.thumbnail.as_ref()?;
+        if state.path != row.path {
+            return None;
         }
-        if self.finder.is_some() {
-            self.draw_finder(buffer);
-            return;
+        let (width, height) = preview::pixel_box(layout, room);
+        if state.width != width || state.height != height {
+            return None;
         }
-        self.draw_header(buffer);
-        let (list_top, list_height, footer_y) = if area.height >= 3 {
-            (1u16, (area.height - 2) as usize, Some(area.height - 1))
-        } else if area.height == 2 {
-            (1u16, 1usize, None)
-        } else {
-            (1u16, 0usize, None)
+        let preview::ThumbnailStatus::Ready(rendered) = &state.status else {
+            return None;
         };
-        let visible = self.visible_indices();
-        if visible.is_empty() {
-            if list_height > 0 {
-                let text = if self.loading {
-                    " Loading…".to_owned()
-                } else if self.scan_error.is_some() {
-                    " (no entries)".to_owned()
-                } else if self.changes_only {
-                    if self.branch_mode && self.status.base.is_some() {
-                        " no changes against base".to_owned()
-                    } else {
-                        " no changes".to_owned()
-                    }
-                } else {
-                    " (empty)".to_owned()
-                };
-                put_line(
-                    buffer,
-                    0,
-                    list_top,
-                    &clip_chars(&text, area.width as usize),
-                    Style::default().add_modifier(Modifier::DIM),
-                );
-            }
-        } else {
-            let selected =
-                effective_visible_pos(&self.rows, &visible, self.selection.as_deref()).unwrap_or(0);
-            let offset = if selected >= list_height {
-                selected + 1 - list_height
-            } else {
-                0
-            };
-            for line in 0..list_height {
-                let natural = offset + line;
-                let Some(&row_index) = visible.get(natural) else {
-                    break;
-                };
-                let Some(row) = self.rows.get(row_index) else {
-                    continue;
-                };
-                self.draw_row(buffer, list_top + line as u16, row, natural == selected);
-            }
+        if rendered.width != width || rendered.height != height {
+            return None;
         }
-        if let Some(y) = footer_y {
-            self.draw_footer(buffer, y, area.width);
+        let expected = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        if rendered.rgba.len() != expected {
+            return None;
         }
+        Some(Graphics {
+            images: vec![GraphicImage {
+                id: 0,
+                version: state.generation,
+                width: rendered.width,
+                height: rendered.height,
+                rgba: rendered.rgba.clone(),
+            }],
+            placements: vec![Placement {
+                image: 0,
+                placement: 0,
+                area: Rect::new(
+                    layout.pane_x,
+                    layout.thumb_y,
+                    layout.pane_cols,
+                    layout.thumb_rows,
+                ),
+                z: -1,
+            }],
+        })
+    }
+
+    fn resized(&mut self, room: Room, cx: &mut Cx<'_>) {
+        self.room = Some(room);
+        self.sync_thumbnail(cx);
+        self.schedule_thumbnail_wake(cx);
     }
 
     fn call(&mut self, method: &str, args: Value, cx: &mut Cx<'_>) -> Result<Value, Error> {
-        match method {
+        let result = match method {
             "open" => {
                 let item = layout::item_at(&args).map_err(Error::bad_request)?;
                 if !layout::is_directory(&item) {
@@ -1833,51 +2296,71 @@ impl Block for Tree {
             "open_selected" => self.open_selected_method(&args, cx),
             "open_path" => self.open_path_method(&args, cx),
             _ => Err(Error::method_not_found(method)),
-        }
+        };
+        self.sync_thumbnail(cx);
+        result
     }
 
     fn event(&mut self, event: Event, cx: &mut Cx<'_>) {
-        let Event::Key(key) = event else {
-            return;
-        };
-        if !key.is_down() {
-            return;
-        }
-        let name = key.name();
-        if self.finder.is_some() {
-            self.finder_key(&name, cx);
-            return;
-        }
-        match name.as_str() {
-            "j" | "arrow_down" => self.move_selection(1, cx),
-            "k" | "arrow_up" => self.move_selection(-1, cx),
-            "g" | "home" => {
-                if !self.visible_indices().is_empty() {
-                    self.select_visible_index(0, cx);
-                }
-            }
-            "G" | "end" => {
-                let visible = self.visible_indices();
-                if !visible.is_empty() {
-                    self.select_visible_index(visible.len() - 1, cx);
-                }
-            }
-            "enter" => self.activate_selected(cx),
-            "o" | " " | "space" => self.preview_selected(cx),
-            "d" => self.diff_selected(cx),
-            "e" => self.edit_selected(cx),
-            "/" => self.open_finder(cx),
-            "b" => self.toggle_branch(cx),
-            "c" => self.toggle_changes(cx),
-            "i" => self.toggle_ignored(cx),
-            "r" => {
-                self.message = None;
-                self.request_scan(cx);
-                self.request_status(cx);
+        match event {
+            Event::Shown(shown) => {
+                self.shown = shown;
+                self.sync_thumbnail(cx);
+                self.schedule_thumbnail_wake(cx);
                 cx.redraw();
+                return;
             }
-            _ => {}
+            Event::Closed(closed) => {
+                self.closed = closed;
+                self.sync_thumbnail(cx);
+                self.schedule_thumbnail_wake(cx);
+                cx.redraw();
+                return;
+            }
+            Event::Key(key) => {
+                if !key.is_down() {
+                    return;
+                }
+                let name = key.name();
+                if self.finder.is_some() {
+                    self.finder_key(&name, cx);
+                } else {
+                    match name.as_str() {
+                        "j" | "arrow_down" => self.move_selection(1, cx),
+                        "k" | "arrow_up" => self.move_selection(-1, cx),
+                        "g" | "home" => {
+                            if !self.visible_indices().is_empty() {
+                                self.select_visible_index(0, cx);
+                            }
+                        }
+                        "G" | "end" => {
+                            let visible = self.visible_indices();
+                            if !visible.is_empty() {
+                                self.select_visible_index(visible.len() - 1, cx);
+                            }
+                        }
+                        "enter" => self.activate_selected(cx),
+                        "o" | " " | "space" => self.preview_selected(cx),
+                        "d" => self.diff_selected(cx),
+                        "e" => self.edit_selected(cx),
+                        "/" => self.open_finder(cx),
+                        "b" => self.toggle_branch(cx),
+                        "c" => self.toggle_changes(cx),
+                        "i" => self.toggle_ignored(cx),
+                        "r" => {
+                            self.message = None;
+                            self.request_scan(cx);
+                            self.request_status(cx);
+                            cx.redraw();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => return,
         }
+        self.sync_thumbnail(cx);
+        self.schedule_thumbnail_wake(cx);
     }
 
     fn wake(&mut self, cx: &mut Cx<'_>) {
@@ -2002,13 +2485,24 @@ impl Block for Tree {
                 _ => {}
             }
         }
+        let outcomes = imaging::take_graphic_results(&self.id, self.imaging_epoch);
+        for outcome in outcomes {
+            self.image_jobs.finish();
+            if self.apply_thumbnail_outcome(outcome) {
+                cx.redraw();
+            }
+        }
+        self.sync_thumbnail(cx);
         self.jobs.reschedule(cx);
+        self.image_jobs.reschedule(cx);
+        self.schedule_thumbnail_wake(cx);
     }
 }
 
 impl Drop for Tree {
     fn drop(&mut self) {
         jobs::unregister(&self.id);
+        imaging::unregister(&self.id);
     }
 }
 
@@ -2016,31 +2510,120 @@ impl Drop for Tree {
 mod tests {
     use super::*;
     use crate::git::StatusEntry;
+    use rex_block::Plugin;
     use rex_block::ratatui::layout::Rect;
+    use rex_block::testing::Rex;
     use std::collections::BTreeMap;
+    use std::path::Path;
+
+    // The testing harness gives every Rex instance the same block ids; the
+    // plugin worker registries are process-global, so tree image tests
+    // serialize.
+    static TREE_IMAGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const DUMMY_CREATOR: &str = "test.tree-dummy";
+
+    /// Consumes Rex block ids without touching the process-global text/imaging
+    /// worker registries, so tree tests do not collide with viewer image tests
+    /// running on block:1 in parallel.
+    struct DummyBlock;
+
+    impl Block for DummyBlock {
+        type Options = Value;
+        type State = Value;
+
+        fn spec() -> Spec {
+            Spec::new(DUMMY_CREATOR, "Dummy", "Reserves block ids for tree tests.")
+        }
+
+        fn new(
+            _options: Value,
+            _saved: Option<Value>,
+            _cx: &mut Cx<'_>,
+        ) -> Result<Self, Error> {
+            Ok(Self)
+        }
+
+        fn state(&self) -> Value {
+            Value::Null
+        }
+
+        fn draw(&self, _buffer: &mut Buffer) {}
+    }
+
+    fn test_rex() -> Rex {
+        let rex = Rex::start(Plugin::new().block::<DummyBlock>().block::<Tree>());
+        for _ in 0..40 {
+            rex.create(DUMMY_CREATOR, json!({})).expect("dummy block");
+        }
+        rex
+    }
 
     #[test]
     fn reads_tree_options_strictly() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let options: TreeOptions =
             serde_json::from_value(json!({"root": "/tmp", "runtime_dir": "/run/rt"})).unwrap();
         assert_eq!(options.root.as_deref(), Some("/tmp"));
         assert_eq!(options.runtime_dir.as_deref(), Some("/run/rt"));
         assert!(options.icons);
+        assert!(options.thumbnails);
         let empty: TreeOptions = serde_json::from_value(json!({})).unwrap();
         assert!(empty.root.is_none());
         assert!(empty.icons);
+        assert!(empty.thumbnails);
         assert!(TreeOptions::default().icons);
+        assert!(TreeOptions::default().thumbnails);
         let off: TreeOptions = serde_json::from_value(json!({"icons": false})).unwrap();
         assert!(!off.icons);
         let on: TreeOptions = serde_json::from_value(json!({"icons": true})).unwrap();
         assert!(on.icons);
+        let thumbs_off: TreeOptions =
+            serde_json::from_value(json!({"thumbnails": false})).unwrap();
+        assert!(!thumbs_off.thumbnails);
+        assert!(thumbs_off.icons);
+        let thumbs_on: TreeOptions = serde_json::from_value(json!({"thumbnails": true})).unwrap();
+        assert!(thumbs_on.thumbnails);
         assert!(serde_json::from_value::<TreeOptions>(json!({"icons": "yes"})).is_err());
+        assert!(serde_json::from_value::<TreeOptions>(json!({"thumbnails": "yes"})).is_err());
         assert!(serde_json::from_value::<TreeOptions>(json!({"bogus": 1})).is_err());
         assert!(serde_json::from_value::<TreeOptions>(json!({"icons": false, "bogus": 1})).is_err());
+        assert!(
+            serde_json::from_value::<TreeOptions>(json!({"thumbnails": false, "bogus": 1}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn thumbnail_option_and_environment_parser() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        assert!(!thumbnails_enabled_with(false, |_| None));
+        assert!(!thumbnails_enabled_with(false, |_| Some("1".into())));
+        assert!(thumbnails_enabled_with(true, |_| None));
+        assert!(thumbnails_enabled_with(true, |key| {
+            (key == "REX_ANIX_ICONS").then(|| "off".to_owned())
+        }));
+        for value in ["", "1", "true", "yes", "on", "2", " maybe ", "bogus"] {
+            let env = |key: &str| (key == "REX_ANIX_THUMBNAILS").then(|| value.to_owned());
+            assert!(
+                thumbnails_enabled_with(true, env),
+                "REX_ANIX_THUMBNAILS={value:?}"
+            );
+        }
+        for value in [
+            "0", "false", "FALSE", "False", "no", "NO", "off", "OFF", " 0 ", "\toff\n", "  No  ",
+        ] {
+            let env = |key: &str| (key == "REX_ANIX_THUMBNAILS").then(|| value.to_owned());
+            assert!(
+                !thumbnails_enabled_with(true, env),
+                "REX_ANIX_THUMBNAILS={value:?}"
+            );
+        }
     }
 
     #[test]
     fn advertises_its_open_claim_methods_and_events() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let json = <Tree as Block>::spec().to_json();
         assert_eq!(json["name"], CREATOR);
         assert_eq!(
@@ -2060,6 +2643,15 @@ mod tests {
             json["flavors"][0]["options_schema"]["properties"]["icons"]["default"],
             true
         );
+        let thumbnails_schema = &json["flavors"][0]["options_schema"]["properties"]["thumbnails"];
+        assert_eq!(thumbnails_schema["type"], "boolean");
+        assert_eq!(thumbnails_schema["default"], true);
+        assert!(
+            thumbnails_schema["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("thumbnail")
+        );
         for method in [
             "open",
             "selected",
@@ -2078,6 +2670,7 @@ mod tests {
 
     #[test]
     fn scans_directories_and_expanded_children() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = env::temp_dir().join(format!(
             "rex-anix-tree-test-{}-{}",
             std::process::id(),
@@ -2136,6 +2729,7 @@ mod tests {
 
     #[test]
     fn scans_deleted_files_and_virtual_directories() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = env::temp_dir().join(format!(
             "rex-anix-tree-deleted-{}-{}",
             std::process::id(),
@@ -2178,6 +2772,7 @@ mod tests {
 
     #[test]
     fn selection_payload_is_flat_with_optional_status() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let tree = Tree {
             id: "block:tree".into(),
             session_id: "session:1".into(),
@@ -2226,12 +2821,20 @@ mod tests {
             branch_mode: false,
             changes_before_branch: false,
             icons_enabled: true,
+            thumbnails_enabled: false,
             message: None,
             finder: None,
             latest_generation: Arc::new(AtomicU64::new(0)),
             open_wanted: 0,
             diff_wanted: 0,
             jobs: Jobs::default(),
+            imaging_epoch: 0,
+            image_jobs: imaging::Jobs::new(0),
+            next_image_generation: 0,
+            thumbnail: None,
+            room: None,
+            shown: true,
+            closed: false,
         };
         let payload = tree.selection_payload();
         assert_eq!(
@@ -2256,6 +2859,7 @@ mod tests {
 
     #[test]
     fn parses_open_path_line_values() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         assert_eq!(parse_line_arg(&json!({})).unwrap(), None);
         assert_eq!(parse_line_arg(&json!({"line": 12})).unwrap(), Some(12));
         assert_eq!(parse_line_arg(&json!({"line": "7"})).unwrap(), Some(7));
@@ -2265,6 +2869,7 @@ mod tests {
 
     #[test]
     fn clamps_rows_and_handles_empty_finder_queries() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let tree = Tree {
             id: "block:tree".into(),
             session_id: "session:1".into(),
@@ -2286,12 +2891,20 @@ mod tests {
             branch_mode: false,
             changes_before_branch: false,
             icons_enabled: true,
+            thumbnails_enabled: false,
             message: None,
             finder: Some(Finder::default()),
             latest_generation: Arc::new(AtomicU64::new(0)),
             open_wanted: 0,
             diff_wanted: 0,
             jobs: Jobs::default(),
+            imaging_epoch: 0,
+            image_jobs: imaging::Jobs::new(0),
+            next_image_generation: 0,
+            thumbnail: None,
+            room: None,
+            shown: true,
+            closed: false,
         };
         assert!(tree.finder_hits().is_empty());
         assert_eq!(tree.selection_payload()["index"], -1);
@@ -2299,6 +2912,7 @@ mod tests {
 
     #[test]
     fn diff_fallback_tracks_changed_rows_and_branch_base() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let tree = Tree {
             id: "block:tree".into(),
             session_id: "session:1".into(),
@@ -2355,12 +2969,20 @@ mod tests {
             branch_mode: true,
             changes_before_branch: false,
             icons_enabled: true,
+            thumbnails_enabled: false,
             message: None,
             finder: None,
             latest_generation: Arc::new(AtomicU64::new(0)),
             open_wanted: 0,
             diff_wanted: 0,
             jobs: Jobs::default(),
+            imaging_epoch: 0,
+            image_jobs: imaging::Jobs::new(0),
+            next_image_generation: 0,
+            thumbnail: None,
+            room: None,
+            shown: true,
+            closed: false,
         };
         assert_eq!(tree.diff_base().as_deref(), Some("mb123"));
         assert!(tree.row_has_changes("mod.txt", false));
@@ -2409,17 +3031,26 @@ mod tests {
             branch_mode,
             changes_before_branch: false,
             icons_enabled: true,
+            thumbnails_enabled: false,
             message: None,
             finder: None,
             latest_generation: Arc::new(AtomicU64::new(0)),
             open_wanted: 0,
             diff_wanted: 0,
             jobs: Jobs::default(),
+            imaging_epoch: 0,
+            image_jobs: imaging::Jobs::new(0),
+            next_image_generation: 0,
+            thumbnail: None,
+            room: None,
+            shown: true,
+            closed: false,
         }
     }
 
     #[test]
     fn open_requests_carry_branch_base_and_clear_it_when_branch_mode_is_off() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let row = TreeRow {
             path: "/repo/mod.txt".into(),
             name: "mod.txt".into(),
@@ -2500,6 +3131,7 @@ mod tests {
 
     #[test]
     fn deleted_ghost_rows_are_refused_with_a_message() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let deleted = TreeRow {
             path: "/repo/gone.txt".into(),
             name: "gone.txt".into(),
@@ -2571,6 +3203,7 @@ mod tests {
 
     #[test]
     fn renders_file_icons_and_respects_icons_option() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let row = file_row("/repo/main.rs", "main.rs", 0);
         let (glyph, rgb) = icons::icon_for("main.rs", false, false).unwrap();
         let mut tree = sample_repo_tree(false, vec![row.clone()], None, BTreeMap::new());
@@ -2593,6 +3226,7 @@ mod tests {
 
     #[test]
     fn renders_folder_icons_for_closed_open_and_nested_rows() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let closed = dir_row("/repo/src", "src", 0, false);
         let open = dir_row("/repo/src", "src", 0, true);
         let nested = file_row("/repo/src/lib.rs", "lib.rs", 1);
@@ -2641,6 +3275,7 @@ mod tests {
 
     #[test]
     fn selected_and_status_rows_keep_icon_rgb_and_selection_modifiers() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let row = file_row("/repo/main.rs", "main.rs", 0);
         let (glyph, rgb) = icons::icon_for("main.rs", false, false).unwrap();
         let files = BTreeMap::from([(
@@ -2682,6 +3317,7 @@ mod tests {
 
     #[test]
     fn renders_dockerfile_prefix_and_case_sensitive_fallback() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let docker_glyph = icons::icon_for("Dockerfile", false, false).unwrap().0;
         let tree = sample_repo_tree(false, Vec::new(), None, BTreeMap::new());
         for name in ["Dockerfile", "Dockerfile.dev", "Dockerfile.prod"] {
@@ -2702,6 +3338,7 @@ mod tests {
 
     #[test]
     fn finder_icons_shift_highlights_and_preserve_selection() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let dir = dir_row("/repo/src", "src", 0, false);
         let file = file_row("/repo/src/main.rs", "main.rs", 1);
         let mut tree = sample_repo_tree(false, vec![dir, file], None, BTreeMap::new());
@@ -2766,6 +3403,7 @@ mod tests {
 
     #[test]
     fn icon_width_reduces_name_room_before_status_code() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let row = file_row(
             "/repo/abcdefghijklmnop.txt",
             "abcdefghijklmnop.txt",
@@ -2790,6 +3428,7 @@ mod tests {
 
     #[test]
     fn row_clipping_is_safe_across_widths() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
         let row = file_row(
             "/repo/very-long-file-name.rs",
             "very-long-file-name.rs",
@@ -2835,5 +3474,511 @@ mod tests {
                 "width={width} line={line:?}"
             );
         }
+    }
+
+    fn preview_room() -> Room {
+        Room {
+            columns: 120,
+            rows: 30,
+            cell_width: 8,
+            cell_height: 16,
+        }
+    }
+
+    fn sample_meta() -> imaging::Meta {
+        imaging::Meta {
+            format: "png".into(),
+            width: 2,
+            height: 1,
+            frames: 1,
+            animated: false,
+            bytes: 69,
+        }
+    }
+
+    fn rendered_preview(width: u32, height: u32, pixel: [u8; 4]) -> Arc<imaging::GraphicRendered> {
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..width * height {
+            rgba.extend_from_slice(&pixel);
+        }
+        Arc::new(imaging::GraphicRendered {
+            meta: sample_meta(),
+            width,
+            height,
+            rgba: Arc::new(rgba),
+        })
+    }
+
+    fn graphic_outcome(
+        epoch: u64,
+        seq: u64,
+        stream: u64,
+        generation: u64,
+        result: Result<Arc<imaging::GraphicRendered>, String>,
+    ) -> imaging::GraphicOutcome {
+        imaging::GraphicOutcome {
+            epoch,
+            seq,
+            stream,
+            generation,
+            result,
+        }
+    }
+
+    fn thumbnail_tree(status: preview::ThumbnailStatus) -> Tree {
+        let room = preview_room();
+        let rows = vec![
+            file_row("/repo/shot.png", "shot.png", 0),
+            file_row("/repo/notes.txt", "notes.txt", 0),
+        ];
+        let mut tree = sample_repo_tree(
+            false,
+            rows,
+            Some("/repo/shot.png".into()),
+            BTreeMap::new(),
+        );
+        tree.thumbnails_enabled = true;
+        tree.room = Some(room);
+        tree.imaging_epoch = 7;
+        let layout = preview::layout(room).unwrap();
+        let (width, height) = preview::pixel_box(layout, room);
+        let loading = matches!(status, preview::ThumbnailStatus::Loading);
+        tree.thumbnail = Some(preview::ThumbnailState {
+            path: "/repo/shot.png".into(),
+            width,
+            height,
+            generation: 5,
+            seq: loading.then_some(9),
+            status,
+            retry_due: None,
+        });
+        tree
+    }
+
+    #[test]
+    fn thumbnail_outcomes_accept_only_current_epoch_stream_generation_and_seq() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let room = preview_room();
+        let tree = thumbnail_tree(preview::ThumbnailStatus::Loading);
+        let layout = preview::layout(room).unwrap();
+        let (width, height) = preview::pixel_box(layout, room);
+        let rendered = rendered_preview(width, height, [10, 20, 30, 255]);
+
+        let mut tree = tree;
+        for outcome in [
+            graphic_outcome(6, 9, 0, 5, Ok(rendered.clone())),
+            graphic_outcome(7, 9, 1, 5, Ok(rendered.clone())),
+            graphic_outcome(7, 8, 0, 5, Ok(rendered.clone())),
+            graphic_outcome(7, 9, 0, 4, Ok(rendered.clone())),
+        ] {
+            assert!(!tree.apply_thumbnail_outcome(outcome));
+            let state = tree.thumbnail.as_ref().unwrap();
+            assert!(matches!(state.status, preview::ThumbnailStatus::Loading));
+            assert_eq!(state.seq, Some(9));
+            assert!(tree.graphics(room).is_none());
+        }
+        assert!(tree.apply_thumbnail_outcome(graphic_outcome(
+            7,
+            9,
+            0,
+            5,
+            Ok(rendered.clone()),
+        )));
+        let graphics = tree.graphics(room).expect("ready graphics");
+        assert_eq!(graphics.images.len(), 1);
+        assert_eq!(graphics.images[0].id, 0);
+        assert_eq!(graphics.images[0].version, 5);
+        assert_eq!(
+            (graphics.images[0].width, graphics.images[0].height),
+            (width, height)
+        );
+        assert_eq!(graphics.images[0].rgba, rendered.rgba);
+        assert_eq!(graphics.placements.len(), 1);
+        assert_eq!(graphics.placements[0].image, 0);
+        assert_eq!(graphics.placements[0].placement, 0);
+        assert_eq!(
+            graphics.placements[0].area,
+            Rect::new(layout.pane_x, layout.thumb_y, layout.pane_cols, layout.thumb_rows)
+        );
+        assert_eq!(graphics.placements[0].z, -1);
+        // The consumed request is stale on a repeated outcome.
+        assert!(!tree.apply_thumbnail_outcome(graphic_outcome(
+            7,
+            9,
+            0,
+            5,
+            Ok(rendered.clone()),
+        )));
+        // A different room box does not match the ready render.
+        assert!(
+            tree.graphics(Room {
+                columns: 110,
+                rows: 28,
+                ..room
+            })
+            .is_none()
+        );
+        tree.selection = Some("/repo/notes.txt".into());
+        assert!(tree.graphics(room).is_none());
+        tree.selection = Some("/repo/shot.png".into());
+
+        // A mismatched render size becomes an error, never graphics.
+        {
+            let state = tree.thumbnail.as_mut().unwrap();
+            state.generation = 6;
+            state.seq = Some(10);
+            state.status = preview::ThumbnailStatus::Loading;
+        }
+        let small = rendered_preview(width - 8, height, [1, 2, 3, 255]);
+        assert!(tree.apply_thumbnail_outcome(graphic_outcome(7, 10, 0, 6, Ok(small))));
+        assert!(matches!(
+            tree.thumbnail.as_ref().unwrap().status,
+            preview::ThumbnailStatus::Error(_)
+        ));
+        assert!(tree.graphics(room).is_none());
+
+        // A decode error becomes placeholder text and clears graphics.
+        {
+            let state = tree.thumbnail.as_mut().unwrap();
+            state.generation = 7;
+            state.seq = Some(11);
+            state.status = preview::ThumbnailStatus::Loading;
+        }
+        assert!(tree.apply_thumbnail_outcome(graphic_outcome(
+            7,
+            11,
+            0,
+            7,
+            Err("boom".into()),
+        )));
+        let state = tree.thumbnail.as_ref().unwrap();
+        assert!(matches!(&state.status, preview::ThumbnailStatus::Error(message) if message == "boom"));
+        assert!(state.retry_due.is_none());
+        assert!(tree.graphics(room).is_none());
+
+        // Superseded is never a user error and schedules a retry.
+        {
+            let state = tree.thumbnail.as_mut().unwrap();
+            state.generation = 8;
+            state.seq = Some(12);
+            state.status = preview::ThumbnailStatus::Loading;
+        }
+        assert!(!tree.apply_thumbnail_outcome(graphic_outcome(
+            7,
+            12,
+            0,
+            8,
+            Err("superseded".into()),
+        )));
+        let state = tree.thumbnail.as_ref().unwrap();
+        assert!(matches!(state.status, preview::ThumbnailStatus::Loading));
+        assert_eq!(state.seq, None);
+        assert!(state.retry_due.is_some());
+
+        // No thumbnail state ignores late outcomes.
+        tree.thumbnail = None;
+        assert!(!tree.apply_thumbnail_outcome(graphic_outcome(
+            7,
+            13,
+            0,
+            9,
+            Err("late".into()),
+        )));
+        assert!(tree.graphics(room).is_none());
+    }
+
+    #[test]
+    fn draw_and_screen_show_preview_text_with_blank_placement_cells() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let room = preview_room();
+        let layout = preview::layout(room).unwrap();
+        let mut tree = thumbnail_tree(preview::ThumbnailStatus::Ready(rendered_preview(
+            320, 432, [10, 20, 30, 255],
+        )));
+        tree.root = format!("/{}", "long".repeat(100));
+
+        let mut buffer = Buffer::empty(Rect::new(0, 0, room.columns, room.rows));
+        tree.draw(&mut buffer);
+        let lines = rex_block::screen::text(&buffer);
+        assert!(lines[1].contains("shot.png"), "{:?}", lines[1]);
+        assert_eq!(buffer.cell((layout.separator_x, 1)).unwrap().symbol(), "│");
+        for x in layout.separator_x..room.columns {
+            assert_eq!(
+                buffer.cell((x, 0)).unwrap().symbol(),
+                " ",
+                "header must stop before the pane at x={x}"
+            );
+        }
+        let cell = buffer.cell((layout.pane_x, layout.thumb_y)).unwrap();
+        assert_eq!(cell.symbol(), " ");
+        assert_eq!(cell.fg, Color::Reset);
+        assert_eq!(cell.bg, Color::Reset);
+        assert_eq!(cell.modifier, Modifier::empty());
+        assert!(!cell.modifier.contains(Modifier::REVERSED));
+
+        let mut screen = Buffer::empty(Rect::new(0, 0, room.columns, room.rows));
+        tree.draw_screen(&mut screen);
+        let text = rex_block::screen::text(&screen).join("\n");
+        assert!(text.contains("shot.png"), "{text}");
+        assert!(text.contains("2x1 png 1 frame"), "{text}");
+        assert!(text.contains("320x432 px"), "{text}");
+
+        // draw_room uses the passed room; draw uses the stored room.
+        let mut passed = Buffer::empty(Rect::new(0, 0, room.columns, room.rows));
+        tree.room = None;
+        tree.draw_room(&mut passed, room);
+        assert_eq!(passed.cell((layout.separator_x, 1)).unwrap().symbol(), "│");
+        let mut stored = Buffer::empty(Rect::new(0, 0, room.columns, room.rows));
+        tree.draw(&mut stored);
+        assert!(!rex_block::screen::text(&stored).join("\n").contains('│'));
+
+        let loading = thumbnail_tree(preview::ThumbnailStatus::Loading);
+        let mut loading_buffer = Buffer::empty(Rect::new(0, 0, room.columns, room.rows));
+        loading.draw(&mut loading_buffer);
+        let loading_text = rex_block::screen::text(&loading_buffer).join("\n");
+        assert!(loading_text.contains("Loading…"), "{loading_text}");
+
+        let mut error = thumbnail_tree(preview::ThumbnailStatus::Error("boom".into()));
+        error.room = Some(room);
+        let mut error_buffer = Buffer::empty(Rect::new(0, 0, room.columns, room.rows));
+        error.draw(&mut error_buffer);
+        let error_text = rex_block::screen::text(&error_buffer).join("\n");
+        assert!(error_text.contains("error: boom"), "{error_text}");
+    }
+
+    #[test]
+    fn narrow_rooms_zero_cells_and_disabled_option_hide_the_preview() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let room = preview_room();
+        let mut tree = thumbnail_tree(preview::ThumbnailStatus::Ready(rendered_preview(
+            320, 432, [10, 20, 30, 255],
+        )));
+        for hidden in [
+            Room {
+                columns: 99,
+                rows: 30,
+                ..room
+            },
+            Room {
+                columns: 120,
+                rows: 11,
+                ..room
+            },
+            Room {
+                columns: 120,
+                rows: 30,
+                cell_width: 0,
+                cell_height: 16,
+            },
+            Room {
+                columns: 120,
+                rows: 30,
+                cell_width: 8,
+                cell_height: 0,
+            },
+        ] {
+            assert!(preview::layout(hidden).is_none());
+            assert!(tree.graphics(hidden).is_none());
+            tree.room = Some(hidden);
+            let mut buffer = Buffer::empty(Rect::new(0, 0, hidden.columns, hidden.rows));
+            tree.draw(&mut buffer);
+            let text = rex_block::screen::text(&buffer).join("\n");
+            assert!(!text.contains('│'), "{text}");
+            assert!(text.contains("shot.png"), "{text}");
+        }
+        tree.room = Some(room);
+        tree.thumbnails_enabled = false;
+        assert!(tree.graphics(room).is_none());
+        let mut buffer = Buffer::empty(Rect::new(0, 0, room.columns, room.rows));
+        tree.draw(&mut buffer);
+        assert!(!rex_block::screen::text(&buffer).join("\n").contains('│'));
+    }
+
+    #[test]
+    fn drop_unregisters_imaging_jobs() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let id = format!("block:tree-drop-{}", std::process::id());
+        let epoch = imaging::register(&id);
+        let mut tree = sample_repo_tree(false, Vec::new(), None, BTreeMap::new());
+        tree.id = id.clone();
+        tree.imaging_epoch = epoch;
+        tree.image_jobs = imaging::Jobs::new(epoch);
+        drop(tree);
+        let source = imaging::GraphicSource::Bytes {
+            key: "after-drop".into(),
+            bytes: Arc::new(vec![0]),
+        };
+        let mut jobs = imaging::Jobs::new(epoch);
+        assert!(jobs.submit_graphic(&id, 0, 1, &source, 2, 2).is_none());
+    }
+
+    fn image_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "rex-anix-tree-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_test_png(path: &Path, width: u32, height: u32, rgb: [u8; 3]) {
+        let mut bytes = Vec::with_capacity((width * height * 3) as usize);
+        for _ in 0..width * height {
+            bytes.extend_from_slice(&rgb);
+        }
+        image::save_buffer(path, &bytes, width, height, image::ColorType::Rgb8).unwrap();
+    }
+
+    fn seen_pixel(image: &rex_block::testing::SeenImage, x: u32, y: u32) -> [u8; 4] {
+        let index = ((y * image.width + x) as usize) * 4;
+        [
+            image.rgba[index],
+            image.rgba[index + 1],
+            image.rgba[index + 2],
+            image.rgba[index + 3],
+        ]
+    }
+
+    #[test]
+    fn wide_room_previews_selected_image_and_follows_resize_selection_and_room_changes() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = TREE_IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = image_test_dir("preview");
+        write_test_png(&dir.join("a.png"), 2, 2, [220, 30, 30]);
+        write_test_png(&dir.join("b.png"), 1, 1, [30, 200, 60]);
+        fs::write(dir.join("notes.txt"), "notes").unwrap();
+        let rex = test_rex();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.resize(120, 30);
+        pane.wait(|pane| pane.graphics().is_some());
+        let seen = pane.graphics().unwrap();
+        assert_eq!(seen.images.len(), 1);
+        assert_eq!((seen.images[0].width, seen.images[0].height), (320, 432));
+        assert_eq!(seen_pixel(&seen.images[0], 160, 216), [220, 30, 30, 255]);
+        assert_eq!(seen.placements.len(), 1);
+        assert_eq!(seen.placements[0].area, Rect::new(80, 2, 40, 27));
+        assert_eq!(seen.placements[0].z, -1);
+        assert!(pane.text().contains('│'));
+        let screen = pane
+            .call("screen", json!({"columns": 120, "rows": 30}))
+            .expect("screen RPC");
+        let screen_text = screen["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen_text.contains("a.png"), "{screen_text}");
+        assert!(screen_text.contains("2x2 png 1 frame"), "{screen_text}");
+        assert!(screen_text.contains("320x432 px"), "{screen_text}");
+
+        let before = pane.graphics_commands().len();
+        pane.resize(110, 28);
+        pane.wait(|pane| {
+            pane.graphics().is_some_and(|seen| {
+                seen.placements.len() == 1
+                    && seen.placements[0].area == Rect::new(74, 2, 36, 25)
+                    && seen.images.len() == 1
+                    && (seen.images[0].width, seen.images[0].height) == (288, 400)
+            })
+        });
+        let resized = pane.graphics().unwrap();
+        assert_eq!(seen_pixel(&resized.images[0], 144, 200), [220, 30, 30, 255]);
+        let commands = pane.graphics_commands();
+        assert!(
+            commands[before..]
+                .iter()
+                .any(|command| command.keys.starts_with("a=t,")),
+            "resize should upload a newly rendered box"
+        );
+
+        let before = pane.graphics_commands().len();
+        let old_wire = resized.images[0].id;
+        pane.key("j");
+        pane.wait(|pane| {
+            pane.graphics().is_some_and(|seen| {
+                seen.images.len() == 1
+                    && seen.images[0].id != old_wire
+                    && seen_pixel(&seen.images[0], 144, 200) == [30, 200, 60, 255]
+            })
+        });
+        let changed = pane.graphics().unwrap();
+        assert_eq!(changed.placements.len(), 1);
+        assert_eq!(changed.placements[0].area, Rect::new(74, 2, 36, 25));
+        assert!(pane.text().contains("b.png"));
+        let commands = pane.graphics_commands();
+        assert!(
+            commands[before..]
+                .iter()
+                .any(|command| command.keys == format!("a=d,d=I,i={old_wire},q=1"))
+                || commands[before..]
+                    .iter()
+                    .any(|command| command.keys.starts_with("a=d,")),
+            "the replaced image should be deleted"
+        );
+
+        pane.key("j");
+        pane.wait(|pane| pane.graphics().is_none());
+        assert!(!pane.text().contains('│'), "{}", pane.text());
+
+        pane.key("k");
+        pane.wait(|pane| pane.graphics().is_some());
+        pane.resize(80, 24);
+        pane.wait(|pane| pane.graphics().is_none());
+        assert!(!pane.text().contains('│'));
+        pane.resize(120, 30);
+        pane.wait(|pane| {
+            pane.graphics().is_some_and(|seen| {
+                seen.placements.len() == 1 && seen.placements[0].area == Rect::new(80, 2, 40, 27)
+            })
+        });
+        let _ = rex;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finder_and_changes_filter_sync_the_thumbnail_preview() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = TREE_IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = image_test_dir("finder");
+        write_test_png(&dir.join("only.png"), 1, 1, [200, 100, 20]);
+        let rex = test_rex();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.resize(120, 30);
+        pane.wait(|pane| pane.graphics().is_some());
+
+        pane.key("/");
+        pane.wait(|pane| pane.graphics().is_none() && pane.text().contains("Go to file"));
+        assert!(!pane.text().contains('│'));
+        pane.key("escape");
+        pane.wait(|pane| pane.graphics().is_some());
+
+        pane.key("c");
+        pane.wait(|pane| pane.graphics().is_none() && pane.text().contains("changes only"));
+        pane.key("c");
+        pane.wait(|pane| pane.graphics().is_some());
+        let _ = rex;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_error_shows_placeholder_text_without_graphics() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = TREE_IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = image_test_dir("error");
+        fs::write(dir.join("bad.png"), b"not an image at all").unwrap();
+        let rex = test_rex();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.resize(120, 30);
+        pane.wait(|pane| pane.text().contains("bad.png") && pane.text().contains("error:"));
+        assert!(pane.graphics().is_none());
+        assert!(pane.text().contains('│'));
+        let _ = rex;
+        let _ = fs::remove_dir_all(&dir);
     }
 }
