@@ -11,6 +11,25 @@ unavailable, or for paths outside the git-indexed directory.
 Include the known directory or module in the first search. Use definitions_only
 for declarations. Read more source only when the returned lines need context.
 
+## Code Mode
+
+OpenCode runs with full Code Mode, persistent REPL bindings, and shell timeouts.
+Built-in and MCP tools are called through `execute`; use `search()` to find the
+exact tool path and signature, then call `tools.<path>({...})` inside one script.
+Batch independent calls with `Promise.allSettled`, loop over parameter sweeps
+and address ranges in one script, and return only the matches, metrics, or
+artifact paths needed for the next decision. Keep heavy computation, binary
+inspection, and metric evaluation in shell or Python scripts behind
+`tools.shell` instead of reimplementing them in JavaScript.
+
+Top-level variables in the persistent REPL survive across `execute` calls within
+a session. Store parsed data, candidate tables, and intermediate results in
+variables, inspect them in later calls, and avoid returning or logging large
+objects into conversation context. Set explicit timeouts on long `execute` and
+`tools.shell` calls. In full Code Mode, `Bun.file`, `Bun.write`, and `Bun.Glob`
+are available for bounded local file access, while `fetch` covers HTTP. Still
+prefer fff or targeted `rg` when faster, and keep scratch notes current.
+
 ## Shell commands and long scans
 
 Never run unbounded recursive searches or dumps. Do not use `grep -R` or
@@ -20,11 +39,13 @@ the fff tools or `rg` with an explicit directory and file filter. Fall back to
 tree.
 
 Wrap potentially long commands, disassembly, and artifact reads in
-`timeout -k 5s <seconds> ...`. Bound stdout with `head`, a scoped `sed` range,
-or a small scratch report. Never dump a whole disassembly, binary, or broad log
-to stdout; keep large output in a scratch file and print only a summary. Do not
-background jobs (`&`) or leave polling loops running. Check the exit code and
-stop a command that is producing unexpected output.
+`timeout -k 5s <seconds> ...`, and pass the tool timeout too where available.
+Bound stdout with `head`, a scoped `sed` range, or a small scratch report. Never
+dump a whole disassembly, binary, or broad log to stdout; keep large output in a
+scratch file and print only a summary. Do not spawn shell background jobs (`&`)
+or leave polling loops running. In Code Mode, `tools.shell` has no background
+mode; use the explicit shell or execute timeout. Check the exit code and stop a
+command that is producing unexpected output.
 
 ## Blacklisted files
 

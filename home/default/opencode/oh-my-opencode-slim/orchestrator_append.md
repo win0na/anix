@@ -5,3 +5,4 @@
 - Ask for findings, decisive evidence, commands and exit codes, artifact paths, and blockers; do not request exhaustive logs. Keep large outputs in artifacts and reference them.
 - Compression is a last resort; rely on narrow briefs, scratch notes, and small tool outputs instead.
 - Require shell safety in every brief: bounded paths, no `grep -R`/`find -L`/unbounded recursive scans, `timeout -k 5s <seconds> ...` around long commands, capped stdout, and no background polling loops.
+- Require Code Mode discipline in every brief: batch independent calls with `Promise.allSettled`, loop over sweeps inside one `execute` script, return only filtered findings or artifact paths, keep heavy work in `tools.shell`, reuse persistent REPL variables instead of large outputs, and set explicit timeouts.

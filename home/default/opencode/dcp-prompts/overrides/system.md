@@ -15,3 +15,4 @@ KEEP DURABLE NOTES
 - Wrap only the short durable-facts block in `<protect>...</protect>` when a detail must survive compression. Do not wrap tool dumps or long logs.
 - Keep exact code, errors, paths, identifiers, user intent, and open blockers in summaries. Drop exploration noise, not evidence.
 - Keep large tool output out of the main context: read scoped ranges, filter searches, and inspect saved artifacts instead of dumping whole files or logs.
+- In Code Mode, batch independent tool calls inside one `execute` script, keep bulky intermediates in persistent REPL variables or scratch files, and return only the concise result needed for the next decision.
