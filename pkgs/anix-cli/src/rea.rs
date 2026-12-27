@@ -1,9 +1,11 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -673,6 +675,35 @@ fn download_with_retry(
     }
 }
 
+/// Linux returns `ETXTBSY` when a script is executed while another thread or
+/// process still has it open for writing. The test scripts and managed
+/// adapters are written and executed concurrently, so retry that transient
+/// error a few times; every other error returns immediately.
+fn retry_executable_busy<T>(mut run: impl FnMut() -> Result<T>) -> Result<T> {
+    const ATTEMPTS: u32 = 6;
+    let mut delay = Duration::from_millis(10);
+    for attempt in 1..=ATTEMPTS {
+        match run() {
+            Err(error) if is_executable_busy(&error) && attempt < ATTEMPTS => {
+                std::thread::sleep(delay);
+                delay = delay.saturating_mul(2);
+            }
+            result => return result,
+        }
+    }
+    unreachable!("the loop returns on the last attempt")
+}
+
+fn is_executable_busy(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(|error| {
+            error.kind() == io::ErrorKind::ExecutableFileBusy
+                || error.raw_os_error() == Some(26)
+        })
+}
+
 fn run_hcli_download(
     hcli: &Path,
     tag: &str,
@@ -689,9 +720,11 @@ fn run_hcli_download(
     if let Some(key) = api_key {
         command.env("HCLI_API_KEY", key);
     }
-    let output = command
-        .output()
-        .with_context(|| format!("could not run {}", hcli.display()))?;
+    let output = retry_executable_busy(|| {
+        command
+            .output()
+            .with_context(|| format!("could not run {}", hcli.display()))
+    })?;
     let detail = combined_output(&output.stdout, &output.stderr);
     if !output.status.success() {
         if hcli_needs_auth(&detail) {
@@ -1343,6 +1376,58 @@ mod tests {
             ida_free_download_tag().unwrap(),
             format!("ida-free:latest:{}", hcli_platform().unwrap())
         );
+    }
+
+    #[test]
+    fn executable_busy_errors_are_classified_and_retried() {
+        let raw_busy =
+            anyhow::Error::from(io::Error::from_raw_os_error(26)).context("could not run hcli");
+        assert!(is_executable_busy(&raw_busy));
+        let kind_busy =
+            anyhow::Error::from(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+                .context("could not run hcli");
+        assert!(is_executable_busy(&kind_busy));
+        let other = anyhow::Error::from(io::Error::from(io::ErrorKind::NotFound))
+            .context("could not run hcli");
+        assert!(!is_executable_busy(&other));
+
+        let mut attempts = 0;
+        let value = retry_executable_busy(|| -> Result<i32> {
+            attempts += 1;
+            if attempts < 3 {
+                Err(io::Error::from_raw_os_error(26)).context("could not run hcli")
+            } else {
+                Ok(42)
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(attempts, 3);
+
+        let mut attempts = 0;
+        let error = retry_executable_busy(|| -> Result<()> {
+            attempts += 1;
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)).context("could not run hcli")
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert!(error.to_string().contains("could not run hcli"));
+        assert!(error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<io::Error>())
+            .any(|error| error.kind() == io::ErrorKind::PermissionDenied));
+    }
+
+    #[test]
+    fn executable_busy_retry_stops_after_bounded_attempts() {
+        let mut attempts = 0;
+        let error = retry_executable_busy(|| -> Result<()> {
+            attempts += 1;
+            Err(io::Error::from_raw_os_error(26)).context("could not run hcli")
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 6);
+        assert!(is_executable_busy(&error));
     }
 
     #[test]
