@@ -11,6 +11,11 @@ final: prev:
   # mitmproxy 12.3's TLS tests reject two expired vendor certificates when
   # built after 2026-12; skip the test suite so the package remains usable.
   mitmproxy = prev.mitmproxy.overrideAttrs (_: { doInstallCheck = false; });
+  # nixpkgs overrides pname to uefi-firmware-parser while the wheel metadata
+  # is uefi_firmware, so the Python metadata check fails after 2026-12.
+  uefi-firmware-parser = prev.uefi-firmware-parser.overrideAttrs (_: {
+    dontCheckPythonMetadata = true;
+  });
   opencode-official = final.callPackage ../pkgs/opencode-official { };
   opencode-launcher = final.callPackage ../pkgs/opencode-launcher { };
   ttt = final.callPackage ../pkgs/ttt { };
