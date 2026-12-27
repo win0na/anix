@@ -2771,6 +2771,69 @@
     }
 
     #[test]
+    fn markdown_unsupported_sources_stay_redacted_after_view_changes() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-unsupported-redact");
+        let markdown = dir.join("remote.md");
+        let notes = dir.join("notes.txt");
+        let data_payload = "QUJD".repeat(1024);
+        std::fs::write(
+            &markdown,
+            format!(
+                "![ftp](ftp://user:secret@example.com/a.png)\n\n![data](data:image/png;base64,{data_payload})\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(&notes, "notes body\n").unwrap();
+        let rex = start_viewer();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.call(
+            "open",
+            json!({
+                "items": [
+                    {"kind": "file", "path": markdown.to_str().unwrap()},
+                    {"kind": "file", "path": notes.to_str().unwrap()},
+                ],
+                "index": 0,
+            }),
+        )
+        .unwrap();
+        let assert_safe = |pane: &Pane, step: &str| {
+            pane.wait_for("[image: ftp — ftp://example.com/a.png: unsupported image scheme]");
+            pane.wait_for("[image: data — data:<redacted>: unsupported image scheme]");
+            let text = pane.text();
+            for secret in ["user", "secret", "base64", "image/png", "QUJD"] {
+                assert!(!text.contains(secret), "{step}: {text}");
+            }
+            assert!(pane.graphics().is_none(), "{step}: unexpected graphic");
+        };
+        assert_safe(&pane, "initial");
+
+        pane.key("m");
+        wait_current(&pane, |current| current["markdown"] == false);
+        pane.key("m");
+        wait_current(&pane, |current| current["markdown"] == true);
+        assert_safe(&pane, "markdown toggle");
+
+        pane.key("d");
+        wait_current(&pane, |current| current["diff"] == true);
+        pane.key("d");
+        wait_current(&pane, |current| current["diff"] == false);
+        assert_safe(&pane, "diff toggle");
+
+        pane.key("2");
+        wait_current(&pane, |current| current["tab_index"] == 1);
+        pane.wait_for("notes body");
+        pane.key("1");
+        wait_current(&pane, |current| current["tab_index"] == 0);
+        assert_safe(&pane, "tab switch");
+
+        let _ = rex;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn markdown_reload_restarts_image_state_and_renders_new_bytes() {
         let _worker = crate::imaging::test_support::worker_test_guard();
         let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

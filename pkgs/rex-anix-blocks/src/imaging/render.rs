@@ -14,6 +14,10 @@ use super::{
 
 pub(crate) const DISPLAY_MAX_PIXELS: u64 = 2_000_000;
 pub(crate) const DISPLAY_MAX_SIDE: u32 = 4096;
+/// Total RGB payload budget for one rendered animation. Kept at 32 MiB so a
+/// render fits comfortably below the 64 MiB rendered cache budget and old plus
+/// newly requested animations stay bounded (~64 MiB) during a view change.
+pub(crate) const ANIM_RENDER_MAX_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MIN_ZOOM: f32 = 0.01;
 pub(crate) const MAX_ZOOM: f32 = 64.0;
 
@@ -650,7 +654,33 @@ pub(crate) fn render_graphic(
     render_graphic_mode(prepared, width, height, GraphicRenderMode::Still)
 }
 
-/// Render all prepared frames for one viewport and return RGB frames.
+/// Decide whether another RGB frame of `frame_bytes` fits within the bounded
+/// rendered-animation payload. Frame 0 is always accepted when it fits the cap
+/// on its own; a frame larger than the whole cap is rejected before any pixel
+/// allocation.
+fn render_budget_allows(
+    frames_so_far: usize,
+    total_bytes: usize,
+    frame_bytes: usize,
+) -> Result<bool, String> {
+    if frame_bytes > ANIM_RENDER_MAX_BYTES {
+        return Err(format!(
+            "rendered frame is {frame_bytes} bytes, exceeding the {} MiB animation render limit",
+            ANIM_RENDER_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    if frames_so_far == 0 {
+        return Ok(true);
+    }
+    Ok(total_bytes
+        .checked_add(frame_bytes)
+        .is_some_and(|total| total <= ANIM_RENDER_MAX_BYTES))
+}
+
+/// Render all prepared frames for one viewport and return RGB frames. The
+/// total rendered RGB payload is capped by `ANIM_RENDER_MAX_BYTES`; frames are
+/// truncated before allocating a frame that would exceed the cap. Meta keeps
+/// the source frame count.
 pub(crate) fn render(prepared: &Prepared, view: ViewSpec) -> Result<Rendered, String> {
     let first = prepared
         .frames
@@ -661,11 +691,19 @@ pub(crate) fn render(prepared: &Prepared, view: ViewSpec) -> Result<Rendered, St
     let animated = prepared.frames.len() > 1 || prepared.meta.animated;
     let geometry = Geometry::new(source_w, source_h, &view, animated)?;
     let plan = geometry.plan();
+    let frame_bytes = (geometry.out_w as usize)
+        .checked_mul(geometry.out_h as usize)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| "rendered frame size overflow".to_owned())?;
     let mut resizer = Resizer::new();
     let mut frames = Vec::with_capacity(prepared.frames.len());
+    let mut total_bytes = 0usize;
     for frame in &prepared.frames {
         if frame.width != source_w || frame.height != source_h {
             return Err("animation frames have mismatched dimensions".to_owned());
+        }
+        if !render_budget_allows(frames.len(), total_bytes, frame_bytes)? {
+            break;
         }
         let mut rgb = fill_background(geometry.out_w, geometry.out_h, view.background);
         if let Some(plan) = &plan {
@@ -691,9 +729,12 @@ pub(crate) fn render(prepared: &Prepared, view: ViewSpec) -> Result<Rendered, St
                 channels,
             );
         }
-        if rgb.len() != geometry.out_w as usize * geometry.out_h as usize * 3 {
+        if rgb.len() != frame_bytes {
             return Err("rendered frame has an unexpected buffer size".to_owned());
         }
+        total_bytes = total_bytes
+            .checked_add(frame_bytes)
+            .ok_or_else(|| "rendered animation byte count overflow".to_owned())?;
         frames.push(FrameRgb {
             width: geometry.out_w,
             height: geometry.out_h,
@@ -1013,6 +1054,100 @@ mod tests {
             );
             assert_eq!((frame.width, frame.height), (out.width, out.height));
         }
+    }
+
+    #[test]
+    fn animation_render_truncates_frames_to_total_byte_budget() {
+        let frames: Vec<_> = (0..300u32)
+            .map(|index| {
+                frame_rgb(
+                    16,
+                    16,
+                    vec![(index % 256) as u8; 16 * 16 * 3],
+                    40 + index,
+                )
+            })
+            .collect();
+        let prep = prepared(16, 16, "gif", frames);
+        let mut v = view(800, 700);
+        v.background = Background::Solid([0, 0, 255]);
+        let out = render(&prep, v).unwrap();
+
+        let frame_bytes = out.width as usize * out.height as usize * 3;
+        assert!(frame_bytes <= 500_000 * 3);
+        let expected_kept = ANIM_RENDER_MAX_BYTES / frame_bytes;
+        assert!(expected_kept > 0 && expected_kept < 300);
+        assert_eq!(
+            out.frames.len(),
+            expected_kept,
+            "frames are truncated at the total rendered-byte budget"
+        );
+        let total_rendered = out.frames.len() * frame_bytes;
+        assert!(total_rendered <= ANIM_RENDER_MAX_BYTES);
+        assert!(total_rendered + frame_bytes > ANIM_RENDER_MAX_BYTES);
+        assert!(
+            out.frames.len() < out.meta.frames,
+            "meta keeps the original source frame count"
+        );
+        assert_eq!(out.meta.frames, 300);
+        assert!(out.meta.animated);
+        for (index, frame) in out.frames.iter().enumerate() {
+            assert_eq!(frame.rgb.len(), frame_bytes);
+            assert_eq!((frame.width, frame.height), (out.width, out.height));
+            assert_eq!(frame.delay_ms, 40 + index as u32);
+        }
+        // Frame order/colors are preserved from the start of the animation.
+        let px = |index: usize| {
+            let frame = &out.frames[index];
+            pixel(frame, frame.width / 2, frame.height / 2)
+        };
+        assert_eq!(px(0), [0, 0, 0]);
+        assert_eq!(px(1), [1, 1, 1]);
+        let last = out.frames.len() - 1;
+        assert_eq!(px(last), [(last % 256) as u8; 3]);
+    }
+
+    #[test]
+    fn animation_render_budget_rules_and_single_frame_unchanged() {
+        assert!(render_budget_allows(0, 0, ANIM_RENDER_MAX_BYTES).unwrap());
+        let err = render_budget_allows(0, 0, ANIM_RENDER_MAX_BYTES + 1).unwrap_err();
+        assert!(err.contains("MiB"), "{err}");
+        assert!(render_budget_allows(0, 0, ANIM_RENDER_MAX_BYTES / 2).unwrap());
+        assert!(render_budget_allows(
+            1,
+            ANIM_RENDER_MAX_BYTES / 2,
+            ANIM_RENDER_MAX_BYTES / 2
+        )
+        .unwrap());
+        assert!(!render_budget_allows(
+            1,
+            ANIM_RENDER_MAX_BYTES / 2 + 1,
+            ANIM_RENDER_MAX_BYTES / 2
+        )
+        .unwrap());
+        assert!(!render_budget_allows(
+            2,
+            ANIM_RENDER_MAX_BYTES / 2 + 10,
+            ANIM_RENDER_MAX_BYTES / 2
+        )
+        .unwrap());
+
+        // Still/single-frame rendering is unaffected by animation truncation.
+        let prep = prepared(
+            16,
+            16,
+            "png",
+            vec![frame_rgb(16, 16, vec![9u8; 16 * 16 * 3], 0)],
+        );
+        let out = render(&prep, view(800, 700)).unwrap();
+        assert_eq!(out.frames.len(), 1);
+        assert_eq!(out.meta.frames, 1);
+        assert!(!out.meta.animated);
+        assert_eq!(
+            out.frames[0].rgb.len(),
+            out.width as usize * out.height as usize * 3
+        );
+        assert!(out.frames[0].rgb.len() <= ANIM_RENDER_MAX_BYTES);
     }
 
     #[test]

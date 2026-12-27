@@ -39,6 +39,7 @@ pub const MAX_ACTIVE_SLOTS: usize = 8;
 pub const PROBE_WIDTH: u32 = 64;
 pub const PROBE_HEIGHT: u32 = 64;
 pub const REMOTE_DISABLED_REASON: &str = "remote images disabled";
+const UNSUPPORTED_SCHEME_REASON: &str = "unsupported image scheme";
 
 const MAX_URL_LEN: usize = 2048;
 const MAX_POLL: Duration = imaging::POLL;
@@ -94,26 +95,74 @@ fn has_scheme(text: &str) -> bool {
     false
 }
 
+fn split_scheme_prefix(text: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = text.split_once(':')?;
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')) {
+        return None;
+    }
+    Some((scheme, rest))
+}
+
+fn strip_query_fragment(text: &str) -> &str {
+    let end = text.find(['?', '#']).unwrap_or(text.len());
+    &text[..end]
+}
+
+/// Redacts one authority-like segment after a scheme delimiter. Userinfo is
+/// removed before query/fragment stripping so malformed credentials hidden
+/// behind a raw `?` or `#` cannot survive.
+fn redact_hierarchical(scheme: &str, slash: &str, after: &str) -> String {
+    let path_start = after.find(['/', '\\']).unwrap_or(after.len());
+    let head = &after[..path_start];
+    let tail = &after[path_start..];
+    let without_userinfo = match head.rsplit_once('@') {
+        Some((_, host)) => format!("{host}{tail}"),
+        None => after.to_owned(),
+    };
+    let clean = strip_query_fragment(&without_userinfo);
+    if clean.is_empty() || clean.starts_with('/') || clean.starts_with('\\') {
+        return format!("{scheme}:<redacted>");
+    }
+    format!("{scheme}:{slash}{clean}")
+}
+
 fn redact_raw(input: &str) -> String {
-    let without_fragment = input.split('#').next().unwrap_or("");
-    let without_query = without_fragment.split('?').next().unwrap_or("");
-    let redacted = match without_query.split_once("://") {
-        Some((scheme, rest)) => {
-            let end = rest.find(['/', '\\']).unwrap_or(rest.len());
-            let authority = &rest[..end];
-            let suffix = &rest[end..];
-            let host = authority
-                .rsplit_once('@')
-                .map_or(authority, |(_, host)| host);
-            if host.is_empty() {
-                "<invalid url>".to_owned()
-            } else {
-                format!("{scheme}://{host}{suffix}")
-            }
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let redacted = match split_scheme_prefix(trimmed) {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("data") => {
+            format!("{scheme}:<redacted>")
         }
-        None => without_query.to_owned(),
+        Some((scheme, rest)) if rest.starts_with("//") => {
+            redact_hierarchical(scheme, "//", &rest[2..])
+        }
+        Some((scheme, rest)) if rest.starts_with('/') => {
+            redact_hierarchical(scheme, "/", &rest[1..])
+        }
+        Some((scheme, _)) => format!("{scheme}:<redacted>"),
+        None => strip_query_fragment(trimmed).to_owned(),
     };
     redacted.chars().take(MAX_URL_LEN).collect()
+}
+
+/// True when a parsed URL still hides an authority-like `@` after a raw `?`
+/// or `#`, which some malformed credential forms can exploit.
+fn raw_authority_hides_credentials(input: &str) -> bool {
+    let Some((_, rest)) = input.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '\\']).next().unwrap_or(rest);
+    let Some((before, _)) = authority.rsplit_once('@') else {
+        return false;
+    };
+    before.contains('?') || before.contains('#')
 }
 
 /// Normalizes a remote URL for job correlation the same way the fetch worker
@@ -160,11 +209,16 @@ fn redact_url(url: &url::Url) -> String {
 
 /// User-facing source text. Remote HTTP(S) URLs are reduced to origin + path
 /// so query strings and fragments never appear in errors or placeholders.
+/// Unsupported and malformed URL-like sources are likewise stripped of
+/// userinfo, query and fragment; data URIs collapse to a short label.
 pub fn redacted_source(source: &str) -> String {
     let trimmed = source.trim();
     if let Ok(url) = url::Url::parse(trimmed)
         && matches!(url.scheme(), "http" | "https")
     {
+        if raw_authority_hides_credentials(trimmed) {
+            return redact_raw(trimmed);
+        }
         return redact_url(&url);
     }
     redact_raw(trimmed)
@@ -728,7 +782,7 @@ impl InlineImageState {
             SourceClass::Unsupported => {
                 slot.kind = SourceKind::Unsupported;
                 slot.status = InlineStatus::Error(format!(
-                    "{}: unsupported image scheme",
+                    "{}: {UNSUPPORTED_SCHEME_REASON}",
                     redacted_source(&source)
                 ));
             }
@@ -738,8 +792,10 @@ impl InlineImageState {
 
     pub fn display_source(&self) -> String {
         match self.kind {
-            SourceKind::Remote => redacted_source(&self.source),
-            _ => self.source.trim().to_owned(),
+            SourceKind::Local => self.source.trim().to_owned(),
+            SourceKind::Remote | SourceKind::Unsupported => {
+                redacted_source(&self.source)
+            }
         }
     }
 
@@ -1821,7 +1877,7 @@ pub fn sync_markdown_images(
             }
             match slot.kind {
                 SourceKind::Unsupported => {
-                    slot.fail_error("unsupported image scheme");
+                    slot.fail_error(UNSUPPORTED_SCHEME_REASON);
                     changed = true;
                     continue;
                 }
@@ -2262,6 +2318,96 @@ mod tests {
             redacted_source("ftp://user:secret@example.com/a.png"),
             "ftp://example.com/a.png"
         );
+        assert_eq!(
+            redacted_source("ftp:/user:secret@example.com/a.png"),
+            "ftp:/example.com/a.png"
+        );
+        assert_eq!(
+            normalize_remote_url("ftp:/user:secret@example.com/a.png"),
+            "ftp:/example.com/a.png"
+        );
+        assert_eq!(
+            redacted_source("http://user:secret?@example.com/path"),
+            "http://example.com/path"
+        );
+        assert_eq!(
+            redacted_source("http://user:secret#@example.com/path"),
+            "http://example.com/path"
+        );
+        assert_eq!(
+            redacted_source("http://user:123#@example.com/path"),
+            "http://example.com/path"
+        );
+        assert_eq!(
+            redacted_source("data:image/png;base64,AAAA"),
+            "data:<redacted>"
+        );
+        assert_eq!(
+            redacted_source("javascript:alert(1)"),
+            "javascript:<redacted>"
+        );
+    }
+
+    #[test]
+    fn unsupported_sources_redact_identically_after_deactivate() {
+        let ftp = "ftp://user:secret@example.com/a.png";
+        let data_payload = "QUJD".repeat(1024);
+        let data_uri = format!("data:image/png;base64,{data_payload}");
+        let doc = render_markdown(&format!(
+            "![ftp]({ftp})\n\n![data]({data_uri})\n"
+        ));
+        assert_eq!(doc.images.len(), 2);
+        let mut state = MarkdownImagesState::new();
+        let mut next = 0;
+        state.ensure_slots(&doc, &mut next, true);
+        let ftp_initial = state.slots[&0].placeholder_text().unwrap();
+        let data_initial = state.slots[&1].placeholder_text().unwrap();
+        assert_eq!(
+            state.slots[&0].display_source(),
+            "ftp://example.com/a.png"
+        );
+        assert_eq!(state.slots[&1].display_source(), "data:<redacted>");
+        assert!(
+            ftp_initial.contains(
+                "ftp://example.com/a.png: unsupported image scheme"
+            ),
+            "{ftp_initial}"
+        );
+        assert!(
+            data_initial.contains(
+                "data:<redacted>: unsupported image scheme"
+            ),
+            "{data_initial}"
+        );
+        assert!(data_initial.len() < 128, "{data_initial}");
+        for secret in ["user", "secret", "base64", "QUJD"] {
+            assert!(!ftp_initial.contains(secret), "{ftp_initial}");
+            assert!(!data_initial.contains(secret), "{data_initial}");
+        }
+
+        state.deactivate();
+        assert!(matches!(state.slots[&0].status, InlineStatus::Pending));
+        assert!(matches!(state.slots[&1].status, InlineStatus::Pending));
+        for slot in state.slots.values_mut() {
+            slot.fail_error(UNSUPPORTED_SCHEME_REASON);
+        }
+        assert_eq!(
+            state.slots[&0].display_source(),
+            "ftp://example.com/a.png"
+        );
+        assert_eq!(state.slots[&1].display_source(), "data:<redacted>");
+        assert_eq!(state.slots[&0].placeholder_text().unwrap(), ftp_initial);
+        assert_eq!(state.slots[&1].placeholder_text().unwrap(), data_initial);
+        for slot in state.slots.values() {
+            let text = format!(
+                "{} {}",
+                slot.display_source(),
+                slot.placeholder_text().unwrap_or_default()
+            );
+            for secret in ["user", "secret", "base64", "QUJD"] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
     }
 
     #[test]
