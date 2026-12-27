@@ -126,6 +126,10 @@ fn authority_has_host_name(authority: &str) -> bool {
             || host.chars().all(|ch| ch.is_ascii_digit()))
 }
 
+fn authority_has_host_marker(authority: &str) -> bool {
+    authority.contains('.') || authority.contains('[') || authority.contains(']')
+}
+
 fn render_redacted(scheme: &str, slash: &str, clean: &str) -> String {
     if clean.is_empty() || clean.starts_with('/') || clean.starts_with('\\') {
         return format!("{scheme}:<redacted>");
@@ -147,7 +151,17 @@ fn redact_hierarchical(scheme: &str, slash: &str, after: &str) -> String {
         if let Some((_, host)) = authority.rsplit_once('@') {
             return render_redacted(scheme, slash, strip_query_fragment(host));
         }
-        if !rest_head.contains('@') || !authority.contains(':') {
+        if !rest_head.contains('@') {
+            return render_redacted(scheme, slash, strip_query_fragment(after));
+        }
+        if !authority.contains(':') {
+            if !authority_has_host_marker(authority) {
+                return if slash == "//" {
+                    format!("{scheme}://<redacted>")
+                } else {
+                    format!("{scheme}:<redacted>")
+                };
+            }
             return render_redacted(scheme, slash, strip_query_fragment(after));
         }
         let immediate = rest_head.starts_with("?@") || rest_head.starts_with("#@");
@@ -222,7 +236,7 @@ fn raw_http_has_ambiguous_credentials(input: &str) -> bool {
     if !tail.contains('@') {
         return false;
     }
-    !authority.contains('.') && !authority.contains('[') && !authority.contains(']')
+    !authority_has_host_marker(authority)
 }
 
 /// Normalizes a remote URL for job correlation the same way the fetch worker
@@ -2415,6 +2429,22 @@ mod tests {
             "ftp://example.com"
         );
         assert_eq!(
+            redacted_source("ftp://user:pass@example.com/a.png"),
+            "ftp://example.com/a.png"
+        );
+        assert_eq!(
+            redacted_source("ftp://token?@example.com/a.png"),
+            "ftp://<redacted>"
+        );
+        assert_eq!(
+            redacted_source("ftp://user#@example.com/a.png"),
+            "ftp://<redacted>"
+        );
+        assert_eq!(
+            redacted_source("ftp:/user?@example.com/a.png"),
+            "ftp:<redacted>"
+        );
+        assert_eq!(
             redacted_source("ftp://example.com:bad?token=abc@secret"),
             "ftp:<redacted>"
         );
@@ -2438,6 +2468,30 @@ mod tests {
             redacted_source("javascript:alert(1)"),
             "javascript:<redacted>"
         );
+    }
+
+    #[test]
+    fn unsupported_single_label_authorities_with_trailing_at_are_withheld() {
+        for (source, expected) in [
+            (
+                "ftp://token?@example.com/a.png",
+                "ftp://<redacted>",
+            ),
+            (
+                "ftp://user#@example.com/a.png",
+                "ftp://<redacted>",
+            ),
+            (
+                "ftp:/user?@example.com/a.png",
+                "ftp:<redacted>",
+            ),
+        ] {
+            let redacted = redacted_source(source);
+            assert_eq!(redacted, expected, "{source}");
+            for secret in ["token", "user", "example.com"] {
+                assert!(!redacted.contains(secret), "{source}: {redacted}");
+            }
+        }
     }
 
     #[test]
