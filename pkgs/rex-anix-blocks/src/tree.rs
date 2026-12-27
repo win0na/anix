@@ -14,7 +14,7 @@ use rex_block::ratatui::layout::Rect;
 use rex_block::ratatui::style::{Color, Modifier, Style};
 use rex_block::ratatui::text::Span;
 use rex_block::{
-    Block, Cx, Error, Event, GraphicImage, Graphics, Method, Placement, Room, Spec,
+    Block, Click, Cx, Error, Event, GraphicImage, Graphics, Method, Mouse, Placement, Room, Spec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -412,6 +412,21 @@ pub struct Tree {
     closed: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ListGeometry {
+    list_top: u16,
+    list_height: usize,
+    footer_y: Option<u16>,
+}
+
+fn list_offset(selected: usize, list_height: usize) -> usize {
+    if list_height > 0 && selected >= list_height {
+        selected + 1 - list_height
+    } else {
+        0
+    }
+}
+
 impl Tree {
     fn next_generation(&mut self) -> u64 {
         self.latest_generation.fetch_add(1, Ordering::SeqCst) + 1
@@ -428,6 +443,141 @@ impl Tree {
             return None;
         }
         Some((row.clone(), layout))
+    }
+
+    fn list_geometry(&self, room: Room) -> ListGeometry {
+        if let Some((_, layout)) = self.preview_target(Some(room)) {
+            ListGeometry {
+                list_top: 1,
+                list_height: layout.separator_y.saturating_sub(1) as usize,
+                footer_y: Some(room.rows.saturating_sub(1)),
+            }
+        } else if room.rows >= 3 {
+            ListGeometry {
+                list_top: 1,
+                list_height: (room.rows - 2) as usize,
+                footer_y: Some(room.rows - 1),
+            }
+        } else if room.rows == 2 {
+            ListGeometry {
+                list_top: 1,
+                list_height: 1,
+                footer_y: None,
+            }
+        } else {
+            ListGeometry {
+                list_top: 1,
+                list_height: 0,
+                footer_y: None,
+            }
+        }
+    }
+
+    fn click_list_row(&mut self, row: u16, room: Room, cx: &mut Cx<'_>) {
+        let geometry = self.list_geometry(room);
+        if row < geometry.list_top {
+            return;
+        }
+        let line = (row - geometry.list_top) as usize;
+        if line >= geometry.list_height {
+            return;
+        }
+        let visible = self.visible_indices();
+        if visible.is_empty() {
+            return;
+        }
+        let selected =
+            effective_visible_pos(&self.rows, &visible, self.selection.as_deref()).unwrap_or(0);
+        let offset = list_offset(selected, geometry.list_height);
+        let natural = offset + line;
+        let Some(&row_index) = visible.get(natural) else {
+            return;
+        };
+        let Some(clicked) = self.rows.get(row_index) else {
+            return;
+        };
+        let clicked_path = clicked.path.clone();
+        if self.selection.as_deref() == Some(clicked_path.as_str()) {
+            self.activate_selected(cx);
+        } else {
+            self.select_visible_index(natural, cx);
+        }
+    }
+
+    fn click_finder_row(&mut self, row: u16, room: Room, cx: &mut Cx<'_>) {
+        if room.rows < 4 {
+            return;
+        }
+        let footer_y = room.rows - 1;
+        let results_top = 2u16;
+        if row < results_top || row >= footer_y {
+            return;
+        }
+        let results_height = (footer_y - results_top) as usize;
+        let hits = self.finder_hits();
+        if hits.is_empty() {
+            return;
+        }
+        let Some(finder) = self.finder.as_ref() else {
+            return;
+        };
+        let selected = finder.selected.min(hits.len() - 1);
+        let offset = list_offset(selected, results_height);
+        let natural = offset + (row - results_top) as usize;
+        if natural >= hits.len() {
+            return;
+        }
+        if let Some(finder) = self.finder.as_mut() {
+            finder.selected = natural.min(hits.len() - 1);
+        }
+        self.choose_finder(cx);
+    }
+
+    fn wheel_finder_selection(&mut self, delta: isize, cx: &mut Cx<'_>) {
+        let count = self.finder_hits().len();
+        let Some(finder) = self.finder.as_mut() else {
+            return;
+        };
+        let selected = if count == 0 {
+            0
+        } else {
+            (finder.selected as isize + delta).clamp(0, count as isize - 1) as usize
+        };
+        finder.selected = selected;
+        cx.redraw();
+    }
+
+    fn handle_mouse(&mut self, mouse: Mouse, cx: &mut Cx<'_>) {
+        let Some(room) = self.room else {
+            return;
+        };
+        if mouse.column >= room.columns || mouse.row >= room.rows {
+            return;
+        }
+        match mouse.what {
+            Click::Left => {
+                if self.finder.is_some() {
+                    self.click_finder_row(mouse.row, room, cx);
+                } else {
+                    self.click_list_row(mouse.row, room, cx);
+                }
+            }
+            Click::WheelUp => {
+                if self.finder.is_some() {
+                    self.wheel_finder_selection(-3, cx);
+                } else {
+                    self.move_selection(-3, cx);
+                }
+            }
+            Click::WheelDown => {
+                if self.finder.is_some() {
+                    self.wheel_finder_selection(3, cx);
+                } else {
+                    self.move_selection(3, cx);
+                }
+            }
+            Click::Right | Click::Middle | Click::Release | Click::Move => {}
+        }
     }
 
     /// Keeps the thumbnail state aimed at the selected image and its current
@@ -1877,11 +2027,15 @@ impl Tree {
             return;
         }
         let preview = self.preview_target(room);
-        let width = preview.as_ref().map_or(area.width as usize, |(_, layout)| {
-            usize::from(layout.left_width).min(area.width as usize)
-        });
+        let width = area.width as usize;
         self.draw_header(buffer, width);
-        let (list_top, list_height, footer_y) = if area.height >= 3 {
+        let (list_top, list_height, footer_y) = if let Some((_, layout)) = &preview {
+            (
+                1u16,
+                layout.separator_y.saturating_sub(1) as usize,
+                Some(area.height.saturating_sub(1)),
+            )
+        } else if area.height >= 3 {
             (1u16, (area.height - 2) as usize, Some(area.height - 1))
         } else if area.height == 2 {
             (1u16, 1usize, None)
@@ -1916,11 +2070,7 @@ impl Tree {
         } else {
             let selected =
                 effective_visible_pos(&self.rows, &visible, self.selection.as_deref()).unwrap_or(0);
-            let offset = if selected >= list_height {
-                selected + 1 - list_height
-            } else {
-                0
-            };
+            let offset = list_offset(selected, list_height);
             for line in 0..list_height {
                 let natural = offset + line;
                 let Some(&row_index) = visible.get(natural) else {
@@ -1954,28 +2104,41 @@ impl Tree {
         screen: bool,
     ) {
         let area = buffer.area;
-        if layout.thumb_y >= area.height || layout.pane_x >= area.width {
+        if area.width == 0 || area.height == 0 {
             return;
         }
         let dim = Style::default().add_modifier(Modifier::DIM);
         let bold = Style::default().add_modifier(Modifier::BOLD);
-        let pane_cols = usize::from(layout.pane_cols.min(area.width.saturating_sub(layout.pane_x)));
-        if pane_cols == 0 {
+        if layout.separator_y < area.height {
+            let line = "─".repeat(area.width as usize);
+            put_line_max(
+                buffer,
+                0,
+                layout.separator_y,
+                &line,
+                dim,
+                area.width as usize,
+            );
+        }
+        if layout.caption_y < area.height {
+            put_line_max(
+                buffer,
+                0,
+                layout.caption_y,
+                &format!(" {}", row.name),
+                bold,
+                area.width as usize,
+            );
+        }
+        if layout.thumb_y >= area.height || layout.thumb_x >= area.width {
             return;
         }
-        if layout.separator_x < area.width {
-            for y in 1..area.height.saturating_sub(1) {
-                buffer.set_string(layout.separator_x, y, "│", dim);
-            }
+        let pane_cols = usize::from(layout.pane_cols.min(area.width.saturating_sub(layout.thumb_x)));
+        if pane_cols == 0 || layout.thumb_rows == 0 {
+            return;
         }
-        put_line_max(
-            buffer,
-            layout.pane_x,
-            layout.caption_y,
-            &format!(" {}", row.name),
-            bold,
-            pane_cols,
-        );
+        let thumb_x = layout.thumb_x;
+        let thumb_y = layout.thumb_y;
         let status = self
             .thumbnail
             .as_ref()
@@ -1994,39 +2157,27 @@ impl Tree {
                         " {}x{} {} {}",
                         meta.width, meta.height, meta.format, frames
                     );
-                    put_line_max(
-                        buffer,
-                        layout.pane_x,
-                        layout.thumb_y,
-                        &title,
-                        dim,
-                        pane_cols,
-                    );
-                    put_line_max(
-                        buffer,
-                        layout.pane_x,
-                        layout.thumb_y + 1,
-                        &format!(" {}x{} px", rendered.width, rendered.height),
-                        dim,
-                        pane_cols,
-                    );
+                    put_line_max(buffer, thumb_x, thumb_y, &title, dim, pane_cols);
+                    if layout.thumb_rows > 1 && thumb_y + 1 < area.height {
+                        put_line_max(
+                            buffer,
+                            thumb_x,
+                            thumb_y + 1,
+                            &format!(" {}x{} px", rendered.width, rendered.height),
+                            dim,
+                            pane_cols,
+                        );
+                    }
                 }
             }
             Some(preview::ThumbnailStatus::Loading) | None => {
-                put_line_max(
-                    buffer,
-                    layout.pane_x,
-                    layout.thumb_y,
-                    " Loading…",
-                    dim,
-                    pane_cols,
-                );
+                put_line_max(buffer, thumb_x, thumb_y, " Loading…", dim, pane_cols);
             }
             Some(preview::ThumbnailStatus::Error(error)) => {
                 put_line_max(
                     buffer,
-                    layout.pane_x,
-                    layout.thumb_y,
+                    thumb_x,
+                    thumb_y,
                     &format!(" error: {error}"),
                     Style::default().fg(Color::Red),
                     pane_cols,
@@ -2064,6 +2215,7 @@ impl Block for Tree {
             },
         }))
         .open(json!([{"types": ["inode/directory"], "rank": "default"}]))
+        .mouse()
         .method(
             Method::new("open", "Accept directories and decline files.")
                 .args(json!({
@@ -2239,7 +2391,7 @@ impl Block for Tree {
                 image: 0,
                 placement: 0,
                 area: Rect::new(
-                    layout.pane_x,
+                    layout.thumb_x,
                     layout.thumb_y,
                     layout.pane_cols,
                     layout.thumb_rows,
@@ -2357,6 +2509,7 @@ impl Block for Tree {
                     }
                 }
             }
+            Event::Mouse(mouse) => self.handle_mouse(mouse, cx),
             _ => return,
         }
         self.sync_thumbnail(cx);
@@ -3598,7 +3751,7 @@ mod tests {
         assert_eq!(graphics.placements[0].placement, 0);
         assert_eq!(
             graphics.placements[0].area,
-            Rect::new(layout.pane_x, layout.thumb_y, layout.pane_cols, layout.thumb_rows)
+            Rect::new(layout.thumb_x, layout.thumb_y, layout.pane_cols, layout.thumb_rows)
         );
         assert_eq!(graphics.placements[0].z, -1);
         // The consumed request is stale on a repeated outcome.
@@ -3692,8 +3845,9 @@ mod tests {
         let _worker = crate::imaging::test_support::worker_test_guard();
         let room = preview_room();
         let layout = preview::layout(room).unwrap();
+        let (width, height) = preview::pixel_box(layout, room);
         let mut tree = thumbnail_tree(preview::ThumbnailStatus::Ready(rendered_preview(
-            320, 432, [10, 20, 30, 255],
+            width, height, [10, 20, 30, 255],
         )));
         tree.root = format!("/{}", "long".repeat(100));
 
@@ -3701,15 +3855,19 @@ mod tests {
         tree.draw(&mut buffer);
         let lines = rex_block::screen::text(&buffer);
         assert!(lines[1].contains("shot.png"), "{:?}", lines[1]);
-        assert_eq!(buffer.cell((layout.separator_x, 1)).unwrap().symbol(), "│");
-        for x in layout.separator_x..room.columns {
+        // The preview is a bottom panel with a full-width horizontal separator
+        // and a caption row below it.
+        for x in 0..room.columns {
             assert_eq!(
-                buffer.cell((x, 0)).unwrap().symbol(),
-                " ",
-                "header must stop before the pane at x={x}"
+                buffer.cell((x, layout.separator_y)).unwrap().symbol(),
+                "─",
+                "separator should span the full width at x={x}"
             );
         }
-        let cell = buffer.cell((layout.pane_x, layout.thumb_y)).unwrap();
+        assert!(lines[layout.caption_y as usize].contains("shot.png"));
+        // Header remains full width above the panel.
+        assert!(lines[0].contains("long"), "{:?}", lines[0]);
+        let cell = buffer.cell((layout.thumb_x, layout.thumb_y)).unwrap();
         assert_eq!(cell.symbol(), " ");
         assert_eq!(cell.fg, Color::Reset);
         assert_eq!(cell.bg, Color::Reset);
@@ -3721,16 +3879,22 @@ mod tests {
         let text = rex_block::screen::text(&screen).join("\n");
         assert!(text.contains("shot.png"), "{text}");
         assert!(text.contains("2x1 png 1 frame"), "{text}");
-        assert!(text.contains("320x432 px"), "{text}");
+        assert!(text.contains(&format!("{width}x{height} px")), "{text}");
 
         // draw_room uses the passed room; draw uses the stored room.
         let mut passed = Buffer::empty(Rect::new(0, 0, room.columns, room.rows));
         tree.room = None;
         tree.draw_room(&mut passed, room);
-        assert_eq!(passed.cell((layout.separator_x, 1)).unwrap().symbol(), "│");
+        assert_eq!(
+            passed.cell((0, layout.separator_y)).unwrap().symbol(),
+            "─"
+        );
         let mut stored = Buffer::empty(Rect::new(0, 0, room.columns, room.rows));
         tree.draw(&mut stored);
-        assert!(!rex_block::screen::text(&stored).join("\n").contains('│'));
+        assert_ne!(
+            stored.cell((0, layout.separator_y)).unwrap().symbol(),
+            "─"
+        );
 
         let loading = thumbnail_tree(preview::ThumbnailStatus::Loading);
         let mut loading_buffer = Buffer::empty(Rect::new(0, 0, room.columns, room.rows));
@@ -3750,17 +3914,19 @@ mod tests {
     fn narrow_rooms_zero_cells_and_disabled_option_hide_the_preview() {
         let _worker = crate::imaging::test_support::worker_test_guard();
         let room = preview_room();
+        let layout = preview::layout(room).unwrap();
+        let (width, height) = preview::pixel_box(layout, room);
         let mut tree = thumbnail_tree(preview::ThumbnailStatus::Ready(rendered_preview(
-            320, 432, [10, 20, 30, 255],
+            width, height, [10, 20, 30, 255],
         )));
         for hidden in [
             Room {
-                columns: 99,
+                columns: 15,
                 rows: 30,
                 ..room
             },
             Room {
-                columns: 120,
+                columns: 16,
                 rows: 11,
                 ..room
             },
@@ -3783,15 +3949,17 @@ mod tests {
             let mut buffer = Buffer::empty(Rect::new(0, 0, hidden.columns, hidden.rows));
             tree.draw(&mut buffer);
             let text = rex_block::screen::text(&buffer).join("\n");
-            assert!(!text.contains('│'), "{text}");
-            assert!(text.contains("shot.png"), "{text}");
+            assert!(!text.contains('─'), "{text}");
+            if hidden.columns >= 8 {
+                assert!(text.contains("shot.png"), "{text}");
+            }
         }
         tree.room = Some(room);
         tree.thumbnails_enabled = false;
         assert!(tree.graphics(room).is_none());
         let mut buffer = Buffer::empty(Rect::new(0, 0, room.columns, room.rows));
         tree.draw(&mut buffer);
-        assert!(!rex_block::screen::text(&buffer).join("\n").contains('│'));
+        assert!(!rex_block::screen::text(&buffer).join("\n").contains('─'));
     }
 
     #[test]
@@ -3857,12 +4025,12 @@ mod tests {
         pane.wait(|pane| pane.graphics().is_some());
         let seen = pane.graphics().unwrap();
         assert_eq!(seen.images.len(), 1);
-        assert_eq!((seen.images[0].width, seen.images[0].height), (320, 432));
-        assert_eq!(seen_pixel(&seen.images[0], 160, 216), [220, 30, 30, 255]);
+        assert_eq!((seen.images[0].width, seen.images[0].height), (960, 96));
+        assert_eq!(seen_pixel(&seen.images[0], 480, 48), [220, 30, 30, 255]);
         assert_eq!(seen.placements.len(), 1);
-        assert_eq!(seen.placements[0].area, Rect::new(80, 2, 40, 27));
+        assert_eq!(seen.placements[0].area, Rect::new(0, 23, 120, 6));
         assert_eq!(seen.placements[0].z, -1);
-        assert!(pane.text().contains('│'));
+        assert!(pane.text().contains('─'));
         let screen = pane
             .call("screen", json!({"columns": 120, "rows": 30}))
             .expect("screen RPC");
@@ -3875,20 +4043,20 @@ mod tests {
             .join("\n");
         assert!(screen_text.contains("a.png"), "{screen_text}");
         assert!(screen_text.contains("2x2 png 1 frame"), "{screen_text}");
-        assert!(screen_text.contains("320x432 px"), "{screen_text}");
+        assert!(screen_text.contains("960x96 px"), "{screen_text}");
 
         let before = pane.graphics_commands().len();
         pane.resize(110, 28);
         pane.wait(|pane| {
             pane.graphics().is_some_and(|seen| {
                 seen.placements.len() == 1
-                    && seen.placements[0].area == Rect::new(74, 2, 36, 25)
+                    && seen.placements[0].area == Rect::new(0, 21, 110, 6)
                     && seen.images.len() == 1
-                    && (seen.images[0].width, seen.images[0].height) == (288, 400)
+                    && (seen.images[0].width, seen.images[0].height) == (880, 96)
             })
         });
         let resized = pane.graphics().unwrap();
-        assert_eq!(seen_pixel(&resized.images[0], 144, 200), [220, 30, 30, 255]);
+        assert_eq!(seen_pixel(&resized.images[0], 440, 48), [220, 30, 30, 255]);
         let commands = pane.graphics_commands();
         assert!(
             commands[before..]
@@ -3904,12 +4072,12 @@ mod tests {
             pane.graphics().is_some_and(|seen| {
                 seen.images.len() == 1
                     && seen.images[0].id != old_wire
-                    && seen_pixel(&seen.images[0], 144, 200) == [30, 200, 60, 255]
+                    && seen_pixel(&seen.images[0], 440, 48) == [30, 200, 60, 255]
             })
         });
         let changed = pane.graphics().unwrap();
         assert_eq!(changed.placements.len(), 1);
-        assert_eq!(changed.placements[0].area, Rect::new(74, 2, 36, 25));
+        assert_eq!(changed.placements[0].area, Rect::new(0, 21, 110, 6));
         assert!(pane.text().contains("b.png"));
         let commands = pane.graphics_commands();
         assert!(
@@ -3924,17 +4092,17 @@ mod tests {
 
         pane.key("j");
         pane.wait(|pane| pane.graphics().is_none());
-        assert!(!pane.text().contains('│'), "{}", pane.text());
+        assert!(!pane.text().contains('─'), "{}", pane.text());
 
         pane.key("k");
         pane.wait(|pane| pane.graphics().is_some());
-        pane.resize(80, 24);
+        pane.resize(80, 11);
         pane.wait(|pane| pane.graphics().is_none());
-        assert!(!pane.text().contains('│'));
+        assert!(!pane.text().contains('─'));
         pane.resize(120, 30);
         pane.wait(|pane| {
             pane.graphics().is_some_and(|seen| {
-                seen.placements.len() == 1 && seen.placements[0].area == Rect::new(80, 2, 40, 27)
+                seen.placements.len() == 1 && seen.placements[0].area == Rect::new(0, 23, 120, 6)
             })
         });
         let _ = rex;
@@ -3954,7 +4122,7 @@ mod tests {
 
         pane.key("/");
         pane.wait(|pane| pane.graphics().is_none() && pane.text().contains("Go to file"));
-        assert!(!pane.text().contains('│'));
+        assert!(!pane.text().contains('─'));
         pane.key("escape");
         pane.wait(|pane| pane.graphics().is_some());
 
@@ -3977,8 +4145,238 @@ mod tests {
         pane.resize(120, 30);
         pane.wait(|pane| pane.text().contains("bad.png") && pane.text().contains("error:"));
         assert!(pane.graphics().is_none());
-        assert!(pane.text().contains('│'));
+        assert!(pane.text().contains('─'));
         let _ = rex;
         let _ = fs::remove_dir_all(&dir);
     }
+
+    fn selected_name(pane: &rex_block::testing::Pane) -> String {
+        pane.call("selected", json!({}))
+            .ok()
+            .and_then(|value| value["name"].as_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    fn selected_path(pane: &rex_block::testing::Pane) -> String {
+        pane.call("selected", json!({}))
+            .ok()
+            .and_then(|value| value["path"].as_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn mouse_clicks_select_rows_activate_selected_directory_and_wheel_moves_by_three() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let dir = image_test_dir("mouse-list");
+        fs::create_dir(dir.join("folder")).unwrap();
+        fs::write(dir.join("folder").join("inside.txt"), "inside").unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        let rex = test_rex();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.resize(60, 20);
+        pane.wait(|pane| {
+            pane.text().contains("folder")
+                && pane.text().contains("a.txt")
+                && pane.text().contains("f.txt")
+        });
+
+        // Row 1 is the directory, rows 2..7 are a.txt..f.txt.
+        pane.click(3, 2);
+        pane.wait(|pane| selected_name(pane) == "a.txt");
+        pane.click(3, 4);
+        pane.wait(|pane| selected_name(pane) == "c.txt");
+
+        // Clicking the already selected directory toggles expansion.
+        pane.click(3, 1);
+        pane.wait(|pane| selected_name(pane) == "folder");
+        pane.click(3, 1);
+        pane.wait(|pane| pane.text().contains("inside.txt"));
+        let expanded = pane.call("selected", json!({})).unwrap();
+        assert_eq!(expanded["name"], "folder");
+        pane.click(3, 1);
+        pane.wait(|pane| !pane.text().contains("inside.txt"));
+
+        // Wheel moves by three rows in the normal list and clamps naturally.
+        pane.scroll(1, 3, 5);
+        pane.wait(|pane| selected_name(pane) == "c.txt");
+        pane.scroll(-1, 3, 5);
+        pane.wait(|pane| selected_name(pane) == "folder");
+
+        // Header, footer and out-of-bounds clicks are ignored.
+        let before = selected_path(&pane);
+        pane.click(3, 0);
+        pane.click(3, 19);
+        pane.click(60, 2);
+        pane.click(3, 2);
+        pane.wait(|pane| selected_path(pane) == format!("{}/a.txt", dir.display()));
+        assert_ne!(before, selected_path(&pane));
+        let _ = rex;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mouse_finder_click_selects_and_chooses_the_clicked_hit() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let dir = image_test_dir("mouse-finder-click");
+        for name in ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"] {
+            fs::create_dir(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join(format!("{name}_child.txt")), "child").unwrap();
+        }
+        let rex = test_rex();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.resize(60, 20);
+        pane.wait(|pane| pane.text().contains("zeta"));
+        pane.key("/");
+        pane.wait(|pane| pane.text().contains("Go to file"));
+
+        // Header, query and footer clicks in finder mode do nothing.
+        let before = selected_path(&pane);
+        pane.click(4, 0);
+        pane.click(4, 1);
+        pane.click(4, 19);
+        assert_eq!(selected_path(&pane), before);
+        assert!(pane.text().contains("Go to file"));
+
+        // Result rows start at y=2; clicking y=3 chooses hit index 1 (beta).
+        pane.click(4, 3);
+        pane.wait(|pane| {
+            selected_name(pane) == "beta" && pane.text().contains("beta_child.txt")
+        });
+        assert!(!pane.text().contains("Go to file"));
+        let _ = rex;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mouse_wheel_in_finder_adjusts_selection_by_three_and_clamps() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let dir = image_test_dir("mouse-finder-wheel");
+        for name in ["aa", "bb", "cc", "dd", "ee", "ff"] {
+            fs::create_dir(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join(format!("{name}_child.txt")), "child").unwrap();
+        }
+        let rex = test_rex();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.resize(60, 20);
+        pane.wait(|pane| selected_name(pane) == "aa" && pane.text().contains("ee"));
+        pane.key("/");
+        pane.wait(|pane| pane.text().contains("Go to file"));
+
+        // One wheel step moves 3 hits: down (+3), up (-3), down (+3) -> dd.
+        pane.scroll(1, 4, 5);
+        pane.scroll(-1, 4, 5);
+        pane.scroll(1, 4, 5);
+        pane.key("enter");
+        pane.wait(|pane| {
+            selected_name(pane) == "dd" && pane.text().contains("dd_child.txt")
+        });
+
+        // Up clamps at the first hit when starting from zero.
+        pane.key("/");
+        pane.wait(|pane| pane.text().contains("Go to file"));
+        pane.scroll(-1, 4, 5);
+        pane.key("enter");
+        pane.wait(|pane| selected_name(pane) == "aa");
+        let _ = rex;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn narrow_tree_room_renders_a_bottom_thumbnail_preview() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = TREE_IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = image_test_dir("narrow-preview");
+        write_test_png(&dir.join("pic.png"), 4, 2, [180, 40, 60]);
+        let rex = test_rex();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.resize(36, 40);
+        pane.wait(|pane| pane.graphics().is_some());
+
+        let room = Room {
+            columns: 36,
+            rows: 40,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let layout = preview::layout(room).unwrap();
+        let (width, height) = preview::pixel_box(layout, room);
+        assert_eq!(layout.separator_y, 29);
+        assert_eq!(layout.thumb_x, 0);
+        assert_eq!(layout.thumb_y, 31);
+        assert_eq!((width, height), (288, 128));
+        let seen = pane.graphics().unwrap();
+        assert_eq!(seen.images.len(), 1);
+        assert_eq!((seen.images[0].width, seen.images[0].height), (288, 128));
+        assert_eq!(seen_pixel(&seen.images[0], 144, 64), [180, 40, 60, 255]);
+        assert_eq!(seen.placements.len(), 1);
+        assert_eq!(seen.placements[0].area, Rect::new(0, 31, 36, 8));
+        assert_eq!(seen.placements[0].z, -1);
+        assert!(pane.text().contains('─'));
+        assert!(pane.text().contains("pic.png"));
+        let screen = pane
+            .call("screen", json!({"columns": 36, "rows": 40}))
+            .expect("screen RPC");
+        let screen_text = screen["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen_text.contains("4x2 png 1 frame"), "{screen_text}");
+        assert!(screen_text.contains("288x128 px"), "{screen_text}");
+        let _ = rex;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mouse_clicks_use_preview_list_geometry_and_ignore_panel_rows() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = TREE_IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = image_test_dir("mouse-preview");
+        write_test_png(&dir.join("pic.png"), 2, 2, [20, 180, 90]);
+        fs::write(dir.join("notes.txt"), "notes").unwrap();
+        let rex = test_rex();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.resize(36, 40);
+        pane.wait(|pane| pane.text().contains("notes.txt") && pane.text().contains("pic.png"));
+
+        // notes.txt sorts before pic.png: row 1 is notes, row 2 is the image.
+        pane.click(2, 2);
+        pane.wait(|pane| selected_name(pane) == "pic.png" && pane.graphics().is_some());
+        pane.wait(|pane| pane.text().contains('─'));
+
+        // With the bottom panel visible, row 1 is still the notes file.
+        pane.click(2, 1);
+        pane.wait(|pane| {
+            selected_name(pane) == "notes.txt"
+                && pane.graphics().is_none()
+                && !pane.text().contains('─')
+        });
+
+        pane.click(2, 2);
+        pane.wait(|pane| selected_name(pane) == "pic.png" && pane.graphics().is_some());
+        let before = selected_path(&pane);
+        let room = Room {
+            columns: 36,
+            rows: 40,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let layout = preview::layout(room).unwrap();
+        // Clicks on the separator, thumbnail panel and footer do nothing.
+        pane.click(2, layout.separator_y);
+        pane.click(2, layout.thumb_y);
+        pane.click(2, 39);
+        pane.click(36, 2);
+        assert_eq!(selected_path(&pane), before);
+        // The list itself still responds above the separator.
+        pane.click(2, 1);
+        pane.wait(|pane| selected_name(pane) == "notes.txt");
+        let _ = rex;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }
