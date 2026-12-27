@@ -454,6 +454,17 @@ impl Pane {
         }
     }
 
+    /// Presses the left button at one cell, moves to another, and releases.
+    /// Blocks receive this only if they requested mouse movement.
+    pub fn drag(&self, from_column: u16, from_row: u16, to_column: u16, to_row: u16) {
+        if !self.screen(|s| s.movement).unwrap_or(false) {
+            return;
+        }
+        self.mouse(0, from_column, from_row, true);
+        self.mouse(35, to_column, to_row, true);
+        self.mouse(0, to_column, to_row, false);
+    }
+
     fn mouse(&self, button: u16, column: u16, row: u16, down: bool) {
         let end = if down { 'M' } else { 'm' };
         let text = format!("\x1b[<{button};{};{}{end}", column + 1, row + 1);

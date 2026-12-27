@@ -9,8 +9,10 @@ use std::time::{Duration, Instant};
 
 use rex_block::ratatui::buffer::Buffer;
 use rex_block::ratatui::style::{Color, Modifier, Style};
+use rex_block::ratatui::text::Span;
 use rex_block::{
-    Block, Cx, Error, Event, GraphicImage, Graphics, Method, Picture, Placement, Room, Spec,
+    Block, Click, Cx, Error, Event, GraphicImage, Graphics, Method, Mouse, Picture, Placement,
+    Room, Spec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -471,9 +473,123 @@ pub struct Viewer {
     room: Option<Room>,
     shown: bool,
     closed: bool,
+    image_drag: Option<(u16, u16)>,
 }
 
 impl Viewer {
+    fn tab_label(tab: &Tab, index: usize, active: bool) -> (String, Style) {
+        let marker = if active { '*' } else { ' ' };
+        let mut label = format!(" [{}]{marker}{}", index + 1, tab.name);
+        if tab.preview {
+            label.push_str(" (preview)");
+        }
+        label.push(' ');
+        let style = if active {
+            Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else if tab.preview {
+            Style::default().add_modifier(Modifier::ITALIC | Modifier::DIM)
+        } else {
+            Style::default()
+        };
+        (label, style)
+    }
+
+    /// Visible tab bar hit areas matching the drawn labels, clipped to `width`.
+    fn tab_bar_slots(tabs: &[Tab], active: usize, width: u16) -> Vec<(usize, u16, u16)> {
+        let mut slots = Vec::new();
+        let mut x = 0u16;
+        for (index, tab) in tabs.iter().enumerate() {
+            if x >= width {
+                break;
+            }
+            let (label, _) = Self::tab_label(tab, index, index == active);
+            let label_width = u16::try_from(Span::raw(label.as_str()).width()).unwrap_or(u16::MAX);
+            let next = x.saturating_add(label_width).min(width);
+            slots.push((index, x, next));
+            x = next;
+        }
+        slots
+    }
+
+    fn handle_mouse(&mut self, mouse: Mouse, cx: &mut Cx<'_>) {
+        if mouse.what == Click::Release {
+            self.image_drag = None;
+            return;
+        }
+        let Some(room) = self.room else {
+            return;
+        };
+        if room.columns == 0
+            || room.rows == 0
+            || mouse.column >= room.columns
+            || mouse.row >= room.rows
+        {
+            return;
+        }
+        let active_is_image = self.active_tab().is_some_and(Tab::is_image);
+        let layout =
+            image_tab::viewer_layout(room.columns, room.rows, self.tabs.len(), active_is_image);
+        match mouse.what {
+            Click::Left => {
+                self.image_drag = None;
+                if layout.show_tabbar && mouse.row == 1 {
+                    if let Some((index, _, _)) =
+                        Self::tab_bar_slots(&self.tabs, self.active, room.columns)
+                            .into_iter()
+                            .find(|(_, start, end)| {
+                                mouse.column >= *start && mouse.column < *end
+                            })
+                    {
+                        self.select_and_emit(index, cx);
+                    }
+                    return;
+                }
+                if active_is_image
+                    && let Some(content) = layout.content
+                    && mouse.column >= content.x
+                    && mouse.column < content.right()
+                    && mouse.row >= content.y
+                    && mouse.row < content.bottom()
+                {
+                    self.image_drag = Some((mouse.column, mouse.row));
+                }
+            }
+            Click::WheelUp | Click::WheelDown => {
+                if active_is_image {
+                    let factor = if matches!(mouse.what, Click::WheelUp) {
+                        1.0 / image_tab::ZOOM_STEP
+                    } else {
+                        image_tab::ZOOM_STEP
+                    };
+                    self.image_zoom(factor, cx);
+                } else {
+                    let delta = if matches!(mouse.what, Click::WheelUp) {
+                        -3
+                    } else {
+                        3
+                    };
+                    self.scroll_by(delta, cx);
+                }
+            }
+            Click::Move => {
+                let Some((last_col, last_row)) = self.image_drag else {
+                    return;
+                };
+                if !active_is_image {
+                    self.image_drag = None;
+                    return;
+                }
+                let dx = i32::from(mouse.column) - i32::from(last_col);
+                let dy = i32::from(mouse.row) - i32::from(last_row);
+                if dx != 0 || dy != 0 {
+                    self.image_drag = Some((mouse.column, mouse.row));
+                    self.image_pan(-(dx as f32), -(dy as f32), cx);
+                }
+            }
+            Click::Release | Click::Middle | Click::Right => {}
+        }
+    }
+
     fn active_index(&self) -> Option<usize> {
         (!self.tabs.is_empty()).then(|| self.active.min(self.tabs.len() - 1))
     }
@@ -914,6 +1030,7 @@ impl Viewer {
     }
 
     fn convert_tab_to_image(&mut self, index: usize, view: ImageView, cx: &mut Cx<'_>) {
+        self.image_drag = None;
         let auto_hidden = self.auto_hidden_now();
         let room = self.room;
         if let Some(tab) = self.tabs.get_mut(index) {
@@ -924,6 +1041,7 @@ impl Viewer {
     }
 
     fn reset_image_tab(&mut self, index: usize, cx: &mut Cx<'_>) {
+        self.image_drag = None;
         let auto_hidden = self.auto_hidden_now();
         let room = self.room;
         if let Some(tab) = self.tabs.get_mut(index) {
@@ -1635,6 +1753,7 @@ impl Viewer {
     }
 
     fn apply_open(&mut self, args: &Value) -> Result<Option<usize>, Error> {
+        self.image_drag = None;
         let (mode, accepted, requested_index, diff_arg, diff_base) =
             self.parse_open_items_with_root(args)?;
         if accepted.is_empty() {
@@ -1996,6 +2115,7 @@ impl Viewer {
     }
 
     fn reload_active(&mut self, cx: &mut Cx<'_>) {
+        self.image_drag = None;
         let Some(index) = self.active_index() else {
             return;
         };
@@ -2051,6 +2171,7 @@ impl Viewer {
         if index >= self.tabs.len() {
             return false;
         }
+        self.image_drag = None;
         let changed = self.active != index;
         self.active = index;
         if changed {
@@ -2079,6 +2200,7 @@ impl Viewer {
         if index >= self.tabs.len() {
             return;
         }
+        self.image_drag = None;
         let changed = self.active != index;
         self.active = index;
         if changed {
@@ -2564,6 +2686,7 @@ impl Block for Viewer {
             {"types": ["image/*"], "rank": "default", "many": true}
         ]))
         .closing()
+        .mouse_movement()
         .method(
             Method::new(
                 "open",
@@ -2764,6 +2887,7 @@ impl Block for Viewer {
             room: None,
             shown: true,
             closed: false,
+            image_drag: None,
         };
         if let Some(index) = viewer.active_index() {
             viewer.ensure_load(index, cx);
@@ -3114,25 +3238,13 @@ impl Viewer {
             let width = area.width;
             let mut x = 0u16;
             for (index, tab) in self.tabs.iter().enumerate() {
-                let marker = if index == self.active { '*' } else { ' ' };
-                let mut label = format!(" [{}]{marker}{}", index + 1, tab.name);
-                if tab.preview {
-                    label.push_str(" (preview)");
-                }
-                label.push(' ');
-                let style = if index == self.active {
-                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-                } else if tab.preview {
-                    Style::default().add_modifier(Modifier::ITALIC | Modifier::DIM)
-                } else {
-                    Style::default()
-                };
-                let (next, _) =
-                    buffer.set_stringn(x, 1, &label, width.saturating_sub(x) as usize, style);
-                x = next;
                 if x >= width {
                     break;
                 }
+                let (label, style) = Self::tab_label(tab, index, index == self.active);
+                let (next, _) =
+                    buffer.set_stringn(x, 1, &label, width.saturating_sub(x) as usize, style);
+                x = next;
             }
         }
         let content_start = layout.content_start;
@@ -3496,14 +3608,22 @@ impl Viewer {
         match event {
             Event::Shown(shown) => {
                 self.shown = shown;
+                if !shown {
+                    self.image_drag = None;
+                }
                 self.update_auto_hidden(cx);
                 cx.redraw();
                 return;
             }
             Event::Closed(closed) => {
                 self.closed = closed;
+                self.image_drag = None;
                 self.update_auto_hidden(cx);
                 cx.redraw();
+                return;
+            }
+            Event::Mouse(mouse) => {
+                self.handle_mouse(mouse, cx);
                 return;
             }
             Event::Key(key) => {
@@ -3902,6 +4022,7 @@ mod tests {
             room: None,
             shown: true,
             closed: false,
+            image_drag: None,
         }
     }
 
@@ -6045,4 +6166,205 @@ mod tests {
         assert!(tab.loaded);
     }
 
+    #[test]
+    fn mouse_clicks_tab_bar_with_unicode_widths_and_wheel_scrolls_tabs() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("mouse-tabs");
+        let text = dir.join("a.txt");
+        let unicode = dir.join("笔记.txt");
+        let shape = dir.join("shape.png");
+        let markdown = dir.join("doc.md");
+        let mut text_body = String::new();
+        for index in 0..40 {
+            text_body.push_str(&format!("line {index}\n"));
+        }
+        std::fs::write(&text, text_body).unwrap();
+        std::fs::write(&unicode, "unicode tab\n").unwrap();
+        write_png(&shape, 16, 16, |_, _| [10, 200, 100]);
+        let mut md_body = String::from("![pic](shape.png)\n\n");
+        for index in 0..30 {
+            md_body.push_str(&format!("end {index}\n\n"));
+        }
+        std::fs::write(&markdown, md_body).unwrap();
+
+        let rex = start_viewer();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.call(
+            "open",
+            json!({
+                "items": [
+                    {"kind": "file", "path": text.to_str().unwrap()},
+                    {"kind": "file", "path": unicode.to_str().unwrap()},
+                    {"kind": "file", "path": markdown.to_str().unwrap()},
+                ],
+                "mode": "tabs",
+                "index": 0,
+            }),
+        )
+        .unwrap();
+        wait_current(&pane, |current| {
+            current["name"] == "a.txt" && current["loaded"] == true
+        });
+
+        let width = |label: &str| -> u16 {
+            u16::try_from(rex_block::ratatui::text::Span::raw(label).width()).unwrap()
+        };
+        let tab0 = width(" [1]*a.txt ");
+        let tab1 = width(" [2] 笔记.txt ");
+        // Click the unicode-named middle tab using display-width geometry.
+        pane.click(tab0 + 2, 1);
+        wait_current(&pane, |current| {
+            current["name"] == "笔记.txt" && current["tab_index"] == 1
+        });
+        // Click the third tab after the wide unicode label.
+        pane.click(tab0 + tab1 + 2, 1);
+        wait_current(&pane, |current| {
+            current["name"] == "doc.md"
+                && current["tab_index"] == 2
+                && current["is_markdown"] == true
+        });
+        pane.wait(|pane| placement_count(pane) == 1);
+        // The last cell of the unicode label belongs to that tab.
+        pane.click(tab0 + tab1 - 1, 1);
+        wait_current(&pane, |current| current["name"] == "笔记.txt");
+        // Back to the markdown tab; wheel down then up scrolls by 3 and keeps
+        // inline image sync working.
+        pane.click(tab0 + tab1 + 2, 1);
+        wait_current(&pane, |current| current["name"] == "doc.md");
+        pane.wait(|pane| placement_count(pane) == 1);
+        pane.scroll(1, 10, 10);
+        wait_current(&pane, |current| {
+            current["scroll"] == 3 && current["name"] == "doc.md"
+        });
+        pane.wait(|pane| placement_count(pane) == 0);
+        pane.scroll(-1, 10, 10);
+        wait_current(&pane, |current| current["scroll"] == 0);
+        pane.wait(|pane| placement_count(pane) == 1);
+
+        // Text tab: wheel up/down scrolls by 3 through scroll_by.
+        pane.click(1, 1);
+        wait_current(&pane, |current| {
+            current["name"] == "a.txt" && current["loaded"] == true
+        });
+        pane.scroll(1, 10, 10);
+        wait_current(&pane, |current| current["scroll"] == 3);
+        pane.scroll(-1, 10, 10);
+        wait_current(&pane, |current| current["scroll"] == 0);
+
+        let _ = rex;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mouse_wheel_zooms_image_and_drag_pans_only_active_image_content() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("mouse-image");
+        let image = dir.join("pic.png");
+        let notes = dir.join("notes.txt");
+        write_png(&image, 8, 4, |_, _| [30, 80, 200]);
+        let mut body = String::new();
+        for index in 0..40 {
+            body.push_str(&format!("note {index}\n"));
+        }
+        std::fs::write(&notes, body).unwrap();
+
+        let rex = start_viewer();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.call(
+            "open",
+            json!({
+                "items": [
+                    {"kind": "image", "path": image.to_str().unwrap()},
+                    {"kind": "file", "path": notes.to_str().unwrap()},
+                ],
+                "mode": "tabs",
+                "index": 0,
+            }),
+        )
+        .unwrap();
+        pane.wait(|pane| pane.picture().is_some());
+        let start = pane.call("current_file", json!({})).unwrap();
+        assert_eq!(start["image"], true);
+        assert_eq!(start["name"], "pic.png");
+        assert_eq!(start["zoom"], 1.0);
+
+        // Wheel up zooms out by 1/ZOOM_STEP; wheel down zooms in.
+        pane.scroll(-1, 10, 10);
+        let out = wait_current(&pane, |current| {
+            current["zoom"].as_f64().unwrap() < 0.999
+        });
+        let out_zoom = out["zoom"].as_f64().unwrap();
+        assert!((out_zoom - 0.8).abs() < 1e-3, "{out}");
+        pane.scroll(1, 10, 10);
+        let back = wait_current(&pane, |current| {
+            current["zoom"].as_f64().unwrap() > out_zoom
+        });
+        assert!(
+            (back["zoom"].as_f64().unwrap() - 1.0).abs() < 1e-3,
+            "{back}"
+        );
+
+        // A drag on the status row (outside content) is ignored; a drag inside
+        // image content pans by the cell delta.
+        pane.drag(10, 23, 14, 23);
+        pane.drag(20, 10, 22, 10);
+        let panned = wait_current(&pane, |current| {
+            current["center_x"].as_f64().unwrap() < 0.5
+        });
+        assert!(
+            (panned["center_x"].as_f64().unwrap() - 0.3).abs() < 1e-3,
+            "{panned}"
+        );
+        assert!(
+            (panned["center_y"].as_f64().unwrap() - 0.5).abs() < 1e-3,
+            "{panned}"
+        );
+
+        // Release ended the drag: a hover Move does not pan, and the next
+        // drag starts fresh from its press position.
+        pane.point(30, 10);
+        pane.drag(20, 10, 21, 10);
+        let panned_again = wait_current(&pane, |current| {
+            (current["center_x"].as_f64().unwrap() - 0.2).abs() < 1e-3
+        });
+        assert!(
+            (panned_again["center_x"].as_f64().unwrap() - 0.2).abs() < 1e-3,
+            "{panned_again}"
+        );
+
+        // Drag and wheel on a text tab scroll it, and dragging there leaves the
+        // image tab's pan/zoom unchanged when switching back.
+        let notes_x = rex_block::ratatui::text::Span::raw(" [1]*pic.png ").width() as u16 + 2;
+        pane.click(notes_x, 1);
+        wait_current(&pane, |current| {
+            current["name"] == "notes.txt"
+                && current["image"] == false
+                && current["loaded"] == true
+        });
+        pane.drag(10, 3, 14, 6);
+        pane.scroll(1, 10, 5);
+        wait_current(&pane, |current| current["scroll"] == 3);
+        pane.click(1, 1);
+        let restored = wait_current(&pane, |current| {
+            current["name"] == "pic.png" && current["image"] == true
+        });
+        assert!(
+            (restored["center_x"].as_f64().unwrap() - 0.2).abs() < 1e-3,
+            "{restored}"
+        );
+        assert!(
+            (restored["center_y"].as_f64().unwrap() - 0.5).abs() < 1e-3,
+            "{restored}"
+        );
+        assert!(
+            (restored["zoom"].as_f64().unwrap() - 1.0).abs() < 1e-3,
+            "{restored}"
+        );
+        pane.wait(|pane| pane.picture().is_some());
+
+        let _ = rex;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
