@@ -16,6 +16,40 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const EXECUTABLE_BUSY_ATTEMPTS: u32 = 6;
+
+/// Linux returns `ETXTBSY` when a script is executed while another thread or
+/// process still has it open for writing. Converter tests write fake shell
+/// scripts and spawn them concurrently, so retry that transient error a few
+/// times; every other error returns immediately.
+fn retry_executable_busy<T>(
+    mut run: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut delay = Duration::from_millis(10);
+    for attempt in 1..=EXECUTABLE_BUSY_ATTEMPTS {
+        match run() {
+            Err(error) if is_executable_busy(&error) && attempt < EXECUTABLE_BUSY_ATTEMPTS => {
+                thread::sleep(delay);
+                delay = delay.saturating_mul(2);
+            }
+            result => return result,
+        }
+    }
+    unreachable!("the retry loop returns on the last attempt")
+}
+
+fn is_executable_busy(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::ExecutableFileBusy
+        || error.raw_os_error() == Some(libc::ETXTBSY)
+}
+
+/// Spawn a prepared command, retrying only the transient `ETXTBSY` race. The
+/// same `Command` (including its `pre_exec` closure and stdio setup) is reused
+/// because the failed attempt did not start a child; only `spawn` is repeated.
+fn spawn_with_retry(command: &mut Command) -> std::io::Result<std::process::Child> {
+    retry_executable_busy(|| command.spawn())
+}
+
 pub(crate) struct CommandSpec {
     pub program: PathBuf,
     pub args: Vec<OsString>,
@@ -117,8 +151,7 @@ pub(crate) fn run_process(spec: CommandSpec) -> Result<CommandOutput, ExecError>
         }
     }
 
-    let mut child = command
-        .spawn()
+    let mut child = spawn_with_retry(&mut command)
         .map_err(|e| ExecError::Spawn(format!("cannot start {program_label}: {e}")))?;
     let pid = child.id();
 
@@ -303,6 +336,58 @@ mod tests {
         spec.stdout_cap = 7;
         let err = run_process(spec).unwrap_err();
         assert!(matches!(err, ExecError::OutputTooLarge(7)), "{err}");
+    }
+
+    #[test]
+    fn recovers_from_bounded_executable_busy_and_retries_after_spawn_error() {
+        let mut attempts = 0;
+        let value = retry_executable_busy(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+            } else {
+                Ok(42)
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(attempts, 3);
+
+        // Non-ETXTBSY errors fail fast without retrying.
+        let mut attempts = 0;
+        let error = retry_executable_busy(|| -> std::io::Result<()> {
+            attempts += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(attempts, 1);
+
+        // Persistent ETXTBSY is bounded and returns the last error.
+        let mut attempts = 0;
+        let error = retry_executable_busy(|| -> std::io::Result<()> {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+        })
+        .unwrap_err();
+        assert!(is_executable_busy(&error));
+        assert_eq!(attempts, EXECUTABLE_BUSY_ATTEMPTS);
+
+        // A Command can be respawned after a transient spawn error.
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let mut attempts = 0;
+        let mut child = retry_executable_busy(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+            } else {
+                command.spawn()
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]
