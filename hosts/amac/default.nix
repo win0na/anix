@@ -16,6 +16,14 @@ let
   # One shared Lua source for both hosts, with absolute store paths substituted
   # so the Mac app and its Aqua listeners load the same ttt library.
   rexTttLib = ../../modules/rex/ttt-lib.lua;
+  # Unstable Nixpkgs dropped x86_64-darwin, so Apple Silicon takes the image
+  # tools from the unstable pin (fixed ImageMagick and resvg) while that host
+  # keeps the 26.05 packages from `pkgs`.
+  imagePkgs =
+    if hostSystem == "x86_64-darwin" then
+      pkgs
+    else
+      inputs.nixpkgs.legacyPackages.${hostSystem};
   rexInit = pkgs.replaceVars ../../modules/rex/init.lua {
     rexTttLib = "${rexTttLib}";
     tttBin = "${pkgs.ttt}/bin";
@@ -23,6 +31,11 @@ let
     rexBlocks = "${pkgs.rex-anix-blocks}/bin/rex-anix-blocks";
     rexCli = rexBin;
     gitBin = "${pkgs.git}/bin/git";
+    rexMagick = "${imagePkgs.imagemagick}/bin/magick";
+    rexResvg = "${imagePkgs.resvg}/bin/resvg";
+    rexHeifDec = "${imagePkgs.libheif.bin}/bin/heif-dec";
+    rexAvifDec = "${imagePkgs.libavif}/bin/avifdec";
+    rexSips = "/usr/bin/sips";
     mkdir = "${pkgs.coreutils}/bin/mkdir";
     chmod = "${pkgs.coreutils}/bin/chmod";
     test = "${pkgs.coreutils}/bin/test";
@@ -185,6 +198,11 @@ in
     ttt
     typos
     typescript-language-server
+  ] ++ [
+    imagePkgs.imagemagick
+    imagePkgs.resvg
+    imagePkgs.libheif.bin
+    imagePkgs.libavif
   ] ++ lib.optional (hostSystem == "x86_64-darwin") pkgs.brew-shim;
 
   nix.settings = {

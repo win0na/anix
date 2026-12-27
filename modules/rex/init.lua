@@ -25,6 +25,11 @@ if HAS_BLOCK_PLUGINS then
       REX_ANIX_REX = "@rexCli@",
       REX_ANIX_TTT = "@tttBin@/ttt",
       REX_ANIX_GIT = "@gitBin@",
+      REX_ANIX_MAGICK = "@rexMagick@",
+      REX_ANIX_RESVG = "@rexResvg@",
+      REX_ANIX_HEIF_DEC = "@rexHeifDec@",
+      REX_ANIX_AVIF_DEC = "@rexAvifDec@",
+      REX_ANIX_SIPS = "@rexSips@",
     },
   }
 end

@@ -39,6 +39,11 @@ let
     rexBlocks = "${pkgs.rex-anix-blocks}/bin/rex-anix-blocks";
     rexCli = lib.getExe config.services.rex.package;
     gitBin = "${pkgs.git}/bin/git";
+    rexMagick = "${pkgs.imagemagick}/bin/magick";
+    rexResvg = "${pkgs.resvg}/bin/resvg";
+    rexHeifDec = "${pkgs.libheif.bin}/bin/heif-dec";
+    rexAvifDec = "${pkgs.libavif}/bin/avifdec";
+    rexSips = "";
     mkdir = "${pkgs.coreutils}/bin/mkdir";
     chmod = "${pkgs.coreutils}/bin/chmod";
     test = "${pkgs.coreutils}/bin/test";
@@ -264,11 +269,15 @@ in
     gopls
     herdr
     (hunspell.withDicts (dicts: [ dicts.en_US ]))
+    imagemagick
     jq
+    libavif
+    libheif.bin
     marksman
     nil
     nixfmt
     python3
+    resvg
     rust-analyzer
     shellcheck
     sops
