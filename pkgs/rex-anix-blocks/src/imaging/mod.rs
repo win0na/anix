@@ -22,7 +22,7 @@ pub(crate) mod exec;
 pub(crate) mod fetch;
 pub(crate) mod render;
 
-use cache::{Caches, SourceKey};
+use cache::{Caches, GraphicCacheKey, SourceKey};
 
 pub const POLL: Duration = Duration::from_millis(50);
 
@@ -784,26 +784,6 @@ fn process_graphic_job(job: &Job, caches: &mut Caches) -> Result<Arc<GraphicRend
     )
 }
 
-/// High bit reserved in the cached width field to distinguish animated cache
-/// entries from still entries. `cache.rs` (not owned by this lane) keeps the
-/// graphics cache keyed by `(SourceKey, u32, u32)`; validated graphic widths
-/// are <= 2048, so the top bit is free and the cache still accounts unique
-/// bytes for each mode separately.
-const GRAPHIC_CACHE_ANIMATED_WIDTH_BIT: u32 = 1 << 31;
-
-fn graphic_cache_key(
-    source_key: SourceKey,
-    width: u32,
-    height: u32,
-    mode: GraphicRenderMode,
-) -> (SourceKey, u32, u32) {
-    let width_key = match mode {
-        GraphicRenderMode::Still => width,
-        GraphicRenderMode::Animated => width | GRAPHIC_CACHE_ANIMATED_WIDTH_BIT,
-    };
-    (source_key, width_key, height)
-}
-
 #[cfg(test)]
 fn process_graphic_source<F: FnOnce() -> convert::ConvertConfig>(
     source: &GraphicSource,
@@ -857,7 +837,12 @@ fn process_graphic_source_mode<F: FnOnce() -> convert::ConvertConfig>(
         }
     };
 
-    let cache_key = graphic_cache_key(source_key.clone(), width, height, mode);
+    let cache_key = GraphicCacheKey {
+        source: source_key.clone(),
+        width,
+        height,
+        mode,
+    };
     if let Some(cached) = caches.graphics.get(&cache_key).cloned() {
         return Ok(cached);
     }

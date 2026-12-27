@@ -579,8 +579,15 @@ impl Tree {
         }
     }
 
-    /// Keeps the thumbnail state aimed at the selected image and its current
-    /// pixel box, and clears it when the preview should be hidden.
+    /// Keeps the thumbnail state aimed at the selected image, its pixel box,
+    /// and its file stamp, and clears it when the preview should be hidden.
+    ///
+    /// A thumbnail refreshes when the path, pixel box, or file stamp changes,
+    /// or after an explicit user refresh (`r`/`refresh`). Errors stay terminal
+    /// for the same path/box/stamp so a broken file does not loop; they retry
+    /// after a refresh, a file change, or a selection/box change. Ordinary
+    /// redraws, resizes, and rescans with unchanged inputs keep a ready
+    /// thumbnail without resubmitting it.
     fn sync_thumbnail(&mut self, cx: &mut Cx<'_>) {
         let Some((row, layout)) = self.preview_target(self.room) else {
             if self.thumbnail.take().is_some() {
@@ -594,32 +601,37 @@ impl Tree {
         let room = self.room.expect("preview target needs a room");
         let (width, height) = preview::pixel_box(layout, room);
         let error = preview::box_error(width, height);
-        let matches = self.thumbnail.as_ref().is_some_and(|state| {
-            state.path == row.path && state.width == width && state.height == height
-        });
+        let stamp_result = preview::FileStamp::read(&row.path);
+        let current_stamp = stamp_result.as_ref().ok().copied();
+        let matches = self
+            .thumbnail
+            .as_ref()
+            .is_some_and(|state| state.matches(&row.path, width, height, current_stamp));
         if !matches {
             let previous = self.thumbnail.take();
-            let status = match (previous, &error) {
-                (_, Some(message)) => preview::ThumbnailStatus::Error(message.clone()),
-                (Some(old), None) if old.path == row.path => old.status,
-                (_, None) => preview::ThumbnailStatus::Loading,
+            let status = match (previous, &error, &stamp_result) {
+                (_, Some(message), _) => preview::ThumbnailStatus::Error(message.clone()),
+                (_, None, Err(message)) => preview::ThumbnailStatus::Error(message.clone()),
+                (Some(old), None, Ok(_)) if old.path == row.path => old.status,
+                (_, None, Ok(_)) => preview::ThumbnailStatus::Loading,
             };
             self.thumbnail = Some(preview::ThumbnailState {
                 path: row.path.clone(),
                 width,
                 height,
+                stamp: current_stamp,
                 generation: 0,
                 seq: None,
                 status,
                 retry_due: None,
             });
             cx.redraw();
-            if error.is_none() {
+            if error.is_none() && stamp_result.is_ok() {
                 self.submit_thumbnail(cx, &row.path, width, height);
             }
             return;
         }
-        if error.is_some() {
+        if error.is_some() || stamp_result.is_err() {
             return;
         }
         let now = Instant::now();
@@ -654,6 +666,14 @@ impl Tree {
                 self.submit_thumbnail(cx, &row.path, width, height);
             }
         }
+    }
+
+    /// Drops the current thumbnail state so the next sync resubmits it, even
+    /// for the same path, pixel box, and file stamp. Only explicit user
+    /// refresh uses this; ordinary rescans and redraws keep ready thumbnails
+    /// and terminal errors unchanged.
+    fn invalidate_thumbnail(&mut self) {
+        self.thumbnail = None;
     }
 
     fn submit_thumbnail(&mut self, cx: &mut Cx<'_>, path: &str, width: u32, height: u32) {
@@ -2458,6 +2478,7 @@ impl Block for Tree {
             })),
             "refresh" => {
                 self.message = None;
+                self.invalidate_thumbnail();
                 self.request_scan(cx);
                 self.request_status(cx);
                 cx.redraw();
@@ -2537,6 +2558,7 @@ impl Block for Tree {
                         "i" => self.toggle_ignored(cx),
                         "r" => {
                             self.message = None;
+                            self.invalidate_thumbnail();
                             self.request_scan(cx);
                             self.request_status(cx);
                             cx.redraw();
@@ -3760,6 +3782,7 @@ mod tests {
             path: "/repo/shot.png".into(),
             width,
             height,
+            stamp: None,
             generation: 5,
             seq: loading.then_some(9),
             status,
@@ -4061,6 +4084,12 @@ mod tests {
         image::save_buffer(path, &bytes, width, height, image::ColorType::Rgb8).unwrap();
     }
 
+    fn set_test_mtime(path: &Path, secs: u64) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
     fn seen_pixel(image: &rex_block::testing::SeenImage, x: u32, y: u32) -> [u8; 4] {
         let index = ((y * image.width + x) as usize) * 4;
         [
@@ -4206,6 +4235,158 @@ mod tests {
         pane.wait(|pane| pane.text().contains("bad.png") && pane.text().contains("error:"));
         assert!(pane.graphics().is_none());
         assert!(pane.text().contains('─'));
+        let _ = rex;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbnail_refreshes_on_stamp_change_but_not_on_plain_sync() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = TREE_IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = image_test_dir("stamp-refresh");
+        let path = dir.join("pic.png");
+        write_test_png(&path, 2, 2, [220, 30, 30]);
+        let rex = test_rex();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.resize(120, 30);
+        pane.wait(|pane| pane.graphics().is_some());
+        let first = pane.graphics().unwrap();
+        assert_eq!(seen_pixel(&first.images[0], 480, 48), [220, 30, 30, 255]);
+        let first_id = first.images[0].id;
+
+        // Unchanged metadata: ordinary calls, keys, wheel and same-box resize
+        // syncs do not resubmit a ready thumbnail.
+        pane.call("selected", json!({})).expect("selected RPC");
+        pane.key("j");
+        pane.scroll(1, 4, 5);
+        pane.resize(120, 30);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let same = pane.graphics().unwrap();
+        assert_eq!(same.images[0].id, first_id);
+        assert_eq!(seen_pixel(&same.images[0], 480, 48), [220, 30, 30, 255]);
+
+        // Rewriting the same path with a changed stamp resubmits at the same
+        // pixel box and uploads a new rendered version/image id.
+        write_test_png(&path, 2, 2, [30, 90, 210]);
+        set_test_mtime(&path, 1_700_000_123);
+        pane.call("selected", json!({})).expect("selected RPC");
+        pane.wait(|pane| {
+            pane.graphics().is_some_and(|seen| {
+                seen.images.len() == 1
+                    && seen.images[0].id != first_id
+                    && seen_pixel(&seen.images[0], 480, 48) == [30, 90, 210, 255]
+            })
+        });
+        let _ = rex;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_refresh_invalidates_a_ready_thumbnail_without_a_stamp_change() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = TREE_IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = image_test_dir("refresh-thumb");
+        let path = dir.join("pic.png");
+        write_test_png(&path, 2, 2, [180, 40, 60]);
+        let rex = test_rex();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.resize(120, 30);
+        pane.wait(|pane| pane.graphics().is_some());
+        let first_id = pane.graphics().unwrap().images[0].id;
+
+        // `r` clears the state so the same path/box/stamp gets a fresh
+        // generation and rendered version.
+        pane.key("r");
+        pane.wait(|pane| {
+            pane.graphics().is_some_and(|seen| {
+                seen.images.len() == 1
+                    && seen.images[0].id != first_id
+                    && seen_pixel(&seen.images[0], 480, 48) == [180, 40, 60, 255]
+            })
+        });
+        let second_id = pane.graphics().unwrap().images[0].id;
+
+        // The explicit refresh method behaves the same way.
+        pane.call("refresh", json!({})).expect("refresh RPC");
+        pane.wait(|pane| {
+            pane.graphics().is_some_and(|seen| {
+                seen.images.len() == 1
+                    && seen.images[0].id != second_id
+                    && seen_pixel(&seen.images[0], 480, 48) == [180, 40, 60, 255]
+            })
+        });
+        let _ = rex;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_thumbnail_retries_after_refresh_once_file_is_fixed() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = TREE_IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = image_test_dir("error-retry");
+        let path = dir.join("bad.png");
+        fs::write(&path, b"not an image at all").unwrap();
+        let rex = test_rex();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.resize(120, 30);
+        pane.wait(|pane| pane.text().contains("bad.png") && pane.text().contains("error:"));
+        assert!(pane.graphics().is_none());
+        assert!(pane.text().contains('─'));
+
+        // A plain sync with the same broken file stays a terminal error.
+        pane.call("selected", json!({})).expect("selected RPC");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(pane.graphics().is_none());
+        assert!(pane.text().contains("error:"));
+
+        // Fix the file and press r: the invalidated state retries and succeeds.
+        write_test_png(&path, 2, 2, [20, 190, 40]);
+        set_test_mtime(&path, 1_700_000_456);
+        pane.key("r");
+        pane.wait(|pane| {
+            pane.graphics().is_some_and(|seen| {
+                seen.images.len() == 1
+                    && seen_pixel(&seen.images[0], 480, 48) == [20, 190, 40, 255]
+            })
+        });
+        pane.wait(|pane| !pane.text().contains("error:"));
+        let _ = rex;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_file_shows_terminal_metadata_error_until_file_returns() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = TREE_IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = image_test_dir("metadata-error");
+        let path = dir.join("pic.png");
+        write_test_png(&path, 2, 2, [60, 70, 80]);
+        let rex = test_rex();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.resize(120, 30);
+        pane.wait(|pane| pane.graphics().is_some());
+
+        fs::remove_file(&path).unwrap();
+        pane.call("selected", json!({})).expect("selected RPC");
+        pane.wait(|pane| pane.text().contains("error:") && pane.graphics().is_none());
+
+        // Repeated syncs while metadata is unavailable stay terminal without
+        // looping.
+        pane.call("selected", json!({})).expect("selected RPC");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(pane.graphics().is_none());
+        assert!(pane.text().contains("error:"));
+
+        // Restoring the file changes the stamp and resubmits on the next sync.
+        write_test_png(&path, 2, 2, [60, 70, 80]);
+        set_test_mtime(&path, 1_700_000_789);
+        pane.call("selected", json!({})).expect("selected RPC");
+        pane.wait(|pane| {
+            pane.graphics().is_some_and(|seen| {
+                seen.images.len() == 1
+                    && seen_pixel(&seen.images[0], 480, 48) == [60, 70, 80, 255]
+            })
+        });
         let _ = rex;
         let _ = fs::remove_dir_all(&dir);
     }

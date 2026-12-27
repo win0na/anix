@@ -1,11 +1,45 @@
 //! Geometry and state for the tree's selected-file thumbnail preview panel.
 
+use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::Instant;
 
 use rex_block::Room;
 
 use crate::imaging::GraphicRendered;
+
+/// Cheap metadata stamp for the selected preview image. It changes when the
+/// file is rewritten, replaced, or its mtime moves, so the thumbnail can be
+/// rerendered without relying on the selection or pixel box changing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub len: u64,
+    pub modified_sec: i64,
+    pub modified_nsec: i64,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl FileStamp {
+    /// Reads a stamp for a regular file. `std::fs::metadata` follows symlinks,
+    /// but directories, FIFOs, devices, and missing files are refused so the
+    /// preview can show a terminal error instead of blocking or looping.
+    pub fn read(path: &str) -> Result<Self, String> {
+        let meta = fs::metadata(path)
+            .map_err(|e| format!("cannot read image metadata {path}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("not a regular file: {path}"));
+        }
+        Ok(Self {
+            len: meta.len(),
+            modified_sec: meta.mtime(),
+            modified_nsec: meta.mtime_nsec(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+}
 
 pub const MIN_COLUMNS: u16 = 16;
 pub const MIN_ROWS: u16 = 12;
@@ -134,15 +168,36 @@ pub enum ThumbnailStatus {
 /// The selected image being previewed and the latest render request state.
 /// `width`/`height` are the current target pixel box; `status` may still hold
 /// the last Ready/Error result when a new box request is waiting for a retry.
+/// `stamp` is `None` when the file metadata could not be read; that is a
+/// terminal error until an explicit refresh, a box/selection change, or the
+/// file becomes readable again.
 #[derive(Debug)]
 pub struct ThumbnailState {
     pub path: String,
     pub width: u32,
     pub height: u32,
+    pub stamp: Option<FileStamp>,
     pub generation: u64,
     pub seq: Option<u64>,
     pub status: ThumbnailStatus,
     pub retry_due: Option<Instant>,
+}
+
+impl ThumbnailState {
+    /// Whether this state already tracks exactly this path, pixel box, and
+    /// file stamp. Matching ready or error states are not resubmitted.
+    pub fn matches(
+        &self,
+        path: &str,
+        width: u32,
+        height: u32,
+        stamp: Option<FileStamp>,
+    ) -> bool {
+        self.path == path
+            && self.width == width
+            && self.height == height
+            && self.stamp == stamp
+    }
 }
 
 #[cfg(test)]
@@ -251,5 +306,80 @@ mod tests {
         assert!(box_error(10, 0).is_some());
         assert!(box_error(2049, 10).is_some());
         assert!(box_error(1000, 1001).is_some());
+    }
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "rex-tree-preview-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn file_stamp_reads_regular_files_and_detects_changes() {
+        let dir = temp_path("stamp");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("image.png");
+        fs::write(&path, b"first").unwrap();
+        let first = FileStamp::read(path.to_str().unwrap()).unwrap();
+        assert_eq!(FileStamp::read(path.to_str().unwrap()).unwrap(), first);
+        assert_eq!(first.len, b"first".len() as u64);
+
+        fs::write(&path, b"second-longer").unwrap();
+        let second = FileStamp::read(path.to_str().unwrap()).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(second.len, b"second-longer".len() as u64);
+
+        // An mtime-only change still invalidates the stamp.
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+        let third = FileStamp::read(path.to_str().unwrap()).unwrap();
+        assert_ne!(third, second);
+        assert_eq!(third.len, second.len);
+        assert_eq!(third.ino, second.ino);
+        assert_ne!(third.modified_sec, second.modified_sec);
+
+        assert!(FileStamp::read(dir.join("missing.png").to_str().unwrap()).is_err());
+        assert!(FileStamp::read(dir.to_str().unwrap()).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn thumbnail_state_matches_path_box_and_stamp() {
+        let stamp = FileStamp {
+            len: 3,
+            modified_sec: 10,
+            modified_nsec: 20,
+            dev: 1,
+            ino: 2,
+        };
+        let state = ThumbnailState {
+            path: "/a.png".into(),
+            width: 10,
+            height: 20,
+            stamp: Some(stamp),
+            generation: 1,
+            seq: None,
+            status: ThumbnailStatus::Loading,
+            retry_due: None,
+        };
+        assert!(state.matches("/a.png", 10, 20, Some(stamp)));
+        assert!(!state.matches("/b.png", 10, 20, Some(stamp)));
+        assert!(!state.matches("/a.png", 11, 20, Some(stamp)));
+        assert!(!state.matches("/a.png", 10, 21, Some(stamp)));
+        assert!(!state.matches("/a.png", 10, 20, Some(FileStamp { len: 4, ..stamp })));
+        assert!(!state.matches("/a.png", 10, 20, None));
+
+        let unavailable = ThumbnailState {
+            stamp: None,
+            ..state
+        };
+        assert!(unavailable.matches("/a.png", 10, 20, None));
+        assert!(!unavailable.matches("/a.png", 10, 20, Some(stamp)));
     }
 }

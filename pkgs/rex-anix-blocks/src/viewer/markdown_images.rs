@@ -750,10 +750,15 @@ impl InlineImageState {
                 "[image: {} — {}x{} {}",
                 self.alt, meta.width, meta.height, meta.format
             );
-            if meta.frames > 1 {
-                text.push_str(&format!(", {} frames", meta.frames));
+            let rendered = self
+                .rendered
+                .as_ref()
+                .filter(|rendered| !rendered.frames.is_empty());
+            let frames = rendered.map_or(meta.frames, |rendered| rendered.frames.len());
+            if frames > 1 {
+                text.push_str(&format!(", {frames} frames"));
             }
-            if let Some(rendered) = &self.rendered
+            if let Some(rendered) = rendered
                 && rendered.frames.len() > 1
             {
                 text.push_str(&format!(
@@ -3370,6 +3375,117 @@ mod tests {
         assert!(matches!(still_slot.status, InlineStatus::Ready));
         assert_eq!(still_slot.rendered.as_ref().unwrap().frames.len(), 1);
         assert!(!still_slot.is_animated_rendered());
+    }
+
+    #[test]
+    fn caption_text_uses_rendered_frames_when_meta_count_differs() {
+        let meta = animated_meta(64, 64, 300);
+        let frames = vec![
+            (color_frame(64, 64, [255, 0, 0, 255]), 40),
+            (color_frame(64, 64, [0, 255, 0, 255]), 60),
+            (color_frame(64, 64, [0, 0, 255, 255]), 100),
+        ];
+        let mut slot = InlineImageState::new(
+            &MarkdownImage {
+                id: 0,
+                alt: "anim".into(),
+                source: "anim.gif".into(),
+                title: None,
+                line: 0,
+            },
+            1,
+            true,
+        );
+        slot.status = InlineStatus::Ready;
+        slot.meta = Some(meta.clone());
+        slot.rendered = Some(animated_rendered(meta.clone(), 64, 64, frames));
+        assert_eq!(
+            slot.caption_text(),
+            "[image: anim — 64x64 gif, 3 frames, frame 1/3]"
+        );
+        slot.frame = 4;
+        assert_eq!(
+            slot.caption_text(),
+            "[image: anim — 64x64 gif, 3 frames, frame 2/3]"
+        );
+
+        // A single rendered frame suppresses the prepared meta count.
+        slot.meta = Some(animated_meta(64, 64, 300));
+        slot.rendered = Some(still_rendered(
+            animated_meta(64, 64, 300),
+            64,
+            64,
+            Arc::new(vec![0u8; 64 * 64 * 4]),
+        ));
+        slot.frame = 0;
+        assert_eq!(slot.caption_text(), "[image: anim — 64x64 gif]");
+
+        // Without a rendered result the meta frame count is the fallback.
+        slot.rendered = None;
+        assert_eq!(
+            slot.caption_text(),
+            "[image: anim — 64x64 gif, 300 frames]"
+        );
+    }
+
+    #[test]
+    fn partial_slot_synced_before_wake_does_not_bump_rendered_version() {
+        let layout = ImageLayout {
+            rows: 2,
+            cols: 2,
+            width_px: 16,
+            height_px: 32,
+        };
+        let frames = vec![
+            (color_frame(16, 32, [255, 0, 0, 255]), 40),
+            (color_frame(16, 32, [0, 255, 0, 255]), 60),
+        ];
+        let mut state = MarkdownImagesState::new();
+        let mut slot = animated_slot(0, layout, frames);
+        slot.rendered_version = 1;
+        state.slots.insert(0, slot);
+        let doc = MarkdownDoc {
+            lines: vec![vec![StyledSpan::plain("[image: anim]")]],
+            truncated: false,
+            images: vec![MarkdownImage {
+                id: 0,
+                alt: "anim".into(),
+                source: "anim.gif".into(),
+                title: None,
+                line: 0,
+            }],
+        };
+        let layout_map = MarkdownLayout::compute(&doc, Some(&state));
+        let placed_at = |scroll: usize, rows: usize| -> Vec<usize> {
+            layout_map
+                .visible_slots(scroll, rows)
+                .into_iter()
+                .filter(|id| {
+                    layout_map
+                        .placement_area(*id, scroll, 1, 80, rows as u16)
+                        .is_some()
+                })
+                .collect()
+        };
+        assert_eq!(placed_at(0, 4), vec![0]);
+        // Scrolling one row makes the two-row slot partially visible.
+        assert!(layout_map.visible_slots(1, 4).contains(&0));
+        assert!(placed_at(1, 4).is_empty());
+
+        let t0 = Instant::now();
+        assert!(state.sync_animation(&placed_at(0, 4), true, t0));
+        assert_eq!(
+            state.slots[&0].next_frame_due,
+            Some(t0 + Duration::from_millis(40))
+        );
+        let due = t0 + Duration::from_millis(40);
+        // Wake syncs visibility first: the partial slot loses its timer, so
+        // advancing at the old due instant must not bump rendered_version.
+        assert!(state.sync_animation(&placed_at(1, 4), true, due));
+        assert_eq!(state.slots[&0].next_frame_due, None);
+        assert!(!state.advance_animation(due));
+        assert_eq!(state.slots[&0].rendered_version, 1);
+        assert_eq!(state.slots[&0].frame, 0);
     }
 
     #[test]
