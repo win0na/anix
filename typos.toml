@@ -29,6 +29,7 @@ launchd = "launchd"
 mountd = "mountd"
 nixos = "nixos"
 nixpkgs = "nixpkgs"
+numer = "numer" # image::Delay API term (numerator)
 nuvio = "nuvio"
 opencode = "opencode"
 pmset = "pmset"

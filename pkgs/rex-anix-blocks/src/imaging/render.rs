@@ -1,0 +1,798 @@
+//! View transforms: fit, zoom, normalized-center pan, quarter-turn rotation,
+//! alpha compositing, and letterbox/checkerboard backgrounds.
+
+use std::sync::Arc;
+
+use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::{PixelType, ResizeOptions, Resizer};
+
+use super::decode::{FileIdentity, Pixels, Prepared};
+use super::{Background, FrameRgb, Rendered, ViewSpec};
+
+pub(crate) const DISPLAY_MAX_PIXELS: u64 = 2_000_000;
+pub(crate) const DISPLAY_MAX_SIDE: u32 = 4096;
+pub(crate) const MIN_ZOOM: f32 = 0.01;
+pub(crate) const MAX_ZOOM: f32 = 64.0;
+
+pub(crate) const CHECKER_CELL: u32 = 16;
+pub(crate) const CHECKER_DARK: [u8; 3] = [0x20, 0x20, 0x20];
+pub(crate) const CHECKER_LIGHT: [u8; 3] = [0x30, 0x30, 0x30];
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RenderKey {
+    pub(crate) identity: FileIdentity,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) zoom: u32,
+    pub(crate) center_x: u32,
+    pub(crate) center_y: u32,
+    pub(crate) angle: u16,
+    pub(crate) background: BackgroundKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum BackgroundKey {
+    Checkerboard,
+    Solid([u8; 3]),
+}
+
+pub(crate) fn view_key(identity: FileIdentity, view: &ViewSpec) -> RenderKey {
+    RenderKey {
+        identity,
+        width: view.width,
+        height: view.height,
+        zoom: view.zoom.to_bits(),
+        center_x: view.center_x.to_bits(),
+        center_y: view.center_y.to_bits(),
+        angle: view.angle,
+        background: match view.background {
+            Background::Checkerboard => BackgroundKey::Checkerboard,
+            Background::Solid(rgb) => BackgroundKey::Solid(rgb),
+        },
+    }
+}
+
+pub(crate) fn normalize_angle(angle: u16) -> u16 {
+    (((u32::from(angle) % 360 + 45) / 90) % 4 * 90) as u16
+}
+
+fn sanitize_zoom(zoom: f32) -> f64 {
+    if !zoom.is_finite() {
+        return 1.0;
+    }
+    f64::from(zoom.clamp(MIN_ZOOM, MAX_ZOOM))
+}
+
+fn sanitize_center(center: f32) -> f64 {
+    if !center.is_finite() {
+        return 0.5;
+    }
+    f64::from(center.clamp(0.0, 1.0))
+}
+
+/// Output pixel dimensions preserve the viewport aspect and obey the still
+/// (2MP / 4096 side) or animation (500k pixels / 4096 side) caps.
+pub(crate) fn output_dimensions(view: &ViewSpec, animated: bool) -> Result<(u32, u32), String> {
+    if view.width == 0 || view.height == 0 {
+        return Err("viewport width or height is zero".to_owned());
+    }
+    let width = f64::from(view.width);
+    let height = f64::from(view.height);
+    let max_pixels = if animated {
+        super::decode::ANIM_MAX_FRAME_PIXELS
+    } else {
+        DISPLAY_MAX_PIXELS
+    } as f64;
+    let max_side = f64::from(DISPLAY_MAX_SIDE);
+    let side_scale = (max_side / width.max(height)).min(1.0);
+    let pixel_scale = (max_pixels / (width * height)).sqrt().min(1.0);
+    let scale = side_scale.min(pixel_scale);
+    let mut out_w = ((width * scale).floor() as u32).max(1);
+    let mut out_h = ((height * scale).floor() as u32).max(1);
+    while u64::from(out_w) * u64::from(out_h) > max_pixels as u64
+        || out_w > DISPLAY_MAX_SIDE
+        || out_h > DISPLAY_MAX_SIDE
+    {
+        if out_w >= out_h && out_w > 1 {
+            out_w -= 1;
+        } else if out_h > 1 {
+            out_h -= 1;
+        } else {
+            break;
+        }
+    }
+    Ok((out_w, out_h))
+}
+
+struct Geometry {
+    out_w: u32,
+    out_h: u32,
+    angle: u16,
+    scale: f64,
+    left: f64,
+    top: f64,
+    rotated_w: f64,
+    rotated_h: f64,
+    source_w: f64,
+    source_h: f64,
+}
+
+impl Geometry {
+    fn new(
+        source_w: u32,
+        source_h: u32,
+        view: &ViewSpec,
+        animated: bool,
+    ) -> Result<Self, String> {
+        if source_w == 0 || source_h == 0 {
+            return Err("image has zero width or height".to_owned());
+        }
+        let (out_w, out_h) = output_dimensions(view, animated)?;
+        let angle = normalize_angle(view.angle);
+        let (rw, rh) = if angle == 90 || angle == 270 {
+            (f64::from(source_h), f64::from(source_w))
+        } else {
+            (f64::from(source_w), f64::from(source_h))
+        };
+        let zoom = sanitize_zoom(view.zoom);
+        let fit = (f64::from(out_w) / rw).min(f64::from(out_h) / rh);
+        let scale = fit * zoom;
+        let scaled_w = rw * scale;
+        let scaled_h = rh * scale;
+        let center_x = sanitize_center(view.center_x);
+        let center_y = sanitize_center(view.center_y);
+        let left = if scaled_w <= f64::from(out_w) {
+            (f64::from(out_w) - scaled_w) / 2.0
+        } else {
+            let candidate = f64::from(out_w) / 2.0 - center_x * scaled_w;
+            candidate.clamp(f64::from(out_w) - scaled_w, 0.0)
+        };
+        let top = if scaled_h <= f64::from(out_h) {
+            (f64::from(out_h) - scaled_h) / 2.0
+        } else {
+            let candidate = f64::from(out_h) / 2.0 - center_y * scaled_h;
+            candidate.clamp(f64::from(out_h) - scaled_h, 0.0)
+        };
+        Ok(Self {
+            out_w,
+            out_h,
+            angle,
+            scale,
+            left,
+            top,
+            rotated_w: rw,
+            rotated_h: rh,
+            source_w: f64::from(source_w),
+            source_h: f64::from(source_h),
+        })
+    }
+
+    /// Plan the resize/crop for the visible output rectangle.
+    fn plan(&self) -> Option<Plan> {
+        let sw = self.rotated_w * self.scale;
+        let sh = self.rotated_h * self.scale;
+        let (dx0, dx1) = pixel_span(self.left, self.left + sw, self.out_w);
+        let (dy0, dy1) = pixel_span(self.top, self.top + sh, self.out_h);
+        if dx1 <= dx0 || dy1 <= dy0 {
+            return None;
+        }
+        let dw = dx1 - dx0;
+        let dh = dy1 - dy0;
+        let rx0 = ((f64::from(dx0) - self.left) / self.scale).clamp(0.0, self.rotated_w);
+        let rx1 = ((f64::from(dx1) - self.left) / self.scale).clamp(0.0, self.rotated_w);
+        let ry0 = ((f64::from(dy0) - self.top) / self.scale).clamp(0.0, self.rotated_h);
+        let ry1 = ((f64::from(dy1) - self.top) / self.scale).clamp(0.0, self.rotated_h);
+        if rx1 <= rx0 || ry1 <= ry0 {
+            return None;
+        }
+        let rx_span = rx1 - rx0;
+        let ry_span = ry1 - ry0;
+
+        let (crop_left, crop_top, crop_w, crop_h, tmp_w, tmp_h) = match self.angle {
+            0 => (rx0, ry0, rx_span, ry_span, dw, dh),
+            90 => (ry0, self.source_h - rx1, ry_span, rx_span, dh, dw),
+            180 => (
+                self.source_w - rx1,
+                self.source_h - ry1,
+                rx_span,
+                ry_span,
+                dw,
+                dh,
+            ),
+            270 => (self.source_w - ry1, rx0, ry_span, rx_span, dh, dw),
+            _ => return None,
+        };
+        // Clamp crop to the source image and drop degenerate boxes.
+        let left = crop_left.clamp(0.0, self.source_w);
+        let top = crop_top.clamp(0.0, self.source_h);
+        let width = crop_w.min(self.source_w - left);
+        let height = crop_h.min(self.source_h - top);
+        if width <= 0.0 || height <= 0.0 || tmp_w == 0 || tmp_h == 0 {
+            return None;
+        }
+        Some(Plan {
+            dx0,
+            dy0,
+            dw,
+            dh,
+            angle: self.angle,
+            crop_left: left,
+            crop_top: top,
+            crop_w: width,
+            crop_h: height,
+            tmp_w,
+            tmp_h,
+        })
+    }
+}
+
+fn pixel_span(start: f64, end: f64, limit: u32) -> (u32, u32) {
+    let limit = f64::from(limit);
+    let lo = (start - 0.5).ceil().clamp(0.0, limit);
+    let hi = ((end - 0.5).floor() + 1.0).clamp(0.0, limit);
+    let lo = lo as u32;
+    let hi = hi as u32;
+    if hi <= lo {
+        (lo, lo)
+    } else {
+        (lo, hi)
+    }
+}
+
+struct Plan {
+    dx0: u32,
+    dy0: u32,
+    dw: u32,
+    dh: u32,
+    angle: u16,
+    crop_left: f64,
+    crop_top: f64,
+    crop_w: f64,
+    crop_h: f64,
+    tmp_w: u32,
+    tmp_h: u32,
+}
+
+fn resize_region(
+    pixels: &Pixels,
+    source_w: u32,
+    source_h: u32,
+    plan: &Plan,
+    resizer: &mut Resizer,
+) -> Result<Vec<u8>, String> {
+    let rgba = pixels.is_rgba();
+    let pixel_type = if rgba {
+        PixelType::U8x4
+    } else {
+        PixelType::U8x3
+    };
+    let src = ImageRef::new(source_w, source_h, pixels.bytes(), pixel_type)
+        .map_err(|e| format!("cannot prepare resize source: {e}"))?;
+    let mut dst = Image::new(plan.tmp_w, plan.tmp_h, pixel_type);
+    let options = ResizeOptions::new()
+        .crop(plan.crop_left, plan.crop_top, plan.crop_w, plan.crop_h)
+        .use_alpha(rgba);
+    resizer
+        .resize(&src, &mut dst, &options)
+        .map_err(|e| format!("cannot resize image: {e}"))?;
+    Ok(dst.into_vec())
+}
+
+fn rotate_pixels(
+    tmp: Vec<u8>,
+    tmp_w: u32,
+    tmp_h: u32,
+    angle: u16,
+    out_w: u32,
+    out_h: u32,
+    channels: usize,
+) -> Vec<u8> {
+    if angle == 0 {
+        return tmp;
+    }
+    debug_assert_eq!(
+        tmp.len(),
+        tmp_w as usize * tmp_h as usize * channels
+    );
+    let mut out = vec![0u8; out_w as usize * out_h as usize * channels];
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let (sx, sy) = match angle {
+                90 => (y, out_w - 1 - x),
+                180 => (out_w - 1 - x, out_h - 1 - y),
+                270 => (out_h - 1 - y, x),
+                _ => (x, y),
+            };
+            debug_assert!(sx < tmp_w && sy < tmp_h);
+            let src = ((sy as usize * tmp_w as usize) + sx as usize) * channels;
+            let dst = ((y as usize * out_w as usize) + x as usize) * channels;
+            out[dst..dst + channels].copy_from_slice(&tmp[src..src + channels]);
+        }
+    }
+    out
+}
+
+pub(crate) fn background_at(background: Background, x: u32, y: u32) -> [u8; 3] {
+    match background {
+        Background::Solid(rgb) => rgb,
+        Background::Checkerboard => {
+            let dark = ((x / CHECKER_CELL) + (y / CHECKER_CELL)) % 2 == 0;
+            if dark { CHECKER_DARK } else { CHECKER_LIGHT }
+        }
+    }
+}
+
+pub(crate) fn fill_background(width: u32, height: u32, background: Background) -> Vec<u8> {
+    let mut out = vec![0u8; width as usize * height as usize * 3];
+    match background {
+        Background::Solid([r, g, b]) => {
+            for px in out.chunks_exact_mut(3) {
+                px[0] = r;
+                px[1] = g;
+                px[2] = b;
+            }
+        }
+        Background::Checkerboard => {
+            for y in 0..height {
+                for x in 0..width {
+                    let rgb = background_at(Background::Checkerboard, x, y);
+                    let idx = ((y as usize * width as usize) + x as usize) * 3;
+                    out[idx..idx + 3].copy_from_slice(&rgb);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn blit(
+    out: &mut [u8],
+    out_w: u32,
+    x0: u32,
+    y0: u32,
+    width: u32,
+    height: u32,
+    src: &[u8],
+    channels: usize,
+) {
+    for row in 0..height {
+        let oy = y0 + row;
+        for col in 0..width {
+            let ox = x0 + col;
+            let s = ((row as usize * width as usize) + col as usize) * channels;
+            let o = ((oy as usize * out_w as usize) + ox as usize) * 3;
+            if channels == 3 {
+                out[o..o + 3].copy_from_slice(&src[s..s + 3]);
+            } else {
+                let alpha = u32::from(src[s + 3]);
+                if alpha == 255 {
+                    out[o..o + 3].copy_from_slice(&src[s..s + 3]);
+                } else if alpha > 0 {
+                    let inv = 255 - alpha;
+                    for c in 0..3 {
+                        let blended = (u32::from(src[s + c]) * alpha
+                            + u32::from(out[o + c]) * inv
+                            + 127)
+                            / 255;
+                        out[o + c] = blended as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Resize an RGBA buffer to exact target dimensions with alpha-aware
+/// filtering (used when preparing display-bounded animation master frames).
+pub(crate) fn scale_rgba(
+    source: &[u8],
+    width: u32,
+    height: u32,
+    target_w: u32,
+    target_h: u32,
+) -> Result<Vec<u8>, String> {
+    let expected = width as usize * height as usize * 4;
+    if source.len() != expected || target_w == 0 || target_h == 0 {
+        return Err("invalid RGBA scale request".to_owned());
+    }
+    let src = ImageRef::new(width, height, source, PixelType::U8x4)
+        .map_err(|e| format!("cannot prepare RGBA source: {e}"))?;
+    let mut dst = Image::new(target_w, target_h, PixelType::U8x4);
+    let mut resizer = Resizer::new();
+    let options = ResizeOptions::new().use_alpha(true);
+    resizer
+        .resize(&src, &mut dst, &options)
+        .map_err(|e| format!("cannot resize RGBA image: {e}"))?;
+    Ok(dst.into_vec())
+}
+
+/// Render all prepared frames for one viewport and return RGB frames.
+pub(crate) fn render(prepared: &Prepared, view: ViewSpec) -> Result<Rendered, String> {
+    let first = prepared
+        .frames
+        .first()
+        .ok_or_else(|| "image contains no frames".to_owned())?;
+    let source_w = first.width;
+    let source_h = first.height;
+    let animated = prepared.frames.len() > 1 || prepared.meta.animated;
+    let geometry = Geometry::new(source_w, source_h, &view, animated)?;
+    let plan = geometry.plan();
+    let mut resizer = Resizer::new();
+    let mut frames = Vec::with_capacity(prepared.frames.len());
+    for frame in &prepared.frames {
+        if frame.width != source_w || frame.height != source_h {
+            return Err("animation frames have mismatched dimensions".to_owned());
+        }
+        let mut rgb = fill_background(geometry.out_w, geometry.out_h, view.background);
+        if let Some(plan) = &plan {
+            let channels = if frame.pixels.is_rgba() { 4 } else { 3 };
+            let tmp = resize_region(&frame.pixels, source_w, source_h, plan, &mut resizer)?;
+            let rotated = rotate_pixels(
+                tmp,
+                plan.tmp_w,
+                plan.tmp_h,
+                plan.angle,
+                plan.dw,
+                plan.dh,
+                channels,
+            );
+            blit(
+                &mut rgb,
+                geometry.out_w,
+                plan.dx0,
+                plan.dy0,
+                plan.dw,
+                plan.dh,
+                &rotated,
+                channels,
+            );
+        }
+        if rgb.len() != geometry.out_w as usize * geometry.out_h as usize * 3 {
+            return Err("rendered frame has an unexpected buffer size".to_owned());
+        }
+        frames.push(FrameRgb {
+            width: geometry.out_w,
+            height: geometry.out_h,
+            rgb: Arc::new(rgb),
+            delay_ms: frame.delay_ms,
+        });
+    }
+    Ok(Rendered {
+        meta: prepared.meta.clone(),
+        frames: Arc::new(frames),
+        width: geometry.out_w,
+        height: geometry.out_h,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::imaging::decode::{Prepared, PreparedFrame};
+    use crate::imaging::{Background, Meta, ViewSpec};
+
+    fn frame_rgb(width: u32, height: u32, pixels: Vec<u8>, delay_ms: u32) -> PreparedFrame {
+        PreparedFrame {
+            width,
+            height,
+            pixels: Pixels::Rgb(pixels),
+            delay_ms,
+        }
+    }
+
+    fn frame_rgba(width: u32, height: u32, pixels: Vec<u8>, delay_ms: u32) -> PreparedFrame {
+        PreparedFrame {
+            width,
+            height,
+            pixels: Pixels::Rgba(pixels),
+            delay_ms,
+        }
+    }
+
+    fn prepared(
+        width: u32,
+        height: u32,
+        format: &str,
+        frames: Vec<PreparedFrame>,
+    ) -> Prepared {
+        Prepared {
+            meta: Meta {
+                format: format.to_owned(),
+                width,
+                height,
+                frames: frames.len(),
+                animated: frames.len() > 1,
+                bytes: 0,
+            },
+            frames,
+        }
+    }
+
+    fn view(width: u32, height: u32) -> ViewSpec {
+        ViewSpec {
+            width,
+            height,
+            zoom: 1.0,
+            center_x: 0.5,
+            center_y: 0.5,
+            angle: 0,
+            background: Background::Solid([0, 0, 255]),
+        }
+    }
+
+    fn pixel(frame: &FrameRgb, x: u32, y: u32) -> [u8; 3] {
+        let idx = ((y * frame.width + x) as usize) * 3;
+        [frame.rgb[idx], frame.rgb[idx + 1], frame.rgb[idx + 2]]
+    }
+
+    fn halves(width: u32, height: u32) -> Vec<u8> {
+        let mut data = Vec::with_capacity(width as usize * height as usize * 3);
+        for _y in 0..height {
+            for x in 0..width {
+                if x < width / 2 {
+                    data.extend_from_slice(&[255, 0, 0]);
+                } else {
+                    data.extend_from_slice(&[0, 255, 0]);
+                }
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn output_dimensions_preserve_aspect_and_apply_caps() {
+        let mut v = view(800, 600);
+        assert_eq!(output_dimensions(&v, false).unwrap(), (800, 600));
+        v = view(4000, 3000);
+        let (w, h) = output_dimensions(&v, false).unwrap();
+        assert!(u64::from(w) * u64::from(h) <= DISPLAY_MAX_PIXELS);
+        assert!(w <= DISPLAY_MAX_SIDE && h <= DISPLAY_MAX_SIDE);
+        assert!((f64::from(w) / f64::from(h) - 4.0 / 3.0).abs() < 0.01);
+        v = view(8000, 100);
+        let (w, h) = output_dimensions(&v, false).unwrap();
+        assert!(w <= 4096 && u64::from(w) * u64::from(h) <= DISPLAY_MAX_PIXELS);
+        assert!(w > h);
+        v = view(1000, 1000);
+        let (w, h) = output_dimensions(&v, true).unwrap();
+        assert_eq!((w, h), (707, 707));
+        assert!(u64::from(w) * u64::from(h) <= 500_000);
+        v = view(0, 100);
+        assert!(output_dimensions(&v, false).is_err());
+        v = view(100, 0);
+        assert!(output_dimensions(&v, false).is_err());
+    }
+
+    #[test]
+    fn angle_and_zoom_normalization() {
+        assert_eq!(normalize_angle(0), 0);
+        assert_eq!(normalize_angle(90), 90);
+        assert_eq!(normalize_angle(180), 180);
+        assert_eq!(normalize_angle(270), 270);
+        assert_eq!(normalize_angle(360), 0);
+        assert_eq!(normalize_angle(450), 90);
+        assert_eq!(normalize_angle(89), 90);
+        assert_eq!(normalize_angle(44), 0);
+        assert_eq!(normalize_angle(315), 0);
+        assert_eq!(sanitize_zoom(f32::NAN), 1.0);
+        assert_eq!(sanitize_zoom(0.0), f64::from(MIN_ZOOM));
+        assert_eq!(sanitize_zoom(-5.0), f64::from(MIN_ZOOM));
+        assert_eq!(sanitize_zoom(1e9), f64::from(MAX_ZOOM));
+        assert_eq!(sanitize_center(f32::NAN), 0.5);
+        assert_eq!(sanitize_center(-1.0), 0.0);
+        assert_eq!(sanitize_center(2.0), 1.0);
+    }
+
+    #[test]
+    fn checkerboard_uses_16px_squares() {
+        assert_eq!(background_at(Background::Checkerboard, 0, 0), [0x20; 3]);
+        assert_eq!(background_at(Background::Checkerboard, 15, 15), [0x20; 3]);
+        assert_eq!(background_at(Background::Checkerboard, 16, 0), [0x30; 3]);
+        assert_eq!(background_at(Background::Checkerboard, 0, 16), [0x30; 3]);
+        assert_eq!(background_at(Background::Checkerboard, 16, 16), [0x20; 3]);
+        assert_eq!(background_at(Background::Solid([1, 2, 3]), 16, 16), [1, 2, 3]);
+    }
+
+    #[test]
+    fn fit_letterboxes_with_background_and_alpha_composites() {
+        let solid = vec![255u8; 4 * 4 * 3];
+        let prep = prepared(4, 4, "png", vec![frame_rgb(4, 4, solid, 0)]);
+        // Master 4x4 square into a 4x2 viewport: fit 2x2, centered, letterboxed.
+        let mut v = view(4, 2);
+        v.background = Background::Solid([10, 20, 30]);
+        let rendered = render(&prep, v).unwrap();
+        assert_eq!((rendered.width, rendered.height), (4, 2));
+        let f = &rendered.frames[0];
+        assert_eq!(pixel(f, 0, 0), [10, 20, 30]);
+        assert_eq!(pixel(f, 3, 0), [10, 20, 30]);
+        assert_eq!(pixel(f, 1, 0), [255, 255, 255]);
+        assert_eq!(pixel(f, 2, 0), [255, 255, 255]);
+
+        // RGBA alpha over solid and checkerboard backgrounds.
+        let alpha = prepared(
+            1,
+            1,
+            "png",
+            vec![frame_rgba(1, 1, vec![255, 0, 0, 128], 0)],
+        );
+        let mut v = view(1, 1);
+        v.background = Background::Solid([0, 0, 255]);
+        let out = render(&alpha, v).unwrap();
+        assert_eq!(pixel(&out.frames[0], 0, 0), [128, 0, 127]);
+
+        let transparent = prepared(
+            1,
+            1,
+            "png",
+            vec![frame_rgba(1, 1, vec![0, 0, 0, 0], 0)],
+        );
+        let mut v = view(1, 1);
+        v.background = Background::Checkerboard;
+        let out = render(&transparent, v).unwrap();
+        assert_eq!(pixel(&out.frames[0], 0, 0), [0x20; 3]);
+        let full = prepared(
+            1,
+            1,
+            "png",
+            vec![frame_rgba(1, 1, vec![200, 100, 50, 128], 0)],
+        );
+        let mut v = view(1, 1);
+        v.background = Background::Solid([0, 0, 0]);
+        let out = render(&full, v).unwrap();
+        assert_eq!(pixel(&out.frames[0], 0, 0), [100, 50, 25]);
+    }
+
+    #[test]
+    fn zoom_and_pan_clamp_at_edges() {
+        // 40x40 image, left half red, right half green. Zoom 2 in a 40x40
+        // viewport gives a 80x80 scaled image; pan centers select halves.
+        let prep = prepared(40, 40, "png", vec![frame_rgb(40, 40, halves(40, 40), 0)]);
+        let mut v = view(40, 40);
+        v.zoom = 2.0;
+
+        v.background = Background::Solid([0, 0, 255]);
+        let check_red = |rendered: &Rendered| {
+            for frame in rendered.frames.iter() {
+                for y in 0..frame.height {
+                    for x in 0..frame.width {
+                        let px = pixel(frame, x, y);
+                        assert_eq!(px[2], 0, "background leaked at ({x},{y}): {px:?}");
+                        assert!(
+                            px[0] > px[1],
+                            "expected red side at ({x},{y}), got {px:?}"
+                        );
+                    }
+                }
+            }
+        };
+        let check_green = |rendered: &Rendered| {
+            for frame in rendered.frames.iter() {
+                for y in 0..frame.height {
+                    for x in 0..frame.width {
+                        let px = pixel(frame, x, y);
+                        assert_eq!(px[2], 0, "background leaked at ({x},{y}): {px:?}");
+                        assert!(
+                            px[1] > px[0],
+                            "expected green side at ({x},{y}), got {px:?}"
+                        );
+                    }
+                }
+            }
+        };
+
+        v.center_x = 0.0;
+        v.center_y = 0.5;
+        check_red(&render(&prep, v).unwrap());
+
+        v.center_x = 0.25; // candidate left = 20 - 0.25*80 = 0 (clamped at edge)
+        check_red(&render(&prep, v).unwrap());
+
+        v.center_x = 0.5;
+        let middle = render(&prep, v).unwrap();
+        assert_eq!(pixel(&middle.frames[0], 5, 20), [255, 0, 0]);
+        assert_eq!(pixel(&middle.frames[0], 35, 20), [0, 255, 0]);
+
+        v.center_x = 0.75;
+        check_green(&render(&prep, v).unwrap());
+
+        v.center_x = 1.0; // candidate left = 20 - 80 = -60 -> clamped at -40
+        check_green(&render(&prep, v).unwrap());
+    }
+
+    #[test]
+    fn smaller_than_viewport_is_centered_regardless_of_center() {
+        let prep = prepared(4, 4, "png", vec![frame_rgb(4, 4, vec![255; 48], 0)]);
+        let mut v = view(4, 2);
+        v.background = Background::Solid([0, 0, 0]);
+        v.zoom = 0.5; // scaled 2x2 centered in 4x2
+        v.center_x = 0.0;
+        v.center_y = 1.0;
+        let out = render(&prep, v).unwrap();
+        let f = &out.frames[0];
+        assert_eq!(pixel(f, 0, 0), [0, 0, 0]);
+        assert_eq!(pixel(f, 1, 0), [255, 255, 255]);
+        assert_eq!(pixel(f, 2, 0), [255, 255, 255]);
+        assert_eq!(pixel(f, 3, 0), [0, 0, 0]);
+    }
+
+    #[test]
+    fn rotations_map_quadrants_clockwise() {
+        let prep = prepared(40, 20, "png", vec![frame_rgb(40, 20, halves(40, 20), 0)]);
+
+        // 90 CW: source left half becomes top half.
+        let mut v = view(20, 40);
+        v.angle = 90;
+        let out = render(&prep, v).unwrap();
+        assert_eq!((out.width, out.height), (20, 40));
+        assert_eq!(pixel(&out.frames[0], 10, 5), [255, 0, 0]);
+        assert_eq!(pixel(&out.frames[0], 10, 35), [0, 255, 0]);
+
+        // 450 normalizes to 90.
+        v.angle = 450;
+        let out450 = render(&prep, v).unwrap();
+        assert_eq!(pixel(&out450.frames[0], 10, 5), [255, 0, 0]);
+        assert_eq!(pixel(&out450.frames[0], 10, 35), [0, 255, 0]);
+
+        // 180: left/right swap.
+        let mut v = view(40, 20);
+        v.angle = 180;
+        let out = render(&prep, v).unwrap();
+        assert_eq!(pixel(&out.frames[0], 5, 10), [0, 255, 0]);
+        assert_eq!(pixel(&out.frames[0], 35, 10), [255, 0, 0]);
+
+        // 270 CW: source left half becomes bottom half.
+        let mut v = view(20, 40);
+        v.angle = 270;
+        let out = render(&prep, v).unwrap();
+        assert_eq!(pixel(&out.frames[0], 10, 5), [0, 255, 0]);
+        assert_eq!(pixel(&out.frames[0], 10, 35), [255, 0, 0]);
+    }
+
+    #[test]
+    fn animation_frames_keep_delays_and_caps() {
+        let first = frame_rgb(40, 40, vec![255; 40 * 40 * 3], 100);
+        let second = frame_rgb(40, 40, vec![0; 40 * 40 * 3], 200);
+        let prep = prepared(40, 40, "gif", vec![first, second]);
+        let mut v = view(1000, 1000);
+        v.background = Background::Solid([1, 2, 3]);
+        let out = render(&prep, v).unwrap();
+        assert_eq!((out.width, out.height), (707, 707));
+        assert!(u64::from(out.width) * u64::from(out.height) <= 500_000);
+        assert_eq!(out.meta.frames, 2);
+        assert!(out.meta.animated);
+        assert_eq!(out.frames.len(), 2);
+        assert_eq!(out.frames[0].delay_ms, 100);
+        assert_eq!(out.frames[1].delay_ms, 200);
+        for frame in out.frames.iter() {
+            assert_eq!(
+                frame.rgb.len(),
+                out.width as usize * out.height as usize * 3
+            );
+            assert_eq!((frame.width, frame.height), (out.width, out.height));
+        }
+    }
+
+    #[test]
+    fn zero_viewport_is_rejected_and_meta_is_preserved() {
+        let prep = prepared(2, 2, "png", vec![frame_rgb(2, 2, vec![1; 12], 0)]);
+        let v = view(0, 0);
+        assert!(render(&prep, v).is_err());
+        let mut v = view(2, 2);
+        v.background = Background::Checkerboard;
+        let out = render(&prep, v).unwrap();
+        assert_eq!(out.meta.format, "png");
+        assert_eq!((out.meta.width, out.meta.height), (2, 2));
+        assert_eq!((out.width, out.height), (2, 2));
+        assert_eq!(out.frames.len(), 1);
+    }
+
+    #[test]
+    fn scale_rgba_preserves_solid_color() {
+        let source = vec![10u8, 20, 30, 255].repeat(100);
+        let scaled = scale_rgba(&source, 10, 10, 5, 5).unwrap();
+        assert_eq!(scaled.len(), 5 * 5 * 4);
+        for px in scaled.chunks_exact(4) {
+            assert_eq!(px, &[10, 20, 30, 255]);
+        }
+        assert!(scale_rgba(&source[..3], 10, 10, 5, 5).is_err());
+    }
+}

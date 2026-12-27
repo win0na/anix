@@ -3,6 +3,8 @@
 
 mod git;
 mod handoff;
+mod icons;
+mod imaging;
 mod jobs;
 mod layout;
 mod log;

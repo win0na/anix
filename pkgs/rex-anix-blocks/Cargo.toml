@@ -12,6 +12,8 @@ rex-block = { path = "vendor/rex-block" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
+fast_image_resize = "6"
 pulldown-cmark = { version = "0.13", default-features = false }
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 

@@ -10,12 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rex_block::ratatui::buffer::Buffer;
 use rex_block::ratatui::style::{Color, Modifier, Style};
+use rex_block::ratatui::text::Span;
 use rex_block::{Block, Cx, Error, Event, Method, Spec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::git::{self, HandoffPatch, StatusKind, StatusReport};
 use crate::handoff::{self, HandoffOutcome};
+use crate::icons;
 use crate::jobs::Jobs;
 use crate::tree::filter::{
     effective_visible_pos, finder_hits, normalized_selection, rel_path, visible_indices,
@@ -37,7 +39,11 @@ const MAX_TREE_BYTES: usize = 1 << 20;
 const MAX_TREE_DEPTH: usize = 64;
 const HIDDEN_NAMES: [&str; 2] = [".git", ".DS_Store"];
 
-#[derive(Debug, Default, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TreeOptions {
     #[serde(default)]
@@ -47,6 +53,19 @@ pub struct TreeOptions {
     #[serde(default)]
     #[allow(dead_code)]
     pub runtime_dir: Option<String>,
+    /// Show file type icons; environment variables can also disable them.
+    #[serde(default = "default_true")]
+    pub icons: bool,
+}
+
+impl Default for TreeOptions {
+    fn default() -> Self {
+        Self {
+            root: None,
+            runtime_dir: None,
+            icons: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -342,6 +361,7 @@ pub struct Tree {
     changes_only: bool,
     branch_mode: bool,
     changes_before_branch: bool,
+    icons_enabled: bool,
     message: Option<String>,
     finder: Option<Finder>,
     latest_generation: Arc<AtomicU64>,
@@ -1180,17 +1200,36 @@ fn status_style(kind: StatusKind) -> Style {
     }
 }
 
+fn text_width(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+fn char_width(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    Span::raw(&*ch.encode_utf8(&mut buf)).width()
+}
+
 fn clip_chars(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
-    if text.chars().count() <= max {
+    if text_width(text) <= max {
         return text.to_owned();
     }
     if max == 1 {
         return "…".into();
     }
-    let mut out: String = text.chars().take(max - 1).collect();
+    let budget = max - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let width = char_width(ch);
+        if used + width > budget {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
     out.push('…');
     out
 }
@@ -1202,7 +1241,7 @@ fn put_line(buffer: &mut Buffer, x: u16, y: u16, text: &str, style: Style) -> u1
     }
     let room = (area.right() - x) as usize;
     let text = clip_chars(text, room);
-    let drawn = text.chars().count() as u16;
+    let drawn = text_width(&text) as u16;
     buffer.set_string(x, y, &text, style);
     x.saturating_add(drawn)
 }
@@ -1215,6 +1254,46 @@ fn draw_spans(buffer: &mut Buffer, x: u16, y: u16, spans: &[(String, Style)]) {
         }
         x = put_line(buffer, x, y, text, *style);
     }
+}
+
+/// Draws spans from column 0, clipping to `room` display columns and stopping
+/// at the first span that does not fit. Widths come from ratatui's display
+/// width, so icon glyphs and wide characters consume the right number of
+/// columns.
+fn draw_spans_room(buffer: &mut Buffer, y: u16, spans: &[(String, Style)], room: usize) {
+    let room = room.min(buffer.area.width as usize);
+    if room == 0 || y >= buffer.area.bottom() {
+        return;
+    }
+    let mut x = 0u16;
+    let mut remaining = room;
+    for (text, style) in spans {
+        if remaining == 0 {
+            break;
+        }
+        let width = text_width(text);
+        let clipped;
+        let piece = if width <= remaining {
+            text.as_str()
+        } else {
+            clipped = clip_chars(text, remaining);
+            clipped.as_str()
+        };
+        let drawn = text_width(piece);
+        x = put_line(buffer, x, y, piece, *style);
+        remaining = remaining.saturating_sub(drawn);
+        if width > drawn {
+            break;
+        }
+    }
+}
+
+fn icon_style(rgb: (u8, u8, u8), selected: bool) -> Style {
+    let mut style = Style::default().fg(Color::Rgb(rgb.0, rgb.1, rgb.2));
+    if selected {
+        style = style.add_modifier(Modifier::REVERSED | Modifier::BOLD);
+    }
+    style
 }
 
 impl Tree {
@@ -1348,11 +1427,11 @@ impl Tree {
             "  "
         };
         let suffix = if is_dir { "/" } else { "" };
-        let text = format!(
-            " {}{marker}{}{suffix}",
-            "  ".repeat(row.depth.min(64)),
-            row.name
-        );
+        let indent = "  ".repeat(row.depth.min(64));
+        let icon = self
+            .icons_enabled
+            .then(|| icons::icon_for(&row.name, is_dir, is_dir && row.expanded))
+            .flatten();
         let code_text = if !code.is_empty() {
             code.to_owned()
         } else if kind == Some(StatusKind::Dirty) {
@@ -1360,10 +1439,11 @@ impl Tree {
         } else {
             String::new()
         };
+        let code_chars = text_width(&code_text);
         let code_width = if code_text.is_empty() {
             0
         } else {
-            code_text.chars().count() + 1
+            code_chars + 1
         };
         let name_room = (area.width as usize).saturating_sub(code_width.saturating_add(1));
         let room = if name_room == 0 {
@@ -1371,9 +1451,18 @@ impl Tree {
         } else {
             name_room
         };
-        put_line(buffer, 0, y, &clip_chars(&text, room), style);
-        if !code_text.is_empty() && area.width as usize > code_text.chars().count() + 1 {
-            let x = (area.width as usize - code_text.chars().count() - 1) as u16;
+        let mut spans: Vec<(String, Style)> = Vec::with_capacity(8);
+        spans.push((" ".into(), style));
+        spans.push((indent, style));
+        spans.push((marker.into(), style));
+        if let Some((glyph, rgb)) = icon {
+            spans.push((glyph.into(), icon_style(rgb, selected)));
+            spans.push((" ".into(), style));
+        }
+        spans.push((format!("{}{suffix}", row.name), style));
+        draw_spans_room(buffer, y, &spans, room);
+        if !code_text.is_empty() && area.width as usize > code_chars + 1 {
+            let x = (area.width as usize - code_chars - 1) as u16;
             put_line(buffer, x, y, &code_text, style);
         }
     }
@@ -1439,17 +1528,29 @@ impl Tree {
             let y = results_top + line as u16;
             let is_dir = row.kind == "directory";
             let (kind, _) = self.status.lookup(&rel, is_dir);
+            let selected_hit = natural == selected;
             let mut style = kind.map(status_style).unwrap_or_default();
-            if natural == selected {
+            if selected_hit {
                 style = style.add_modifier(Modifier::REVERSED | Modifier::BOLD);
             }
+            let icon = self
+                .icons_enabled
+                .then(|| icons::icon_for(&row.name, is_dir, is_dir && row.expanded))
+                .flatten();
+            let mut x = 0u16;
+            x = put_line(buffer, x, y, " ", style);
+            if let Some((glyph, rgb)) = icon {
+                x = put_line(buffer, x, y, glyph, icon_style(rgb, selected_hit));
+                x = put_line(buffer, x, y, " ", style);
+            }
             if hit.positions.is_empty() {
-                let room = (area.width as usize).saturating_sub(1).max(1);
-                put_line(buffer, 0, y, &format!(" {}", clip_chars(&rel, room)), style);
+                let room = (area.width as usize).saturating_sub(x as usize);
+                if room > 0 {
+                    put_line(buffer, x, y, &clip_chars(&rel, room), style);
+                }
             } else {
                 let positions: BTreeSet<usize> = hit.positions.iter().copied().collect();
                 let hit_style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-                let mut x = 1u16;
                 for (index, ch) in rel.chars().enumerate() {
                     if x >= area.width {
                         break;
@@ -1460,7 +1561,11 @@ impl Tree {
                     } else {
                         style
                     };
-                    x = put_line(buffer, x, y, &cell, cell_style);
+                    let next = put_line(buffer, x, y, &cell, cell_style);
+                    if next <= x {
+                        break;
+                    }
+                    x = next;
                 }
             }
         }
@@ -1500,6 +1605,11 @@ impl Block for Tree {
             "runtime_dir": {
                 "type": "string",
                 "description": "Accepted for compatibility and ignored; the runtime directory comes from the session and window.",
+            },
+            "icons": {
+                "type": "boolean",
+                "default": true,
+                "description": "Show file type icons in the tree and finder.",
             },
         }))
         .open(json!([{"types": ["inode/directory"], "rank": "default"}]))
@@ -1565,7 +1675,8 @@ impl Block for Tree {
     }
 
     fn new(options: TreeOptions, saved: Option<TreeState>, cx: &mut Cx<'_>) -> Result<Self, Error> {
-        let TreeOptions { root, .. } = options;
+        let TreeOptions { root, icons, .. } = options;
+        let icons_enabled = icons::enabled(icons);
         let saved = saved.unwrap_or_default();
         let root = saved
             .root
@@ -1595,6 +1706,7 @@ impl Block for Tree {
             changes_only: false,
             branch_mode: false,
             changes_before_branch: false,
+            icons_enabled,
             message: None,
             finder: None,
             latest_generation: Arc::new(AtomicU64::new(0)),
@@ -1904,6 +2016,7 @@ impl Drop for Tree {
 mod tests {
     use super::*;
     use crate::git::StatusEntry;
+    use rex_block::ratatui::layout::Rect;
     use std::collections::BTreeMap;
 
     #[test]
@@ -1912,9 +2025,18 @@ mod tests {
             serde_json::from_value(json!({"root": "/tmp", "runtime_dir": "/run/rt"})).unwrap();
         assert_eq!(options.root.as_deref(), Some("/tmp"));
         assert_eq!(options.runtime_dir.as_deref(), Some("/run/rt"));
+        assert!(options.icons);
         let empty: TreeOptions = serde_json::from_value(json!({})).unwrap();
         assert!(empty.root.is_none());
+        assert!(empty.icons);
+        assert!(TreeOptions::default().icons);
+        let off: TreeOptions = serde_json::from_value(json!({"icons": false})).unwrap();
+        assert!(!off.icons);
+        let on: TreeOptions = serde_json::from_value(json!({"icons": true})).unwrap();
+        assert!(on.icons);
+        assert!(serde_json::from_value::<TreeOptions>(json!({"icons": "yes"})).is_err());
         assert!(serde_json::from_value::<TreeOptions>(json!({"bogus": 1})).is_err());
+        assert!(serde_json::from_value::<TreeOptions>(json!({"icons": false, "bogus": 1})).is_err());
     }
 
     #[test]
@@ -1930,6 +2052,14 @@ mod tests {
             .as_str()
             .unwrap_or_default();
         assert!(runtime_description.contains("ignored"));
+        assert_eq!(
+            json["flavors"][0]["options_schema"]["properties"]["icons"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            json["flavors"][0]["options_schema"]["properties"]["icons"]["default"],
+            true
+        );
         for method in [
             "open",
             "selected",
@@ -2095,6 +2225,7 @@ mod tests {
             changes_only: false,
             branch_mode: false,
             changes_before_branch: false,
+            icons_enabled: true,
             message: None,
             finder: None,
             latest_generation: Arc::new(AtomicU64::new(0)),
@@ -2154,6 +2285,7 @@ mod tests {
             changes_only: false,
             branch_mode: false,
             changes_before_branch: false,
+            icons_enabled: true,
             message: None,
             finder: Some(Finder::default()),
             latest_generation: Arc::new(AtomicU64::new(0)),
@@ -2222,6 +2354,7 @@ mod tests {
             changes_only: false,
             branch_mode: true,
             changes_before_branch: false,
+            icons_enabled: true,
             message: None,
             finder: None,
             latest_generation: Arc::new(AtomicU64::new(0)),
@@ -2275,6 +2408,7 @@ mod tests {
             changes_only: false,
             branch_mode,
             changes_before_branch: false,
+            icons_enabled: true,
             message: None,
             finder: None,
             latest_generation: Arc::new(AtomicU64::new(0)),
@@ -2405,5 +2539,301 @@ mod tests {
         assert_eq!(tree.message, None);
         let request = tree.open_selected_request(true).unwrap();
         assert_eq!(request.path.as_deref(), Some("/repo/kept.txt"));
+    }
+
+    fn draw_row_buffer(tree: &Tree, row: &TreeRow, selected: bool, width: u16) -> Buffer {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, width, 1));
+        tree.draw_row(&mut buffer, 0, row, selected);
+        buffer
+    }
+
+    fn file_row(path: &str, name: &str, depth: usize) -> TreeRow {
+        TreeRow {
+            path: path.into(),
+            name: name.into(),
+            kind: "file".into(),
+            depth,
+            expanded: false,
+            deleted: false,
+        }
+    }
+
+    fn dir_row(path: &str, name: &str, depth: usize, expanded: bool) -> TreeRow {
+        TreeRow {
+            path: path.into(),
+            name: name.into(),
+            kind: "directory".into(),
+            depth,
+            expanded,
+            deleted: false,
+        }
+    }
+
+    #[test]
+    fn renders_file_icons_and_respects_icons_option() {
+        let row = file_row("/repo/main.rs", "main.rs", 0);
+        let (glyph, rgb) = icons::icon_for("main.rs", false, false).unwrap();
+        let mut tree = sample_repo_tree(false, vec![row.clone()], None, BTreeMap::new());
+        let on = draw_row_buffer(&tree, &row, false, 24);
+        assert_eq!(
+            rex_block::screen::text(&on)[0],
+            format!("   {glyph} main.rs")
+        );
+        let icon_cell = on.cell((3, 0)).unwrap();
+        assert_eq!(icon_cell.symbol(), glyph);
+        assert_eq!(icon_cell.fg, Color::Rgb(rgb.0, rgb.1, rgb.2));
+        assert!(!icon_cell.modifier.contains(Modifier::REVERSED));
+        assert_eq!(on.cell((5, 0)).unwrap().symbol(), "m");
+
+        tree.icons_enabled = false;
+        let off = draw_row_buffer(&tree, &row, false, 24);
+        assert_eq!(rex_block::screen::text(&off)[0], "   main.rs");
+        assert_eq!(off.cell((3, 0)).unwrap().symbol(), "m");
+    }
+
+    #[test]
+    fn renders_folder_icons_for_closed_open_and_nested_rows() {
+        let closed = dir_row("/repo/src", "src", 0, false);
+        let open = dir_row("/repo/src", "src", 0, true);
+        let nested = file_row("/repo/src/lib.rs", "lib.rs", 1);
+        let tree = sample_repo_tree(
+            false,
+            vec![closed.clone(), open.clone(), nested.clone()],
+            None,
+            BTreeMap::new(),
+        );
+        let (closed_glyph, closed_rgb) = icons::icon_for("src", true, false).unwrap();
+        let (open_glyph, open_rgb) = icons::icon_for("src", true, true).unwrap();
+        assert_ne!(closed_glyph, open_glyph);
+
+        let closed_buf = draw_row_buffer(&tree, &closed, false, 24);
+        assert_eq!(
+            rex_block::screen::text(&closed_buf)[0],
+            format!(" ▸ {closed_glyph} src/")
+        );
+        let closed_cell = closed_buf.cell((3, 0)).unwrap();
+        assert_eq!(closed_cell.symbol(), closed_glyph);
+        assert_eq!(
+            closed_cell.fg,
+            Color::Rgb(closed_rgb.0, closed_rgb.1, closed_rgb.2)
+        );
+
+        let open_buf = draw_row_buffer(&tree, &open, false, 24);
+        assert_eq!(
+            rex_block::screen::text(&open_buf)[0],
+            format!(" ▾ {open_glyph} src/")
+        );
+        let open_cell = open_buf.cell((3, 0)).unwrap();
+        assert_eq!(open_cell.symbol(), open_glyph);
+        assert_eq!(
+            open_cell.fg,
+            Color::Rgb(open_rgb.0, open_rgb.1, open_rgb.2)
+        );
+
+        let (file_glyph, _) = icons::icon_for("lib.rs", false, false).unwrap();
+        let nested_buf = draw_row_buffer(&tree, &nested, false, 30);
+        assert_eq!(
+            rex_block::screen::text(&nested_buf)[0],
+            format!("     {file_glyph} lib.rs")
+        );
+        assert_eq!(nested_buf.cell((5, 0)).unwrap().symbol(), file_glyph);
+    }
+
+    #[test]
+    fn selected_and_status_rows_keep_icon_rgb_and_selection_modifiers() {
+        let row = file_row("/repo/main.rs", "main.rs", 0);
+        let (glyph, rgb) = icons::icon_for("main.rs", false, false).unwrap();
+        let files = BTreeMap::from([(
+            "main.rs".into(),
+            StatusEntry {
+                kind: StatusKind::Modified,
+                code: " M".into(),
+            },
+        )]);
+        let tree = sample_repo_tree(false, vec![row.clone()], None, files);
+
+        let plain = draw_row_buffer(&tree, &row, false, 24);
+        let line = &rex_block::screen::text(&plain)[0];
+        assert!(line.starts_with(&format!("   {glyph} main.rs")), "{line:?}");
+        assert!(line.ends_with('M'), "{line:?}");
+        let icon = plain.cell((3, 0)).unwrap();
+        assert_eq!(icon.fg, Color::Rgb(rgb.0, rgb.1, rgb.2));
+        assert!(!icon.modifier.contains(Modifier::REVERSED));
+        let name = plain.cell((5, 0)).unwrap();
+        assert_eq!(name.fg, Color::Yellow);
+        let code = plain.cell((22, 0)).unwrap();
+        assert_eq!(code.symbol(), "M");
+        assert_eq!(code.fg, Color::Yellow);
+
+        let selected = draw_row_buffer(&tree, &row, true, 24);
+        let icon = selected.cell((3, 0)).unwrap();
+        assert_eq!(icon.fg, Color::Rgb(rgb.0, rgb.1, rgb.2));
+        assert!(
+            icon.modifier
+                .contains(Modifier::REVERSED | Modifier::BOLD)
+        );
+        let name = selected.cell((5, 0)).unwrap();
+        assert_eq!(name.fg, Color::Yellow);
+        assert!(
+            name.modifier
+                .contains(Modifier::REVERSED | Modifier::BOLD)
+        );
+    }
+
+    #[test]
+    fn renders_dockerfile_prefix_and_case_sensitive_fallback() {
+        let docker_glyph = icons::icon_for("Dockerfile", false, false).unwrap().0;
+        let tree = sample_repo_tree(false, Vec::new(), None, BTreeMap::new());
+        for name in ["Dockerfile", "Dockerfile.dev", "Dockerfile.prod"] {
+            let row = file_row(&format!("/repo/{name}"), name, 0);
+            let buffer = draw_row_buffer(&tree, &row, false, 30);
+            let icon = buffer.cell((3, 0)).unwrap();
+            assert_eq!(icon.symbol(), docker_glyph, "{name}");
+            assert_eq!(icon.fg, Color::Rgb(47, 150, 216), "{name}");
+        }
+        for name in ["dockerfile", "dockerfile.dev"] {
+            let row = file_row(&format!("/repo/{name}"), name, 0);
+            let buffer = draw_row_buffer(&tree, &row, false, 30);
+            let icon = buffer.cell((3, 0)).unwrap();
+            assert_ne!(icon.symbol(), docker_glyph, "{name}");
+            assert_eq!(icon.fg, Color::Rgb(140, 140, 140), "{name}");
+        }
+    }
+
+    #[test]
+    fn finder_icons_shift_highlights_and_preserve_selection() {
+        let dir = dir_row("/repo/src", "src", 0, false);
+        let file = file_row("/repo/src/main.rs", "main.rs", 1);
+        let mut tree = sample_repo_tree(false, vec![dir, file], None, BTreeMap::new());
+        tree.finder = Some(Finder {
+            query: "main".into(),
+            selected: 0,
+        });
+        let hits = tree.finder_hits();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].positions, vec![4, 5, 6, 7]);
+
+        let (glyph, rgb) = icons::icon_for("main.rs", false, false).unwrap();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 30, 7));
+        tree.draw_finder(&mut buffer);
+        let lines = rex_block::screen::text(&buffer);
+        assert_eq!(lines[2], format!(" {glyph} src/main.rs"));
+        let icon = buffer.cell((1, 2)).unwrap();
+        assert_eq!(icon.symbol(), glyph);
+        assert_eq!(icon.fg, Color::Rgb(rgb.0, rgb.1, rgb.2));
+        assert!(icon.modifier.contains(Modifier::REVERSED | Modifier::BOLD));
+
+        // Highlight positions start after the leading space, icon and spacer.
+        for x in 7..=10u16 {
+            let cell = buffer.cell((x, 2)).unwrap();
+            assert!(cell.modifier.contains(Modifier::UNDERLINED), "x={x}");
+            assert!(
+                cell.modifier
+                    .contains(Modifier::REVERSED | Modifier::BOLD),
+                "x={x}"
+            );
+        }
+        let slash = buffer.cell((6, 2)).unwrap();
+        assert_eq!(slash.symbol(), "/");
+        assert!(!slash.modifier.contains(Modifier::UNDERLINED));
+        assert!(
+            slash
+                .modifier
+                .contains(Modifier::REVERSED | Modifier::BOLD)
+        );
+
+        tree.icons_enabled = false;
+        let mut off = Buffer::empty(Rect::new(0, 0, 30, 7));
+        tree.draw_finder(&mut off);
+        let lines = rex_block::screen::text(&off);
+        assert_eq!(lines[2], " src/main.rs");
+        for x in 5..=8u16 {
+            assert!(
+                off.cell((x, 2))
+                    .unwrap()
+                    .modifier
+                    .contains(Modifier::UNDERLINED),
+                "x={x}"
+            );
+        }
+        assert!(
+            !off.cell((4, 2))
+                .unwrap()
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
+    }
+
+    #[test]
+    fn icon_width_reduces_name_room_before_status_code() {
+        let row = file_row(
+            "/repo/abcdefghijklmnop.txt",
+            "abcdefghijklmnop.txt",
+            0,
+        );
+        let (glyph, _) = icons::icon_for("abcdefghijklmnop.txt", false, false).unwrap();
+        let files = BTreeMap::from([(
+            "abcdefghijklmnop.txt".into(),
+            StatusEntry {
+                kind: StatusKind::Modified,
+                code: " M".into(),
+            },
+        )]);
+        let tree = sample_repo_tree(false, vec![row.clone()], None, files);
+        let buffer = draw_row_buffer(&tree, &row, false, 14);
+        let line = &rex_block::screen::text(&buffer)[0];
+        assert_eq!(line, &format!("   {glyph} abcd…  M"));
+        assert_eq!(buffer.cell((3, 0)).unwrap().symbol(), glyph);
+        assert_eq!(buffer.cell((9, 0)).unwrap().symbol(), "…");
+        assert_eq!(buffer.cell((12, 0)).unwrap().symbol(), "M");
+    }
+
+    #[test]
+    fn row_clipping_is_safe_across_widths() {
+        let row = file_row(
+            "/repo/very-long-file-name.rs",
+            "very-long-file-name.rs",
+            0,
+        );
+        let files = BTreeMap::from([(
+            "very-long-file-name.rs".into(),
+            StatusEntry {
+                kind: StatusKind::Modified,
+                code: " M".into(),
+            },
+        )]);
+        let tree = sample_repo_tree(false, vec![row.clone()], None, files);
+        for width in 1..=32u16 {
+            for selected in [false, true] {
+                let buffer = draw_row_buffer(&tree, &row, selected, width);
+                let line = &rex_block::screen::text(&buffer)[0];
+                assert!(
+                    text_width(line) <= width as usize,
+                    "width={width} selected={selected} line={line:?}"
+                );
+                for x in 0..width {
+                    assert!(buffer.cell((x, 0)).is_some());
+                }
+            }
+        }
+        // A narrow row clips the prefix itself rather than overflowing.
+        let no_code = sample_repo_tree(false, vec![row.clone()], None, BTreeMap::new());
+        let three = draw_row_buffer(&no_code, &row, false, 3);
+        assert_eq!(rex_block::screen::text(&three)[0], " …");
+        let five = draw_row_buffer(&no_code, &row, false, 5);
+        let (glyph, _) = icons::icon_for("very-long-file-name.rs", false, false).unwrap();
+        assert_eq!(rex_block::screen::text(&five)[0], format!("   {glyph}"));
+
+        // Display width is used for wide characters too.
+        let wide_row = file_row("/repo/日本語.txt", "日本語.txt", 0);
+        let wide_tree = sample_repo_tree(false, vec![wide_row.clone()], None, BTreeMap::new());
+        for width in 1..=16u16 {
+            let buffer = draw_row_buffer(&wide_tree, &wide_row, false, width);
+            let line = &rex_block::screen::text(&buffer)[0];
+            assert!(
+                text_width(line) <= width as usize,
+                "width={width} line={line:?}"
+            );
+        }
     }
 }

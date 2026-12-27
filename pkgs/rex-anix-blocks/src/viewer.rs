@@ -5,22 +5,27 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use rex_block::ratatui::buffer::Buffer;
 use rex_block::ratatui::style::{Color, Modifier, Style};
-use rex_block::{Block, Cx, Error, Event, Method, Spec};
+use rex_block::{Block, Cx, Error, Event, Method, Picture, Room, Spec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::git::{self, DiffStats};
 use crate::handoff::{self, HandoffOutcome};
+use crate::imaging::{self, Background, Jobs as ImageJobs, ViewSpec};
 use crate::jobs::Jobs;
 use crate::{jobs, layout, log, proc};
 
 mod diff;
 mod highlight;
+mod image_tab;
 mod markdown;
 mod style;
+
+pub use image_tab::{ImageView, ImageViewState};
 
 pub const CREATOR: &str = "com.winona.anix.viewer";
 pub const OPENER_FLAVOR: &str = "com.winona.anix.opener.default";
@@ -35,7 +40,7 @@ pub struct ViewerOptions {
     pub path: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TabState {
     #[serde(default)]
     pub path: String,
@@ -53,6 +58,8 @@ pub struct TabState {
     pub preview: bool,
     #[serde(default)]
     pub diff_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_view: Option<ImageViewState>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -186,6 +193,7 @@ struct Tab {
     diff_base: Option<String>,
     markdown: bool,
     preview: bool,
+    image: Option<image_tab::ImageTab>,
     lines: Vec<String>,
     loaded: bool,
     load_error: Option<String>,
@@ -218,7 +226,8 @@ impl Tab {
         markdown: bool,
         preview: bool,
     ) -> Self {
-        Self {
+        let image_candidate = kind == "image" || image_tab::is_image_path(&path);
+        let mut tab = Self {
             id,
             path,
             name,
@@ -229,6 +238,7 @@ impl Tab {
             diff_base: None,
             markdown,
             preview,
+            image: None,
             lines: Vec::new(),
             loaded: false,
             load_error: None,
@@ -247,7 +257,11 @@ impl Tab {
             handoff_seq: 0,
             load_wanted: 0,
             diff_wanted: 0,
+        };
+        if image_candidate {
+            tab.install_image(ImageView::default(), false, None);
         }
+        tab
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -262,7 +276,7 @@ impl Tab {
         preview: bool,
     ) {
         self.id = id;
-        self.path = path;
+        self.path = path.clone();
         self.name = name;
         self.kind = kind;
         self.scroll = 0;
@@ -271,6 +285,7 @@ impl Tab {
         self.diff_base = None;
         self.markdown = markdown;
         self.preview = preview;
+        self.image = None;
         self.lines.clear();
         self.loaded = false;
         self.load_error = None;
@@ -283,6 +298,38 @@ impl Tab {
         self.handoff_seq = 0;
         self.load_wanted = 0;
         self.clear_diff();
+        if image_tab::is_image_path(&path) {
+            self.install_image(ImageView::default(), false, None);
+        }
+    }
+
+    fn install_image(&mut self, view: ImageView, auto_hidden: bool, room: Option<Room>) {
+        self.kind = "image".to_owned();
+        self.scroll = 0;
+        self.pending_line = None;
+        self.diff = false;
+        self.diff_base = None;
+        self.markdown = false;
+        self.message = None;
+        self.handoff = None;
+        self.handoff_seq = 0;
+        self.lines.clear();
+        self.loaded = false;
+        self.load_error = None;
+        self.truncated = false;
+        self.bytes = 0;
+        self.highlight = None;
+        self.markdown_doc = None;
+        self.load_wanted = 0;
+        self.clear_diff();
+        let mut image = image_tab::ImageTab::new(view);
+        image.auto_hidden = auto_hidden;
+        image.room = room;
+        self.image = Some(image);
+    }
+
+    fn is_image(&self) -> bool {
+        self.image.is_some()
     }
 
     fn clear_diff(&mut self) {
@@ -296,6 +343,13 @@ impl Tab {
     }
 
     fn set_diff_flag(&mut self, on: bool) {
+        if self.is_image() {
+            if self.diff || on {
+                self.diff = false;
+                self.clear_diff();
+            }
+            return;
+        }
         if self.diff == on {
             return;
         }
@@ -304,6 +358,10 @@ impl Tab {
     }
 
     fn set_diff_base(&mut self, base: Option<String>) {
+        if self.is_image() {
+            self.diff_base = None;
+            return;
+        }
         if self.diff_base == base {
             return;
         }
@@ -312,7 +370,7 @@ impl Tab {
     }
 
     fn is_markdown(&self) -> bool {
-        is_markdown_path(&self.path)
+        !self.is_image() && is_markdown_path(&self.path)
     }
 }
 
@@ -334,6 +392,13 @@ pub struct Viewer {
     next_tab_id: u64,
     pending_handoffs: BTreeMap<u64, HandoffTarget>,
     jobs: Jobs,
+    text_jobs_pending: usize,
+    epoch: u64,
+    image_jobs: ImageJobs,
+    next_image_generation: u64,
+    room: Option<Room>,
+    shown: bool,
+    closed: bool,
 }
 
 impl Viewer {
@@ -354,7 +419,9 @@ impl Viewer {
     }
 
     fn content_len_for_tab(tab: &Tab) -> usize {
-        if tab.diff {
+        if tab.is_image() {
+            0
+        } else if tab.diff {
             tab.diff_doc
                 .as_ref()
                 .map(|doc| doc.rows.len())
@@ -374,6 +441,502 @@ impl Viewer {
         self.active_tab()
             .map(Self::content_len_for_tab)
             .unwrap_or(0)
+    }
+
+    fn active_image_index(&self) -> Option<usize> {
+        let index = self.active_index()?;
+        self.tabs.get(index).is_some_and(Tab::is_image).then_some(index)
+    }
+
+    fn auto_hidden_now(&self) -> bool {
+        !self.shown || self.closed
+    }
+
+    /// The desired worker `ViewSpec` for an image tab at the current room.
+    fn desired_image_view(&self, index: usize) -> Option<ViewSpec> {
+        let tab = self.tabs.get(index)?;
+        let img = tab.image.as_ref()?;
+        let room = self.room.or(img.room)?;
+        let layout =
+            image_tab::viewer_layout(room.columns, room.rows, self.tabs.len(), true);
+        let content = layout.content?;
+        if room.cell_width == 0 || room.cell_height == 0 {
+            return None;
+        }
+        let width = u32::from(content.width).saturating_mul(u32::from(room.cell_width));
+        let height = u32::from(content.height).saturating_mul(u32::from(room.cell_height));
+        if width == 0 || height == 0 {
+            return None;
+        }
+        Some(ViewSpec {
+            width,
+            height,
+            zoom: img.view.zoom,
+            center_x: img.view.center_x,
+            center_y: img.view.center_y,
+            angle: img.view.angle,
+            background: Background::Checkerboard,
+        })
+    }
+
+    fn image_should_animate(&self, index: usize) -> bool {
+        if index != self.active || self.auto_hidden_now() {
+            return false;
+        }
+        let Some(img) = self
+            .tabs
+            .get(index)
+            .and_then(|tab| tab.image.as_ref())
+        else {
+            return false;
+        };
+        if img.paused || img.auto_hidden || img.requested.is_some() {
+            return false;
+        }
+        let Some(rendered) = &img.rendered else {
+            return false;
+        };
+        if rendered.frames.len() <= 1 {
+            return false;
+        }
+        self.desired_image_view(index).is_some()
+    }
+
+    fn ensure_image_render(&mut self, index: usize, cx: &mut Cx<'_>, force: bool) {
+        if index != self.active {
+            return;
+        }
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let Some(img) = tab.image.as_ref() else {
+            return;
+        };
+        if tab.path.is_empty() {
+            return;
+        }
+        let path = tab.path.clone();
+        let Some(desired) = self.desired_image_view(index) else {
+            return;
+        };
+        if !force {
+            if let Some(requested) = &img.requested {
+                if requested.view == desired {
+                    return;
+                }
+            } else if img.retry_due.is_none()
+                && img.rendered.is_some()
+                && img.rendered_view == Some(desired)
+                && matches!(img.status, image_tab::ImageStatus::Ready)
+            {
+                return;
+            }
+            if matches!(img.status, image_tab::ImageStatus::Error(_)) {
+                match img.retry_due {
+                    None => return,
+                    Some(due) if due > Instant::now() => return,
+                    Some(_) => {}
+                }
+            }
+        }
+        let candidate = match self.next_image_generation.wrapping_add(1) {
+            0 => 1,
+            generation => generation,
+        };
+        match self.image_jobs.render(cx, candidate, &path, desired) {
+            Some(seq) => {
+                self.next_image_generation = candidate;
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    if let Some(img) = tab.image.as_mut() {
+                        img.generation = candidate;
+                        img.requested = Some(image_tab::ImageRequest {
+                            generation: candidate,
+                            seq,
+                            view: desired,
+                        });
+                        img.retry_due = None;
+                        if img.rendered.is_none() {
+                            img.status = image_tab::ImageStatus::Loading;
+                            img.next_frame_due = None;
+                            tab.loaded = false;
+                            tab.load_error = None;
+                            tab.bytes = 0;
+                        }
+                    }
+                }
+                cx.redraw();
+            }
+            None => {
+                self.next_image_generation = candidate;
+                let message = "image render queue is full".to_owned();
+                let retry_due = Instant::now() + imaging::POLL;
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    let keeps_rendered = tab
+                        .image
+                        .as_ref()
+                        .is_some_and(|img| img.rendered.is_some());
+                    if let Some(img) = tab.image.as_mut() {
+                        img.generation = candidate;
+                        img.requested = None;
+                        img.retry_due = Some(retry_due);
+                        if !keeps_rendered {
+                            img.set_error(message.clone());
+                            img.set_retry(retry_due);
+                        }
+                    }
+                    if !keeps_rendered {
+                        tab.loaded = true;
+                        tab.load_error = Some(message);
+                        tab.bytes = 0;
+                        tab.lines.clear();
+                        tab.highlight = None;
+                        tab.markdown_doc = None;
+                        tab.truncated = false;
+                        tab.scroll = 0;
+                        tab.pending_line = None;
+                    }
+                }
+                cx.redraw();
+            }
+        }
+    }
+
+    /// Pauses image work that is not focused and schedules animation or
+    /// rendering work for the active image tab.
+    fn sync_image_focus(&mut self, cx: &mut Cx<'_>) {
+        let active = self.active_index();
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if let Some(img) = tab.image.as_mut()
+                && Some(index) != active
+            {
+                img.next_frame_due = None;
+            }
+        }
+        let Some(index) = active else {
+            return;
+        };
+        if !self.tabs[index].is_image() {
+            return;
+        }
+        if let Some(room) = self.room
+            && let Some(img) = self.tabs[index].image.as_mut()
+        {
+            img.room = Some(room);
+        }
+        self.ensure_image_render(index, cx, false);
+        let should_animate = self.image_should_animate(index);
+        let now = Instant::now();
+        if let Some(img) = self.tabs[index].image.as_mut() {
+            if should_animate {
+                if img.next_frame_due.is_none() {
+                    img.next_frame_due = Some(now + img.frame_delay());
+                }
+            } else {
+                img.next_frame_due = None;
+            }
+        }
+    }
+
+    fn process_image_retry(&mut self, now: Instant, cx: &mut Cx<'_>) {
+        let Some(index) = self.active_image_index() else {
+            return;
+        };
+        let due = self.tabs[index]
+            .image
+            .as_ref()
+            .and_then(|img| img.retry_due)
+            .is_some_and(|due| due <= now);
+        if !due {
+            return;
+        }
+        if let Some(img) = self.tabs[index].image.as_mut() {
+            img.retry_due = None;
+        }
+        self.ensure_image_render(index, cx, true);
+    }
+
+    fn advance_image_animation(&mut self, now: Instant, cx: &mut Cx<'_>) {
+        let Some(index) = self.active_image_index() else {
+            return;
+        };
+        if !self.image_should_animate(index) {
+            return;
+        }
+        let mut advanced = false;
+        if let Some(img) = self.tabs[index].image.as_mut() {
+            let Some(mut due) = img.next_frame_due else {
+                return;
+            };
+            if due > now {
+                return;
+            }
+            let Some(rendered) = img.rendered.clone() else {
+                return;
+            };
+            let frames = &rendered.frames;
+            let len = frames.len();
+            if len <= 1 {
+                img.next_frame_due = None;
+                return;
+            }
+            let mut frame = img.frame % len;
+            let mut steps = 0usize;
+            while due <= now && steps < 1000 {
+                frame = (frame + 1) % len;
+                let delay = Duration::from_millis(u64::from(frames[frame].delay_ms.max(1)));
+                due = due + delay;
+                steps += 1;
+            }
+            if due <= now {
+                let delay = Duration::from_millis(u64::from(frames[frame].delay_ms.max(1)));
+                due = now + delay;
+            }
+            img.frame = frame;
+            img.next_frame_due = Some(due);
+            advanced = true;
+        }
+        if advanced {
+            cx.redraw();
+        }
+    }
+
+    fn schedule_wake(&mut self, cx: &mut Cx<'_>) {
+        let now = Instant::now();
+        let mut due: Option<Instant> = None;
+        let mut consider = |at: Instant| {
+            due = Some(match due {
+                Some(current) => current.min(at),
+                None => at,
+            });
+        };
+        if self.text_jobs_pending > 0 || self.image_jobs.pending() > 0 {
+            consider(now + imaging::POLL);
+        }
+        if let Some(index) = self.active_image_index()
+            && let Some(img) = self.tabs[index].image.as_ref()
+        {
+            if let Some(retry) = img.retry_due {
+                consider(retry);
+            }
+            if self.image_should_animate(index)
+                && let Some(next) = img.next_frame_due
+            {
+                consider(next);
+            }
+        }
+        if let Some(at) = due {
+            cx.wake_in(at.saturating_duration_since(now));
+        }
+    }
+
+    fn apply_image_outcome(&mut self, outcome: imaging::Outcome, cx: &mut Cx<'_>) {
+        if outcome.epoch != self.epoch {
+            return;
+        }
+        let Some(index) = self.tabs.iter().position(|tab| {
+            tab.image
+                .as_ref()
+                .is_some_and(|img| img.generation == outcome.generation)
+        }) else {
+            return;
+        };
+        let active = index == self.active;
+        match outcome.result {
+            Ok(rendered) => {
+                let view = self.tabs[index].image.as_ref().and_then(|img| {
+                    img.requested
+                        .as_ref()
+                        .filter(|request| {
+                            request.generation == outcome.generation
+                                && request.seq == outcome.seq
+                        })
+                        .map(|request| request.view)
+                });
+                let Some(view) = view else {
+                    return;
+                };
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    let bytes = rendered.meta.bytes as usize;
+                    if let Some(img) = tab.image.as_mut() {
+                        img.set_rendered(rendered, view);
+                    }
+                    tab.loaded = true;
+                    tab.load_error = None;
+                    tab.bytes = bytes;
+                    tab.truncated = false;
+                    tab.lines.clear();
+                    tab.highlight = None;
+                    tab.markdown_doc = None;
+                }
+                if active {
+                    self.emit_file_changed(cx);
+                    cx.redraw();
+                }
+            }
+            Err(error) if error == "superseded" => {
+                if let Some(img) = self.tabs[index].image.as_mut()
+                    && img.generation == outcome.generation
+                    && img.requested.as_ref().is_some_and(|request| {
+                        request.generation == outcome.generation && request.seq == outcome.seq
+                    })
+                {
+                    img.requested = None;
+                }
+            }
+            Err(error) => {
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    if let Some(img) = tab.image.as_mut() {
+                        img.set_error(error.clone());
+                    }
+                    tab.loaded = true;
+                    tab.load_error = Some(error);
+                    tab.bytes = 0;
+                    tab.truncated = false;
+                    tab.lines.clear();
+                    tab.highlight = None;
+                    tab.markdown_doc = None;
+                    tab.scroll = 0;
+                    tab.pending_line = None;
+                }
+                if active {
+                    self.emit_file_changed(cx);
+                    cx.redraw();
+                }
+            }
+        }
+    }
+
+    fn convert_tab_to_image(&mut self, index: usize, view: ImageView, cx: &mut Cx<'_>) {
+        let auto_hidden = self.auto_hidden_now();
+        let room = self.room;
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.install_image(view, auto_hidden, room);
+        }
+        self.ensure_image_render(index, cx, false);
+        self.sync_image_focus(cx);
+    }
+
+    fn reset_image_tab(&mut self, index: usize, cx: &mut Cx<'_>) {
+        let auto_hidden = self.auto_hidden_now();
+        let room = self.room;
+        if let Some(tab) = self.tabs.get_mut(index) {
+            let view = tab
+                .image
+                .as_ref()
+                .map(|img| img.view)
+                .unwrap_or_default();
+            if let Some(img) = tab.image.as_mut() {
+                img.reset(true, auto_hidden, room);
+            } else {
+                tab.install_image(view, auto_hidden, room);
+            }
+            tab.loaded = false;
+            tab.load_error = None;
+            tab.bytes = 0;
+            tab.truncated = false;
+            tab.lines.clear();
+            tab.highlight = None;
+            tab.markdown_doc = None;
+            tab.diff = false;
+            tab.diff_base = None;
+            tab.clear_diff();
+            tab.scroll = 0;
+            tab.pending_line = None;
+            tab.load_wanted = 0;
+        }
+        self.ensure_image_render(index, cx, false);
+        self.sync_image_focus(cx);
+    }
+
+    fn after_image_view_changed(&mut self, index: usize, cx: &mut Cx<'_>) {
+        if let Some(img) = self.tabs[index].image.as_mut() {
+            img.next_frame_due = None;
+        }
+        self.ensure_image_render(index, cx, false);
+        self.sync_image_focus(cx);
+        cx.redraw();
+    }
+
+    fn image_fit(&mut self, cx: &mut Cx<'_>) {
+        let Some(index) = self.active_image_index() else {
+            return;
+        };
+        let changed = self.tabs[index]
+            .image
+            .as_mut()
+            .is_some_and(|img| img.view.fit());
+        if changed {
+            self.after_image_view_changed(index, cx);
+        }
+    }
+
+    fn image_zoom(&mut self, factor: f32, cx: &mut Cx<'_>) {
+        let Some(index) = self.active_image_index() else {
+            return;
+        };
+        let changed = self.tabs[index]
+            .image
+            .as_mut()
+            .is_some_and(|img| img.view.zoom_by(factor));
+        if changed {
+            self.after_image_view_changed(index, cx);
+        }
+    }
+
+    fn image_rotate(&mut self, degrees: u16, cx: &mut Cx<'_>) {
+        let Some(index) = self.active_image_index() else {
+            return;
+        };
+        let changed = self.tabs[index]
+            .image
+            .as_mut()
+            .is_some_and(|img| img.view.rotate(degrees));
+        if changed {
+            self.after_image_view_changed(index, cx);
+        }
+    }
+
+    fn image_pan(&mut self, dx: f32, dy: f32, cx: &mut Cx<'_>) {
+        let Some(index) = self.active_image_index() else {
+            return;
+        };
+        let changed = self.tabs[index]
+            .image
+            .as_mut()
+            .is_some_and(|img| img.view.pan(dx, dy));
+        if changed {
+            self.after_image_view_changed(index, cx);
+        }
+    }
+
+    fn image_toggle_pause(&mut self, cx: &mut Cx<'_>) {
+        let Some(index) = self.active_image_index() else {
+            return;
+        };
+        if let Some(img) = self.tabs[index].image.as_mut() {
+            img.paused = !img.paused;
+            if img.paused {
+                img.next_frame_due = None;
+            } else if !img.auto_hidden && img.requested.is_none() {
+                let delay = img.frame_delay();
+                img.next_frame_due = Some(Instant::now() + delay);
+            }
+        }
+        self.sync_image_focus(cx);
+        cx.redraw();
+    }
+
+    fn update_auto_hidden(&mut self, cx: &mut Cx<'_>) {
+        let hidden = self.auto_hidden_now();
+        for tab in &mut self.tabs {
+            if let Some(img) = tab.image.as_mut() {
+                img.auto_hidden = hidden;
+                if hidden {
+                    img.next_frame_due = None;
+                }
+            }
+        }
+        self.sync_image_focus(cx);
     }
 
     fn apply_pending_line(tab: &mut Tab) {
@@ -485,13 +1048,19 @@ impl Viewer {
         } else {
             self.active as i64
         };
+        let img = tab.and_then(|tab| tab.image.as_ref());
+        let meta = img.and_then(|img| img.meta.as_ref());
+        let loading = tab.is_some_and(|tab| match &tab.image {
+            Some(img) => img.is_loading(),
+            None => !tab.path.is_empty() && !tab.loaded,
+        });
         json!({
             "path": tab.map(|t| t.path.clone()).unwrap_or_default(),
             "name": tab.map(|t| t.name.clone()).unwrap_or_default(),
             "kind": tab.map(|t| t.kind.clone()).unwrap_or_default(),
             "index": tab_index,
             "loaded": tab.is_some_and(|t| t.loaded),
-            "loading": tab.is_some_and(|t| !t.path.is_empty() && !t.loaded),
+            "loading": loading,
             "lines": tab.map(|t| t.lines.len()).unwrap_or(0),
             "scroll": tab.map(|t| t.scroll).unwrap_or(0),
             "diff": tab.is_some_and(|t| t.diff),
@@ -504,6 +1073,20 @@ impl Viewer {
             "preview": tab.is_some_and(|t| t.preview),
             "markdown": tab.is_some_and(|t| t.markdown),
             "is_markdown": tab.is_some_and(Tab::is_markdown),
+            "image": img.is_some(),
+            "width": meta.map(|meta| meta.width).unwrap_or(0),
+            "height": meta.map(|meta| meta.height).unwrap_or(0),
+            "format": meta.map(|meta| meta.format.clone()).unwrap_or_default(),
+            "frames": meta.map(|meta| meta.frames).unwrap_or(0),
+            "animated": meta.is_some_and(|meta| meta.animated),
+            "zoom": img.map(|img| img.view.zoom).unwrap_or(1.0),
+            "angle": img.map(|img| img.view.angle).unwrap_or(0),
+            "center_x": img.map(|img| img.view.center_x).unwrap_or(0.5),
+            "center_y": img.map(|img| img.view.center_y).unwrap_or(0.5),
+            "frame": img.map(|img| img.frame).unwrap_or(0),
+            "paused": img.is_some_and(|img| img.paused),
+            "auto_hidden": img.is_some_and(|img| img.auto_hidden),
+            "rendered": img.is_some_and(|img| img.rendered.is_some()),
             "markdown_lines": tab
                 .and_then(|t| t.markdown_doc.as_ref().map(|doc| doc.lines.len()))
                 .unwrap_or(0),
@@ -539,13 +1122,40 @@ impl Viewer {
         let Some(tab) = self.active_tab() else {
             return;
         };
-        let payload = json!({
+        let mut payload = json!({
             "path": tab.path,
             "loaded": tab.loaded && tab.load_error.is_none(),
             "lines": tab.lines.len(),
             "truncated": tab.truncated,
             "error": tab.load_error.clone().unwrap_or_default(),
         });
+        if let Some(img) = tab.image.as_ref()
+            && let Some(object) = payload.as_object_mut()
+        {
+            let meta = img.meta.as_ref();
+            object.insert("image".into(), Value::Bool(true));
+            object.insert("kind".into(), Value::String("image".into()));
+            object.insert(
+                "width".into(),
+                json!(meta.map(|meta| meta.width).unwrap_or(0)),
+            );
+            object.insert(
+                "height".into(),
+                json!(meta.map(|meta| meta.height).unwrap_or(0)),
+            );
+            object.insert(
+                "format".into(),
+                json!(meta.map(|meta| meta.format.clone()).unwrap_or_default()),
+            );
+            object.insert(
+                "frames".into(),
+                json!(meta.map(|meta| meta.frames).unwrap_or(0)),
+            );
+            object.insert(
+                "animated".into(),
+                json!(meta.is_some_and(|meta| meta.animated)),
+            );
+        }
         cx.emit("file_changed", payload);
     }
 
@@ -568,6 +1178,8 @@ impl Viewer {
                     "preview": tab.preview,
                     "markdown": tab.markdown,
                     "diff": tab.diff,
+                    "image": tab.is_image(),
+                    "kind": tab.kind,
                     "active": index == self.active,
                 })
             })
@@ -579,6 +1191,8 @@ impl Viewer {
             "name": active.map(|tab| tab.name.clone()).unwrap_or_default(),
             "preview": active.is_some_and(|tab| tab.preview),
             "markdown": active.is_some_and(|tab| tab.markdown),
+            "image": active.is_some_and(Tab::is_image),
+            "kind": active.map(|tab| tab.kind.clone()).unwrap_or_default(),
             "tabs": tabs,
         });
         cx.emit("tabs_changed", payload);
@@ -674,7 +1288,7 @@ impl Viewer {
                         .get("kind")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    if !matches!(kind_raw, "" | "file" | "directory") {
+                    if !matches!(kind_raw, "" | "file" | "directory" | "image") {
                         continue;
                     }
                     let force = force_global
@@ -801,7 +1415,9 @@ impl Viewer {
                                 tab.preview = false;
                             }
                             tab.name = item.name.clone();
-                            tab.kind = item.kind.clone();
+                            if !tab.is_image() {
+                                tab.kind = item.kind.clone();
+                            }
                             if let Some(on) = diff_arg {
                                 tab.set_diff_flag(on);
                             }
@@ -854,7 +1470,9 @@ impl Viewer {
                         if self.tabs[index].path == item.path {
                             if let Some(tab) = self.tabs.get_mut(index) {
                                 tab.name = item.name.clone();
-                                tab.kind = item.kind.clone();
+                                if !tab.is_image() {
+                                    tab.kind = item.kind.clone();
+                                }
                                 if let Some(on) = diff_arg {
                                     tab.set_diff_flag(on);
                                 }
@@ -930,10 +1548,18 @@ impl Viewer {
     }
 
     fn ensure_load(&mut self, index: usize, cx: &mut Cx<'_>) {
-        let needs = self
-            .tabs
-            .get(index)
-            .is_some_and(|tab| !tab.loaded && tab.load_wanted == 0);
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if tab.is_image() {
+            self.ensure_image_render(index, cx, false);
+            return;
+        }
+        if image_tab::is_image_path(&tab.path) || tab.kind == "image" {
+            self.convert_tab_to_image(index, ImageView::default(), cx);
+            return;
+        }
+        let needs = !tab.loaded && tab.load_wanted == 0;
         if needs {
             self.request_load(index, cx);
         }
@@ -941,7 +1567,9 @@ impl Viewer {
 
     fn ensure_diff(&mut self, index: usize, cx: &mut Cx<'_>) {
         let needs = self.tabs.get(index).is_some_and(|tab| {
-            tab.diff
+            !tab.is_image()
+                && tab.kind != "image"
+                && tab.diff
                 && tab.diff_text.is_none()
                 && tab.diff_doc.is_none()
                 && tab.diff_error.is_none()
@@ -957,6 +1585,10 @@ impl Viewer {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
+        if tab.is_image() || image_tab::is_image_path(&tab.path) || tab.kind == "image" {
+            self.ensure_load(index, cx);
+            return;
+        }
         if tab.loaded || tab.load_wanted != 0 || tab.path.is_empty() {
             return;
         }
@@ -989,6 +1621,7 @@ impl Viewer {
         });
         match started {
             Some(seq) => {
+                self.text_jobs_pending = self.text_jobs_pending.saturating_add(1);
                 if let Some(tab) = self.tabs.get_mut(index) {
                     tab.load_wanted = seq;
                 }
@@ -1021,6 +1654,7 @@ impl Viewer {
             .start(cx, "viewer_diff", move || load_diff(&path, base.as_deref()));
         match started {
             Some(seq) => {
+                self.text_jobs_pending = self.text_jobs_pending.saturating_add(1);
                 if let Some(tab) = self.tabs.get_mut(index) {
                     tab.diff_wanted = seq;
                 }
@@ -1038,6 +1672,12 @@ impl Viewer {
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
+        if tab.is_image() || tab.kind == "image" {
+            tab.diff = false;
+            tab.clear_diff();
+            cx.redraw();
+            return;
+        }
         tab.diff = on;
         tab.clear_diff();
         if on {
@@ -1050,6 +1690,9 @@ impl Viewer {
         let Some(index) = self.active_index() else {
             return;
         };
+        if self.tabs[index].is_image() {
+            return;
+        }
         let on = !self.tabs[index].diff;
         self.set_diff(index, on, cx);
     }
@@ -1075,6 +1718,20 @@ impl Viewer {
         let Some(index) = self.active_index() else {
             return;
         };
+        let path = self.tabs[index].path.clone();
+        if image_tab::is_image_path(&path) || self.tabs[index].kind == "image" {
+            self.reset_image_tab(index, cx);
+            cx.redraw();
+            return;
+        }
+        // A saved or previously detected image tab whose path no longer looks
+        // like an image is re-detected as text on reload.
+        if self.tabs[index].is_image() {
+            if let Some(tab) = self.tabs.get_mut(index) {
+                tab.image = None;
+                tab.kind = normalize_kind("", &path);
+            }
+        }
         let diff_on = self.tabs[index].diff;
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.loaded = false;
@@ -1093,6 +1750,7 @@ impl Viewer {
         if diff_on {
             self.request_diff(index, cx);
         }
+        self.sync_image_focus(cx);
         cx.redraw();
     }
 
@@ -1114,6 +1772,22 @@ impl Viewer {
         self.active = index;
         if changed {
             self.sync_active_status();
+            let active = self.active;
+            let now = Instant::now();
+            for (i, tab) in self.tabs.iter_mut().enumerate() {
+                if let Some(img) = tab.image.as_mut() {
+                    if i != active {
+                        img.next_frame_due = None;
+                    } else if !img.paused
+                        && !img.auto_hidden
+                        && img.requested.is_none()
+                        && img.rendered.as_ref().is_some_and(|r| r.frames.len() > 1)
+                    {
+                        let delay = img.frame_delay();
+                        img.next_frame_due = Some(now + delay);
+                    }
+                }
+            }
         }
         true
     }
@@ -1129,6 +1803,7 @@ impl Viewer {
         }
         self.ensure_load(index, cx);
         self.ensure_diff(index, cx);
+        self.sync_image_focus(cx);
         self.emit_tabs_changed(cx);
         if changed || self.tabs[index].loaded {
             self.emit_file_changed(cx);
@@ -1150,11 +1825,14 @@ impl Viewer {
             tab.message = None;
         }
         self.message = None;
-        self.jobs.start(cx, "viewer_open_opener", move || {
+        let started = self.jobs.start(cx, "viewer_open_opener", move || {
             let items = json!([layout::file_item(&path, Some(&name))]);
             proc::open_items(&session_id, &opener, OPENER_FLAVOR, &items)?;
             Ok(json!({}))
         });
+        if started.is_some() {
+            self.text_jobs_pending = self.text_jobs_pending.saturating_add(1);
+        }
     }
 
     fn force_diff_on(&mut self, index: usize) -> bool {
@@ -1232,6 +1910,9 @@ impl Viewer {
             return Err(Error::bad_request("no file is open"));
         };
         let tab = &self.tabs[index];
+        if tab.is_image() {
+            return Err(Error::bad_request("image tabs have no text diff"));
+        }
         let path = tab.path.clone();
         let title = if tab.name.is_empty() {
             layout::basename(&path)
@@ -1264,6 +1945,7 @@ impl Viewer {
         });
         match started {
             Some(seq) => {
+                self.text_jobs_pending = self.text_jobs_pending.saturating_add(1);
                 self.pending_handoffs.insert(seq, target);
                 if let Some(tab) = self.tabs.get_mut(index) {
                     tab.message = None;
@@ -1573,13 +2255,17 @@ impl Block for Viewer {
         Spec::new(
             CREATOR,
             "Viewer",
-            "Read text files in tabs with markdown preview, syntax highlighting, and git diffs.",
+            "Read text files and images in tabs with markdown preview, syntax highlighting, and git diffs.",
         )
         .options(json!({
             "root": {"type": "string", "description": "Base directory for relative paths."},
             "path": {"type": "string", "description": "File to open first."},
         }))
-        .open(json!([{"types": ["text/*"], "rank": "default", "many": true}]))
+        .open(json!([
+            {"types": ["text/*"], "rank": "default", "many": true},
+            {"types": ["image/*"], "rank": "default", "many": true}
+        ]))
+        .closing()
         .method(
             Method::new(
                 "open",
@@ -1632,6 +2318,13 @@ impl Block for Viewer {
                 "lines": {"type": "integer"},
                 "truncated": {"type": "boolean"},
                 "error": {"type": "string"},
+                "image": {"type": "boolean"},
+                "kind": {"type": "string"},
+                "width": {"type": "integer"},
+                "height": {"type": "integer"},
+                "format": {"type": "string"},
+                "frames": {"type": "integer"},
+                "animated": {"type": "boolean"},
             }),
         )
         .event(
@@ -1655,6 +2348,8 @@ impl Block for Viewer {
                 "name": {"type": "string"},
                 "preview": {"type": "boolean"},
                 "markdown": {"type": "boolean"},
+                "image": {"type": "boolean"},
+                "kind": {"type": "string"},
                 "tabs": {"type": "array"},
             }),
         )
@@ -1675,32 +2370,45 @@ impl Block for Viewer {
         } = saved.unwrap_or_default();
         let id = cx.id().to_owned();
         jobs::register(&id);
+        let epoch = imaging::register(&id);
         let mut tabs = Vec::new();
         let mut next_id = 0u64;
         let resolved_root = root.clone();
         for state in saved_tabs {
-            if state.path.trim().is_empty() {
+            let TabState {
+                path: tab_path,
+                name: tab_name,
+                kind: tab_kind,
+                scroll,
+                diff,
+                markdown,
+                preview,
+                diff_base,
+                image_view,
+            } = state;
+            if tab_path.trim().is_empty() {
                 continue;
             }
             next_id = next_id.wrapping_add(1);
-            let resolved = resolve_path(resolved_root.as_deref(), &state.path);
-            let name = if state.name.trim().is_empty() {
+            let resolved = resolve_path(resolved_root.as_deref(), &tab_path);
+            let name = if tab_name.trim().is_empty() {
                 layout::basename(&resolved)
             } else {
-                state.name
+                tab_name
             };
-            let kind = normalize_kind(&state.kind, &resolved);
+            let kind = normalize_kind(&tab_kind, &resolved);
             let mut tab = Tab::fresh(
-                next_id,
-                resolved,
-                name,
-                kind,
-                state.scroll,
-                state.diff,
-                state.markdown,
-                state.preview,
+                next_id, resolved, name, kind, scroll, diff, markdown, preview,
             );
-            tab.diff_base = state.diff_base;
+            if !tab.is_image() {
+                tab.diff_base = diff_base;
+            }
+            if tab.is_image()
+                && let Some(view) = image_view
+                && let Some(image) = tab.image.as_mut()
+            {
+                image.view = ImageView::from(view);
+            }
             tabs.push(tab);
         }
         if tabs.is_empty()
@@ -1738,13 +2446,22 @@ impl Block for Viewer {
             next_tab_id: next_id,
             pending_handoffs: BTreeMap::new(),
             jobs: Jobs::default(),
+            text_jobs_pending: 0,
+            epoch,
+            image_jobs: ImageJobs::new(epoch),
+            next_image_generation: 0,
+            room: None,
+            shown: true,
+            closed: false,
         };
         if let Some(index) = viewer.active_index() {
             viewer.ensure_load(index, cx);
-            if viewer.tabs[index].diff {
+            if viewer.tabs[index].diff && !viewer.tabs[index].is_image() {
                 viewer.ensure_diff(index, cx);
             }
         }
+        viewer.sync_image_focus(cx);
+        viewer.schedule_wake(cx);
         Ok(viewer)
     }
 
@@ -1766,6 +2483,7 @@ impl Block for Viewer {
                     markdown: tab.markdown,
                     preview: tab.preview,
                     diff_base: tab.diff_base.clone(),
+                    image_view: tab.image.as_ref().map(|img| ImageViewState::from(img.view)),
                 })
                 .collect(),
             active_tab: if self.tabs.is_empty() { 0 } else { self.active },
@@ -1773,12 +2491,122 @@ impl Block for Viewer {
     }
 
     fn draw(&self, buffer: &mut Buffer) {
+        self.draw_impl(buffer, false, self.room);
+    }
+
+    fn draw_room(&self, buffer: &mut Buffer, room: Room) {
+        self.draw_impl(buffer, false, Some(room));
+    }
+
+    fn draw_screen(&self, buffer: &mut Buffer) {
+        self.draw_impl(buffer, true, self.room);
+    }
+
+    /// The rendered pixels come from the latest `resized` room; the placement
+    /// area is fitted to the aspect of this room's content rect.
+    fn picture(&self, room: Room) -> Option<Picture> {
+        let tab = self.active_tab()?;
+        let img = tab.image.as_ref()?;
+        if !matches!(img.status, image_tab::ImageStatus::Ready) {
+            return None;
+        }
+        let frame = img.current_frame()?;
+        let layout = image_tab::viewer_layout(room.columns, room.rows, self.tabs.len(), true);
+        let content = layout.content?;
+        let area = image_tab::fit_picture_area(
+            content,
+            room.cell_width,
+            room.cell_height,
+            frame.width,
+            frame.height,
+        )?;
+        Some(Picture::from_rgb(
+            area,
+            frame.width,
+            frame.height,
+            frame.rgb.clone(),
+        ))
+    }
+
+    fn resized(&mut self, room: Room, cx: &mut Cx<'_>) {
+        self.room = Some(room);
+        for tab in &mut self.tabs {
+            if let Some(img) = tab.image.as_mut() {
+                img.room = Some(room);
+            }
+        }
+        self.sync_image_focus(cx);
+        self.schedule_wake(cx);
+    }
+
+    fn call(&mut self, method: &str, args: Value, cx: &mut Cx<'_>) -> Result<Value, Error> {
+        let result = self.call_inner(method, args, cx);
+        self.schedule_wake(cx);
+        result
+    }
+
+    fn wake(&mut self, cx: &mut Cx<'_>) {
+        let now = Instant::now();
+        let results = jobs::take_results(&self.id);
+        for result in results {
+            self.jobs.finish();
+            self.text_jobs_pending = self.text_jobs_pending.saturating_sub(1);
+            match result.tag {
+                "viewer_load" => self.apply_load(result, cx),
+                "viewer_diff" => self.apply_diff(result, cx),
+                "viewer_handoff" => self.apply_handoff(result, cx),
+                "viewer_open_opener" => match result.result {
+                    Ok(_) => {
+                        if self.message.take().is_some() {
+                            cx.redraw();
+                        }
+                    }
+                    Err(error) => {
+                        log::line(&format!("{}: open opener: {error}", self.id));
+                        self.message = Some(format!(
+                            "open failed: {}",
+                            proc::truncate_chars(&error, 120)
+                        ));
+                        cx.redraw();
+                    }
+                },
+                _ => {}
+            }
+        }
+        let outcomes = imaging::take_results(&self.id, self.epoch);
+        for outcome in outcomes {
+            self.image_jobs.finish();
+            self.apply_image_outcome(outcome, cx);
+        }
+        self.process_image_retry(now, cx);
+        self.sync_image_focus(cx);
+        self.advance_image_animation(now, cx);
+        self.schedule_wake(cx);
+    }
+
+    fn event(&mut self, event: Event, cx: &mut Cx<'_>) {
+        self.handle_event(event, cx);
+        self.schedule_wake(cx);
+    }
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        jobs::unregister(&self.id);
+        imaging::unregister(&self.id);
+    }
+}
+
+impl Viewer {
+    fn draw_impl(&self, buffer: &mut Buffer, screen: bool, terminal_room: Option<Room>) {
         let area = buffer.area;
         if area.height == 0 {
             return;
         }
         let tab_count = self.tabs.len();
-        let show_tabbar = tab_count > 1 && area.height > 1;
+        let active_is_image = self.active_tab().is_some_and(Tab::is_image);
+        let layout = image_tab::viewer_layout(area.width, area.height, tab_count, active_is_image);
+        let show_tabbar = layout.show_tabbar;
         let mut header = match self.active_tab() {
             Some(tab) => {
                 let mut header = format!(" Viewer  {}", tab.name);
@@ -1788,32 +2616,52 @@ impl Block for Viewer {
                 if tab_count > 1 {
                     header.push_str(&format!("  {}/{}", self.active + 1, tab_count));
                 }
-                if tab.is_markdown() {
-                    if tab.markdown {
-                        header.push_str("  [markdown]");
+                if let Some(img) = &tab.image {
+                    if let Some(meta) = &img.meta {
+                        header.push_str(&format!(
+                            "  [image {} {}x{}",
+                            meta.format, meta.width, meta.height
+                        ));
+                        if meta.frames > 1 {
+                            header.push_str(&format!(", {} frames", meta.frames));
+                        }
+                        if meta.animated {
+                            header.push_str(" animated");
+                        }
+                        header.push(']');
+                    } else if img.error().is_some() {
+                        header.push_str("  [image error]");
                     } else {
-                        header.push_str("  [markdown source]");
+                        header.push_str("  [image loading…]");
                     }
-                }
-                if !tab.loaded && tab.load_error.is_none() {
-                    header.push_str("  (loading…)");
-                }
-                if tab.truncated {
-                    header.push_str("  (truncated)");
-                }
-                if tab.diff {
-                    header.push_str("  [diff");
-                    if tab.diff_loading {
-                        header.push_str(" loading…");
-                    } else if let Some(stats) = tab.diff_stats {
-                        header.push_str(&format!(" +{} -{}", stats.added, stats.removed));
-                    } else if tab.diff_error.is_some() {
-                        header.push_str(" error");
+                } else {
+                    if tab.is_markdown() {
+                        if tab.markdown {
+                            header.push_str("  [markdown]");
+                        } else {
+                            header.push_str("  [markdown source]");
+                        }
                     }
-                    if tab.diff_truncated {
-                        header.push_str(" truncated");
+                    if !tab.loaded && tab.load_error.is_none() {
+                        header.push_str("  (loading…)");
                     }
-                    header.push(']');
+                    if tab.truncated {
+                        header.push_str("  (truncated)");
+                    }
+                    if tab.diff {
+                        header.push_str("  [diff");
+                        if tab.diff_loading {
+                            header.push_str(" loading…");
+                        } else if let Some(stats) = tab.diff_stats {
+                            header.push_str(&format!(" +{} -{}", stats.added, stats.removed));
+                        } else if tab.diff_error.is_some() {
+                            header.push_str(" error");
+                        }
+                        if tab.diff_truncated {
+                            header.push_str(" truncated");
+                        }
+                        header.push(']');
+                    }
                 }
                 header
             }
@@ -1849,7 +2697,41 @@ impl Block for Viewer {
                 }
             }
         }
-        let content_start = if show_tabbar { 2u16 } else { 1u16 };
+        let content_start = layout.content_start;
+
+        if let Some(tab) = self.active_tab()
+            && let Some(img) = &tab.image
+        {
+            if let Some(y) = layout.status_y
+                && y < area.height
+            {
+                let status = img.status_line();
+                buffer.set_stringn(
+                    0,
+                    y,
+                    &status,
+                    usize::from(area.width),
+                    Style::default().add_modifier(Modifier::DIM),
+                );
+            }
+            let Some(content) = layout.content else {
+                return;
+            };
+            let ready = matches!(img.status, image_tab::ImageStatus::Ready)
+                && terminal_room
+                    .or(self.room)
+                    .or(img.room)
+                    .is_some_and(|room| room.cell_width > 0 && room.cell_height > 0)
+                && img.current_frame().is_some();
+            if ready && !screen {
+                // The terminal paints the Picture behind these cells. Leave them
+                // with the default style and no background.
+                return;
+            }
+            draw_image_fallback(buffer, content, tab, img, screen);
+            return;
+        }
+
         if area.height <= content_start {
             return;
         }
@@ -2039,7 +2921,12 @@ impl Block for Viewer {
         }
     }
 
-    fn call(&mut self, method: &str, args: Value, cx: &mut Cx<'_>) -> Result<Value, Error> {
+    fn call_inner(
+        &mut self,
+        method: &str,
+        args: Value,
+        cx: &mut Cx<'_>,
+    ) -> Result<Value, Error> {
         match method {
             "open" => {
                 let Some(index) = self.apply_open(&args)? else {
@@ -2053,6 +2940,7 @@ impl Block for Viewer {
                 self.handoff = None;
                 self.ensure_load(index, cx);
                 self.ensure_diff(index, cx);
+                self.sync_image_focus(cx);
                 self.emit_tabs_changed(cx);
                 if self.tabs.get(index).is_some_and(|tab| tab.loaded) {
                     self.emit_file_changed(cx);
@@ -2115,97 +3003,213 @@ impl Block for Viewer {
         }
     }
 
-    fn event(&mut self, event: Event, cx: &mut Cx<'_>) {
-        let Event::Key(key) = event else {
-            return;
-        };
-        if !key.is_down() {
-            return;
-        }
-        let name = key.name();
-        if name.len() == 1
-            && let Some(digit) = name
-                .chars()
-                .next()
-                .and_then(|ch| ch.to_digit(10))
-                .filter(|digit| (1..=9).contains(digit))
-        {
-            let index = digit as usize - 1;
-            if index < self.tabs.len() {
-                self.select_and_emit(index, cx);
+    fn handle_event(&mut self, event: Event, cx: &mut Cx<'_>) {
+        match event {
+            Event::Shown(shown) => {
+                self.shown = shown;
+                self.update_auto_hidden(cx);
+                cx.redraw();
+                return;
             }
-            return;
-        }
-        match name.as_str() {
-            "j" | "arrow_down" => self.scroll_by(1, cx),
-            "k" | "arrow_up" => self.scroll_by(-1, cx),
-            "page_down" | "space" | " " => self.scroll_by(10, cx),
-            "page_up" => self.scroll_by(-10, cx),
-            "g" | "home" => self.scroll_to(0, cx),
-            "G" | "end" => {
-                let target = self.content_len().saturating_sub(1);
-                self.scroll_to(target, cx);
+            Event::Closed(closed) => {
+                self.closed = closed;
+                self.update_auto_hidden(cx);
+                cx.redraw();
+                return;
             }
-            "d" => self.toggle_diff(cx),
-            "D" | "shift+d" | "shift+key_d" => {
-                let _ = self.queue_handoff(cx);
-            }
-            "m" => self.toggle_markdown(cx),
-            "e" | "enter" => self.open_in_opener(cx),
-            "r" => self.reload_active(cx),
-            "]" | "tab" => {
-                if let Some(index) = self.step_index(1) {
-                    self.select_and_emit(index, cx);
+            Event::Key(key) => {
+                if !key.is_down() {
+                    return;
+                }
+                let name = key.name();
+                if name.len() == 1
+                    && let Some(digit) = name
+                        .chars()
+                        .next()
+                        .and_then(|ch| ch.to_digit(10))
+                        .filter(|digit| (1..=9).contains(digit))
+                {
+                    let index = digit as usize - 1;
+                    if index < self.tabs.len() {
+                        self.select_and_emit(index, cx);
+                    }
+                    return;
+                }
+                match name.as_str() {
+                    "e" | "enter" => {
+                        self.open_in_opener(cx);
+                        return;
+                    }
+                    "]" | "tab" => {
+                        if let Some(index) = self.step_index(1) {
+                            self.select_and_emit(index, cx);
+                        }
+                        return;
+                    }
+                    "[" | "shift+tab" => {
+                        if let Some(index) = self.step_index(-1) {
+                            self.select_and_emit(index, cx);
+                        }
+                        return;
+                    }
+                    "}" => {
+                        if let Some(index) = self.tabs.len().checked_sub(1) {
+                            self.select_and_emit(index, cx);
+                        }
+                        return;
+                    }
+                    "{" => {
+                        self.select_and_emit(0, cx);
+                        return;
+                    }
+                    _ => {}
+                }
+                if self.active_index().is_some_and(|index| self.tabs[index].is_image()) {
+                    match name.as_str() {
+                        "f" => self.image_fit(cx),
+                        "+" | "=" => self.image_zoom(image_tab::ZOOM_STEP, cx),
+                        "-" | "_" => self.image_zoom(1.0 / image_tab::ZOOM_STEP, cx),
+                        "r" => self.image_rotate(90, cx),
+                        "R" | "shift+r" | "shift+key_r" => self.image_rotate(270, cx),
+                        "arrow_left" | "h" => self.image_pan(-1.0, 0.0, cx),
+                        "arrow_right" | "l" => self.image_pan(1.0, 0.0, cx),
+                        "arrow_up" | "k" => self.image_pan(0.0, -1.0, cx),
+                        "arrow_down" | "j" => self.image_pan(0.0, 1.0, cx),
+                        "space" | " " => self.image_toggle_pause(cx),
+                        "ctrl+key_r" | "ctrl+r" => self.reload_active(cx),
+                        _ => {}
+                    }
+                    return;
+                }
+                match name.as_str() {
+                    "j" | "arrow_down" => self.scroll_by(1, cx),
+                    "k" | "arrow_up" => self.scroll_by(-1, cx),
+                    "page_down" | "space" | " " => self.scroll_by(10, cx),
+                    "page_up" => self.scroll_by(-10, cx),
+                    "g" | "home" => self.scroll_to(0, cx),
+                    "G" | "end" => {
+                        let target = self.content_len().saturating_sub(1);
+                        self.scroll_to(target, cx);
+                    }
+                    "d" => self.toggle_diff(cx),
+                    "D" | "shift+d" | "shift+key_d" => {
+                        let _ = self.queue_handoff(cx);
+                    }
+                    "m" => self.toggle_markdown(cx),
+                    "r" | "ctrl+key_r" | "ctrl+r" => self.reload_active(cx),
+                    "]" | "tab" => {
+                        if let Some(index) = self.step_index(1) {
+                            self.select_and_emit(index, cx);
+                        }
+                    }
+                    "[" | "shift+tab" => {
+                        if let Some(index) = self.step_index(-1) {
+                            self.select_and_emit(index, cx);
+                        }
+                    }
+                    "}" => {
+                        if let Some(index) = self.tabs.len().checked_sub(1) {
+                            self.select_and_emit(index, cx);
+                        }
+                    }
+                    "{" => self.select_and_emit(0, cx),
+                    _ => {}
                 }
             }
-            "[" | "shift+tab" => {
-                if let Some(index) = self.step_index(-1) {
-                    self.select_and_emit(index, cx);
-                }
-            }
-            "}" => {
-                if let Some(index) = self.tabs.len().checked_sub(1) {
-                    self.select_and_emit(index, cx);
-                }
-            }
-            "{" => self.select_and_emit(0, cx),
             _ => {}
         }
     }
-
-    fn wake(&mut self, cx: &mut Cx<'_>) {
-        let results = jobs::take_results(&self.id);
-        for result in results {
-            self.jobs.finish();
-            match result.tag {
-                "viewer_load" => self.apply_load(result, cx),
-                "viewer_diff" => self.apply_diff(result, cx),
-                "viewer_handoff" => self.apply_handoff(result, cx),
-                "viewer_open_opener" => match result.result {
-                    Ok(_) => {
-                        if self.message.take().is_some() {
-                            cx.redraw();
-                        }
-                    }
-                    Err(error) => {
-                        log::line(&format!("{}: open opener: {error}", self.id));
-                        self.message = Some(format!(
-                            "open failed: {}",
-                            proc::truncate_chars(&error, 120)
-                        ));
-                        cx.redraw();
-                    }
-                },
-                _ => {}
-            }
-        }
-        self.jobs.reschedule(cx);
-    }
 }
 
-impl Drop for Viewer {
-    fn drop(&mut self) {
-        jobs::unregister(&self.id);
+fn draw_image_fallback(
+    buffer: &mut Buffer,
+    content: rex_block::ratatui::layout::Rect,
+    tab: &Tab,
+    img: &image_tab::ImageTab,
+    screen: bool,
+) {
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    let red = Style::default().fg(Color::Red);
+    let mut lines: Vec<(String, Style)> = Vec::new();
+    match &img.status {
+        image_tab::ImageStatus::Error(error) => {
+            lines.push((format!(" Image error: {error}"), red));
+            lines.push((format!(" File: {}", tab.path), dim));
+            lines.push((
+                " Controls: ctrl+r reload  f fit  +/- zoom  r/R rotate  arrows/hjkl pan".to_owned(),
+                dim,
+            ));
+        }
+        image_tab::ImageStatus::Loading => {
+            lines.push((" Loading image…".to_owned(), dim));
+            lines.push((format!(" File: {}", tab.path), dim));
+            if screen {
+                lines.push((
+                    " Controls: ctrl+r reload  f fit  +/- zoom  r/R rotate  arrows/hjkl pan"
+                        .to_owned(),
+                    dim,
+                ));
+            }
+        }
+        image_tab::ImageStatus::Ready => {
+            if let Some(meta) = &img.meta {
+                let mut summary = format!(
+                    " Image: {}  {}x{}  {}",
+                    tab.name, meta.width, meta.height, meta.format
+                );
+                if meta.frames > 1 {
+                    summary.push_str(&format!("  {} frames", meta.frames));
+                }
+                if meta.animated {
+                    summary.push_str("  animated");
+                }
+                lines.push((summary, Style::default()));
+            } else {
+                lines.push((format!(" Image: {}", tab.name), Style::default()));
+            }
+            lines.push((format!(" File: {}", tab.path), dim));
+            let total = img
+                .rendered
+                .as_ref()
+                .map(|rendered| rendered.frames.len().max(1))
+                .unwrap_or(1);
+            lines.push((
+                format!(
+                    " View: zoom {:.2}x  angle {}°  center ({:.2}, {:.2})  frame {}/{}",
+                    img.view.zoom,
+                    img.view.angle,
+                    img.view.center_x,
+                    img.view.center_y,
+                    (img.frame % total) + 1,
+                    total
+                ),
+                dim,
+            ));
+            if screen {
+                lines.push((format!(" Status: {}", img.status_line()), dim));
+                lines.push((
+                    " Controls: ctrl+r reload  f fit  +/- zoom  r/R rotate  arrows/hjkl pan  space pause"
+                        .to_owned(),
+                    dim,
+                ));
+            }
+        }
+    }
+    for (index, (text, style)) in lines.into_iter().enumerate() {
+        if index >= usize::from(content.height) {
+            break;
+        }
+        let y = content.y.saturating_add(index as u16);
+        if y >= buffer.area.height {
+            break;
+        }
+        buffer.set_stringn(
+            content.x,
+            y,
+            &text,
+            usize::from(content.width),
+            style,
+        );
     }
 }
 
@@ -2214,6 +3218,85 @@ mod tests {
     use std::env;
 
     use super::*;
+    use rex_block::Plugin;
+    use rex_block::testing::{Pane, Rex};
+
+    // The testing harness gives every Rex instance the same block ids; the
+    // plugin worker registries are process-global, so image tests serialize.
+    static IMAGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn write_png(
+        path: &std::path::Path,
+        width: u32,
+        height: u32,
+        color: impl Fn(u32, u32) -> [u8; 3],
+    ) {
+        use image::ImageEncoder as _;
+        let mut image = image::RgbImage::new(width, height);
+        for (x, y, pixel) in image.enumerate_pixels_mut() {
+            *pixel = image::Rgb(color(x, y));
+        }
+        let file = File::create(path).unwrap();
+        image::codecs::png::PngEncoder::new(file)
+            .write_image(
+                image.as_raw(),
+                width,
+                height,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+    }
+
+    fn write_gif(path: &std::path::Path, frames: &[([u8; 3], u32)]) {
+        let file = File::create(path).unwrap();
+        let mut encoder = image::codecs::gif::GifEncoder::new(file);
+        encoder.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
+        for (rgb, delay_ms) in frames {
+            let image =
+                image::RgbaImage::from_pixel(4, 4, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
+            let frame = image::Frame::from_parts(
+                image,
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(*delay_ms, 1),
+            );
+            encoder.encode_frame(frame).unwrap();
+        }
+    }
+
+    fn start_viewer() -> Rex {
+        Rex::start(Plugin::new().block::<Viewer>())
+    }
+
+    fn open_image_pane(rex: &Rex, path: &std::path::Path) -> Pane {
+        rex.open(CREATOR, json!({"path": path.to_str().unwrap()}))
+    }
+
+    fn picture_pixel(picture: &Picture, x: u32, y: u32) -> [u8; 3] {
+        let index = (y as usize * picture.width as usize + x as usize) * 3;
+        [
+            picture.rgb[index],
+            picture.rgb[index + 1],
+            picture.rgb[index + 2],
+        ]
+    }
+
+    fn center_pixel(picture: &Picture) -> [u8; 3] {
+        picture_pixel(picture, picture.width / 2, picture.height / 2)
+    }
+
+    fn wait_current(pane: &Pane, check: impl Fn(&Value) -> bool) -> Value {
+        let mut value = Value::Null;
+        pane.wait(|_| {
+            if let Ok(reply) = pane.call("current_file", json!({})) {
+                value = reply;
+                check(&value)
+            } else {
+                false
+            }
+        });
+        value
+    }
 
     fn test_viewer(root: Option<&str>) -> Viewer {
         Viewer {
@@ -2227,6 +3310,13 @@ mod tests {
             next_tab_id: 0,
             pending_handoffs: BTreeMap::new(),
             jobs: Jobs::default(),
+            text_jobs_pending: 0,
+            epoch: 0,
+            image_jobs: ImageJobs::new(0),
+            next_image_generation: 0,
+            room: None,
+            shown: true,
+            closed: false,
         }
     }
 
@@ -2303,7 +3393,10 @@ mod tests {
         assert_eq!(json["name"], CREATOR);
         assert_eq!(
             json["flavors"][0]["open"],
-            json!([{"types": ["text/*"], "rank": "default", "many": true}])
+            json!([
+                {"types": ["text/*"], "rank": "default", "many": true},
+                {"types": ["image/*"], "rank": "default", "many": true}
+            ])
         );
         for method in [
             "open",
@@ -2683,6 +3776,7 @@ mod tests {
                     markdown: false,
                     preview: false,
                     diff_base: None,
+                    image_view: None,
                 },
                 TabState {
                     path: "/tmp/b.txt".into(),
@@ -2693,6 +3787,7 @@ mod tests {
                     markdown: true,
                     preview: true,
                     diff_base: Some("main".into()),
+                    image_view: None,
                 },
             ],
             active_tab: 1,
@@ -3301,4 +4396,514 @@ mod tests {
         assert!(fallback["text"].as_str().unwrap().contains("Binary files"));
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn opens_png_with_picture_content_blank_and_screen_text() {
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("image-open");
+        let file = dir.join("shape.png");
+        write_png(&file, 8, 4, |_, _| [200, 10, 20]);
+        let rex = start_viewer();
+        let pane = open_image_pane(&rex, &file);
+        pane.wait(|pane| pane.picture().is_some());
+
+        let picture = pane.picture().unwrap();
+        let rect = rex_block::ratatui::layout::Rect::new(0, 1, 80, 22);
+        assert_eq!(picture.area, rect);
+        assert_eq!((picture.width, picture.height), (640, 352));
+        assert_eq!(center_pixel(&picture), [200, 10, 20]);
+        // A corner is the checkerboard background around the fitted image.
+        let corner = picture_pixel(&picture, 0, 0);
+        assert!(
+            corner == [0x20, 0x20, 0x20] || corner == [0x30, 0x30, 0x30],
+            "{corner:?}"
+        );
+
+        let text = pane.text();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 24, "{text}");
+        assert!(lines[0].contains("Viewer"), "{}", lines[0]);
+        assert!(lines[0].contains("[image"), "{}", lines[0]);
+        for line in &lines[1..23] {
+            assert!(line.trim().is_empty(), "content not blank: {line:?}");
+        }
+        assert!(lines[23].contains("zoom"), "{}", lines[23]);
+        assert!(lines[23].contains("8x4"), "{}", lines[23]);
+
+        let screen = pane
+            .call("screen", json!({"columns": 80, "rows": 24}))
+            .unwrap();
+        let screen_lines: Vec<String> =
+            serde_json::from_value(screen["lines"].clone()).unwrap();
+        assert!(
+            screen_lines.iter().any(|line| line.contains("Image:")),
+            "{screen_lines:?}"
+        );
+        assert!(
+            screen_lines.iter().any(|line| line.contains("8x4")),
+            "{screen_lines:?}"
+        );
+        assert!(
+            screen_lines.iter().any(|line| line.contains("File:")),
+            "{screen_lines:?}"
+        );
+        assert!(
+            screen_lines.iter().any(|line| line.contains("View:")),
+            "{screen_lines:?}"
+        );
+
+        let current = pane.call("current_file", json!({})).unwrap();
+        assert_eq!(current["image"], true);
+        assert_eq!(current["kind"], "image");
+        assert_eq!(current["loaded"], true);
+        assert_eq!(current["loading"], false);
+        assert_eq!(current["error"], "");
+        assert_eq!(current["width"], 8);
+        assert_eq!(current["height"], 4);
+        assert_eq!(current["format"], "png");
+        assert_eq!(current["frames"], 1);
+        assert_eq!(current["animated"], false);
+        assert_eq!(current["zoom"], 1.0);
+        assert_eq!(current["angle"], 0);
+        assert_eq!(current["paused"], false);
+        assert_eq!(current["rendered"], true);
+        let range = pane
+            .call("line_range", json!({"start": 1, "count": 10}))
+            .unwrap();
+        assert_eq!(range["total"], 0);
+        assert_eq!(range["lines"], json!([]));
+        assert!(pane.call("handoff_diff", json!({})).is_err());
+        let _ = rex;
+    }
+
+    #[test]
+    fn image_keys_zoom_pan_rotate_and_fit_update_picture() {
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("image-keys");
+        let file = dir.join("bars.png");
+        write_png(&file, 8, 4, |x, _| {
+            if x < 4 {
+                [255, 0, 0]
+            } else {
+                [0, 0, 255]
+            }
+        });
+        let rex = start_viewer();
+        let pane = open_image_pane(&rex, &file);
+        pane.wait(|pane| pane.picture().is_some());
+        let base = pane.picture().unwrap();
+
+        pane.key("+");
+        pane.wait(|pane| pane.picture().is_some_and(|pic| pic != base));
+        let current = pane.call("current_file", json!({})).unwrap();
+        assert!(current["zoom"].as_f64().unwrap() > 1.0, "{current}");
+
+        let zoomed = pane.picture().unwrap();
+        let before_pan = current["center_x"].as_f64().unwrap();
+        pane.key("arrow_right");
+        pane.wait(|pane| pane.picture().is_some_and(|pic| pic != zoomed));
+        let current = pane.call("current_file", json!({})).unwrap();
+        assert!(
+            current["center_x"].as_f64().unwrap() > before_pan,
+            "{current}"
+        );
+
+        let panned = pane.picture().unwrap();
+        pane.key("r");
+        pane.wait(|pane| pane.picture().is_some_and(|pic| pic != panned));
+        let current = pane.call("current_file", json!({})).unwrap();
+        assert_eq!(current["angle"], 90);
+
+        pane.key("R");
+        pane.wait(|pane| {
+            pane.call("current_file", json!({}))
+                .is_ok_and(|current| current["angle"] == 0)
+        });
+
+        pane.key("-");
+        pane.key("-");
+        pane.wait(|pane| {
+            pane.call("current_file", json!({}))
+                .is_ok_and(|current| current["zoom"].as_f64().unwrap() < 1.0)
+        });
+        pane.key("f");
+        pane.wait(|pane| {
+            pane.call("current_file", json!({})).is_ok_and(|current| {
+                current["zoom"] == 1.0
+                    && current["angle"] == 0
+                    && current["center_x"] == 0.5
+                    && current["center_y"] == 0.5
+            })
+        });
+        pane.wait(|pane| pane.picture().is_some_and(|pic| pic == base));
+        assert_eq!(
+            pane.call("current_file", json!({})).unwrap()["paused"],
+            false
+        );
+        let _ = rex;
+    }
+
+    #[test]
+    fn bad_image_with_image_extension_shows_error_and_text_still_opens() {
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("image-error");
+        let bad = dir.join("broken.png");
+        std::fs::write(&bad, "this is not an image\n").unwrap();
+        let text = dir.join("plain.txt");
+        std::fs::write(&text, "plain words\n").unwrap();
+        let rex = start_viewer();
+        let pane = open_image_pane(&rex, &bad);
+        pane.wait(|pane| pane.text().contains("Image error:"));
+        assert!(pane.picture().is_none());
+        let current = pane.call("current_file", json!({})).unwrap();
+        assert_eq!(current["image"], true);
+        assert_eq!(current["loaded"], true);
+        assert!(!current["error"].as_str().unwrap().is_empty());
+        let screen = pane
+            .call("screen", json!({"columns": 80, "rows": 24}))
+            .unwrap();
+        let screen_lines: Vec<String> =
+            serde_json::from_value(screen["lines"].clone()).unwrap();
+        assert!(
+            screen_lines
+                .iter()
+                .any(|line| line.contains("Image error:")),
+            "{screen_lines:?}"
+        );
+        assert!(
+            screen_lines.iter().any(|line| line.contains("broken.png")),
+            "{screen_lines:?}"
+        );
+
+        let text_pane = rex.open(CREATOR, json!({"path": text.to_str().unwrap()}));
+        text_pane.wait_for("plain words");
+        let current = text_pane.call("current_file", json!({})).unwrap();
+        assert_eq!(current["image"], false);
+        assert_eq!(current["kind"], "file");
+        assert_eq!(current["lines"], 2);
+        assert!(text_pane.picture().is_none());
+        let _ = rex;
+    }
+
+    #[test]
+    fn resize_resubmits_picture_for_new_content_area() {
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("image-resize");
+        let file = dir.join("resize.png");
+        write_png(&file, 8, 4, |_, _| [30, 200, 90]);
+        let rex = start_viewer();
+        let pane = open_image_pane(&rex, &file);
+        pane.wait(|pane| pane.picture().is_some());
+        let start = pane.picture().unwrap();
+        assert_eq!(
+            start.area,
+            rex_block::ratatui::layout::Rect::new(0, 1, 80, 22)
+        );
+        assert_eq!((start.width, start.height), (640, 352));
+
+        pane.resize(40, 12);
+        pane.wait(|pane| {
+            pane.picture().is_some_and(|pic| {
+                pic.width == 320
+                    && pic.height == 160
+                    && pic.area == rex_block::ratatui::layout::Rect::new(0, 1, 40, 10)
+            })
+        });
+        let resized = pane.picture().unwrap();
+        assert_eq!(center_pixel(&resized), [30, 200, 90]);
+        assert!(pane.text().lines().nth(11).unwrap().contains("zoom"));
+        let _ = rex;
+    }
+
+    #[test]
+    fn animated_gif_advances_frames_and_pauses_resumes_by_key_visibility() {
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("image-anim");
+        let file = dir.join("anim.gif");
+        write_gif(&file, &[([255, 0, 0], 500), ([0, 0, 255], 500)]);
+        let rex = start_viewer();
+        let pane = open_image_pane(&rex, &file);
+        pane.wait(|pane| {
+            pane.picture()
+                .is_some_and(|pic| center_pixel(&pic) == [255, 0, 0])
+        });
+        let current = pane.call("current_file", json!({})).unwrap();
+        assert_eq!(current["frames"], 2);
+        assert_eq!(current["animated"], true);
+        pane.wait(|pane| {
+            pane.picture()
+                .is_some_and(|pic| center_pixel(&pic) == [0, 0, 255])
+        });
+
+        pane.key("space");
+        pane.wait(|pane| {
+            pane.call("current_file", json!({})).is_ok_and(|current| current["paused"] == true)
+        });
+        let frame = pane.call("current_file", json!({})).unwrap()["frame"].clone();
+        let frozen = center_pixel(&pane.picture().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let current = pane.call("current_file", json!({})).unwrap();
+        assert_eq!(current["frame"], frame);
+        assert_eq!(center_pixel(&pane.picture().unwrap()), frozen);
+
+        pane.key("space");
+        pane.wait(|pane| {
+            pane.call("current_file", json!({}))
+                .is_ok_and(|current| current["paused"] == false && current["frame"] != frame)
+        });
+
+        // Hiding the pane pauses animation; showing it again resumes playback.
+        pane.hide();
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let current = pane.call("current_file", json!({})).unwrap();
+            if current["auto_hidden"] == true {
+                break;
+            }
+            assert!(Instant::now() < deadline, "auto_hidden never set: {current}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let frame = pane.call("current_file", json!({})).unwrap()["frame"].clone();
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert_eq!(
+            pane.call("current_file", json!({})).unwrap()["frame"],
+            frame
+        );
+        pane.view();
+        pane.wait(|pane| pane.picture().is_some());
+        pane.wait(|pane| {
+            pane.call("current_file", json!({}))
+                .is_ok_and(|current| current["auto_hidden"] == false && current["frame"] != frame)
+        });
+        let _ = rex;
+    }
+
+    #[test]
+    fn closing_and_undoing_pane_pauses_and_resumes_animation() {
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("image-close");
+        let file = dir.join("close.gif");
+        write_gif(&file, &[([10, 200, 10], 500), ([200, 10, 200], 500)]);
+        let rex = start_viewer();
+        let pane = open_image_pane(&rex, &file);
+        pane.wait(|pane| pane.picture().is_some());
+        pane.key("space");
+        pane.wait(|pane| {
+            pane.call("current_file", json!({})).is_ok_and(|current| current["paused"] == true)
+        });
+        pane.key("space");
+        pane.wait(|pane| {
+            pane.call("current_file", json!({})).is_ok_and(|current| current["paused"] == false)
+        });
+
+        pane.close();
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let current = pane.call("current_file", json!({})).unwrap();
+            if current["auto_hidden"] == true {
+                break;
+            }
+            assert!(Instant::now() < deadline, "auto_hidden never set: {current}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let frame = pane.call("current_file", json!({})).unwrap()["frame"].clone();
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert_eq!(
+            pane.call("current_file", json!({})).unwrap()["frame"],
+            frame
+        );
+        pane.undo_close();
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let current = pane.call("current_file", json!({})).unwrap();
+            if current["auto_hidden"] == false && current["frame"] != frame {
+                break;
+            }
+            assert!(Instant::now() < deadline, "did not resume: {current}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = rex;
+    }
+
+    #[test]
+    fn inactive_image_tab_pauses_animation_and_switching_back_resumes() {
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("image-tabs");
+        let gif = dir.join("tabs.gif");
+        let text = dir.join("notes.txt");
+        write_gif(&gif, &[([255, 120, 0], 500), ([0, 120, 255], 500)]);
+        std::fs::write(&text, "notes\n").unwrap();
+        let rex = start_viewer();
+        let pane = rex.open(CREATOR, json!({}));
+        pane.call(
+            "open",
+            json!({
+                "items": [
+                    {"kind": "file", "path": gif.to_str().unwrap()},
+                    {"kind": "file", "path": text.to_str().unwrap()}
+                ],
+                "index": 0,
+            }),
+        )
+        .unwrap();
+        pane.wait(|pane| pane.picture().is_some());
+        let picture = pane.picture().unwrap();
+        assert_eq!(
+            picture.area,
+            rex_block::ratatui::layout::Rect::new(0, 2, 80, 21)
+        );
+        assert_eq!((picture.width, picture.height), (640, 336));
+        let frame = pane.call("current_file", json!({})).unwrap()["frame"].clone();
+
+        pane.key("2");
+        pane.wait(|pane| {
+            pane.call("current_file", json!({}))
+                .is_ok_and(|current| current["tab_index"] == 1 && current["image"] == false)
+        });
+        assert!(pane.picture().is_none());
+        pane.wait_for("notes");
+        std::thread::sleep(std::time::Duration::from_millis(700));
+
+        pane.key("1");
+        let current = wait_current(&pane, |current| {
+            current["tab_index"] == 0 && current["image"] == true && current["rendered"] == true
+        });
+        assert_eq!(current["frame"], frame, "frame advanced while inactive");
+        pane.wait(|pane| {
+            pane.call("current_file", json!({}))
+                .is_ok_and(|current| current["frame"] != frame)
+        });
+        let _ = rex;
+    }
+
+    #[test]
+    fn ctrl_r_reloads_image_and_ctrl_r_key_name_changes_rendered_data() {
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("image-reload");
+        let file = dir.join("reload.png");
+        write_png(&file, 8, 4, |_, _| [250, 0, 0]);
+        let rex = start_viewer();
+        let pane = open_image_pane(&rex, &file);
+        pane.wait(|pane| {
+            pane.picture()
+                .is_some_and(|pic| center_pixel(&pic) == [250, 0, 0])
+        });
+        pane.key("r");
+        pane.wait(|pane| {
+            pane.call("current_file", json!({})).is_ok_and(|current| current["angle"] == 90)
+        });
+        write_png(&file, 5, 5, |_, _| [0, 250, 0]);
+        pane.key("ctrl+r");
+        pane.wait(|pane| {
+            pane.picture()
+                .is_some_and(|pic| center_pixel(&pic) == [0, 250, 0])
+        });
+        let current = pane.call("current_file", json!({})).unwrap();
+        assert_eq!(current["width"], 5);
+        assert_eq!(current["height"], 5);
+        assert_eq!(current["error"], "");
+        assert_eq!(current["loaded"], true);
+        let _ = rex;
+    }
+
+    #[test]
+    fn image_view_state_round_trips_without_pixels() {
+        let legacy: TabState = serde_json::from_value(json!({
+            "path": "/tmp/a.png",
+            "kind": "image",
+        }))
+        .unwrap();
+        assert_eq!(legacy.image_view, None);
+
+        let state = ViewerState {
+            path: Some("/tmp/a.png".into()),
+            scroll: 0,
+            diff: false,
+            tabs: vec![TabState {
+                path: "/tmp/a.png".into(),
+                name: "a.png".into(),
+                kind: "image".into(),
+                scroll: 0,
+                diff: false,
+                markdown: false,
+                preview: false,
+                diff_base: None,
+                image_view: Some(ImageViewState {
+                    zoom: 2.5,
+                    center_x: 0.25,
+                    center_y: 0.75,
+                    angle: 90,
+                }),
+            }],
+            active_tab: 0,
+        };
+        let json = serde_json::to_value(&state).unwrap();
+        let text = serde_json::to_string(&json).unwrap();
+        assert!(!text.contains("rgb"), "{text}");
+        assert!(!text.contains("pixels"), "{text}");
+        let back: ViewerState = serde_json::from_value(json).unwrap();
+        assert_eq!(back, state);
+        let view = back.tabs[0].image_view.unwrap();
+        assert_eq!(view.zoom, 2.5);
+        assert_eq!(view.center_x, 0.25);
+        assert_eq!(view.center_y, 0.75);
+        assert_eq!(view.angle, 90);
+    }
+
+    #[test]
+    fn restart_restores_image_tab_and_view_transform() {
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("image-restart");
+        let file = dir.join("restart.png");
+        write_png(&file, 8, 4, |_, _| [90, 40, 220]);
+        let rex = start_viewer();
+        let pane = open_image_pane(&rex, &file);
+        pane.wait(|pane| pane.picture().is_some());
+        pane.key("+");
+        pane.key("r");
+        pane.wait(|pane| {
+            pane.call("current_file", json!({})).is_ok_and(|current| {
+                current["zoom"].as_f64().unwrap() > 1.0 && current["angle"] == 90
+            })
+        });
+        rex.restart();
+        pane.wait(|pane| {
+            pane.picture().is_some_and(|pic| {
+                center_pixel(&pic) == [90, 40, 220]
+                    && pic.area == rex_block::ratatui::layout::Rect::new(0, 1, 80, 22)
+                    && (pic.width, pic.height) == (640, 352)
+            })
+        });
+        let current = pane.call("current_file", json!({})).unwrap();
+        assert_eq!(current["image"], true);
+        assert_eq!(current["angle"], 90);
+        assert!(current["zoom"].as_f64().unwrap() > 1.0, "{current}");
+    }
+
+    #[test]
+    fn tiny_room_drops_picture_without_panic_and_resize_back_restores_it() {
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("image-tiny");
+        let file = dir.join("tiny.png");
+        write_png(&file, 8, 4, |_, _| [120, 80, 40]);
+        let rex = start_viewer();
+        let pane = open_image_pane(&rex, &file);
+        pane.wait(|pane| pane.picture().is_some());
+
+        pane.resize(80, 2);
+        pane.wait(|pane| pane.picture().is_none());
+        let text = pane.text();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].contains("Viewer"), "{text}");
+        assert!(lines[1].contains("zoom"), "{text}");
+
+        pane.resize(80, 24);
+        pane.wait(|pane| {
+            pane.picture().is_some_and(|pic| {
+                pic.area == rex_block::ratatui::layout::Rect::new(0, 1, 80, 22)
+            })
+        });
+        let _ = rex;
+    }
+
 }
