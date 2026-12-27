@@ -2658,6 +2658,118 @@
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn assert_disabled_remote_stays_unfetched(
+        pane: &Pane,
+        server: &LoopbackPngServer,
+        label: &str,
+        step: &str,
+    ) {
+        pane.wait_for("[image: remote — remote images disabled]");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(
+            server.hits(),
+            0,
+            "{label} {step}: remote opt-out bypassed"
+        );
+        assert!(
+            pane.graphics().is_none(),
+            "{label} {step}: unexpected graphic"
+        );
+    }
+
+    #[test]
+    fn markdown_remote_disabled_stays_disabled_across_view_changes() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-remote-off-toggles");
+        let png = dir.join("pic.png");
+        write_png(&png, 16, 16, |_, _| [30, 160, 210]);
+        let server = LoopbackPngServer::start(std::fs::read(&png).unwrap());
+        let markdown = dir.join("remote.md");
+        let notes = dir.join("notes.txt");
+        std::fs::write(&markdown, format!("![remote]({})\n", server.url)).unwrap();
+        std::fs::write(&notes, "notes body\n").unwrap();
+        let rex = start_viewer();
+
+        for (label, remote_images, env) in [
+            ("option", Some(false), "1"),
+            ("env", None, "0"),
+        ] {
+            let _env = EnvGuard::set("REX_ANIX_REMOTE_IMAGES", env);
+            let mut options = json!({"root": dir.to_str().unwrap()});
+            if let Some(remote_images) = remote_images {
+                options["remote_images"] = json!(remote_images);
+            }
+            let pane = rex.open(CREATOR, options);
+            pane.call(
+                "open",
+                json!({
+                    "items": [
+                        {"kind": "file", "path": markdown.to_str().unwrap()},
+                        {"kind": "file", "path": notes.to_str().unwrap()},
+                    ],
+                    "index": 0,
+                }),
+            )
+            .unwrap();
+            assert_disabled_remote_stays_unfetched(&pane, &server, label, "initial");
+
+            pane.key("m");
+            wait_current(&pane, |current| current["markdown"] == false);
+            pane.key("m");
+            wait_current(&pane, |current| current["markdown"] == true);
+            assert_disabled_remote_stays_unfetched(
+                &pane,
+                &server,
+                label,
+                "markdown toggle",
+            );
+
+            pane.key("d");
+            wait_current(&pane, |current| current["diff"] == true);
+            pane.key("d");
+            wait_current(&pane, |current| current["diff"] == false);
+            assert_disabled_remote_stays_unfetched(&pane, &server, label, "diff toggle");
+
+            pane.key("2");
+            wait_current(&pane, |current| current["tab_index"] == 1);
+            pane.wait_for("notes body");
+            pane.key("1");
+            wait_current(&pane, |current| current["tab_index"] == 0);
+            assert_disabled_remote_stays_unfetched(&pane, &server, label, "tab switch");
+        }
+        assert_eq!(server.finish(), 0);
+        let _ = rex;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_malformed_remote_url_redacts_credentials() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::set("REX_ANIX_REMOTE_IMAGES", "1");
+        let dir = temp_dir("md-remote-bad-url");
+        let markdown = dir.join("doc.md");
+        std::fs::write(
+            &markdown,
+            "![bad](http://user:secret@example.com:bad/path?token=leak#frag)\n",
+        )
+        .unwrap();
+        let rex = start_viewer();
+        let pane = open_markdown_pane(&rex, &dir, &markdown);
+        pane.wait(|pane| {
+            let text = pane.text();
+            text.contains("[image: bad — ") && text.contains("http://example.com:bad/path")
+        });
+        let text = pane.text();
+        for secret in ["user", "secret", "token", "leak", "frag"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        assert!(pane.graphics().is_none());
+        let _ = rex;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn markdown_reload_restarts_image_state_and_renders_new_bytes() {
         let _worker = crate::imaging::test_support::worker_test_guard();

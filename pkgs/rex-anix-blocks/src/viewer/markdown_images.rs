@@ -97,12 +97,28 @@ fn has_scheme(text: &str) -> bool {
 fn redact_raw(input: &str) -> String {
     let without_fragment = input.split('#').next().unwrap_or("");
     let without_query = without_fragment.split('?').next().unwrap_or("");
-    without_query.chars().take(MAX_URL_LEN).collect()
+    let redacted = match without_query.split_once("://") {
+        Some((scheme, rest)) => {
+            let end = rest.find(['/', '\\']).unwrap_or(rest.len());
+            let authority = &rest[..end];
+            let suffix = &rest[end..];
+            let host = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            if host.is_empty() {
+                "<invalid url>".to_owned()
+            } else {
+                format!("{scheme}://{host}{suffix}")
+            }
+        }
+        None => without_query.to_owned(),
+    };
+    redacted.chars().take(MAX_URL_LEN).collect()
 }
 
 /// Normalizes a remote URL for job correlation the same way the fetch worker
 /// reports `FetchOutcome::url`: parsed HTTP(S) URLs lose their fragment and
-/// invalid or non-HTTP inputs are query/fragment-stripped.
+/// invalid or non-HTTP inputs are stripped of userinfo, query and fragment.
 pub fn normalize_remote_url(source: &str) -> String {
     let trimmed = source.trim();
     match url::Url::parse(trimmed) {
@@ -852,6 +868,11 @@ impl InlineImageState {
         self.retry_due = None;
     }
 
+    fn disable_remote(&mut self) {
+        self.reset_heavy();
+        self.status = InlineStatus::Disabled(REMOTE_DISABLED_REASON.to_owned());
+    }
+
     fn set_error(&mut self, message: String) {
         self.status = InlineStatus::Error(message);
         self.meta = None;
@@ -1026,11 +1047,32 @@ impl MarkdownImagesState {
         changed
     }
 
-    /// Drops pixels, fetched bytes and in-flight requests, returning every slot
-    /// to the normal pending flow.
+    /// Re-applies a remote-image opt-out to existing slots so a reset while
+    /// inactive can never turn a disabled remote image back into a fetch.
+    fn gate_remote_slots(&mut self, remote_enabled: bool) -> bool {
+        if remote_enabled {
+            return false;
+        }
+        let mut changed = false;
+        for slot in self.slots.values_mut() {
+            if slot.kind == SourceKind::Remote
+                && !matches!(slot.status, InlineStatus::Disabled(_))
+            {
+                slot.disable_remote();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Drops pixels, fetched bytes and in-flight requests, returning every
+    /// non-disabled slot to the normal pending flow. Disabled remote slots stay
+    /// disabled so an opt-out cannot start fetching when the tab returns.
     pub fn deactivate(&mut self) {
         for slot in self.slots.values_mut() {
-            slot.reset_heavy();
+            if !matches!(slot.status, InlineStatus::Disabled(_)) {
+                slot.reset_heavy();
+            }
         }
     }
 
@@ -1542,6 +1584,7 @@ pub fn sync_markdown_images(
         now,
     } = sync;
     let mut changed = state.ensure_slots(doc, next_stream, remote_enabled);
+    changed |= state.gate_remote_slots(remote_enabled);
     let mut blocked: BTreeSet<usize> = BTreeSet::new();
     changed |= enforce_initial_budget(state, doc, geometry, scroll, now, &mut blocked);
     let Some(geometry) = geometry else {
@@ -1851,6 +1894,11 @@ pub fn sync_markdown_images(
                     }
                 }
                 SourceKind::Remote => {
+                    if !remote_enabled {
+                        slot.disable_remote();
+                        changed = true;
+                        continue;
+                    }
                     if slot.fetched.is_none() {
                         let Some(url) = slot.url.clone() else {
                             slot.fail_error("missing remote URL");
@@ -2194,6 +2242,100 @@ mod tests {
             redacted_source("https://example.com/a.png?token=secret#frag"),
             "https://example.com/a.png"
         );
+        assert_eq!(
+            redacted_source("https://user:secret@example.com/a.png?token=secret#frag"),
+            "https://example.com/a.png"
+        );
+        assert_eq!(
+            normalize_remote_url(
+                "https://user:secret@example.com:bad/a.png?token=secret#frag"
+            ),
+            "https://example.com:bad/a.png"
+        );
+        assert_eq!(
+            redacted_source(
+                "http://user:secret@example.com:bad/path?token=secret#frag"
+            ),
+            "http://example.com:bad/path"
+        );
+        assert_eq!(
+            redacted_source("ftp://user:secret@example.com/a.png"),
+            "ftp://example.com/a.png"
+        );
+    }
+
+    #[test]
+    fn malformed_remote_url_credentials_stay_out_of_placeholder() {
+        let source =
+            "http://user:secret@example.com:bad/path?token=leak#frag";
+        let doc = render_markdown(&format!("![bad]({source})\n"));
+        let mut next = 0;
+        let mut state = MarkdownImagesState::new();
+        state.ensure_slots(&doc, &mut next, true);
+        let slot = state.slots.get_mut(&0).unwrap();
+        assert_eq!(
+            slot.url.as_deref(),
+            Some("http://example.com:bad/path"),
+            "normalized URL must not retain credentials"
+        );
+        assert_eq!(slot.display_source(), "http://example.com:bad/path");
+        slot.fail_error("invalid URL");
+        let placeholder = slot.placeholder_text().unwrap();
+        assert!(
+            placeholder.contains("http://example.com:bad/path"),
+            "{placeholder}"
+        );
+        for secret in ["user", "secret", "token", "leak", "frag"] {
+            assert!(!placeholder.contains(secret), "{placeholder}");
+            assert!(!slot.display_source().contains(secret));
+        }
+
+        let mut disabled = MarkdownImagesState::new();
+        disabled.ensure_slots(&doc, &mut next, false);
+        let slot = &disabled.slots[&0];
+        assert!(matches!(slot.status, InlineStatus::Disabled(_)));
+        let text = slot.placeholder_text().unwrap();
+        assert!(text.contains("remote images disabled"), "{text}");
+        for secret in ["user", "secret", "token", "leak", "frag"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+
+    #[test]
+    fn remote_opt_out_survives_deactivate_and_regates_existing_slots() {
+        let doc = render_markdown("![remote](https://example.com/a.png)\n");
+        let mut next = 0;
+        let mut state = MarkdownImagesState::new();
+        state.ensure_slots(&doc, &mut next, false);
+        assert!(matches!(
+            state.slots[&0].status,
+            InlineStatus::Disabled(_)
+        ));
+        state.deactivate();
+        assert!(matches!(
+            state.slots[&0].status,
+            InlineStatus::Disabled(_)
+        ));
+        assert!(!state.gate_remote_slots(false));
+
+        let mut state = MarkdownImagesState::new();
+        state.ensure_slots(&doc, &mut next, true);
+        assert!(matches!(
+            state.slots[&0].status,
+            InlineStatus::Pending
+        ));
+        state.deactivate();
+        assert!(matches!(
+            state.slots[&0].status,
+            InlineStatus::Pending
+        ));
+        assert!(state.gate_remote_slots(false));
+        let slot = &state.slots[&0];
+        assert!(matches!(slot.status, InlineStatus::Disabled(_)));
+        assert!(slot.fetched.is_none());
+        assert!(slot.fetch_request.is_none());
+        assert!(slot.render_request.is_none());
+        assert!(!state.gate_remote_slots(false));
     }
 
     #[test]
