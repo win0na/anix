@@ -156,13 +156,32 @@ impl Prepared {
 /// Open `path` read-only without blocking on FIFOs, then verify the same fd is
 /// a regular file within the source size cap.
 pub(crate) fn open_regular(path: &Path) -> Result<(File, FileIdentity), String> {
+    open_regular_impl(path, false)
+}
+
+/// Like `open_regular`, but refuses a symlink in the final path component
+/// (`O_NOFOLLOW`) so a canonicalize-then-open race cannot swap in a symlink.
+pub(crate) fn open_regular_nofollow(path: &Path) -> Result<(File, FileIdentity), String> {
+    open_regular_impl(path, true)
+}
+
+fn open_regular_impl(path: &Path, nofollow: bool) -> Result<(File, FileIdentity), String> {
     let bytes = path.as_os_str().as_bytes();
     let c_path = CString::new(bytes).map_err(|_| "image path contains a NUL byte".to_owned())?;
-    let flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let mut flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    if nofollow {
+        flags |= libc::O_NOFOLLOW;
+    }
     // SAFETY: c_path is a valid NUL-terminated path.
     let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
     if fd < 0 {
         let err = std::io::Error::last_os_error();
+        if nofollow && err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(format!(
+                "refusing to follow symlink image path: {}",
+                path.display()
+            ));
+        }
         return Err(format!("cannot open image {}: {err}", path.display()));
     }
     // SAFETY: fd is a newly opened owned descriptor.
@@ -798,6 +817,26 @@ mod tests {
         assert_eq!(sniff(b"<?xml version=\"1.0\"?>\n<!-- c --><svg/>"), Kind::Svg);
         assert_eq!(sniff(b"hello world"), Kind::Unknown);
         assert_eq!(sniff(b""), Kind::Unknown);
+    }
+
+    #[test]
+    fn open_regular_nofollow_rejects_symlink_final_component() {
+        let dir = temp_dir("nofollow");
+        let target = dir.join("target.png");
+        std::fs::write(&target, TINY_PNG).unwrap();
+        let link = dir.join("link.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // Existing ImageTab open behavior (follows symlink) is unchanged.
+        assert!(open_regular(&link).is_ok());
+        let err = open_regular_nofollow(&link)
+            .err()
+            .expect("symlink final component must be rejected");
+        assert!(err.contains("symlink"), "{err}");
+        // A regular file still opens normally.
+        let (file, identity) = open_regular_nofollow(&target).unwrap();
+        assert_eq!(identity.size, TINY_PNG.len() as u64);
+        assert!(read_capped(file, identity).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

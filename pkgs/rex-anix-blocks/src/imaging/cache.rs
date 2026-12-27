@@ -8,7 +8,15 @@ use std::sync::Arc;
 
 use super::decode::{FileIdentity, Prepared};
 use super::render::RenderKey;
-use super::Rendered;
+use super::{GraphicRendered, Rendered};
+
+/// Identity of a decoded source independent of its path: a local open-file
+/// identity or caller-keyed bytes (key carries remote version uniqueness).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SourceKey {
+    Local(FileIdentity),
+    Bytes { key: String, len: usize },
+}
 
 pub(crate) struct ByteLru<K, V> {
     entries: HashMap<K, Entry<V>>,
@@ -100,8 +108,9 @@ where
 /// Worker-local set of caches. Owned by the single imaging worker thread.
 pub(crate) struct Caches {
     pub(crate) sources: ByteLru<FileIdentity, Arc<Vec<u8>>>,
-    pub(crate) prepared: ByteLru<FileIdentity, Arc<Prepared>>,
+    pub(crate) prepared: ByteLru<SourceKey, Arc<Prepared>>,
     pub(crate) rendered: ByteLru<RenderKey, Arc<Rendered>>,
+    pub(crate) graphics: ByteLru<(SourceKey, u32, u32), Arc<GraphicRendered>>,
 }
 
 impl Caches {
@@ -110,6 +119,7 @@ impl Caches {
             sources: ByteLru::new(super::CACHE_SOURCE_BYTES),
             prepared: ByteLru::new(super::CACHE_PREPARED_BYTES),
             rendered: ByteLru::new(super::CACHE_RENDERED_BYTES),
+            graphics: ByteLru::new(super::CACHE_GRAPHIC_BYTES),
         }
     }
 }

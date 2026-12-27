@@ -6,8 +6,9 @@ use std::sync::Arc;
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{PixelType, ResizeOptions, Resizer};
 
-use super::decode::{FileIdentity, Pixels, Prepared};
-use super::{Background, FrameRgb, Rendered, ViewSpec};
+use super::cache::SourceKey;
+use super::decode::{Pixels, Prepared};
+use super::{Background, FrameRgb, GraphicRendered, Rendered, ViewSpec};
 
 pub(crate) const DISPLAY_MAX_PIXELS: u64 = 2_000_000;
 pub(crate) const DISPLAY_MAX_SIDE: u32 = 4096;
@@ -20,7 +21,7 @@ pub(crate) const CHECKER_LIGHT: [u8; 3] = [0x30, 0x30, 0x30];
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RenderKey {
-    pub(crate) identity: FileIdentity,
+    pub(crate) source: SourceKey,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) zoom: u32,
@@ -36,9 +37,9 @@ pub(crate) enum BackgroundKey {
     Solid([u8; 3]),
 }
 
-pub(crate) fn view_key(identity: FileIdentity, view: &ViewSpec) -> RenderKey {
+pub(crate) fn view_key(source: SourceKey, view: &ViewSpec) -> RenderKey {
     RenderKey {
-        identity,
+        source,
         width: view.width,
         height: view.height,
         zoom: view.zoom.to_bits(),
@@ -404,6 +405,156 @@ pub(crate) fn scale_rgba(
         .resize(&src, &mut dst, &options)
         .map_err(|e| format!("cannot resize RGBA image: {e}"))?;
     Ok(dst.into_vec())
+}
+
+/// Validate an inline/graphic viewport box against the alpha graphic caps.
+pub(crate) fn validate_graphic_box(width: u32, height: u32) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err("graphic viewport width or height is zero".to_owned());
+    }
+    if width > super::GRAPHIC_MAX_SIDE || height > super::GRAPHIC_MAX_SIDE {
+        return Err(format!(
+            "graphic viewport is {width}x{height}, exceeding the {} pixel side limit",
+            super::GRAPHIC_MAX_SIDE
+        ));
+    }
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| "graphic viewport pixel count overflow".to_owned())?;
+    if pixels > super::GRAPHIC_MAX_PIXELS {
+        return Err(format!(
+            "graphic viewport is {width}x{height} ({pixels} pixels), exceeding the {} pixel limit",
+            super::GRAPHIC_MAX_PIXELS
+        ));
+    }
+    Ok(())
+}
+
+fn resize_graphic_pixels(
+    source: &[u8],
+    source_w: u32,
+    source_h: u32,
+    target_w: u32,
+    target_h: u32,
+    pixel_type: PixelType,
+    use_alpha: bool,
+) -> Result<Vec<u8>, String> {
+    let src = ImageRef::new(source_w, source_h, source, pixel_type)
+        .map_err(|e| format!("cannot prepare graphic resize source: {e}"))?;
+    let mut dst = Image::new(target_w, target_h, pixel_type);
+    let mut resizer = Resizer::new();
+    let options = ResizeOptions::new().use_alpha(use_alpha);
+    resizer
+        .resize(&src, &mut dst, &options)
+        .map_err(|e| format!("cannot resize graphic image: {e}"))?;
+    Ok(dst.into_vec())
+}
+
+/// Render the first frame of a prepared image as straight-alpha RGBA that fits
+/// the exact requested viewport box (upscaling allowed), centered with
+/// transparent zero padding. No background/matte is composited.
+pub(crate) fn render_graphic(
+    prepared: &Prepared,
+    width: u32,
+    height: u32,
+) -> Result<GraphicRendered, String> {
+    validate_graphic_box(width, height)?;
+    let frame = prepared
+        .frames
+        .first()
+        .ok_or_else(|| "image contains no frames".to_owned())?;
+    let source_w = frame.width;
+    let source_h = frame.height;
+    if source_w == 0 || source_h == 0 {
+        return Err("image has zero width or height".to_owned());
+    }
+    let source_pixels = (source_w as usize)
+        .checked_mul(source_h as usize)
+        .ok_or_else(|| "image dimensions overflow".to_owned())?;
+    let (resized_rgba, expected_len) = match &frame.pixels {
+        Pixels::Rgb(rgb) => {
+            let rgb_len = source_pixels
+                .checked_mul(3)
+                .ok_or_else(|| "image dimensions overflow".to_owned())?;
+            if rgb.len() != rgb_len {
+                return Err("image frame has an unexpected RGB buffer size".to_owned());
+            }
+            let scale = (f64::from(width) / f64::from(source_w))
+                .min(f64::from(height) / f64::from(source_h));
+            let target_w = ((f64::from(source_w) * scale).round() as u32)
+                .clamp(1, width);
+            let target_h = ((f64::from(source_h) * scale).round() as u32)
+                .clamp(1, height);
+            let resized = resize_graphic_pixels(
+                rgb,
+                source_w,
+                source_h,
+                target_w,
+                target_h,
+                PixelType::U8x3,
+                false,
+            )?;
+            if resized.len() != target_w as usize * target_h as usize * 3 {
+                return Err("resized graphic RGB buffer has an unexpected size".to_owned());
+            }
+            let mut rgba = Vec::with_capacity(target_w as usize * target_h as usize * 4);
+            for px in resized.chunks_exact(3) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            (rgba, (target_w, target_h))
+        }
+        Pixels::Rgba(rgba) => {
+            let rgba_len = source_pixels
+                .checked_mul(4)
+                .ok_or_else(|| "image dimensions overflow".to_owned())?;
+            if rgba.len() != rgba_len {
+                return Err("image frame has an unexpected RGBA buffer size".to_owned());
+            }
+            let scale = (f64::from(width) / f64::from(source_w))
+                .min(f64::from(height) / f64::from(source_h));
+            let target_w = ((f64::from(source_w) * scale).round() as u32)
+                .clamp(1, width);
+            let target_h = ((f64::from(source_h) * scale).round() as u32)
+                .clamp(1, height);
+            let resized = resize_graphic_pixels(
+                rgba,
+                source_w,
+                source_h,
+                target_w,
+                target_h,
+                PixelType::U8x4,
+                true,
+            )?;
+            if resized.len() != target_w as usize * target_h as usize * 4 {
+                return Err("resized graphic RGBA buffer has an unexpected size".to_owned());
+            }
+            (resized, (target_w, target_h))
+        }
+    };
+    let (scaled_w, scaled_h) = expected_len;
+    let output_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "graphic viewport size overflow".to_owned())?;
+    let mut out = vec![0u8; output_len];
+    let left = (width - scaled_w) / 2;
+    let top = (height - scaled_h) / 2;
+    let row_bytes = scaled_w as usize * 4;
+    for y in 0..scaled_h {
+        let src_start = y as usize * row_bytes;
+        let dst_start = ((top as usize + y as usize) * width as usize + left as usize) * 4;
+        out[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&resized_rgba[src_start..src_start + row_bytes]);
+    }
+    if out.len() != output_len {
+        return Err("graphic output has an unexpected buffer size".to_owned());
+    }
+    Ok(GraphicRendered {
+        meta: prepared.meta.clone(),
+        width,
+        height,
+        rgba: Arc::new(out),
+    })
 }
 
 /// Render all prepared frames for one viewport and return RGB frames.
@@ -794,5 +945,116 @@ mod tests {
             assert_eq!(px, &[10, 20, 30, 255]);
         }
         assert!(scale_rgba(&source[..3], 10, 10, 5, 5).is_err());
+    }
+
+    fn rgba_pixel(rendered: &GraphicRendered, x: u32, y: u32) -> [u8; 4] {
+        let idx = ((y * rendered.width + x) as usize) * 4;
+        [
+            rendered.rgba[idx],
+            rendered.rgba[idx + 1],
+            rendered.rgba[idx + 2],
+            rendered.rgba[idx + 3],
+        ]
+    }
+
+    #[test]
+    fn graphic_render_preserves_alpha_and_first_frame_meta() {
+        let prep = prepared(
+            1,
+            1,
+            "png",
+            vec![
+                frame_rgba(1, 1, vec![10, 20, 30, 128], 100),
+                frame_rgba(1, 1, vec![0, 0, 0, 255], 100),
+            ],
+        );
+        let out = render_graphic(&prep, 4, 4).unwrap();
+        assert_eq!((out.width, out.height), (4, 4));
+        assert_eq!(out.rgba.len(), 4 * 4 * 4);
+        assert_eq!(out.meta.format, "png");
+        assert_eq!(out.meta.frames, 2);
+        assert!(out.meta.animated);
+        assert_eq!((out.meta.width, out.meta.height), (1, 1));
+        for px in out.rgba.chunks_exact(4) {
+            assert_eq!(px, &[10, 20, 30, 128], "straight alpha must be preserved");
+        }
+    }
+
+    #[test]
+    fn graphic_render_letterboxes_portrait_and_landscape_transparently() {
+        let portrait = prepared(
+            1,
+            2,
+            "png",
+            vec![frame_rgba(1, 2, vec![255, 0, 0, 255].repeat(2), 0)],
+        );
+        let out = render_graphic(&portrait, 4, 4).unwrap();
+        assert_eq!(out.rgba.len(), 4 * 4 * 4);
+        for y in 0..4 {
+            assert_eq!(rgba_pixel(&out, 0, y), [0, 0, 0, 0]);
+            assert_eq!(rgba_pixel(&out, 3, y), [0, 0, 0, 0]);
+            assert_eq!(rgba_pixel(&out, 1, y)[3], 255);
+            assert_eq!(rgba_pixel(&out, 2, y)[3], 255);
+            assert_eq!(&rgba_pixel(&out, 1, y)[..3], &[255, 0, 0]);
+        }
+
+        let landscape = prepared(
+            2,
+            1,
+            "png",
+            vec![frame_rgba(2, 1, vec![0, 255, 0, 255].repeat(2), 0)],
+        );
+        let out = render_graphic(&landscape, 4, 4).unwrap();
+        for x in 0..4 {
+            assert_eq!(rgba_pixel(&out, x, 0), [0, 0, 0, 0]);
+            assert_eq!(rgba_pixel(&out, x, 3), [0, 0, 0, 0]);
+            assert_eq!(rgba_pixel(&out, x, 1), [0, 255, 0, 255]);
+            assert_eq!(rgba_pixel(&out, x, 2), [0, 255, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn graphic_render_upscales_small_rgb_image_and_sets_alpha() {
+        let mut rgb = Vec::with_capacity(2 * 1 * 3);
+        rgb.extend_from_slice(&[255, 0, 0]);
+        rgb.extend_from_slice(&[0, 255, 0]);
+        let prep = prepared(2, 1, "png", vec![frame_rgb(2, 1, rgb, 0)]);
+        let out = render_graphic(&prep, 8, 4).unwrap();
+        assert_eq!((out.width, out.height), (8, 4));
+        assert_eq!(out.rgba.len(), 8 * 4 * 4);
+        // Exact aspect 2:1 fills the 8x4 box with no padding.
+        for y in 0..4 {
+            for x in 0..8 {
+                assert_eq!(rgba_pixel(&out, x, y)[3], 255, "RGB pixels must be opaque at ({x},{y})");
+            }
+        }
+        assert_eq!(&rgba_pixel(&out, 0, 0)[..3], &[255, 0, 0]);
+        assert_eq!(&rgba_pixel(&out, 7, 0)[..3], &[0, 255, 0]);
+        // Still RGB source letterboxed vertically keeps transparent padding.
+        let portrait = prepared(1, 2, "png", vec![frame_rgb(1, 2, vec![9, 8, 7].repeat(2), 0)]);
+        let out = render_graphic(&portrait, 4, 4).unwrap();
+        assert_eq!(rgba_pixel(&out, 0, 0), [0, 0, 0, 0]);
+        assert_eq!(rgba_pixel(&out, 3, 3), [0, 0, 0, 0]);
+        assert_eq!(rgba_pixel(&out, 1, 0), [9, 8, 7, 255]);
+    }
+
+    #[test]
+    fn graphic_viewport_validation_rejects_zero_and_oversize() {
+        assert!(validate_graphic_box(0, 4).is_err());
+        assert!(validate_graphic_box(4, 0).is_err());
+        assert!(validate_graphic_box(0, 0).is_err());
+        assert!(validate_graphic_box(super::super::GRAPHIC_MAX_SIDE + 1, 1).is_err());
+        assert!(validate_graphic_box(1, super::super::GRAPHIC_MAX_SIDE + 1).is_err());
+        assert!(validate_graphic_box(2048, 2048).is_err());
+        assert!(validate_graphic_box(1001, 1000).is_err());
+        assert!(validate_graphic_box(1000, 1000).is_ok());
+        assert!(validate_graphic_box(2048, 1).is_ok());
+        let prep = prepared(1, 1, "png", vec![frame_rgb(1, 1, vec![1, 2, 3], 0)]);
+        assert!(render_graphic(&prep, 0, 4).is_err());
+        assert!(render_graphic(&prep, 4, 0).is_err());
+        let err = render_graphic(&prep, 2049, 1).unwrap_err();
+        assert!(err.contains("2048") || err.to_lowercase().contains("side"), "{err}");
+        let err = render_graphic(&prep, 1001, 1000).unwrap_err();
+        assert!(err.contains("1000000") || err.to_lowercase().contains("pixel"), "{err}");
     }
 }
