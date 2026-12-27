@@ -27,9 +27,9 @@ use crate::jobs::Jobs;
 use crate::tree::filter::{
     effective_visible_pos, finder_hits, normalized_selection, rel_path, visible_indices,
 };
-use crate::tree::panel::{ViewerRequest, open_viewer_worker};
+use crate::tree::panel::{ViewerRequest, close_preview_worker, open_viewer_worker};
 use crate::viewer::image_tab;
-use crate::{jobs, layout, log, proc};
+use crate::{jobs, layout, log, opener, proc};
 
 mod filter;
 mod fuzzy;
@@ -39,7 +39,6 @@ mod preview;
 pub const CREATOR: &str = "com.winona.anix.tree";
 #[allow(dead_code)]
 pub const VIEWER_FLAVOR: &str = "com.winona.anix.viewer.default";
-pub const OPENER_FLAVOR: &str = "com.winona.anix.opener.default";
 
 const MAX_TREE_ENTRIES: usize = 4096;
 const MAX_TREE_BYTES: usize = 1 << 20;
@@ -1135,20 +1134,40 @@ impl Tree {
             cx.redraw();
             return;
         }
-        let path = row.path.clone();
-        let name = row.name.clone();
+        let item = layout::OpenItem {
+            kind: "file".into(),
+            path: row.path.clone(),
+            name: row.name.clone(),
+            mime: None,
+            line: None,
+            force: false,
+        };
         let session_id = self.session_id.clone();
-        let opener = self.id.clone();
+        let tree_id = self.id.clone();
         self.message = None;
         let started = self.jobs.start(cx, "tree_open_items", move || {
-            let items = json!([layout::file_item(&path, Some(&name))]);
-            proc::open_items(&session_id, &opener, OPENER_FLAVOR, &items)?;
-            Ok(json!({}))
+            opener::open_from_tree(&session_id, &tree_id, &item)
         });
         if started.is_none() {
             self.message = Some("the worker is not running".into());
             cx.redraw();
         }
+    }
+
+    fn start_close_preview(&mut self, cx: &mut Cx<'_>) -> bool {
+        let session_id = self.session_id.clone();
+        let tree_id = self.id.clone();
+        let generation = self.next_generation();
+        let latest = Arc::clone(&self.latest_generation);
+        self.message = None;
+        let started = self.jobs.start(cx, "tree_close_preview", move || {
+            close_preview_worker(&session_id, &tree_id, &latest, generation)
+        });
+        if started.is_none() {
+            self.message = Some("the worker is not running".into());
+        }
+        cx.redraw();
+        started.is_some()
     }
 
     fn diff_base(&self) -> Option<String> {
@@ -2252,6 +2271,13 @@ impl Block for Tree {
                 }))
                 .returns_anything(),
         )
+        .method(
+            Method::new(
+                "close_preview",
+                "Close the preview tab in the Viewer, closing the Viewer pane when it has no tabs left.",
+            )
+            .returns_anything(),
+        )
         .event(
             "selection_changed",
             json!({
@@ -2447,6 +2473,13 @@ impl Block for Tree {
             }
             "open_selected" => self.open_selected_method(&args, cx),
             "open_path" => self.open_path_method(&args, cx),
+            "close_preview" => {
+                if self.start_close_preview(cx) {
+                    Ok(json!({"queued": true}))
+                } else {
+                    Ok(json!({"queued": false, "skipped": true}))
+                }
+            }
             _ => Err(Error::method_not_found(method)),
         };
         self.sync_thumbnail(cx);
@@ -2493,6 +2526,9 @@ impl Block for Tree {
                         }
                         "enter" => self.activate_selected(cx),
                         "o" | " " | "space" => self.preview_selected(cx),
+                        "esc" | "escape" => {
+                            self.start_close_preview(cx);
+                        }
                         "d" => self.diff_selected(cx),
                         "e" => self.edit_selected(cx),
                         "/" => self.open_finder(cx),
@@ -2541,6 +2577,23 @@ impl Block for Tree {
                         log::line(&format!("{}: open ttt: {e}", self.id));
                         self.message =
                             Some(format!("open failed: {}", proc::truncate_chars(&e, 120)));
+                        cx.redraw();
+                    }
+                },
+                "tree_close_preview" => match result.result {
+                    Ok(value) => {
+                        if value["skipped"].as_bool() == Some(true) {
+                            continue;
+                        }
+                        self.message = None;
+                        cx.redraw();
+                    }
+                    Err(e) => {
+                        log::line(&format!("{}: close preview: {e}", self.id));
+                        self.message = Some(format!(
+                            "close preview failed: {}",
+                            proc::truncate_chars(&e, 120)
+                        ));
                         cx.redraw();
                     }
                 },
@@ -2813,9 +2866,14 @@ mod tests {
             "set_root",
             "open_selected",
             "open_path",
+            "close_preview",
         ] {
             assert!(json["api"]["methods"][method].is_object(), "{method}");
         }
+        assert_eq!(
+            json["api"]["methods"]["close_preview"]["description"],
+            "Close the preview tab in the Viewer, closing the Viewer pane when it has no tabs left."
+        );
         for event in ["selection_changed", "filter_changed", "root_changed"] {
             assert!(json["api"]["events"][event].is_object(), "{event}");
         }

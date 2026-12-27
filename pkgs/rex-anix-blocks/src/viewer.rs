@@ -2257,6 +2257,38 @@ impl Viewer {
         cx.redraw();
     }
 
+    fn close_preview(&mut self, cx: &mut Cx<'_>) -> Value {
+        let Some(index) = self.tabs.iter().position(|tab| tab.preview) else {
+            return json!({"closed": false, "tab_count": self.tabs.len()});
+        };
+        self.image_drag = None;
+        self.tabs.remove(index);
+        let len = self.tabs.len();
+        if len == 0 {
+            self.active = 0;
+        } else {
+            if index < self.active {
+                self.active -= 1;
+            }
+            if self.active >= len {
+                self.active = len - 1;
+            }
+        }
+        self.sync_active_status();
+        if let Some(active) = self.active_index() {
+            self.ensure_load(active, cx);
+            self.ensure_diff(active, cx);
+        }
+        self.sync_image_focus(cx);
+        self.sync_markdown_images(cx);
+        self.emit_tabs_changed(cx);
+        if self.active_tab().is_some_and(|tab| tab.loaded) {
+            self.emit_file_changed(cx);
+        }
+        cx.redraw();
+        json!({"closed": true, "tab_count": len})
+    }
+
     fn open_in_opener(&mut self, cx: &mut Cx<'_>) {
         let Some(tab) = self.active_tab() else {
             return;
@@ -2762,6 +2794,7 @@ impl Block for Viewer {
                 .args(json!({"index": {"type": "integer"}}))
                 .returns_anything(),
         )
+        .method(Method::new("close_preview", "Close the preview tab, if any.").returns_anything())
         .method(Method::new("next_tab", "Select the next tab.").returns_anything())
         .method(Method::new("prev_tab", "Select the previous tab.").returns_anything())
         .method(
@@ -3624,6 +3657,7 @@ impl Viewer {
                 self.select_and_emit(index, cx);
                 Ok(self.selection_payload())
             }
+            "close_preview" => Ok(self.close_preview(cx)),
             "next_tab" => {
                 if self.tabs.is_empty() {
                     return Err(Error::bad_request("no tabs are open"));
@@ -4190,6 +4224,7 @@ mod tests {
             "show_diff",
             "line_range",
             "select_tab",
+            "close_preview",
             "next_tab",
             "prev_tab",
             "handoff_diff",
@@ -4370,6 +4405,366 @@ mod tests {
         assert!(viewer.tabs[1].preview);
         assert_eq!(viewer.active, 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn close_preview_without_preview_is_noop() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let dir = temp_dir("close-none");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "alpha\nbeta\n").unwrap();
+        let rex = start_viewer();
+        let pane = rex.open(
+            CREATOR,
+            json!({"root": dir.to_str().unwrap(), "path": file.to_str().unwrap()}),
+        );
+        wait_current(&pane, |current| {
+            current["name"] == "a.txt" && current["loaded"] == true
+        });
+        let before = pane.call("current_file", json!({})).unwrap();
+        let events_before = pane.events().len();
+        let reply = pane.call("close_preview", json!({})).unwrap();
+        assert_eq!(reply, json!({"closed": false, "tab_count": 1}));
+        let after = pane.call("current_file", json!({})).unwrap();
+        assert_eq!(after, before);
+        assert_eq!(pane.events().len(), events_before);
+        let _ = rex;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_preview_non_active_preserves_active_tab_and_content() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let dir = temp_dir("close-inactive");
+        let preview = dir.join("preview.txt");
+        let active = dir.join("active.txt");
+        let other = dir.join("other.txt");
+        std::fs::write(&preview, "preview\n").unwrap();
+        let mut body = String::new();
+        for index in 0..40 {
+            body.push_str(&format!("line {index}\n"));
+        }
+        std::fs::write(&active, body).unwrap();
+        std::fs::write(&other, "other\n").unwrap();
+
+        let rex = start_viewer();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.call(
+            "open",
+            json!({
+                "items": [{"kind": "file", "path": preview.to_str().unwrap()}],
+                "index": 0,
+                "mode": "preview",
+            }),
+        )
+        .unwrap();
+        wait_current(&pane, |current| {
+            current["name"] == "preview.txt"
+                && current["loaded"] == true
+                && current["preview"] == true
+        });
+        pane.call(
+            "open",
+            json!({
+                "items": [
+                    {"kind": "file", "path": active.to_str().unwrap()},
+                    {"kind": "file", "path": other.to_str().unwrap()},
+                ],
+                "index": 0,
+                "mode": "tabs",
+            }),
+        )
+        .unwrap();
+        wait_current(&pane, |current| {
+            current["name"] == "active.txt"
+                && current["loaded"] == true
+                && current["tab_index"] == 1
+        });
+        pane.scroll(1, 10, 10);
+        wait_current(&pane, |current| {
+            current["name"] == "active.txt" && current["scroll"] == 3
+        });
+        let before = pane.call("current_file", json!({})).unwrap();
+        let events_before = pane.events().len();
+        let reply = pane.call("close_preview", json!({})).unwrap();
+        assert_eq!(reply, json!({"closed": true, "tab_count": 2}));
+        let after = pane.call("current_file", json!({})).unwrap();
+        assert_eq!(after["name"], "active.txt");
+        assert_eq!(after["path"], active.to_str().unwrap());
+        assert_eq!(after["tab_index"], 0);
+        assert_eq!(after["tab_count"], 2);
+        assert_eq!(after["scroll"], 3);
+        assert_eq!(after["loaded"], true);
+        assert_eq!(after["preview"], false);
+        assert_eq!(after["lines"], before["lines"]);
+        let events = pane.events();
+        let new_events = &events[events_before..];
+        let (_, tabs_payload) = new_events
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "tabs_changed")
+            .expect("tabs_changed event");
+        assert_eq!(tabs_payload["tab_count"], 2);
+        assert_eq!(tabs_payload["tab_index"], 0);
+        assert_eq!(tabs_payload["path"], active.to_str().unwrap());
+        let tabs = tabs_payload["tabs"].as_array().unwrap();
+        assert_eq!(tabs.len(), 2);
+        assert!(tabs.iter().all(|tab| tab["preview"] == false));
+        assert_eq!(tabs[0]["name"], "active.txt");
+        assert_eq!(tabs[1]["name"], "other.txt");
+        assert!(new_events.iter().any(|(name, payload)| {
+            name == "file_changed"
+                && payload["path"] == active.to_str().unwrap()
+                && payload["loaded"] == true
+        }));
+        let _ = rex;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_preview_active_selects_valid_neighbor() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let dir = temp_dir("close-active");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        let c = dir.join("c.txt");
+        for (path, text) in [(&a, "a\n"), (&b, "b\n"), (&c, "c\n")] {
+            std::fs::write(path, text).unwrap();
+        }
+        let rex = start_viewer();
+
+        // Removing the last active preview selects the previous tab.
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.call(
+            "open",
+            json!({
+                "items": [
+                    {"kind": "file", "path": a.to_str().unwrap()},
+                    {"kind": "file", "path": b.to_str().unwrap()},
+                ],
+                "index": 1,
+                "mode": "tabs",
+            }),
+        )
+        .unwrap();
+        wait_current(&pane, |current| {
+            current["name"] == "b.txt" && current["loaded"] == true
+        });
+        pane.call(
+            "open",
+            json!({
+                "items": [{"kind": "file", "path": c.to_str().unwrap()}],
+                "index": 0,
+                "mode": "preview",
+            }),
+        )
+        .unwrap();
+        wait_current(&pane, |current| {
+            current["name"] == "c.txt"
+                && current["loaded"] == true
+                && current["preview"] == true
+                && current["tab_index"] == 2
+        });
+        let reply = pane.call("close_preview", json!({})).unwrap();
+        assert_eq!(reply, json!({"closed": true, "tab_count": 2}));
+        wait_current(&pane, |current| {
+            current["name"] == "b.txt"
+                && current["loaded"] == true
+                && current["preview"] == false
+                && current["tab_index"] == 1
+                && current["tab_count"] == 2
+        });
+
+        // Removing an active preview before another tab keeps a valid index
+        // and selects the following tab.
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.call(
+            "open",
+            json!({
+                "items": [{"kind": "file", "path": a.to_str().unwrap()}],
+                "index": 0,
+                "mode": "preview",
+            }),
+        )
+        .unwrap();
+        wait_current(&pane, |current| {
+            current["name"] == "a.txt"
+                && current["loaded"] == true
+                && current["preview"] == true
+        });
+        pane.call(
+            "open",
+            json!({
+                "items": [{"kind": "file", "path": b.to_str().unwrap()}],
+                "index": 0,
+                "mode": "tabs",
+            }),
+        )
+        .unwrap();
+        wait_current(&pane, |current| {
+            current["name"] == "b.txt" && current["loaded"] == true && current["tab_index"] == 1
+        });
+        pane.call("select_tab", json!({"index": 0})).unwrap();
+        wait_current(&pane, |current| {
+            current["name"] == "a.txt" && current["preview"] == true && current["tab_index"] == 0
+        });
+        let reply = pane.call("close_preview", json!({})).unwrap();
+        assert_eq!(reply, json!({"closed": true, "tab_count": 1}));
+        wait_current(&pane, |current| {
+            current["name"] == "b.txt"
+                && current["loaded"] == true
+                && current["preview"] == false
+                && current["tab_index"] == 0
+                && current["tab_count"] == 1
+        });
+        let _ = rex;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_preview_only_preview_leaves_zero_tabs() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let dir = temp_dir("close-only");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "alpha\n").unwrap();
+        let rex = start_viewer();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.call(
+            "open",
+            json!({
+                "items": [{"kind": "file", "path": file.to_str().unwrap()}],
+                "index": 0,
+                "mode": "preview",
+            }),
+        )
+        .unwrap();
+        wait_current(&pane, |current| {
+            current["name"] == "a.txt"
+                && current["loaded"] == true
+                && current["preview"] == true
+                && current["tab_count"] == 1
+        });
+        let events_before = pane.events().len();
+        let reply = pane.call("close_preview", json!({})).unwrap();
+        assert_eq!(reply, json!({"closed": true, "tab_count": 0}));
+        let current = pane.call("current_file", json!({})).unwrap();
+        assert_eq!(current["tab_count"], 0);
+        assert_eq!(current["tab_index"], -1);
+        assert_eq!(current["path"], "");
+        assert_eq!(current["name"], "");
+        assert_eq!(current["preview"], false);
+        assert_eq!(current["loaded"], false);
+        assert_eq!(current["loading"], false);
+        assert_eq!(current["message"], "");
+        assert_eq!(current["handoff"], "");
+        let events = pane.events();
+        let new_events = &events[events_before..];
+        assert!(new_events.iter().all(|(name, _)| name != "file_changed"));
+        let (_, tabs_payload) = new_events
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "tabs_changed")
+            .expect("tabs_changed event");
+        assert_eq!(tabs_payload["tab_count"], 0);
+        assert_eq!(tabs_payload["tab_index"], -1);
+        assert_eq!(tabs_payload["tabs"], json!([]));
+        let again = pane.call("close_preview", json!({})).unwrap();
+        assert_eq!(again, json!({"closed": false, "tab_count": 0}));
+        assert!(pane.call("next_tab", json!({})).is_err());
+        assert!(pane.call("select_tab", json!({"index": 0})).is_err());
+        let screen = pane
+            .call("screen", json!({"columns": 80, "rows": 24}))
+            .unwrap();
+        assert!(screen["lines"].is_array());
+        let _ = rex;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_preview_clears_image_and_markdown_preview_state() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("close-rich");
+        let notes = dir.join("notes.txt");
+        let image = dir.join("pic.png");
+        let markdown = dir.join("doc.md");
+        std::fs::write(&notes, "notes\n").unwrap();
+        write_png(&image, 8, 4, |_, _| [20, 120, 220]);
+        std::fs::write(&markdown, "![pic](pic.png)\n").unwrap();
+
+        let rex = start_viewer();
+        let pane = rex.open(
+            CREATOR,
+            json!({"root": dir.to_str().unwrap(), "path": notes.to_str().unwrap()}),
+        );
+        wait_current(&pane, |current| {
+            current["name"] == "notes.txt" && current["loaded"] == true
+        });
+
+        // Active image preview: closing returns to the loaded text tab and
+        // drops the rendered picture and any pending image work.
+        pane.call(
+            "open",
+            json!({
+                "items": [{"kind": "image", "path": image.to_str().unwrap()}],
+                "index": 0,
+                "mode": "preview",
+            }),
+        )
+        .unwrap();
+        pane.wait(|pane| pane.picture().is_some());
+        let image_current = wait_current(&pane, |current| {
+            current["name"] == "pic.png"
+                && current["preview"] == true
+                && current["image"] == true
+                && current["loaded"] == true
+        });
+        assert_eq!(image_current["tab_count"], 2);
+        let reply = pane.call("close_preview", json!({})).unwrap();
+        assert_eq!(reply, json!({"closed": true, "tab_count": 1}));
+        let after_image = wait_current(&pane, |current| {
+            current["name"] == "notes.txt"
+                && current["tab_index"] == 0
+                && current["image"] == false
+                && current["loaded"] == true
+                && current["preview"] == false
+        });
+        assert_eq!(after_image["tab_count"], 1);
+        pane.wait(|pane| pane.graphics().is_none());
+
+        // Active Markdown preview with an inline image: closing returns to the
+        // text tab and drops the image placement.
+        pane.call(
+            "open",
+            json!({
+                "items": [{"kind": "file", "path": markdown.to_str().unwrap()}],
+                "index": 0,
+                "mode": "preview",
+            }),
+        )
+        .unwrap();
+        pane.wait(|pane| placement_count(pane) == 1);
+        let markdown_current = wait_current(&pane, |current| {
+            current["name"] == "doc.md"
+                && current["preview"] == true
+                && current["is_markdown"] == true
+                && current["loaded"] == true
+        });
+        assert_eq!(markdown_current["tab_count"], 2);
+        let reply = pane.call("close_preview", json!({})).unwrap();
+        assert_eq!(reply, json!({"closed": true, "tab_count": 1}));
+        let after_markdown = wait_current(&pane, |current| {
+            current["name"] == "notes.txt"
+                && current["tab_index"] == 0
+                && current["is_markdown"] == false
+                && current["loaded"] == true
+                && current["preview"] == false
+        });
+        assert_eq!(after_markdown["tab_count"], 1);
+        pane.wait(|pane| placement_count(pane) == 0);
+        pane.wait_for("notes");
+        let _ = rex;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

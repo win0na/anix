@@ -124,10 +124,36 @@ pub fn find_viewer_in_window(window: &Value) -> Option<String> {
     viewers.into_iter().next()
 }
 
+#[allow(dead_code)]
 pub fn focused_block_id(view: &Value, window_id: &str) -> Option<String> {
     window_by_id(view, window_id)
         .and_then(|window| window["focused_block_id"].as_str())
         .map(str::to_owned)
+}
+
+/// Whether an open action should move focus to the viewer. Only the newest
+/// action may change focus, and preview opens never do.
+pub fn should_focus(request_focus: bool, latest: u64, generation: u64) -> bool {
+    request_focus && latest == generation
+}
+
+fn is_stale(latest: u64, generation: u64) -> bool {
+    latest != generation
+}
+
+/// Runs the focus call for a current open action when focus was requested.
+/// Returns whether focus was attempted.
+fn focus_viewer(
+    request_focus: bool,
+    latest: u64,
+    generation: u64,
+    focus: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    if !should_focus(request_focus, latest, generation) {
+        return Ok(false);
+    }
+    focus().map_err(|error| format!("could not focus viewer: {error}"))?;
+    Ok(true)
 }
 
 fn collect_layout_blocks(node: &Value, out: &mut Vec<String>) {
@@ -509,30 +535,72 @@ pub fn open_viewer_worker(
     }
 
     let viewer = viewer_id.expect("viewer id was found or created");
-    if request.focus && reused && latest_generation.load(Ordering::SeqCst) == generation {
-        let focused = proc::session_view(session_id)
-            .ok()
-            .and_then(|fresh| focused_block_id(&fresh, &window_id));
-        match focused.as_deref() {
-            Some(id) if id == tree_id => {
-                if let Err(error) = proc::focus_block(session_id, &viewer) {
-                    return Err(format!("could not focus viewer: {error}"));
-                }
-            }
-            Some(id) if id == viewer => {}
-            _ => {
-                log::line(&format!(
-                    "{tree_id}: tree is not focused; leaving focus alone"
-                ));
-            }
-        }
-    }
+    focus_viewer(
+        request.focus,
+        latest_generation.load(Ordering::SeqCst),
+        generation,
+        || proc::focus_block(session_id, &viewer),
+    )?;
     Ok(json!({
         "viewer_id": viewer,
         "reused": reused,
         "created": created,
         "mode": request.mode,
         "diff": request.diff,
+    }))
+}
+
+fn close_preview_outcome(payload: &Value) -> (bool, usize) {
+    let closed = payload["closed"].as_bool().unwrap_or(false);
+    let tab_count = payload["tab_count"].as_u64().unwrap_or(0) as usize;
+    (closed, tab_count)
+}
+
+fn should_remove_viewer_pane(closed: bool, tab_count: usize) -> bool {
+    closed && tab_count == 0
+}
+
+/// Runs on the shared worker. Asks the viewer in the tree's window to close
+/// its preview tab and closes the viewer pane when no tabs remain. Focus is
+/// never moved to the viewer.
+pub fn close_preview_worker(
+    session_id: &str,
+    tree_id: &str,
+    latest_generation: &AtomicU64,
+    generation: u64,
+) -> Result<Value, String> {
+    if is_stale(latest_generation.load(Ordering::SeqCst), generation) {
+        return Ok(json!({"skipped": true}));
+    }
+    let view = proc::session_view(session_id)?;
+    let window_id = window_id_with_block(&view, tree_id)
+        .ok_or_else(|| format!("tree block {tree_id} is not in a window"))?;
+    let Some(viewer) = window_by_id(&view, &window_id).and_then(find_viewer_in_window) else {
+        return Ok(json!({"closed": false, "missing": true}));
+    };
+    let body = json!({
+        "session_id": session_id,
+        "block_id": viewer,
+        "method": "close_preview",
+        "args": {},
+    });
+    let payload = proc::api_call(session_id, "block.method", &body, "viewer close_preview")?;
+    let (closed, tab_count) = close_preview_outcome(&payload);
+    let mut removed_pane = false;
+    if should_remove_viewer_pane(closed, tab_count) {
+        match proc::block_close(session_id, &viewer) {
+            Ok(()) => removed_pane = true,
+            Err(error) => {
+                log::line(&format!(
+                    "{tree_id}: could not close empty viewer {viewer}: {error}"
+                ));
+            }
+        }
+    }
+    Ok(json!({
+        "closed": closed,
+        "tab_count": tab_count,
+        "removed_pane": removed_pane,
     }))
 }
 
@@ -734,5 +802,84 @@ mod tests {
         assert_eq!(body["window_id"], "window:1");
         assert_eq!(body["focus"], true);
         assert!(body["layout"]["block"]["options"].get("path").is_none());
+    }
+
+    #[test]
+    fn open_focus_is_requested_regardless_of_previous_focused_block() {
+        let mut view = sample_view();
+        for focused in [
+            Some("block:tree"),
+            Some("block:shell"),
+            Some("block:viewer"),
+            Some("block:other"),
+            None,
+        ] {
+            match focused {
+                Some(id) => view["windows"][0]["focused_block_id"] = json!(id),
+                None => {
+                    view["windows"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("focused_block_id");
+                }
+            }
+            assert_eq!(focused_block_id(&view, "window:1").as_deref(), focused);
+            let mut calls = 0;
+            let attempted = focus_viewer(true, 7, 7, || {
+                calls += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert!(attempted, "focused={focused:?}");
+            assert_eq!(calls, 1, "focused={focused:?}");
+        }
+        assert!(!should_focus(false, 7, 7));
+        assert!(!should_focus(true, 8, 7));
+        assert!(!should_focus(true, 7, 8));
+    }
+
+    #[test]
+    fn focus_viewer_leaves_preview_and_stale_actions_alone_and_reports_errors() {
+        for (request_focus, latest, generation) in [(false, 7, 7), (true, 8, 7), (true, 7, 8)] {
+            let mut calls = 0;
+            let attempted = focus_viewer(request_focus, latest, generation, || {
+                calls += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert!(!attempted);
+            assert_eq!(calls, 0);
+        }
+        let error = focus_viewer(true, 11, 11, || Err("no server".into())).unwrap_err();
+        assert_eq!(error, "could not focus viewer: no server");
+    }
+
+    #[test]
+    fn close_preview_outcome_removes_the_pane_only_when_closed_and_empty() {
+        assert!(should_remove_viewer_pane(true, 0));
+        assert!(!should_remove_viewer_pane(true, 1));
+        assert!(!should_remove_viewer_pane(false, 0));
+        assert_eq!(
+            close_preview_outcome(&json!({"closed": true, "tab_count": 0})),
+            (true, 0)
+        );
+        assert_eq!(
+            close_preview_outcome(&json!({"closed": true, "tab_count": 2})),
+            (true, 2)
+        );
+        assert_eq!(
+            close_preview_outcome(&json!({"closed": false, "tab_count": 1})),
+            (false, 1)
+        );
+        assert_eq!(close_preview_outcome(&json!({})), (false, 0));
+    }
+
+    #[test]
+    fn close_preview_worker_skips_stale_generation_without_network() {
+        let latest = AtomicU64::new(5);
+        let value = close_preview_worker("session:1", "block:tree", &latest, 4).unwrap();
+        assert_eq!(value, json!({"skipped": true}));
+        assert!(!is_stale(5, 5));
+        assert!(is_stale(6, 5));
     }
 }

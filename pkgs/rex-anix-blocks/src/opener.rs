@@ -184,19 +184,9 @@ fn window_has_block(window: &Value, block_id: &str) -> bool {
     let Some(layers) = window["layers"].as_array() else {
         return false;
     };
-    for layer in layers {
-        if let Some(blocks) = layer["blocks"].as_array()
-            && blocks
-                .iter()
-                .any(|block| block["block_id"].as_str() == Some(block_id))
-        {
-            return true;
-        }
-        if layout_has_block(&layer["layout"], block_id) {
-            return true;
-        }
-    }
-    false
+    layers
+        .iter()
+        .any(|layer| layout_has_block(&layer["layout"], block_id))
 }
 
 fn layout_has_block(node: &Value, block_id: &str) -> bool {
@@ -232,10 +222,14 @@ pub fn find_window_with_block(view: &Value, block_id: &str) -> Option<String> {
 pub fn find_window_ttt_block(view: &Value, window_id: &str) -> Option<String> {
     let window = find_window(view, window_id)?;
     for layer in window["layers"].as_array()? {
-        for block in layer["blocks"].as_array()? {
+        let Some(blocks) = layer["blocks"].as_array() else {
+            continue;
+        };
+        for block in blocks {
             let label = block["label"].as_str().unwrap_or_default();
             if is_ttt_label(label)
                 && let Some(id) = block["block_id"].as_str()
+                && layout_has_block(&layer["layout"], id)
             {
                 return Some(id.to_owned());
             }
@@ -262,6 +256,11 @@ fn best_ttt_anchor(window: &Value, placeholder: &str) -> Option<String> {
             let Some(id) = block["block_id"].as_str().filter(|id| !id.is_empty()) else {
                 continue;
             };
+            // Closed, hidden, or undone blocks can linger in `blocks`; only
+            // blocks in the layer layout are actually visible.
+            if !layout_has_block(&layer["layout"], id) {
+                continue;
+            }
             if id == placeholder
                 || block["creator_name"].as_str() == Some(crate::tree::CREATOR)
                 || is_ttt_label(block["label"].as_str().unwrap_or_default())
@@ -516,6 +515,102 @@ pub fn opener_worker(
     }))
 }
 
+/// Opens an item in ttt directly from the Tree without creating a placeholder
+/// pane. A live ttt pane already in the tree window's layout is reused;
+/// otherwise a new ttt split is created below the best anchor and focused.
+pub(crate) fn open_from_tree(
+    session_id: &str,
+    tree_id: &str,
+    item: &layout::OpenItem,
+) -> Result<Value, String> {
+    let ttt = proc::resolve_bin("REX_ANIX_TTT", "ttt")?;
+    let view = proc::session_view(session_id)?;
+    let window_id = find_window_with_block(&view, tree_id)
+        .ok_or_else(|| format!("tree block {tree_id} is not in a window"))?;
+    let runtime_dir = paths::runtime_dir(session_id, &window_id)?;
+    paths::ensure_runtime_dir(&runtime_dir)?;
+
+    let target = layout::target_arg(item);
+    let cwd = layout::cwd_for(item);
+    let uid = unsafe { libc::getuid() };
+    let live_socket = live_ttt_socket(&runtime_dir, uid);
+    let existing_ttt = find_window_ttt_block(&view, &window_id);
+
+    if live_socket {
+        if let Some(existing) = existing_ttt {
+            log::line(&format!(
+                "{tree_id}: trying existing ttt block {existing} in {window_id}"
+            ));
+            let forwarded = forward_to_ttt(&ttt, &target, &cwd, &runtime_dir);
+            if forwarded.ok {
+                let verified = proc::session_view(session_id).ok().filter(|fresh| {
+                    find_window(fresh, &window_id)
+                        .is_some_and(|window| window_has_block(window, &existing))
+                });
+                if let Some(fresh) = verified {
+                    if let Some(window) = find_window(&fresh, &window_id) {
+                        if let Some(anchor) = best_ttt_anchor(window, tree_id) {
+                            move_ttt_below(session_id, window, &existing, &anchor);
+                        }
+                    }
+                    if let Err(error) = proc::focus_block(session_id, &existing) {
+                        log::line(&format!(
+                            "{tree_id}: could not focus ttt block {existing}: {error}"
+                        ));
+                    }
+                    return Ok(json!({
+                        "reused": true,
+                        "target": existing,
+                    }));
+                }
+                log::line(&format!(
+                    "{tree_id}: ttt forward exited 0 but {existing} is not in {window_id} layout; creating a new split"
+                ));
+            } else {
+                log::line(&format!(
+                    "{tree_id}: ttt forward failed ({}); creating a new split",
+                    forwarded.error_text("ttt")
+                ));
+            }
+        }
+    }
+
+    let ttt_dir = ttt_bin_dir(&ttt);
+    let anchor = find_window(&view, &window_id)
+        .and_then(|window| best_ttt_anchor(window, tree_id))
+        .unwrap_or_else(|| tree_id.to_owned());
+    let body = layout::new_split_body(
+        session_id,
+        &anchor,
+        &target,
+        &cwd,
+        &runtime_dir,
+        &ttt_dir,
+    );
+    let split = proc::api_call(session_id, "session.new_split", &body, "session.new_split")?;
+    let target_id = split["block_ids"]
+        .as_array()
+        .and_then(|ids| ids.iter().find_map(Value::as_str))
+        .map(str::to_owned)
+        .ok_or_else(|| "session.new_split did not return a block id".to_owned())?;
+    let fresh = proc::session_view(session_id)
+        .map_err(|e| format!("created ttt split but could not verify it: {e}"))?;
+    if !find_window(&fresh, &window_id).is_some_and(|window| window_has_block(window, &target_id)) {
+        return Err(format!(
+            "created ttt split but block {target_id} is not in window {window_id} layout"
+        ));
+    }
+    if let Err(error) = proc::focus_block(session_id, &target_id) {
+        log::line(&format!(
+            "{tree_id}: could not focus ttt block {target_id}: {error}"
+        ));
+    }
+    Ok(json!({
+        "reused": false,
+        "target": target_id,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,6 +830,85 @@ mod tests {
         assert!(!is_ttt_label("ttt-project"));
         assert!(!is_ttt_label("shell"));
         assert_eq!(find_window(&view, "window:missing"), None);
+    }
+
+    #[test]
+    fn ignores_blocks_absent_from_the_layout() {
+        let closed = json!({
+            "windows": [{
+                "window_id": "window:w1",
+                "layers": [{
+                    "kind": "tiled",
+                    "layout": {
+                        "rect": [0, 0, 1, 1],
+                        "split": {
+                            "direction": "horizontal",
+                            "ratio": 0.2,
+                            "before": {"rect": [0, 0, 0.2, 1], "block_id": "block:tree"},
+                            "after": {"rect": [0.2, 0, 0.8, 1], "block_id": "block:agent"}
+                        }
+                    },
+                    "blocks": [
+                        {"block_id": "block:tree", "label": "Tree", "creator_name": "com.winona.anix.tree"},
+                        {"block_id": "block:agent", "label": "shell", "creator_name": "com.superlogical.terminal"},
+                        {"block_id": "block:ttt", "label": "ttt · anix", "creator_name": "com.superlogical.terminal"}
+                    ]
+                }]
+            }]
+        });
+        assert_eq!(find_window_ttt_block(&closed, "window:w1"), None);
+        assert_eq!(find_window_with_block(&closed, "block:ttt"), None);
+        let window = find_window(&closed, "window:w1").unwrap();
+        assert!(!window_has_block(window, "block:ttt"));
+        // A closed ttt lingering in `blocks` is not reused and does not
+        // suppress the anchor for a new ttt split.
+        assert_eq!(
+            best_ttt_anchor(window, "block:tree").as_deref(),
+            Some("block:agent")
+        );
+
+        // Closed siblings are ignored for the anchor too; a window with only
+        // the tree in its layout falls back to the tree id at the call site.
+        let only_tree = json!({
+            "windows": [{
+                "window_id": "window:w2",
+                "layers": [{
+                    "layout": {"rect": [0, 0, 1, 1], "block_id": "block:tree"},
+                    "blocks": [
+                        {"block_id": "block:tree", "label": "Tree", "creator_name": "com.winona.anix.tree"},
+                        {"block_id": "block:ttt", "label": "ttt", "creator_name": "com.superlogical.terminal"},
+                        {"block_id": "block:agent", "label": "shell", "creator_name": "com.superlogical.terminal"}
+                    ]
+                }]
+            }]
+        });
+        assert_eq!(find_window_ttt_block(&only_tree, "window:w2"), None);
+        let window = find_window(&only_tree, "window:w2").unwrap();
+        assert_eq!(best_ttt_anchor(window, "block:tree"), None);
+
+        // Placeholder verification still works when the placeholder is in the
+        // layout, and a laid-out ttt pane is detected and excluded from anchors.
+        let open = layout_view();
+        let window = find_window(&open, "window:w1").unwrap();
+        assert!(window_has_block(window, "block:placeholder"));
+        assert!(window_has_block(window, "block:ttt"));
+        assert_eq!(
+            find_window_ttt_block(&open, "window:w1").as_deref(),
+            Some("block:ttt")
+        );
+        assert_eq!(
+            find_window_with_block(&open, "block:placeholder").as_deref(),
+            Some("window:w1")
+        );
+        assert_eq!(find_window_ttt_block(&open, "window:missing"), None);
+        assert_eq!(
+            best_ttt_anchor(window, "block:tree").as_deref(),
+            Some("block:agent")
+        );
+        assert_eq!(
+            best_ttt_anchor(window, "block:placeholder").as_deref(),
+            Some("block:agent")
+        );
     }
 
     #[test]
