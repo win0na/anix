@@ -309,7 +309,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn enforces_address_space_limit_on_child() {
         let limit = 96u64 * 1024 * 1024;
-        let mut spec = shell("cat /proc/self/limits", Duration::from_secs(2));
+        let mut spec = shell(
+            "while IFS= read -r line; do printf '%s\\n' \"$line\"; done < /proc/self/limits",
+            Duration::from_secs(2),
+        );
         spec.memory_limit = Some(limit);
         let out = run_process(spec).unwrap();
         assert_eq!(out.status.code(), Some(0));
@@ -337,7 +340,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let pid_file = dir.join("child.pid");
         let script = format!(
-            "sleep 30 & echo $! > {}; wait",
+            "while :; do :; done & echo $! > {}; wait",
             pid_file.to_string_lossy()
         );
         let started = Instant::now();
