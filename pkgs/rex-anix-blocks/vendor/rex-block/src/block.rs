@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::{Error, Event, Picture, Room, Spec, log};
+use crate::{Error, Event, Graphics, Picture, Room, Spec, log};
 
 /// A block type. Each value is one open block.
 ///
@@ -33,11 +33,33 @@ pub trait Block: Sized + 'static {
 
     fn draw(&self, buffer: &mut Buffer);
 
-    /// Pixel graphics drawn behind the text. Requires Rex 1.1. Older servers and the
-    /// `screen` method show only the output of [`Block::draw`].
+    /// The same drawing for a terminal at a known room, used by the terminal
+    /// stream so blocks can match the room given to [`Block::picture`].
+    fn draw_room(&self, buffer: &mut Buffer, _room: Room) {
+        self.draw(buffer);
+    }
+
+    /// The same drawing for the `screen` method, which asks for text. Blocks
+    /// that show pixels to the user can return text here while [`Block::draw`]
+    /// leaves room for an image.
+    fn draw_screen(&self, buffer: &mut Buffer) {
+        self.draw(buffer);
+    }
+
+    /// Pixel graphics drawn behind the text. Requires Rex 1.1. Older servers and
+    /// the `screen` method show only the output of [`Block::draw`].
     fn picture(&self, _room: Room) -> Option<Picture> {
         None
     }
+
+    /// Multiple RGBA images and their placements, drawn behind the text. Requires
+    /// Rex 1.1. The library tracks them separately from [`Block::picture`].
+    fn graphics(&self, _room: Room) -> Option<Graphics> {
+        None
+    }
+
+    /// Called when a terminal opens or its room changes.
+    fn resized(&mut self, _room: Room, _cx: &mut Cx<'_>) {}
 
     fn call(&mut self, method: &str, _args: Value, _cx: &mut Cx<'_>) -> Result<Value, Error> {
         Err(Error::method_not_found(method))

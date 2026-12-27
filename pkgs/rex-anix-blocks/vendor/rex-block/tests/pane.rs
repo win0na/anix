@@ -59,7 +59,7 @@ impl Block for Diary {
         if self.big {
             // Noise does not compress, so one picture is more than a socket can buffer.
             let mut noise = 1u32;
-            picture.rgb.fill_with(|| {
+            std::sync::Arc::make_mut(&mut picture.rgb).fill_with(|| {
                 noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 (noise >> 24) as u8
             });

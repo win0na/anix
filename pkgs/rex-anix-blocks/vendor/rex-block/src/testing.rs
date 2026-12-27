@@ -31,7 +31,7 @@
 //! The simulation does not cover how the Rex app renders a block, or how other
 //! versions of Rex behave.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -63,6 +63,41 @@ const ROOM: Room = Room {
     cell_width: 8,
     cell_height: 16,
 };
+
+/// An image the simulated terminal received over the graphics protocol.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeenImage {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Decoded RGBA data, four bytes per pixel.
+    pub rgba: Arc<Vec<u8>>,
+}
+
+/// A placement the simulated terminal currently shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeenPlacement {
+    pub image: u32,
+    pub placement: u32,
+    pub area: Rect,
+    pub z: i32,
+}
+
+/// The graphics state of a simulated terminal.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeenGraphics {
+    pub images: Vec<SeenImage>,
+    pub placements: Vec<SeenPlacement>,
+}
+
+/// One graphics protocol command received by the simulated terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphicsCommand {
+    /// Control keys, before the semicolon.
+    pub keys: String,
+    /// Length in bytes of the payload after the semicolon.
+    pub payload: usize,
+}
 
 /// A simulated server running one plugin.
 pub struct Rex {
@@ -435,6 +470,21 @@ impl Pane {
         self.screen(Screen::picture).flatten()
     }
 
+    /// The graphics shown by the terminal, if any.
+    pub fn graphics(&self) -> Option<SeenGraphics> {
+        self.screen(Screen::graphics).flatten()
+    }
+
+    /// The graphics protocol commands the terminal has received, oldest first.
+    pub fn graphics_commands(&self) -> Vec<GraphicsCommand> {
+        self.screen(|s| s.commands.clone()).unwrap_or_default()
+    }
+
+    /// The number of full-screen clears the terminal received.
+    pub fn clears(&self) -> u64 {
+        self.screen(|s| s.clears).unwrap_or(0)
+    }
+
     /// The number of times the block has drawn to this screen.
     pub fn drawings(&self) -> u64 {
         self.screen(|s| s.drawings).unwrap_or(0)
@@ -496,12 +546,35 @@ impl Pane {
     }
 
     pub fn resize(&self, columns: u16, rows: u16) {
+        let room = {
+            let known = self.all.known();
+            Room {
+                columns,
+                rows,
+                ..known.blocks[&self.id].room
+            }
+        };
+        self.tell_resize(room);
+    }
+
+    /// Changes only the size of a cell, keeping the number of columns and rows.
+    pub fn resize_cells(&self, cell_width: u16, cell_height: u16) {
+        let room = {
+            let known = self.all.known();
+            Room {
+                cell_width,
+                cell_height,
+                ..known.blocks[&self.id].room
+            }
+        };
+        self.tell_resize(room);
+    }
+
+    fn tell_resize(&self, room: Room) {
         let mut known = self.all.known();
         let about = known.blocks.get_mut(&self.id).unwrap();
-        about.room.columns = columns;
-        about.room.rows = rows;
-        let room = about.room;
-        let sides = [columns, rows, room.cell_width, room.cell_height];
+        about.room = room;
+        let sides = [room.columns, room.rows, room.cell_width, room.cell_height];
         let bytes: Vec<u8> = sides
             .iter()
             .flat_map(|n| u32::from(*n).to_be_bytes())
@@ -614,16 +687,42 @@ struct Screen {
     movement: bool,
     stalled: bool,
     picture: Option<Coded>,
-    coming: Option<Coded>,
+    coming: Option<Coming>,
+    images: BTreeMap<u32, Coded>,
+    placements: BTreeMap<(u32, u32), Placed>,
+    commands: Vec<GraphicsCommand>,
+    clears: u64,
 }
 
 /// An image as received. It is only decoded when a test asks for it.
 #[derive(Clone, Default)]
 struct Coded {
+    id: u32,
     area: Rect,
     width: u32,
     height: u32,
     data: String,
+}
+
+struct Coming {
+    kind: ComingKind,
+    id: u32,
+    area: Rect,
+    width: u32,
+    height: u32,
+    data: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ComingKind {
+    Picture,
+    Image,
+}
+
+#[derive(Clone, Copy)]
+struct Placed {
+    area: Rect,
+    z: i32,
 }
 
 impl Screen {
@@ -641,6 +740,10 @@ impl Screen {
             stalled: false,
             picture: None,
             coming: None,
+            images: BTreeMap::new(),
+            placements: BTreeMap::new(),
+            commands: Vec::new(),
+            clears: 0,
         };
         screen.resize(room);
         screen
@@ -656,6 +759,13 @@ impl Screen {
         self.cells = vec![" ".into(); count];
     }
 
+    fn clear_screen(&mut self) {
+        self.clear();
+        self.picture = None;
+        self.images.clear();
+        self.placements.clear();
+    }
+
     fn text(&mut self) -> String {
         let rows = self.cells.chunks(usize::from(self.room.columns).max(1));
         let rows: Vec<_> = rows.map(|r| r.concat().trim_end().to_owned()).collect();
@@ -665,12 +775,46 @@ impl Screen {
     fn picture(&mut self) -> Option<Picture> {
         let coded = self.picture.as_ref()?;
         let data = from_base64url(&coded.data).expect("a picture in base64");
-        Some(Picture {
-            area: coded.area,
-            width: coded.width,
-            height: coded.height,
-            rgb: decompress_to_vec_zlib(&data).expect("a compressed picture"),
-        })
+        let rgb = decompress_to_vec_zlib(&data).expect("a compressed picture");
+        Some(Picture::from_rgb(
+            coded.area,
+            coded.width,
+            coded.height,
+            Arc::new(rgb),
+        ))
+    }
+
+    fn graphics(&mut self) -> Option<SeenGraphics> {
+        if self.images.is_empty() && self.placements.is_empty() {
+            return None;
+        }
+        let images = self
+            .images
+            .values()
+            .map(|coded| {
+                let data = from_base64url(&coded.data).expect("an image in base64");
+                let rgba = decompress_to_vec_zlib(&data).expect("a compressed image");
+                let len = coded.width as usize * coded.height as usize * 4;
+                assert_eq!(rgba.len(), len, "the image has the wrong byte count");
+                SeenImage {
+                    id: coded.id,
+                    width: coded.width,
+                    height: coded.height,
+                    rgba: Arc::new(rgba),
+                }
+            })
+            .collect();
+        let placements = self
+            .placements
+            .iter()
+            .map(|(&(image, placement), placed)| SeenPlacement {
+                image,
+                placement,
+                area: placed.area,
+                z: placed.z,
+            })
+            .collect();
+        Some(SeenGraphics { images, placements })
     }
 
     /// The terminal's replies to queries.
@@ -698,7 +842,7 @@ impl Screen {
             [0x1b, b'_', ..] => {
                 let end = b.windows(2).position(|w| w == b"\x1b\\")?;
                 let text = String::from_utf8_lossy(&b[3..end]);
-                answer.extend(self.graphics(&text));
+                answer.extend(self.graphics_command(&text));
                 Some(end + 2)
             }
             _ => {
@@ -747,7 +891,10 @@ impl Screen {
                 let mut number = || numbers.next().unwrap_or(1usize).max(1) - 1;
                 (self.row, self.column) = (number(), number());
             }
-            ("2", b'J') => self.clear(),
+            ("2", b'J') => {
+                self.clears += 1;
+                self.clear_screen();
+            }
             ("=11;1", b'u') => self.releases = true,
             (_, b'h') if params.contains("1000") => self.mouse = true,
             (_, b'h') if params.contains("1003") => {
@@ -758,44 +905,167 @@ impl Screen {
         }
     }
 
-    fn graphics(&mut self, text: &str) -> Vec<u8> {
+    /// Returns the terminal's replies to a Kitty graphics command.
+    fn graphics_command(&mut self, text: &str) -> Vec<u8> {
         let (keys, data) = text.split_once(';').unwrap_or((text, ""));
+        self.commands.push(GraphicsCommand {
+            keys: keys.to_owned(),
+            payload: data.len(),
+        });
         let get = |name: &str| {
-            let mut keys = keys.split(',').filter_map(|k| k.split_once('='));
-            keys.find(|(k, _)| *k == name).map(|(_, v)| v)
+            keys.split(',')
+                .filter_map(|k| k.split_once('='))
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v)
         };
-        let number = |name| get(name).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let number = |name: &str| {
+            get(name)
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0)
+        };
+        let signed = |name: &str| {
+            get(name)
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0)
+        };
+        let more = number("m");
         match get("a") {
-            Some("d") => self.picture = None,
+            Some("d") => self.delete(keys),
             Some("T") => {
-                let (x, y) = (self.column as u16, self.row as u16);
-                self.coming = Some(Coded {
-                    area: Rect::new(x, y, number("c") as u16, number("r") as u16),
+                let area = Rect::new(
+                    self.column as u16,
+                    self.row as u16,
+                    number("c") as u16,
+                    number("r") as u16,
+                );
+                self.coming = Some(Coming {
+                    kind: ComingKind::Picture,
+                    id: number("i"),
+                    area,
                     width: number("s"),
                     height: number("v"),
                     data: String::new(),
                 });
+                self.advance_coming(data, more);
             }
-            _ => {}
-        }
-        if let Some(coming) = &mut self.coming {
-            coming.data.push_str(data);
-            if number("m") == 0 {
-                self.picture = self.coming.take();
+            Some("t") => {
+                self.coming = Some(Coming {
+                    kind: ComingKind::Image,
+                    id: number("i"),
+                    area: Rect::ZERO,
+                    width: number("s"),
+                    height: number("v"),
+                    data: String::new(),
+                });
+                self.advance_coming(data, more);
+            }
+            Some("p") => {
+                let image = number("i");
+                let placement = number("p");
+                let area = Rect::new(
+                    self.column as u16,
+                    self.row as u16,
+                    number("c") as u16,
+                    number("r") as u16,
+                );
+                let z = signed("z");
+                if self.images.contains_key(&image) && !area.is_empty() {
+                    self.placements.insert((image, placement), Placed { area, z });
+                }
+            }
+            Some(_) => {}
+            None => {
+                if self.coming.is_some() {
+                    self.advance_coming(data, more);
+                }
             }
         }
         if get("a") == Some("T") && get("q") == Some("0") {
-            return b"\x1b_Gi=1;OK\x1b\\".to_vec();
+            return format!("\x1b_Gi={};OK\x1b\\", number("i")).into_bytes();
         }
         Vec::new()
+    }
+
+    fn advance_coming(&mut self, data: &str, more: u32) {
+        if let Some(coming) = &mut self.coming {
+            coming.data.push_str(data);
+        }
+        if more == 0
+            && let Some(coming) = self.coming.take()
+        {
+            let id = coming.id;
+            let coded = Coded {
+                id,
+                area: coming.area,
+                width: coming.width,
+                height: coming.height,
+                data: coming.data,
+            };
+            match coming.kind {
+                ComingKind::Picture => self.picture = Some(coded),
+                ComingKind::Image => {
+                    self.placements.retain(|(image, _), _| *image != id);
+                    self.images.insert(id, coded);
+                }
+            }
+        }
+    }
+
+    fn delete(&mut self, keys: &str) {
+        let get = |name: &str| {
+            keys.split(',')
+                .filter_map(|k| k.split_once('='))
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v)
+        };
+        let number = |name: &str| get(name).and_then(|v| v.parse::<u32>().ok());
+        let d = get("d").unwrap_or("a");
+        let image = number("i");
+        let placement = number("p");
+        match d {
+            "a" | "A" => {
+                self.placements.clear();
+                self.picture = None;
+                if d == "A" {
+                    self.images.clear();
+                }
+            }
+            "i" | "I" => {
+                let Some(image) = image else {
+                    return;
+                };
+                if let Some(placement) = placement {
+                    self.placements.remove(&(image, placement));
+                    if d == "I" && !self.placements.keys().any(|(id, _)| *id == image) {
+                        self.images.remove(&image);
+                    }
+                    if placement == 1 && self.picture.as_ref().is_some_and(|p| p.id == image) {
+                        self.picture = None;
+                    }
+                } else {
+                    self.placements.retain(|(id, _), _| *id != image);
+                    if self.picture.as_ref().is_some_and(|p| p.id == image) {
+                        self.picture = None;
+                    }
+                    if d == "I" {
+                        self.images.remove(&image);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Event;
     use crate::input::Input;
+    use crate::{
+        Block, Click, Cx, Error, Event, GraphicImage, Graphics, Method, Placement, Plugin, Spec,
+    };
+    use ratatui::buffer::Buffer;
+    use ratatui::style::Style;
 
     #[test]
     fn keys_arrive_as_they_were_named() {
@@ -832,6 +1102,13 @@ mod tests {
         assert_eq!(screen.text(), "ab日cd\n  æ");
         screen.feed(b"\x1b[2J");
         assert_eq!(screen.text(), "\n");
+
+        let mut screen = Screen::new(ROOM);
+        let picture = Picture::new(Rect::new(0, 0, 1, 1), 4, 4);
+        screen.feed(picture.escape_with_id(77, false).unwrap().as_bytes());
+        assert!(screen.picture().is_some());
+        screen.feed(b"\x1b[2J");
+        assert_eq!(screen.picture(), None, "2J must clear the picture");
     }
 
     #[test]
@@ -839,10 +1116,638 @@ mod tests {
         let mut screen = Screen::new(ROOM);
         let mut picture = Picture::new(Rect::new(3, 2, 10, 5), 60, 50);
         picture.set(59, 49, [1, 2, 255]);
-        let answer = screen.feed(picture.escape(true).unwrap().as_bytes());
+        let answer = screen.feed(picture.escape_with_id(1, true).unwrap().as_bytes());
         assert!(answer.starts_with(b"\x1b_G"));
-        assert_eq!(screen.picture(), Some(picture));
+        assert_eq!(screen.picture(), Some(picture.clone()));
         screen.feed(crate::picture::REMOVE.as_bytes());
         assert_eq!(screen.picture(), None);
+
+        // A picture with a freshly allocated id is deleted by that id.
+        let id = crate::picture::next_image_id();
+        let escape = picture.escape_with_id(id, false).unwrap();
+        screen.feed(escape.as_bytes());
+        assert_eq!(screen.picture(), Some(picture.clone()));
+        screen.feed(crate::picture::remove_for_id(id + 1).as_bytes());
+        assert_eq!(screen.picture(), Some(picture));
+        screen.feed(crate::picture::remove_for_id(id).as_bytes());
+        assert_eq!(screen.picture(), None);
+    }
+
+    struct Art {
+        room: Room,
+        resizes: u32,
+        woke: u32,
+        version: u64,
+        show: bool,
+        picture: bool,
+        rgba: Arc<Vec<u8>>,
+        pos: (u16, u16),
+        log: Vec<String>,
+    }
+
+    impl Art {
+        const INITIAL: [u8; 8] = [255, 0, 0, 200, 0, 255, 0, 100];
+        const BUMPED: [u8; 8] = [10, 20, 30, 255, 40, 50, 60, 128];
+    }
+
+    impl Block for Art {
+        type Options = Value;
+        type State = Value;
+
+        fn spec() -> Spec {
+            Spec::new("test.art", "Art", "For graphics tests.")
+                .mouse()
+                .event("resized", json!({}))
+                .method(Method::new("bump", ""))
+                .method(Method::new("hide", ""))
+                .method(Method::new("reveal", ""))
+        }
+
+        fn new(options: Value, _: Option<Value>, _: &mut Cx<'_>) -> Result<Self, Error> {
+            Ok(Self {
+                room: ROOM,
+                resizes: 0,
+                woke: 0,
+                version: 0,
+                show: true,
+                picture: options["picture"] == true,
+                rgba: Arc::new(Self::INITIAL.to_vec()),
+                pos: (1, 2),
+                log: Vec::new(),
+            })
+        }
+
+        fn state(&self) -> Value {
+            Value::Null
+        }
+
+        fn draw(&self, buffer: &mut Buffer) {
+            buffer.set_string(
+                0,
+                0,
+                format!(
+                    "art {}x{} cell {}x{} resizes {} woke {}",
+                    self.room.columns,
+                    self.room.rows,
+                    self.room.cell_width,
+                    self.room.cell_height,
+                    self.resizes,
+                    self.woke
+                ),
+                Style::new(),
+            );
+            for (i, line) in self.log.iter().rev().take(4).enumerate() {
+                let y = i as u16 + 1;
+                if y < buffer.area.height {
+                    buffer.set_string(0, y, line, Style::new());
+                }
+            }
+        }
+
+        fn picture(&self, _room: Room) -> Option<Picture> {
+            self.picture.then(|| {
+                Picture::from_rgb(Rect::new(0, 0, 1, 1), 1, 1, Arc::new(vec![7, 8, 9]))
+            })
+        }
+
+        fn graphics(&self, _room: Room) -> Option<Graphics> {
+            if !self.show {
+                return None;
+            }
+            Some(Graphics {
+                images: vec![GraphicImage {
+                    id: 7,
+                    version: self.version,
+                    width: 2,
+                    height: 1,
+                    rgba: self.rgba.clone(),
+                }],
+                placements: vec![
+                    Placement {
+                        image: 7,
+                        placement: 1,
+                        area: Rect::new(self.pos.0, self.pos.1, 2, 1),
+                        z: -1,
+                    },
+                    Placement {
+                        image: 7,
+                        placement: 2,
+                        area: Rect::new(20, 5, 2, 1),
+                        z: 2,
+                    },
+                ],
+            })
+        }
+
+        fn resized(&mut self, room: Room, cx: &mut Cx<'_>) {
+            self.room = room;
+            self.resizes += 1;
+            cx.emit(
+                "resized",
+                json!({
+                    "columns": room.columns,
+                    "rows": room.rows,
+                    "cell_width": room.cell_width,
+                    "cell_height": room.cell_height,
+                    "count": self.resizes,
+                }),
+            );
+            cx.wake_in(Duration::ZERO);
+        }
+
+        fn call(&mut self, method: &str, _: Value, cx: &mut Cx<'_>) -> Result<Value, Error> {
+            match method {
+                "bump" => {
+                    self.version += 1;
+                    self.rgba = Arc::new(Self::BUMPED.to_vec());
+                }
+                "hide" => self.show = false,
+                "reveal" => self.show = true,
+                _ => return Err(Error::method_not_found(method)),
+            }
+            cx.redraw();
+            Ok(json!({}))
+        }
+
+        fn event(&mut self, event: Event, cx: &mut Cx<'_>) {
+            let Event::Mouse(m) = event else {
+                return;
+            };
+            self.log
+                .push(format!("{:?} {},{}", m.what, m.column, m.row));
+            if self.show && matches!(m.what, Click::WheelDown) {
+                self.pos.0 = self.pos.0.saturating_add(1);
+            }
+            if self.log.len() > 16 {
+                let extra = self.log.len() - 16;
+                self.log.drain(..extra);
+            }
+            cx.redraw();
+        }
+
+        fn wake(&mut self, cx: &mut Cx<'_>) {
+            self.woke += 1;
+            cx.redraw();
+        }
+    }
+
+    fn art() -> (Rex, Pane) {
+        let rex = Rex::start(Plugin::new().block::<Art>());
+        let pane = rex.open("test.art", json!({}));
+        (rex, pane)
+    }
+
+    fn wait_graphics(pane: &Pane) -> SeenGraphics {
+        pane.wait(|p| p.graphics().is_some());
+        pane.graphics().unwrap()
+    }
+
+    #[test]
+    fn graphics_placements_are_parsed_with_alpha_and_z() {
+        let (_rex, pane) = art();
+        let seen = wait_graphics(&pane);
+        assert_eq!(seen.images.len(), 1);
+        let image = &seen.images[0];
+        assert_ne!(image.id, 0);
+        assert_eq!((image.width, image.height), (2, 1));
+        assert_eq!(&image.rgba[..], &Art::INITIAL);
+        assert_eq!(seen.placements.len(), 2);
+        let first = &seen.placements[0];
+        let second = &seen.placements[1];
+        assert_eq!(first.image, image.id);
+        assert_eq!(second.image, image.id);
+        assert_ne!(first.placement, 0);
+        assert_ne!(second.placement, 0);
+        assert_ne!(first.placement, second.placement);
+        assert_eq!(first.area, Rect::new(1, 2, 2, 1));
+        assert_eq!(first.z, -1);
+        assert_eq!(second.area, Rect::new(20, 5, 2, 1));
+        assert_eq!(second.z, 2);
+    }
+
+    #[test]
+    fn moving_a_placement_sends_a_p_without_re_uploading() {
+        let (_rex, pane) = art();
+        let before_graphics = wait_graphics(&pane);
+        let image = before_graphics.images[0].id;
+        let moved = before_graphics
+            .placements
+            .iter()
+            .find(|p| p.area == Rect::new(1, 2, 2, 1))
+            .unwrap()
+            .placement;
+        let before_commands = pane.graphics_commands().len();
+        pane.scroll(1, 3, 2);
+        pane.wait(|p| {
+            p.graphics().is_some_and(|g| {
+                g.placements
+                    .iter()
+                    .any(|p| p.area == Rect::new(2, 2, 2, 1) && p.placement == moved)
+            })
+        });
+        let seen = pane.graphics().unwrap();
+        assert_eq!(seen.images.len(), 1);
+        assert_eq!(seen.images[0].id, image);
+        assert_eq!(seen.placements.len(), 2);
+        let after = pane.graphics_commands();
+        let new = &after[before_commands..];
+        assert!(!new.is_empty());
+        assert!(
+            new.iter().all(|c| !c.keys.starts_with("a=t,")),
+            "re-uploaded: {new:?}"
+        );
+        assert!(new.iter().any(|c| {
+            c.keys
+                == format!("a=p,i={image},p={moved},c=2,r=1,z=-1,C=1,q=1")
+        }));
+    }
+
+    #[test]
+    fn changing_an_image_uploads_new_id_places_then_deletes_old() {
+        let (_rex, pane) = art();
+        let old = wait_graphics(&pane);
+        let old_image = old.images[0].id;
+        let old_placements: Vec<_> = old.placements.iter().map(|p| p.placement).collect();
+        let before = pane.graphics_commands().len();
+        pane.call("bump", json!({})).unwrap();
+        pane.wait(|p| {
+            p.graphics().is_some_and(|g| {
+                g.images.len() == 1 && g.images[0].rgba[..] == Art::BUMPED
+            })
+        });
+        let now = pane.graphics().unwrap();
+        let new_image = now.images[0].id;
+        assert_ne!(new_image, old_image);
+        assert_eq!(now.images.len(), 1);
+        assert_eq!(&now.images[0].rgba[..], &Art::BUMPED);
+        assert_eq!((now.images[0].width, now.images[0].height), (2, 1));
+        assert_eq!(now.placements.len(), 2);
+        // Placement ids stay stable for the new image.
+        let new_placements: Vec<_> = now.placements.iter().map(|p| p.placement).collect();
+        assert_eq!(new_placements, old_placements);
+        for placement in &now.placements {
+            assert_eq!(placement.image, new_image);
+        }
+        let commands = pane.graphics_commands();
+        let new = &commands[before..];
+        let upload = new
+            .iter()
+            .position(|c| c.keys.starts_with("a=t,") && c.keys.contains(&format!("i={new_image}")))
+            .expect("new image upload");
+        let places: Vec<_> = new
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.keys.starts_with("a=p,") && c.keys.contains(&format!("i={new_image}")))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(places.len(), 2);
+        let delete = new
+            .iter()
+            .position(|c| c.keys == format!("a=d,d=I,i={old_image},q=1"))
+            .expect("old image deletion");
+        assert!(upload < places[0], "{new:?}");
+        assert!(places.iter().all(|&i| i < delete), "{new:?}");
+    }
+
+    #[test]
+    fn removing_graphics_deletes_placements_and_images_then_resends_when_shown() {
+        let (_rex, pane) = art();
+        let old = wait_graphics(&pane);
+        let image = old.images[0].id;
+        let placements: Vec<_> = old.placements.iter().map(|p| p.placement).collect();
+        let before = pane.graphics_commands().len();
+        pane.call("hide", json!({})).unwrap();
+        pane.wait(|p| p.graphics().is_none());
+        let commands = pane.graphics_commands();
+        let new = &commands[before..];
+        let deletes: Vec<_> = placements
+            .iter()
+            .map(|p| format!("a=d,d=i,i={image},p={p},q=1"))
+            .collect();
+        assert_eq!(new.len(), 3);
+        assert_eq!(new[0].keys, deletes[0]);
+        assert_eq!(new[1].keys, deletes[1]);
+        assert_eq!(new[2].keys, format!("a=d,d=I,i={image},q=1"));
+
+        let before = pane.graphics_commands().len();
+        pane.call("reveal", json!({})).unwrap();
+        pane.wait(|p| p.graphics().is_some());
+        let again = pane.graphics().unwrap();
+        let new_image = again.images[0].id;
+        assert_ne!(new_image, image);
+        let commands = pane.graphics_commands();
+        let new = &commands[before..];
+        assert!(new.iter().any(|c| c.keys.starts_with("a=t,")));
+        assert!(new.iter().any(|c| c.keys.starts_with("a=p,")));
+    }
+
+    #[test]
+    fn resizing_deletes_old_graphics_clears_and_resends() {
+        let (_rex, pane) = art();
+        let old = wait_graphics(&pane);
+        let old_image = old.images[0].id;
+
+        // Width-only resize.
+        let before = pane.graphics_commands().len();
+        let clears = pane.clears();
+        pane.resize(40, 24);
+        pane.wait(|p| {
+            p.text().contains("art 40x24")
+                && p.graphics().is_some_and(|g| {
+                    g.images.len() == 1 && g.images[0].id != old_image
+                })
+        });
+        assert!(pane.clears() > clears);
+        let commands = pane.graphics_commands();
+        let new = &commands[before..];
+        let old_delete = new
+            .iter()
+            .position(|c| c.keys == format!("a=d,d=I,i={old_image},q=1"))
+            .expect("old image deleted");
+        let upload = new
+            .iter()
+            .position(|c| c.keys.starts_with("a=t,"))
+            .expect("new image uploaded");
+        assert!(old_delete < upload, "{new:?}");
+        assert!(
+            new[..old_delete]
+                .iter()
+                .any(|c| c.keys.starts_with(&format!("a=d,d=i,i={old_image},"))),
+            "{new:?}"
+        );
+        let first = pane.graphics().unwrap();
+        let first_image = first.images[0].id;
+        assert_ne!(first_image, old_image);
+
+        // Cell-size-only resize.
+        let before = pane.graphics_commands().len();
+        let clears = pane.clears();
+        pane.resize_cells(10, 20);
+        pane.wait(|p| {
+            p.text().contains("cell 10x20")
+                && p.graphics().is_some_and(|g| {
+                    g.images.len() == 1 && g.images[0].id != first_image
+                })
+        });
+        assert!(pane.clears() > clears);
+        pane.wait(|p| {
+            p.events().iter().any(|(name, payload)| {
+                name == "resized"
+                    && payload["cell_width"] == 10
+                    && payload["cell_height"] == 20
+            })
+        });
+        let commands = pane.graphics_commands();
+        let new = &commands[before..];
+        let old_delete = new
+            .iter()
+            .position(|c| c.keys == format!("a=d,d=I,i={first_image},q=1"))
+            .expect("old image deleted");
+        let upload = new
+            .iter()
+            .position(|c| c.keys.starts_with("a=t,"))
+            .expect("new image uploaded");
+        assert!(old_delete < upload, "{new:?}");
+        assert!(new.iter().any(|c| c.keys.starts_with("a=d,d=i,")));
+        let second_image = pane.graphics().unwrap().images[0].id;
+        assert_ne!(second_image, first_image);
+
+        // Row change too.
+        let before = pane.graphics_commands().len();
+        let clears = pane.clears();
+        pane.resize(42, 8);
+        pane.wait(|p| {
+            p.text().contains("art 42x8 cell 10x20")
+                && p.graphics().is_some_and(|g| {
+                    g.images.len() == 1 && g.images[0].id != second_image
+                })
+        });
+        assert!(pane.clears() > clears);
+        let commands = pane.graphics_commands();
+        let new = &commands[before..];
+        assert!(new.iter().any(|c| c.keys == format!("a=d,d=I,i={second_image},q=1")));
+        assert!(new.iter().any(|c| c.keys.starts_with("a=t,")));
+    }
+
+    #[test]
+    fn resized_hook_fires_on_open_and_view_and_can_wake() {
+        let (_rex, pane) = art();
+        pane.wait(|p| {
+            p.events().iter().any(|(name, payload)| {
+                name == "resized"
+                    && payload["columns"] == 80
+                    && payload["rows"] == 24
+                    && payload["cell_width"] == 8
+                    && payload["cell_height"] == 16
+                    && payload["count"] == 1
+            })
+        });
+        pane.wait_for("resizes 1");
+        pane.wait_for("woke 1");
+        pane.view();
+        pane.wait(|p| {
+            p.events()
+                .iter()
+                .filter(|(name, _)| name == "resized")
+                .count()
+                == 2
+        });
+        pane.wait_for("resizes 2");
+    }
+
+    #[test]
+    fn clicks_and_scrolls_still_report_cell_coordinates() {
+        let (_rex, pane) = art();
+        wait_graphics(&pane);
+        pane.click(4, 3);
+        pane.wait_for("Left 4,3");
+        pane.wait_for("Release 4,3");
+        pane.scroll(1, 5, 6);
+        pane.wait_for("WheelDown 5,6");
+        // The scroll moved the placement, and clicks are still cell based.
+        pane.wait(|p| {
+            p.graphics().is_some_and(|g| {
+                g.placements
+                    .iter()
+                    .any(|p| p.area == Rect::new(2, 2, 2, 1))
+            })
+        });
+    }
+
+    struct Big;
+
+    fn noise_rgba() -> Vec<u8> {
+        let mut noise = 1u32;
+        let mut rgba = vec![0u8; 64 * 64 * 4];
+        rgba.fill_with(|| {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (noise >> 24) as u8
+        });
+        rgba
+    }
+
+    impl Block for Big {
+        type Options = Value;
+        type State = Value;
+
+        fn spec() -> Spec {
+            Spec::new("test.big", "Big", "A big graphic.")
+        }
+        fn new(_: Value, _: Option<Value>, _: &mut Cx<'_>) -> Result<Self, Error> {
+            Ok(Self)
+        }
+        fn state(&self) -> Value {
+            Value::Null
+        }
+        fn draw(&self, buffer: &mut Buffer) {
+            buffer.set_string(0, 0, "big", Style::new());
+        }
+        fn graphics(&self, _: Room) -> Option<Graphics> {
+            Some(Graphics {
+                images: vec![GraphicImage {
+                    id: 3,
+                    version: 1,
+                    width: 64,
+                    height: 64,
+                    rgba: Arc::new(noise_rgba()),
+                }],
+                placements: vec![Placement {
+                    image: 3,
+                    placement: 9,
+                    area: Rect::new(0, 1, 8, 8),
+                    z: -1,
+                }],
+            })
+        }
+    }
+
+    #[test]
+    fn graphics_chunks_continue_with_only_m_and_q() {
+        let rex = Rex::start(Plugin::new().block::<Big>());
+        let pane = rex.open("test.big", json!({}));
+        pane.wait(|p| p.graphics().is_some());
+        let seen = pane.graphics().unwrap();
+        assert_eq!(seen.images.len(), 1);
+        let image = &seen.images[0];
+        assert_eq!((image.width, image.height), (64, 64));
+        assert_eq!(&image.rgba[..], &noise_rgba()[..]);
+        assert_eq!(seen.placements.len(), 1);
+        assert_eq!(seen.placements[0].image, image.id);
+        assert_eq!(seen.placements[0].area, Rect::new(0, 1, 8, 8));
+        assert_eq!(seen.placements[0].z, -1);
+
+        let commands = pane.graphics_commands();
+        let first = commands
+            .iter()
+            .position(|c| c.keys.starts_with("a=t,"))
+            .expect("upload header");
+        let placement = commands
+            .iter()
+            .position(|c| c.keys.starts_with("a=p,"))
+            .expect("placement");
+        assert!(first < placement);
+        let keys: Vec<_> = commands[first]
+            .keys
+            .split(',')
+            .filter_map(|k| k.split_once('='))
+            .collect();
+        assert!(keys.contains(&("a", "t")));
+        assert!(keys.contains(&("f", "32")));
+        assert!(keys.contains(&("o", "z")));
+        assert!(keys.contains(&("q", "1")));
+        assert!(keys.contains(&("m", "1")));
+        assert!(commands[first].payload <= 4096);
+        let mut chunks = 0;
+        for (i, command) in commands[first..placement].iter().enumerate() {
+            assert!(command.payload <= 4096, "{command:?}");
+            if i == 0 {
+                continue;
+            }
+            chunks += 1;
+            let meta: Vec<_> = command
+                .keys
+                .split(',')
+                .filter_map(|k| k.split_once('='))
+                .collect();
+            assert_eq!(meta.len(), 2, "{}", command.keys);
+            assert_eq!(meta[0].0, "m");
+            assert_eq!(meta[1], ("q", "1"));
+            let last = &commands[placement - 1];
+            if command.keys.contains("m=0") {
+                assert!(std::ptr::eq(command, last));
+            } else {
+                assert!(command.keys.contains("m=1"));
+                assert_eq!(command.payload % 4, 0);
+            }
+        }
+        assert!(chunks > 1, "expected multiple chunks: {commands:?}");
+        let last_header: Vec<_> = commands[placement - 1]
+            .keys
+            .split(',')
+            .filter_map(|k| k.split_once('='))
+            .collect();
+        assert_eq!(last_header, [("m", "0"), ("q", "1")]);
+        assert_eq!(
+            commands[placement].keys,
+            format!(
+                "a=p,i={},p={},c=8,r=8,z=-1,C=1,q=1",
+                image.id, seen.placements[0].placement
+            )
+        );
+        assert!(
+            commands[..placement]
+                .iter()
+                .all(|c| !c.keys.contains("a=T"))
+        );
+    }
+
+    #[test]
+    fn pictures_and_graphics_are_tracked_independently() {
+        let rex = Rex::start(Plugin::new().block::<Art>());
+        let pane = rex.open("test.art", json!({"picture": true}));
+        pane.wait(|p| p.picture().is_some() && p.graphics().is_some());
+        assert_eq!(pane.picture().unwrap().rgb[..], [7, 8, 9]);
+        pane.call("hide", json!({})).unwrap();
+        pane.wait(|p| p.graphics().is_none());
+        assert!(pane.picture().is_some());
+        pane.call("reveal", json!({})).unwrap();
+        pane.wait(|p| p.graphics().is_some());
+        assert!(pane.picture().is_some());
+    }
+
+    struct Screens;
+
+    impl Block for Screens {
+        type Options = Value;
+        type State = Value;
+
+        fn spec() -> Spec {
+            Spec::new("test.screens", "Screens", "Uses draw_screen for text.")
+        }
+        fn new(_: Value, _: Option<Value>, _: &mut Cx<'_>) -> Result<Self, Error> {
+            Ok(Self)
+        }
+        fn state(&self) -> Value {
+            Value::Null
+        }
+        fn draw(&self, buffer: &mut Buffer) {
+            buffer.set_string(0, 0, "terminal", Style::new());
+        }
+        fn draw_screen(&self, buffer: &mut Buffer) {
+            buffer.set_string(0, 0, "screen-rpc", Style::new());
+        }
+    }
+
+    #[test]
+    fn screen_method_uses_draw_screen() {
+        let rex = Rex::start(Plugin::new().block::<Screens>());
+        let pane = rex.open("test.screens", json!({}));
+        pane.wait_for("terminal");
+        let reply = pane
+            .call("screen", json!({"columns": 20, "rows": 1}))
+            .unwrap();
+        let lines: Vec<String> = serde_json::from_value(reply["lines"].clone()).unwrap();
+        assert!(lines[0].contains("screen-rpc"), "{lines:?}");
+        assert!(pane.text().contains("terminal"));
     }
 }

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::block::Asked;
 use crate::spec::{CHANGED, SCREEN};
 use crate::wire::{Outgoing, Request};
-use crate::{Block, Cx, Error, Event, Picture, Room, Spec, Store, log, screen, store};
+use crate::{Block, Cx, Error, Event, Graphics, Picture, Room, Spec, Store, log, screen, store};
 
 const SNAPSHOT: &str = "state.json";
 const MAX_COLUMNS: u64 = 500;
@@ -50,8 +50,13 @@ struct Live {
 /// A type-erased [`Block`].
 trait AnyBlock {
     fn state(&self) -> Result<Value, Error>;
+    #[allow(dead_code)]
     fn draw(&self, buffer: &mut Buffer);
+    fn draw_room(&self, buffer: &mut Buffer, room: Room);
+    fn draw_screen(&self, buffer: &mut Buffer);
     fn picture(&self, room: Room) -> Option<Picture>;
+    fn graphics(&self, room: Room) -> Option<Graphics>;
+    fn resized(&mut self, room: Room, cx: &mut Cx<'_>);
     fn call(&mut self, method: &str, args: Value, cx: &mut Cx<'_>) -> Result<Value, Error>;
     fn event(&mut self, event: Event, cx: &mut Cx<'_>);
     fn wake(&mut self, cx: &mut Cx<'_>);
@@ -64,8 +69,20 @@ impl<B: Block> AnyBlock for B {
     fn draw(&self, buffer: &mut Buffer) {
         Block::draw(self, buffer);
     }
+    fn draw_room(&self, buffer: &mut Buffer, room: Room) {
+        Block::draw_room(self, buffer, room);
+    }
+    fn draw_screen(&self, buffer: &mut Buffer) {
+        Block::draw_screen(self, buffer);
+    }
     fn picture(&self, room: Room) -> Option<Picture> {
         Block::picture(self, room)
+    }
+    fn graphics(&self, room: Room) -> Option<Graphics> {
+        Block::graphics(self, room)
+    }
+    fn resized(&mut self, room: Room, cx: &mut Cx<'_>) {
+        Block::resized(self, room, cx);
     }
     fn call(&mut self, method: &str, args: Value, cx: &mut Cx<'_>) -> Result<Value, Error> {
         Block::call(self, method, args, cx)
@@ -145,12 +162,16 @@ impl Host {
         self.kinds.iter().map(|k| k.spec.for_pipes()).collect()
     }
 
-    pub(crate) fn draw(&self, id: &str, room: Room) -> Result<(Buffer, Option<Picture>), Error> {
+    pub(crate) fn draw(
+        &self,
+        id: &str,
+        room: Room,
+    ) -> Result<(Buffer, Option<Picture>, Option<Graphics>), Error> {
         let live = self.blocks.get(id).ok_or_else(|| no_block(id))?;
         guard(|| {
             let mut buffer = room.buffer();
-            live.block.draw(&mut buffer);
-            (buffer, live.block.picture(room))
+            live.block.draw_room(&mut buffer, room);
+            (buffer, live.block.picture(room), live.block.graphics(room))
         })
     }
 
@@ -184,6 +205,19 @@ impl Host {
         });
         if let Err(e) = result {
             log::line(&format!("input {id}: {e}"));
+        }
+        out
+    }
+
+    /// Tells the block that one of its terminals opened or changed room.
+    pub(crate) fn resized(&mut self, id: &str, room: Room, now: Instant) -> Vec<Outgoing> {
+        let mut out = Vec::new();
+        let result = self.with(id, now, &mut out, |live, cx| {
+            live.block.resized(room, cx);
+            Ok(())
+        });
+        if let Err(e) = result {
+            log::line(&format!("resized {id}: {e}"));
         }
         out
     }
@@ -385,7 +419,7 @@ fn draw(block: &dyn AnyBlock, args: &Value) -> Result<Value, Error> {
         Some(other) => return Err(Error::bad_request(format!("no format {other:?}"))),
     };
     let mut buffer = Buffer::empty(Rect::new(0, 0, columns as u16, rows as u16));
-    block.draw(&mut buffer);
+    block.draw_screen(&mut buffer);
     Ok(json!({"columns": columns, "rows": rows, "lines": lines(&buffer)}))
 }
 

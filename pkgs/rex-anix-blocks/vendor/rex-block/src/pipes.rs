@@ -15,8 +15,9 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use serde_json::{Value, json};
 
+use crate::graphic::{Graphics, Tracker};
 use crate::input::Input;
-use crate::picture::{self, Picture, Room, from_base64url};
+use crate::picture::{self, Picture, Room, from_base64url, next_image_id};
 use crate::placed::{self, Watch};
 use crate::spec::CHANGED;
 use crate::wire::{Notice, Outgoing, Reply, Request};
@@ -69,8 +70,18 @@ struct Terminal {
     input: Input,
     sent: u64,
     lines: Vec<String>,
+    /// The width of the lines currently on the terminal.
+    lines_width: u16,
     picture: Option<Picture>,
+    /// The wire id used for this terminal's picture.
+    picture_id: u32,
+    /// Wire ids for the block's graphics as seen by this terminal.
+    graphics: Tracker,
+    /// Deletions and clears that must precede the next drawing.
+    pending: String,
     asked: bool,
+    /// Forces a full clear on the next drawing, even for an empty room.
+    force_clear: bool,
     /// Drawings are written by a separate thread, so a slow client does not block the
     /// plugin. While that thread is busy, newer drawings replace each other and only
     /// the latest is sent.
@@ -254,9 +265,14 @@ impl<W: Write> Server<W> {
                 self.send(&json!({"type": "ack", "block_id": block, "seq": seq}))?;
             }
             "terminal.open" => {
-                let result = self.open(&block, &m).map(|()| Value::Null);
+                let result = self.open(&block, &m);
+                let room = result.as_ref().ok().map(|&(_, room)| room);
                 self.looks.entry(block.clone()).or_default().opened |= result.is_ok();
-                self.reply(&m["id"], result)?;
+                self.reply(&m["id"], result.map(|_| Value::Null))?;
+                if let Some(room) = room {
+                    let out = self.host.resized(&block, room, Instant::now());
+                    self.tell(out)?;
+                }
                 self.look(&block)?;
                 self.paint(&block)?;
             }
@@ -352,7 +368,7 @@ impl<W: Write> Server<W> {
         }
     }
 
-    fn open(&mut self, block: &str, m: &Value) -> Result<(), Error> {
+    fn open(&mut self, block: &str, m: &Value) -> Result<(u64, Room), Error> {
         let stream = m["stream_id"]
             .as_u64()
             .ok_or_else(|| Error::bad_request("stream_id is missing"))?;
@@ -408,14 +424,19 @@ impl<W: Write> Server<W> {
             input: Input::default(),
             sent: begin.len() as u64,
             lines: Vec::new(),
+            lines_width: 0,
             picture: None,
+            picture_id: next_image_id(),
+            graphics: Tracker::default(),
+            pending: String::new(),
             asked: false,
+            force_clear: false,
             writer,
             busy: false,
             behind: false,
         };
         self.terminals.insert(number, terminal);
-        Ok(())
+        Ok((number, room))
     }
 
     fn frame(&mut self, number: u64, kind: u8, bytes: &[u8]) -> io::Result<()> {
@@ -433,10 +454,16 @@ impl<W: Write> Server<W> {
             }
             RESIZED => {
                 if let Some(room) = room(bytes) {
+                    let changed = t.room != room;
                     t.room = room;
-                    t.lines.clear();
-                    t.picture = None;
-                    self.paint(&block)?;
+                    if changed {
+                        t.reset_room();
+                    }
+                    let out = self.host.resized(&block, room, Instant::now());
+                    self.tell(out)?;
+                    if changed {
+                        self.paint(&block)?;
+                    }
                 }
             }
             other => log::line(&format!("a frame of kind {other}: {bytes:?}")),
@@ -520,14 +547,14 @@ impl<W: Write> Server<W> {
                 continue;
             }
             let drawn = self.host.draw(block, t.room);
-            let (buffer, picture) = match drawn {
+            let (buffer, picture, graphics) = match drawn {
                 Ok(d) => d,
                 Err(e) => {
                     log::line(&format!("draw {block}: {e}"));
                     continue;
                 }
             };
-            let out = t.update(&buffer, picture);
+            let out = t.update(&buffer, picture, graphics);
             if out.is_empty() {
                 continue;
             }
@@ -560,13 +587,47 @@ fn write(number: u64, socket: &UnixStream, done: Sender<Arrived>) -> io::Result<
 }
 
 impl Terminal {
-    /// The output needed to update the terminal to the new drawing.
-    fn update(&mut self, buffer: &Buffer, picture: Option<Picture>) -> String {
+    /// Forgets what this terminal showed and queues explicit deletions and a
+    /// full clear for the next drawing.
+    fn reset_room(&mut self) {
+        if self.picture.is_some() {
+            self.pending
+                .push_str(&picture::remove_for_id(self.picture_id));
+        }
+        self.picture = None;
+        self.pending.push_str(&self.graphics.clear());
+        self.lines.clear();
+        self.lines_width = 0;
+        self.force_clear = true;
+    }
+
+    fn clear_tracked(&mut self) -> String {
         let mut out = String::new();
+        if self.picture.is_some() {
+            out.push_str(&picture::remove_for_id(self.picture_id));
+        }
+        self.picture = None;
+        out.push_str(&self.graphics.clear());
+        out
+    }
+
+    /// The output needed to update the terminal to the new drawing.
+    fn update(
+        &mut self,
+        buffer: &Buffer,
+        picture: Option<Picture>,
+        graphics: Option<Graphics>,
+    ) -> String {
+        let mut out = std::mem::take(&mut self.pending);
         let lines = screen::ansi(buffer);
-        if lines.len() != self.lines.len() {
-            out.push_str("\x1b[0m\x1b[2J");
+        let width = buffer.area.width;
+        if lines.len() != self.lines.len() || self.lines_width != width || self.force_clear {
+            self.force_clear = false;
+            // A full clear erases placements and images as well, so start over.
+            out.push_str(&self.clear_tracked());
             self.lines.clear();
+            out.push_str("\x1b[0m\x1b[2J");
+            self.lines_width = width;
         }
         for (y, line) in lines.iter().enumerate() {
             if self.lines.get(y) != Some(line) {
@@ -574,17 +635,42 @@ impl Terminal {
             }
         }
         self.lines = lines;
+
+        let mut new_picture = None;
         if picture != self.picture {
-            match picture.as_ref().and_then(|p| p.escape(!self.asked)) {
-                Some(escape) => {
-                    out.push_str(&escape);
-                    self.asked = true;
-                }
-                None => out.push_str(picture::REMOVE),
+            if self.picture.is_some() {
+                out.push_str(&picture::remove_for_id(self.picture_id));
+            }
+            if let Some(p) = &picture
+                && let Some(escape) = p.escape_with_id(self.picture_id, !self.asked)
+            {
+                self.asked = true;
+                new_picture = Some(escape);
             }
             self.picture = picture;
         }
+        // Deletions and uploads for graphics come before a new picture, so a
+        // switch between picture and graphics clears the old one first.
+        out.push_str(&self.graphics.update(graphics.as_ref()));
+        if let Some(escape) = new_picture {
+            out.push_str(&escape);
+        }
         out
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let mut out = std::mem::take(&mut self.pending);
+        if self.picture.is_some() {
+            out.push_str(&picture::remove_for_id(self.picture_id));
+        }
+        if !self.graphics.is_empty() {
+            out.push_str(&self.graphics.clear());
+        }
+        if !out.is_empty() {
+            let _ = self.writer.send(out.into_bytes());
+        }
     }
 }
 
@@ -730,8 +816,13 @@ mod tests {
             input: Input::default(),
             sent: 0,
             lines: Vec::new(),
+            lines_width: 0,
             picture: None,
+            picture_id: next_image_id(),
+            graphics: Tracker::default(),
+            pending: String::new(),
             asked: false,
+            force_clear: false,
             writer: channel().0,
             busy: false,
             behind: false,
