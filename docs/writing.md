@@ -33,7 +33,7 @@ behavior belongs. A how-to links to it instead of explaining it.
 | a how-to: `rea` | 70 | 450 |
 | an explanation: `how-it-works` | 190 | 1350 |
 | `troubleshooting.md` | 115 | 660 |
-| `rex.md` | 140 | 950 |
+| `rex.md` | 160 | 1200 |
 | `reference.md` | generated | - |
 
 `./scripts/check.sh` fails a page over its ceiling. `reference.md` and this page

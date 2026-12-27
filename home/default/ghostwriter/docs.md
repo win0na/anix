@@ -58,7 +58,7 @@ No "simply", "just", or "easy".
 | `herdr.md` | 75 | 450 |
 | `troubleshooting.md` | 115 | 660 |
 | `how-it-works.md` | 190 | 1350 |
-| `rex.md` | 140 | 950 |
+| `rex.md` | 160 | 1200 |
 | `reference.md` | generated | - |
 
 `scripts/check.sh` enforces the ceilings. Change the numbers in

@@ -94,6 +94,27 @@ service labels ttt blocks and keeps their pane share. The `rex-diff` plugin
 opens Tree and Viewer diffs in ttt's native diff tab through `ttt.rpc`, with a
 fallback when RPC is unavailable.
 
+## Images
+
+The Viewer opens PNG, JPEG, GIF, WebP, BMP, TIFF, HEIC, HEIF, AVIF, JXL, and
+SVG images, and rejects PDF, PS, and EPS. On macOS it tries `sips` first for
+formats it supports. Image tabs fit with `f`, zoom with `+`/`-`, rotate with
+`r`/`R`, pan with arrows or `h`/`j`/`k`/`l`, pause with `space`, and reload with
+`ctrl+r`. The mouse wheel zooms and dragging pans.
+
+Markdown previews show local images inside the Viewer root and remote HTTP(S)
+images. Remote images block private and loopback addresses, time out after 10 seconds,
+follow at most three redirects, cap bodies at 8 MiB, and use a bounded cache.
+Inline GIF, WebP, and APNG images animate while fully visible, capped at 500,000
+pixels per frame, 120 frames, and 8 MiB. Set the Viewer option `images` or
+`remote_images` to `false`, or set `REX_ANIX_IMAGES=0` or
+`REX_ANIX_REMOTE_IMAGES=0` in the plugin environment.
+
+The Tree shows icons and selected-image thumbnails on large panes. Click a row to
+select it, click again to open it, and scroll with the wheel. Set the Tree option
+`thumbnails` or `icons` to `false`, or set `REX_ANIX_THUMBNAILS=0` or
+`REX_ANIX_ICONS=0` in the plugin environment. `Esc` closes the Viewer preview.
+
 ## Limits
 
 Block tree, viewer, and IDE need Rex `1.1.0-preview.4` or newer. The Mac app
