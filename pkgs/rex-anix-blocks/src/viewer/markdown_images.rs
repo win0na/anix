@@ -113,22 +113,69 @@ fn strip_query_fragment(text: &str) -> &str {
     &text[..end]
 }
 
-/// Redacts one authority-like segment after a scheme delimiter. Userinfo is
-/// removed before query/fragment stripping so malformed credentials hidden
-/// behind a raw `?` or `#` cannot survive.
-fn redact_hierarchical(scheme: &str, slash: &str, after: &str) -> String {
-    let path_start = after.find(['/', '\\']).unwrap_or(after.len());
-    let head = &after[..path_start];
-    let tail = &after[path_start..];
-    let without_userinfo = match head.rsplit_once('@') {
-        Some((_, host)) => format!("{host}{tail}"),
-        None => after.to_owned(),
-    };
-    let clean = strip_query_fragment(&without_userinfo);
+fn authority_has_host_name(authority: &str) -> bool {
+    if authority.starts_with('[') {
+        return true;
+    }
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, _)| host);
+    !host.is_empty()
+        && (host.contains('.')
+            || host.eq_ignore_ascii_case("localhost")
+            || host.chars().all(|ch| ch.is_ascii_digit()))
+}
+
+fn render_redacted(scheme: &str, slash: &str, clean: &str) -> String {
     if clean.is_empty() || clean.starts_with('/') || clean.starts_with('\\') {
         return format!("{scheme}:<redacted>");
     }
     format!("{scheme}:{slash}{clean}")
+}
+
+/// Redacts one authority-like segment after a scheme delimiter. Userinfo is
+/// removed before query/fragment stripping so malformed credentials hidden
+/// behind a raw `?` or `#` cannot survive; ambiguous post-`@` query/fragment
+/// text is never promoted into a host.
+fn redact_hierarchical(scheme: &str, slash: &str, after: &str) -> String {
+    let path_start = after.find(['/', '\\']).unwrap_or(after.len());
+    let head = &after[..path_start];
+    let tail = &after[path_start..];
+    if let Some(qf_pos) = head.find(['?', '#']) {
+        let authority = &head[..qf_pos];
+        let rest_head = &head[qf_pos..];
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            return render_redacted(scheme, slash, strip_query_fragment(host));
+        }
+        if !rest_head.contains('@') || !authority.contains(':') {
+            return render_redacted(scheme, slash, strip_query_fragment(after));
+        }
+        let immediate = rest_head.starts_with("?@") || rest_head.starts_with("#@");
+        let credential_like = authority.rsplit_once(':').is_some_and(|(host, port)| {
+            !host.is_empty()
+                && !port.is_empty()
+                && !port.chars().all(|ch| ch.is_ascii_digit())
+                && !authority_has_host_name(authority)
+        });
+        if immediate && credential_like {
+            let after_at = &rest_head[2..];
+            let mut combined = String::with_capacity(after_at.len() + tail.len());
+            combined.push_str(after_at);
+            combined.push_str(tail);
+            return render_redacted(scheme, slash, strip_query_fragment(&combined));
+        }
+        return format!("{scheme}:<redacted>");
+    }
+    let without_userinfo = match head.rsplit_once('@') {
+        Some((_, host)) => {
+            let mut combined = String::with_capacity(host.len() + tail.len());
+            combined.push_str(host);
+            combined.push_str(tail);
+            combined
+        }
+        None => after.to_owned(),
+    };
+    render_redacted(scheme, slash, strip_query_fragment(&without_userinfo))
 }
 
 fn redact_raw(input: &str) -> String {
@@ -150,19 +197,6 @@ fn redact_raw(input: &str) -> String {
         None => strip_query_fragment(trimmed).to_owned(),
     };
     redacted.chars().take(MAX_URL_LEN).collect()
-}
-
-/// True when a parsed URL still hides an authority-like `@` after a raw `?`
-/// or `#`, which some malformed credential forms can exploit.
-fn raw_authority_hides_credentials(input: &str) -> bool {
-    let Some((_, rest)) = input.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '\\']).next().unwrap_or(rest);
-    let Some((before, _)) = authority.rsplit_once('@') else {
-        return false;
-    };
-    before.contains('?') || before.contains('#')
 }
 
 /// Normalizes a remote URL for job correlation the same way the fetch worker
@@ -216,9 +250,6 @@ pub fn redacted_source(source: &str) -> String {
     if let Ok(url) = url::Url::parse(trimmed)
         && matches!(url.scheme(), "http" | "https")
     {
-        if raw_authority_hides_credentials(trimmed) {
-            return redact_raw(trimmed);
-        }
         return redact_url(&url);
     }
     redact_raw(trimmed)
@@ -2327,15 +2358,47 @@ mod tests {
             "ftp:/example.com/a.png"
         );
         assert_eq!(
+            redacted_source("https://example.com?token=abc@secret"),
+            "https://example.com/"
+        );
+        assert_eq!(
+            redacted_source("https://example.com#contact@secret.example"),
+            "https://example.com/"
+        );
+        assert_eq!(
+            redacted_source("https://user:pass@example.com?email=a@b"),
+            "https://example.com/"
+        );
+        assert_eq!(
             redacted_source("http://user:secret?@example.com/path"),
             "http://example.com/path"
         );
         assert_eq!(
-            redacted_source("http://user:secret#@example.com/path"),
-            "http://example.com/path"
+            redacted_source("http://user:123#@example.com/path"),
+            "http://user:123/"
         );
         assert_eq!(
-            redacted_source("http://user:123#@example.com/path"),
+            redacted_source("ftp://example.com?token=abc@secret"),
+            "ftp://example.com"
+        );
+        assert_eq!(
+            redacted_source("ftp://example.com?@secret.example"),
+            "ftp://example.com"
+        );
+        assert_eq!(
+            redacted_source("ftp://example.com:bad?token=abc@secret"),
+            "ftp:<redacted>"
+        );
+        assert_eq!(
+            redacted_source("ftp://example.com:bad?@secret"),
+            "ftp:<redacted>"
+        );
+        assert_eq!(
+            redacted_source("ftp://user:secret@example.com?token=abc@secret"),
+            "ftp://example.com"
+        );
+        assert_eq!(
+            redacted_source("http://user:secret#@example.com/path"),
             "http://example.com/path"
         );
         assert_eq!(
