@@ -7,8 +7,10 @@ use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{PixelType, ResizeOptions, Resizer};
 
 use super::cache::SourceKey;
-use super::decode::{Pixels, Prepared};
-use super::{Background, FrameRgb, GraphicRendered, Rendered, ViewSpec};
+use super::decode::{Pixels, Prepared, PreparedFrame};
+use super::{
+    Background, FrameRgb, GraphicFrame, GraphicRenderMode, GraphicRendered, Rendered, ViewSpec,
+};
 
 pub(crate) const DISPLAY_MAX_PIXELS: u64 = 2_000_000;
 pub(crate) const DISPLAY_MAX_SIDE: u32 = 4096;
@@ -430,6 +432,37 @@ pub(crate) fn validate_graphic_box(width: u32, height: u32) -> Result<(), String
     Ok(())
 }
 
+/// Validate a graphic viewport box for the requested render mode. Still mode
+/// uses the existing 1M pixel cap; Animated mode uses the animation cap.
+pub(crate) fn validate_graphic_box_for(
+    width: u32,
+    height: u32,
+    animated: bool,
+) -> Result<(), String> {
+    if !animated {
+        return validate_graphic_box(width, height);
+    }
+    if width == 0 || height == 0 {
+        return Err("graphic viewport width or height is zero".to_owned());
+    }
+    if width > super::GRAPHIC_MAX_SIDE || height > super::GRAPHIC_MAX_SIDE {
+        return Err(format!(
+            "graphic viewport is {width}x{height}, exceeding the {} pixel side limit",
+            super::GRAPHIC_MAX_SIDE
+        ));
+    }
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| "graphic viewport pixel count overflow".to_owned())?;
+    if pixels > super::GRAPHIC_ANIM_MAX_FRAME_PIXELS {
+        return Err(format!(
+            "animated graphic viewport is {width}x{height} ({pixels} pixels), exceeding the {} pixel limit",
+            super::GRAPHIC_ANIM_MAX_FRAME_PIXELS
+        ));
+    }
+    Ok(())
+}
+
 fn resize_graphic_pixels(
     source: &[u8],
     source_w: u32,
@@ -450,28 +483,30 @@ fn resize_graphic_pixels(
     Ok(dst.into_vec())
 }
 
-/// Render the first frame of a prepared image as straight-alpha RGBA that fits
-/// the exact requested viewport box (upscaling allowed), centered with
-/// transparent zero padding. No background/matte is composited.
-pub(crate) fn render_graphic(
-    prepared: &Prepared,
+/// Render one prepared frame as straight-alpha RGBA in the exact requested
+/// box (upscaling allowed), centered with transparent zero padding. No
+/// background/matte is composited.
+fn render_graphic_frame(
+    frame: &PreparedFrame,
+    source_w: u32,
+    source_h: u32,
     width: u32,
     height: u32,
-) -> Result<GraphicRendered, String> {
-    validate_graphic_box(width, height)?;
-    let frame = prepared
-        .frames
-        .first()
-        .ok_or_else(|| "image contains no frames".to_owned())?;
-    let source_w = frame.width;
-    let source_h = frame.height;
+) -> Result<Vec<u8>, String> {
+    if frame.width != source_w || frame.height != source_h {
+        return Err("animation frames have mismatched dimensions".to_owned());
+    }
     if source_w == 0 || source_h == 0 {
         return Err("image has zero width or height".to_owned());
     }
     let source_pixels = (source_w as usize)
         .checked_mul(source_h as usize)
         .ok_or_else(|| "image dimensions overflow".to_owned())?;
-    let (resized_rgba, expected_len) = match &frame.pixels {
+    let scale = (f64::from(width) / f64::from(source_w))
+        .min(f64::from(height) / f64::from(source_h));
+    let target_w = ((f64::from(source_w) * scale).round() as u32).clamp(1, width);
+    let target_h = ((f64::from(source_h) * scale).round() as u32).clamp(1, height);
+    let resized_rgba = match &frame.pixels {
         Pixels::Rgb(rgb) => {
             let rgb_len = source_pixels
                 .checked_mul(3)
@@ -479,12 +514,6 @@ pub(crate) fn render_graphic(
             if rgb.len() != rgb_len {
                 return Err("image frame has an unexpected RGB buffer size".to_owned());
             }
-            let scale = (f64::from(width) / f64::from(source_w))
-                .min(f64::from(height) / f64::from(source_h));
-            let target_w = ((f64::from(source_w) * scale).round() as u32)
-                .clamp(1, width);
-            let target_h = ((f64::from(source_h) * scale).round() as u32)
-                .clamp(1, height);
             let resized = resize_graphic_pixels(
                 rgb,
                 source_w,
@@ -501,7 +530,7 @@ pub(crate) fn render_graphic(
             for px in resized.chunks_exact(3) {
                 rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
-            (rgba, (target_w, target_h))
+            rgba
         }
         Pixels::Rgba(rgba) => {
             let rgba_len = source_pixels
@@ -510,12 +539,6 @@ pub(crate) fn render_graphic(
             if rgba.len() != rgba_len {
                 return Err("image frame has an unexpected RGBA buffer size".to_owned());
             }
-            let scale = (f64::from(width) / f64::from(source_w))
-                .min(f64::from(height) / f64::from(source_h));
-            let target_w = ((f64::from(source_w) * scale).round() as u32)
-                .clamp(1, width);
-            let target_h = ((f64::from(source_h) * scale).round() as u32)
-                .clamp(1, height);
             let resized = resize_graphic_pixels(
                 rgba,
                 source_w,
@@ -528,19 +551,18 @@ pub(crate) fn render_graphic(
             if resized.len() != target_w as usize * target_h as usize * 4 {
                 return Err("resized graphic RGBA buffer has an unexpected size".to_owned());
             }
-            (resized, (target_w, target_h))
+            resized
         }
     };
-    let (scaled_w, scaled_h) = expected_len;
     let output_len = (width as usize)
         .checked_mul(height as usize)
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or_else(|| "graphic viewport size overflow".to_owned())?;
     let mut out = vec![0u8; output_len];
-    let left = (width - scaled_w) / 2;
-    let top = (height - scaled_h) / 2;
-    let row_bytes = scaled_w as usize * 4;
-    for y in 0..scaled_h {
+    let left = (width - target_w) / 2;
+    let top = (height - target_h) / 2;
+    let row_bytes = target_w as usize * 4;
+    for y in 0..target_h {
         let src_start = y as usize * row_bytes;
         let dst_start = ((top as usize + y as usize) * width as usize + left as usize) * 4;
         out[dst_start..dst_start + row_bytes]
@@ -549,12 +571,83 @@ pub(crate) fn render_graphic(
     if out.len() != output_len {
         return Err("graphic output has an unexpected buffer size".to_owned());
     }
+    Ok(out)
+}
+
+/// Render a prepared image as straight-alpha RGBA frames in the exact viewport
+/// box. Still mode returns frame 0 only with delay 0. Animated mode returns
+/// every prepared frame of an animated source, subject to the frame count and
+/// total byte caps, and returns one frame for a non-animated source.
+pub(crate) fn render_graphic_mode(
+    prepared: &Prepared,
+    width: u32,
+    height: u32,
+    mode: GraphicRenderMode,
+) -> Result<GraphicRendered, String> {
+    let animated_mode = matches!(mode, GraphicRenderMode::Animated);
+    validate_graphic_box_for(width, height, animated_mode)?;
+    let first = prepared
+        .frames
+        .first()
+        .ok_or_else(|| "image contains no frames".to_owned())?;
+    let source_w = first.width;
+    let source_h = first.height;
+    if source_w == 0 || source_h == 0 {
+        return Err("image has zero width or height".to_owned());
+    }
+    let source_animated = prepared.frames.len() > 1 && prepared.meta.animated;
+    let frame_limit = if animated_mode && source_animated {
+        super::GRAPHIC_ANIM_MAX_FRAMES
+    } else {
+        1
+    };
+    let frame_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "graphic viewport size overflow".to_owned())?;
+    let mut frames = Vec::new();
+    let mut total_bytes = 0usize;
+    for frame in prepared.frames.iter().take(frame_limit) {
+        if animated_mode
+            && !frames.is_empty()
+            && total_bytes
+                .checked_add(frame_bytes)
+                .is_none_or(|total| total > super::GRAPHIC_ANIM_MAX_BYTES)
+        {
+            break;
+        }
+        let rgba = render_graphic_frame(frame, source_w, source_h, width, height)?;
+        if rgba.len() != frame_bytes {
+            return Err("graphic output has an unexpected buffer size".to_owned());
+        }
+        let delay_ms = if animated_mode { frame.delay_ms } else { 0 };
+        total_bytes = total_bytes.saturating_add(rgba.len());
+        frames.push(GraphicFrame {
+            rgba: Arc::new(rgba),
+            delay_ms,
+        });
+    }
+    let first_frame = frames
+        .first()
+        .ok_or_else(|| "image contains no frames".to_owned())?;
+    let rgba = first_frame.rgba.clone();
     Ok(GraphicRendered {
         meta: prepared.meta.clone(),
         width,
         height,
-        rgba: Arc::new(out),
+        rgba,
+        frames: Arc::new(frames),
     })
+}
+
+/// Render the first frame of a prepared image in Still mode (compatibility
+/// wrapper used by tree thumbnails and first-frame probes).
+pub(crate) fn render_graphic(
+    prepared: &Prepared,
+    width: u32,
+    height: u32,
+) -> Result<GraphicRendered, String> {
+    render_graphic_mode(prepared, width, height, GraphicRenderMode::Still)
 }
 
 /// Render all prepared frames for one viewport and return RGB frames.
@@ -975,6 +1068,13 @@ mod tests {
         assert_eq!(out.meta.frames, 2);
         assert!(out.meta.animated);
         assert_eq!((out.meta.width, out.meta.height), (1, 1));
+        assert_eq!(out.frames.len(), 1, "Still mode keeps only frame 0");
+        assert_eq!(out.frames[0].delay_ms, 0, "Still mode reports delay 0");
+        assert!(
+            Arc::ptr_eq(&out.rgba, &out.frames[0].rgba),
+            "frame 0 must share the backwards-compatible rgba Arc"
+        );
+        assert_eq!(out.bytes(), out.rgba.len(), "unique bytes count frame 0 once");
         for px in out.rgba.chunks_exact(4) {
             assert_eq!(px, &[10, 20, 30, 128], "straight alpha must be preserved");
         }
@@ -1056,5 +1156,173 @@ mod tests {
         assert!(err.contains("2048") || err.to_lowercase().contains("side"), "{err}");
         let err = render_graphic(&prep, 1001, 1000).unwrap_err();
         assert!(err.contains("1000000") || err.to_lowercase().contains("pixel"), "{err}");
+    }
+
+    #[test]
+    fn animated_mode_box_cap_rejects_500k_but_still_accepts_it() {
+        // 707 * 708 = 500,556 pixels: above animation cap, below still cap.
+        let (w, h) = (707, 708);
+        assert!(u64::from(w) * u64::from(h) > super::super::GRAPHIC_ANIM_MAX_FRAME_PIXELS);
+        assert!(u64::from(w) * u64::from(h) <= super::super::GRAPHIC_MAX_PIXELS);
+        assert!(validate_graphic_box(w, h).is_ok());
+        assert!(validate_graphic_box_for(w, h, false).is_ok());
+        let err = validate_graphic_box_for(w, h, true).unwrap_err();
+        assert!(err.contains("500000"), "{err}");
+        assert!(err.to_lowercase().contains("animated"), "{err}");
+        // Zero and side caps also apply to Animated mode.
+        assert!(validate_graphic_box_for(0, 1, true).is_err());
+        assert!(validate_graphic_box_for(2049, 1, true).is_err());
+        assert!(validate_graphic_box_for(2048, 1, true).is_ok());
+
+        let prep = prepared(1, 1, "png", vec![frame_rgb(1, 1, vec![1, 2, 3], 0)]);
+        assert!(render_graphic(&prep, w, h).is_ok());
+        let err = render_graphic_mode(&prep, w, h, GraphicRenderMode::Animated).unwrap_err();
+        assert!(err.contains("500000"), "{err}");
+    }
+
+    #[test]
+    fn animated_mode_renders_all_frames_with_delays_and_alpha() {
+        // 3 frames 2x1: red opaque, green half alpha, blue opaque.
+        let f0 = frame_rgba(2, 1, vec![255, 0, 0, 255, 255, 0, 0, 255], 50);
+        let f1 = frame_rgba(2, 1, vec![0, 255, 0, 128, 0, 255, 0, 128], 100);
+        let f2 = frame_rgba(2, 1, vec![0, 0, 255, 255, 0, 0, 255, 255], 250);
+        let prep = prepared(2, 1, "gif", vec![f0, f1, f2]);
+        let out = render_graphic_mode(&prep, 4, 4, GraphicRenderMode::Animated).unwrap();
+        assert_eq!((out.width, out.height), (4, 4));
+        assert_eq!(out.frames.len(), 3);
+        assert_eq!(out.frames[0].delay_ms, 50);
+        assert_eq!(out.frames[1].delay_ms, 100);
+        assert_eq!(out.frames[2].delay_ms, 250);
+        assert!(Arc::ptr_eq(&out.rgba, &out.frames[0].rgba));
+        for frame in out.frames.iter() {
+            assert_eq!(frame.rgba.len(), 4 * 4 * 4);
+        }
+        assert_eq!(out.bytes(), 3 * 4 * 4 * 4);
+        // 2:1 source fit into 4x4 gives a 4x2 strip centered vertically with
+        // transparent rows 0 and 3.
+        let px = |frame: usize, x: u32, y: u32| {
+            let idx = ((y * out.width + x) as usize) * 4;
+            let rgba = &out.frames[frame].rgba;
+            [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+        };
+        assert_eq!(px(0, 0, 0), [0, 0, 0, 0]);
+        assert_eq!(px(0, 0, 1), [255, 0, 0, 255]);
+        let green = px(1, 0, 1);
+        assert_eq!(green[3], 128, "straight alpha is preserved");
+        assert!(green[1] >= 250, "green channel preserved: {green:?}");
+        assert_eq!(px(1, 3, 1)[3], 128);
+        assert_eq!(px(2, 0, 2), [0, 0, 255, 255]);
+        assert_eq!(px(2, 0, 3), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn animated_mode_non_animated_source_returns_one_frame() {
+        // Single prepared frame: one frame even in Animated mode.
+        let single = prepared(
+            1,
+            1,
+            "png",
+            vec![frame_rgba(1, 1, vec![9, 8, 7, 200], 0)],
+        );
+        let out = render_graphic_mode(&single, 2, 2, GraphicRenderMode::Animated).unwrap();
+        assert_eq!(out.frames.len(), 1);
+        assert!(Arc::ptr_eq(&out.rgba, &out.frames[0].rgba));
+        assert_eq!(out.frames[0].rgba.len(), 2 * 2 * 4);
+
+        // Multiple frames but meta.animated == false is treated as non-animated.
+        let mut meta = Meta {
+            format: "gif".to_owned(),
+            width: 1,
+            height: 1,
+            frames: 2,
+            animated: false,
+            bytes: 0,
+        };
+        meta.animated = false;
+        let prep = Prepared {
+            meta,
+            frames: vec![
+                frame_rgb(1, 1, vec![1, 2, 3], 100),
+                frame_rgb(1, 1, vec![4, 5, 6], 100),
+            ],
+        };
+        let out = render_graphic_mode(&prep, 1, 1, GraphicRenderMode::Animated).unwrap();
+        assert_eq!(out.frames.len(), 1);
+        assert_eq!(out.frames[0].delay_ms, 100);
+        assert_eq!(&out.frames[0].rgba.as_slice()[..3], &[1, 2, 3]);
+    }
+
+    #[test]
+    fn animated_mode_truncates_at_frame_cap_120() {
+        let frames: Vec<_> = (0..130u32)
+            .map(|index| frame_rgb(1, 1, vec![(index % 255) as u8, 0, 0], 10 + index))
+            .collect();
+        let prep = prepared(1, 1, "gif", frames);
+        assert!(prep.meta.frames > super::super::GRAPHIC_ANIM_MAX_FRAMES);
+        let out = render_graphic_mode(&prep, 1, 1, GraphicRenderMode::Animated).unwrap();
+        assert_eq!(out.frames.len(), super::super::GRAPHIC_ANIM_MAX_FRAMES);
+        assert_eq!(out.frames[0].delay_ms, 10);
+        assert_eq!(out.frames[119].delay_ms, 129);
+        assert_eq!(out.bytes(), 120 * 4);
+    }
+
+    #[test]
+    fn animated_mode_truncates_at_byte_cap_8mib() {
+        // 256x256 box -> 256 KiB RGBA per frame; 8 MiB fits exactly 32 frames.
+        let frames: Vec<_> = (0..40u32)
+            .map(|index| frame_rgba(1, 1, vec![(index % 255) as u8, 1, 2, 255], 40))
+            .collect();
+        let prep = prepared(1, 1, "gif", frames);
+        let out = render_graphic_mode(&prep, 256, 256, GraphicRenderMode::Animated).unwrap();
+        let expected_frames =
+            super::super::GRAPHIC_ANIM_MAX_BYTES / (256 * 256 * 4);
+        assert_eq!(expected_frames, 32);
+        assert_eq!(out.frames.len(), expected_frames);
+        assert_eq!(
+            out.bytes(),
+            super::super::GRAPHIC_ANIM_MAX_BYTES,
+            "byte cap truncates before exceeding 8 MiB"
+        );
+        assert!(Arc::ptr_eq(&out.rgba, &out.frames[0].rgba));
+        // Every kept frame is full box RGBA and frame 0 is retained.
+        for frame in out.frames.iter() {
+            assert_eq!(frame.rgba.len(), 256 * 256 * 4);
+            assert_eq!(frame.delay_ms, 40);
+        }
+    }
+
+    #[test]
+    fn graphic_rendered_bytes_counts_unique_frame_allocations() {
+        let shared = Arc::new(vec![1u8; 8]);
+        let distinct = Arc::new(vec![2u8; 12]);
+        let empty_meta = Meta {
+            format: "gif".to_owned(),
+            width: 1,
+            height: 1,
+            frames: 3,
+            animated: true,
+            bytes: 0,
+        };
+        let rendered = GraphicRendered {
+            meta: empty_meta,
+            width: 1,
+            height: 1,
+            rgba: shared.clone(),
+            frames: Arc::new(vec![
+                GraphicFrame {
+                    rgba: shared.clone(),
+                    delay_ms: 0,
+                },
+                GraphicFrame {
+                    rgba: distinct.clone(),
+                    delay_ms: 100,
+                },
+                GraphicFrame {
+                    rgba: shared.clone(),
+                    delay_ms: 100,
+                },
+            ]),
+        };
+        assert_eq!(rendered.bytes(), 8 + 12, "shared Arc counted once");
     }
 }

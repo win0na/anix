@@ -47,6 +47,9 @@ pub const CACHE_GRAPHIC_BYTES: usize = 32 * 1024 * 1024;
 
 pub const GRAPHIC_MAX_PIXELS: u64 = 1_000_000;
 pub const GRAPHIC_MAX_SIDE: u32 = 2048;
+pub const GRAPHIC_ANIM_MAX_FRAME_PIXELS: u64 = 500_000;
+pub const GRAPHIC_ANIM_MAX_FRAMES: usize = 120;
+pub const GRAPHIC_ANIM_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_GRAPHIC_PENDING_PER_BLOCK: usize = 16;
 
 const QUEUE_CAP: usize = 64;
@@ -111,13 +114,51 @@ pub enum GraphicSource {
     Bytes { key: String, bytes: Arc<Vec<u8>> },
 }
 
+/// Whether a graphic render keeps only the first frame or all animation
+/// frames subject to the animation caps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GraphicRenderMode {
+    Still,
+    Animated,
+}
+
+/// One straight-alpha RGBA frame sized to the exact requested viewport box.
+#[derive(Clone, Debug)]
+pub struct GraphicFrame {
+    pub rgba: Arc<Vec<u8>>,
+    pub delay_ms: u32,
+}
+
 /// Straight-alpha RGBA result sized to the exact requested viewport box.
 #[derive(Clone, Debug)]
 pub struct GraphicRendered {
     pub meta: Meta,
     pub width: u32,
     pub height: u32,
+    /// Frame 0, kept for backwards compatibility with still consumers.
     pub rgba: Arc<Vec<u8>>,
+    /// Non-empty frame list; frame 0 shares the `rgba` Arc.
+    pub frames: Arc<Vec<GraphicFrame>>,
+}
+
+impl GraphicRendered {
+    /// Total unique RGBA bytes held by this render. Frame 0 is normally shared
+    /// between `rgba` and `frames[0]`, so count each allocation (Arc pointer
+    /// identity) once.
+    pub fn bytes(&self) -> usize {
+        let mut seen: Vec<*const Vec<u8>> = Vec::new();
+        let mut total = 0usize;
+        for rgba in std::iter::once(&self.rgba)
+            .chain(self.frames.iter().map(|frame| &frame.rgba))
+        {
+            let ptr = Arc::as_ptr(rgba);
+            if !seen.contains(&ptr) {
+                seen.push(ptr);
+                total = total.saturating_add(rgba.len());
+            }
+        }
+        total
+    }
 }
 
 #[derive(Debug)]
@@ -140,6 +181,7 @@ enum JobPayload {
         source: GraphicSource,
         width: u32,
         height: u32,
+        mode: GraphicRenderMode,
     },
 }
 
@@ -328,7 +370,37 @@ impl Jobs {
         width: u32,
         height: u32,
     ) -> Option<u64> {
-        let seq = self.submit_graphic(cx.id(), stream, generation, source, width, height)?;
+        self.render_graphic_mode(
+            cx,
+            stream,
+            generation,
+            source,
+            width,
+            height,
+            GraphicRenderMode::Still,
+        )
+    }
+
+    #[allow(dead_code)] // wired by the inline animation lane
+    pub fn render_graphic_mode(
+        &mut self,
+        cx: &mut Cx<'_>,
+        stream: u64,
+        generation: u64,
+        source: &GraphicSource,
+        width: u32,
+        height: u32,
+        mode: GraphicRenderMode,
+    ) -> Option<u64> {
+        let seq = self.submit_graphic_mode(
+            cx.id(),
+            stream,
+            generation,
+            source,
+            width,
+            height,
+            mode,
+        )?;
         cx.wake_in(POLL);
         Some(seq)
     }
@@ -375,6 +447,27 @@ impl Jobs {
         width: u32,
         height: u32,
     ) -> Option<u64> {
+        self.submit_graphic_mode(
+            block_id,
+            stream,
+            generation,
+            source,
+            width,
+            height,
+            GraphicRenderMode::Still,
+        )
+    }
+
+    pub(crate) fn submit_graphic_mode(
+        &mut self,
+        block_id: &str,
+        stream: u64,
+        generation: u64,
+        source: &GraphicSource,
+        width: u32,
+        height: u32,
+        mode: GraphicRenderMode,
+    ) -> Option<u64> {
         if self.pending >= MAX_RESULTS_PER_BLOCK {
             return None;
         }
@@ -389,6 +482,7 @@ impl Jobs {
                 source: source.clone(),
                 width,
                 height,
+                mode,
             },
         };
         if !enqueue(job, self.pending) {
@@ -674,20 +768,43 @@ fn process_graphic_job(job: &Job, caches: &mut Caches) -> Result<Arc<GraphicRend
         source,
         width,
         height,
+        mode,
         ..
     } = &job.payload
     else {
         return Err("not a graphic job".to_owned());
     };
-    process_graphic_source(
+    process_graphic_source_mode(
         source,
         *width,
         *height,
+        *mode,
         caches,
         convert::ConvertConfig::from_process,
     )
 }
 
+/// High bit reserved in the cached width field to distinguish animated cache
+/// entries from still entries. `cache.rs` (not owned by this lane) keeps the
+/// graphics cache keyed by `(SourceKey, u32, u32)`; validated graphic widths
+/// are <= 2048, so the top bit is free and the cache still accounts unique
+/// bytes for each mode separately.
+const GRAPHIC_CACHE_ANIMATED_WIDTH_BIT: u32 = 1 << 31;
+
+fn graphic_cache_key(
+    source_key: SourceKey,
+    width: u32,
+    height: u32,
+    mode: GraphicRenderMode,
+) -> (SourceKey, u32, u32) {
+    let width_key = match mode {
+        GraphicRenderMode::Still => width,
+        GraphicRenderMode::Animated => width | GRAPHIC_CACHE_ANIMATED_WIDTH_BIT,
+    };
+    (source_key, width_key, height)
+}
+
+#[cfg(test)]
 fn process_graphic_source<F: FnOnce() -> convert::ConvertConfig>(
     source: &GraphicSource,
     width: u32,
@@ -695,7 +812,25 @@ fn process_graphic_source<F: FnOnce() -> convert::ConvertConfig>(
     caches: &mut Caches,
     config: F,
 ) -> Result<Arc<GraphicRendered>, String> {
-    render::validate_graphic_box(width, height)?;
+    process_graphic_source_mode(
+        source,
+        width,
+        height,
+        GraphicRenderMode::Still,
+        caches,
+        config,
+    )
+}
+
+fn process_graphic_source_mode<F: FnOnce() -> convert::ConvertConfig>(
+    source: &GraphicSource,
+    width: u32,
+    height: u32,
+    mode: GraphicRenderMode,
+    caches: &mut Caches,
+    config: F,
+) -> Result<Arc<GraphicRendered>, String> {
+    render::validate_graphic_box_for(width, height, mode == GraphicRenderMode::Animated)?;
     let (source_key, bytes) = match source {
         GraphicSource::Local(path) => {
             let (identity, bytes) = load_local_bytes(path, true, caches)?;
@@ -722,13 +857,13 @@ fn process_graphic_source<F: FnOnce() -> convert::ConvertConfig>(
         }
     };
 
-    let cache_key = (source_key.clone(), width, height);
+    let cache_key = graphic_cache_key(source_key.clone(), width, height, mode);
     if let Some(cached) = caches.graphics.get(&cache_key).cloned() {
         return Ok(cached);
     }
     let prepared = ensure_prepared(&source_key, &bytes, bytes.len(), caches, config)?;
-    let rendered = Arc::new(render::render_graphic(&prepared, width, height)?);
-    let size = rendered.rgba.len();
+    let rendered = Arc::new(render::render_graphic_mode(&prepared, width, height, mode)?);
+    let size = rendered.bytes();
     caches.graphics.insert(cache_key, rendered.clone(), size);
     Ok(rendered)
 }
@@ -895,6 +1030,34 @@ mod tests {
         fs::write(&path, body).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    fn tiny_animated_gif() -> Vec<u8> {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame, Rgba, RgbaImage};
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut bytes);
+            let red = RgbaImage::from_pixel(2, 2, Rgba([255, 0, 0, 255]));
+            let blue = RgbaImage::from_pixel(2, 2, Rgba([0, 0, 255, 255]));
+            encoder
+                .encode_frame(Frame::from_parts(
+                    red,
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(50, 1),
+                ))
+                .unwrap();
+            encoder
+                .encode_frame(Frame::from_parts(
+                    blue,
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(120, 1),
+                ))
+                .unwrap();
+        }
+        bytes
     }
 
     fn wait_entered(entered: &(Mutex<bool>, Condvar)) {
@@ -1723,6 +1886,130 @@ mod tests {
     }
 
     #[test]
+    fn graphic_render_modes_have_separate_cache_entries_and_unique_bytes() {
+        let _worker = test_support::worker_test_guard();
+        let gif = tiny_animated_gif();
+        let source = GraphicSource::Bytes {
+            key: "animated#1".to_owned(),
+            bytes: Arc::new(gif),
+        };
+        let mut caches = Caches::new();
+        let config = || convert::ConvertConfig::none_for_tests();
+
+        let still = process_graphic_source(&source, 2, 2, &mut caches, config).unwrap();
+        assert_eq!(still.meta.frames, 2);
+        assert!(still.meta.animated);
+        assert_eq!(still.frames.len(), 1, "Still mode keeps frame 0 only");
+        assert_eq!(still.frames[0].delay_ms, 0);
+        assert!(Arc::ptr_eq(&still.rgba, &still.frames[0].rgba));
+        assert_eq!(still.bytes(), 2 * 2 * 4);
+        assert_eq!(caches.graphics.len(), 1);
+        assert_eq!(caches.graphics.total(), still.bytes());
+
+        let animated = process_graphic_source_mode(
+            &source,
+            2,
+            2,
+            GraphicRenderMode::Animated,
+            &mut caches,
+            config,
+        )
+        .unwrap();
+        assert_eq!(animated.frames.len(), 2);
+        assert_eq!(animated.frames[0].delay_ms, 50);
+        assert_eq!(animated.frames[1].delay_ms, 120);
+        assert!(Arc::ptr_eq(&animated.rgba, &animated.frames[0].rgba));
+        assert_eq!(animated.bytes(), 2 * 2 * 2 * 4);
+        assert_ne!(
+            animated.frames[0].rgba.as_slice(),
+            animated.frames[1].rgba.as_slice(),
+            "frames must contain distinct decoded animation frames"
+        );
+        assert_eq!(
+            caches.graphics.len(),
+            2,
+            "Still and Animated results use separate cache entries"
+        );
+        assert_eq!(
+            caches.graphics.total(),
+            still.bytes() + animated.bytes(),
+            "cache accounts all unique frame bytes per mode"
+        );
+
+        // Cache hits preserve the requested mode and return the same Arcs.
+        let still_again =
+            process_graphic_source(&source, 2, 2, &mut caches, config).unwrap();
+        assert!(Arc::ptr_eq(&still, &still_again));
+        assert_eq!(still_again.frames.len(), 1);
+        let animated_again = process_graphic_source_mode(
+            &source,
+            2,
+            2,
+            GraphicRenderMode::Animated,
+            &mut caches,
+            config,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&animated, &animated_again));
+        assert_eq!(animated_again.frames.len(), 2);
+        assert_eq!(caches.graphics.len(), 2);
+        assert!(caches.graphics.total() <= CACHE_GRAPHIC_BYTES);
+
+        // Animated box validation rejects >500k pixels while Still accepts it.
+        let too_big = process_graphic_source_mode(
+            &source,
+            707,
+            708,
+            GraphicRenderMode::Animated,
+            &mut caches,
+            config,
+        )
+        .unwrap_err();
+        assert!(too_big.contains("500000"), "{too_big}");
+        assert_eq!(caches.graphics.len(), 2, "rejected animated box is not cached");
+    }
+
+    #[test]
+    fn graphic_worker_queues_and_renders_both_modes() {
+        let _worker = test_support::worker_test_guard();
+        let gif = tiny_animated_gif();
+        let source = GraphicSource::Bytes {
+            key: "worker-animated#1".to_owned(),
+            bytes: Arc::new(gif),
+        };
+        let id = block_id("graphic-modes");
+        let epoch = register(&id);
+        let mut jobs = Jobs::new(epoch);
+
+        let still_seq = jobs
+            .submit_graphic(&id, 1, 1, &source, 2, 2)
+            .expect("still graphic accepted");
+        let outcomes = wait_graphic_outcomes(&id, epoch, 1, Duration::from_secs(5));
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].seq, still_seq);
+        assert_eq!(outcomes[0].stream, 1);
+        let still = outcomes[0].result.as_ref().expect("still renders");
+        assert_eq!(still.frames.len(), 1);
+        assert_eq!(still.frames[0].delay_ms, 0);
+        jobs.finish();
+
+        let animated_seq = jobs
+            .submit_graphic_mode(&id, 2, 1, &source, 2, 2, GraphicRenderMode::Animated)
+            .expect("animated graphic accepted");
+        let outcomes = wait_graphic_outcomes(&id, epoch, 1, Duration::from_secs(5));
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].seq, animated_seq);
+        assert_eq!(outcomes[0].stream, 2);
+        let animated = outcomes[0].result.as_ref().expect("animated renders");
+        assert_eq!(animated.frames.len(), 2);
+        assert_eq!(animated.frames[0].delay_ms, 50);
+        assert_eq!(animated.frames[1].delay_ms, 120);
+        jobs.finish();
+        assert_eq!(jobs.pending(), 0);
+        unregister(&id);
+    }
+
+    #[test]
     fn constants_match_the_documented_caps() {
         let _worker = test_support::worker_test_guard();
         assert_eq!(POLL, Duration::from_millis(50));
@@ -1741,6 +2028,9 @@ mod tests {
         assert_eq!(ZERO_DELAY_REPLACEMENT_MS, 100);
         assert_eq!(GRAPHIC_MAX_PIXELS, 1_000_000);
         assert_eq!(GRAPHIC_MAX_SIDE, 2048);
+        assert_eq!(GRAPHIC_ANIM_MAX_FRAME_PIXELS, 500_000);
+        assert_eq!(GRAPHIC_ANIM_MAX_FRAMES, 120);
+        assert_eq!(GRAPHIC_ANIM_MAX_BYTES, 8 * 1024 * 1024);
         assert_eq!(CACHE_GRAPHIC_BYTES, 32 * 1024 * 1024);
         assert_eq!(MAX_GRAPHIC_PENDING_PER_BLOCK, 16);
     }

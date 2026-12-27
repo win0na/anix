@@ -916,10 +916,16 @@ impl Viewer {
             && Self::markdown_tab_eligible(tab)
             && let Some(state) = tab.markdown_images.as_ref()
         {
+            let animations_enabled = self.images_enabled && !self.auto_hidden_now();
             for slot in state.slots.values() {
                 if let Some(retry) = slot.retry_due {
                     consider(retry);
                 }
+            }
+            if animations_enabled
+                && let Some(frame_due) = state.earliest_frame_due()
+            {
+                consider(frame_due);
             }
         }
         if let Some(index) = self.active_image_index()
@@ -1163,10 +1169,42 @@ impl Viewer {
         }
         self.sync_image_focus(cx);
         self.sync_markdown_images(cx);
+        if hidden {
+            for tab in &mut self.tabs {
+                if let Some(state) = tab.markdown_images.as_mut() {
+                    state.pause_animations();
+                }
+            }
+        }
+        self.schedule_wake(cx);
     }
 
     fn markdown_tab_eligible(tab: &Tab) -> bool {
         !tab.is_image() && tab.is_markdown() && tab.markdown && !tab.diff
+    }
+
+    fn advance_markdown_animation(&mut self, now: Instant, cx: &mut Cx<'_>) {
+        if !self.images_enabled
+            || self.auto_hidden_now()
+            || self.markdown_geometry().is_none()
+        {
+            return;
+        }
+        let Some(index) = self.active_index() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        if !Self::markdown_tab_eligible(tab) {
+            return;
+        }
+        let Some(state) = tab.markdown_images.as_mut() else {
+            return;
+        };
+        if state.advance_animation(now) {
+            cx.redraw();
+        }
     }
 
     fn markdown_geometry(&self) -> Option<markdown_images::MarkdownGeometry> {
@@ -1232,6 +1270,7 @@ impl Viewer {
                 cell_height: room.cell_height,
             })
         });
+        let animations_enabled = !self.auto_hidden_now();
         let tab = &mut self.tabs[index];
         if !Self::markdown_tab_eligible(tab) {
             return;
@@ -1268,6 +1307,7 @@ impl Viewer {
                 next_stream: &mut self.next_image_stream,
                 image_jobs: &mut self.image_jobs,
                 fetch_jobs: &mut self.fetch_jobs,
+                animations_enabled,
                 now,
             },
         );
@@ -1482,7 +1522,7 @@ impl Viewer {
             "center_y": img.map(|img| img.view.center_y).unwrap_or(0.5),
             "frame": img.map(|img| img.frame).unwrap_or(0),
             "paused": img.is_some_and(|img| img.paused),
-            "auto_hidden": img.is_some_and(|img| img.auto_hidden),
+            "auto_hidden": img.map_or_else(|| self.auto_hidden_now(), |img| img.auto_hidden),
             "rendered": img.is_some_and(|img| img.rendered.is_some()),
             "markdown_lines": tab
                 .and_then(|t| t.markdown_doc.as_ref().map(|doc| doc.lines.len()))
@@ -2997,13 +3037,16 @@ impl Block for Viewer {
             let Some(rendered) = slot.rendered.as_ref() else {
                 continue;
             };
+            let Some(rgba) = slot.rendered_frame() else {
+                continue;
+            };
             if rendered.width == 0 || rendered.height == 0 {
                 continue;
             }
             let expected = (rendered.width as usize)
                 .checked_mul(rendered.height as usize)
                 .and_then(|pixels| pixels.checked_mul(4));
-            if expected != Some(rendered.rgba.len()) {
+            if expected != Some(rgba.len()) {
                 continue;
             }
             let Ok(image_id) = u32::try_from(slot.id.saturating_add(1)) else {
@@ -3014,7 +3057,7 @@ impl Block for Viewer {
                 version: slot.rendered_version,
                 width: rendered.width,
                 height: rendered.height,
-                rgba: rendered.rgba.clone(),
+                rgba: rgba.clone(),
             });
             if let Some(slot_layout) = slot.layout
                 && rendered.width == slot_layout.width_px
@@ -3131,6 +3174,7 @@ impl Block for Viewer {
         self.process_image_retry(now, cx);
         self.sync_image_focus(cx);
         self.advance_image_animation(now, cx);
+        self.advance_markdown_animation(now, cx);
         self.sync_markdown_images(cx);
         if markdown_changed {
             cx.redraw();
@@ -3940,6 +3984,28 @@ mod tests {
         pane.graphics().map_or(0, |graphics| graphics.placements.len())
     }
 
+    fn first_graphics_pixel(pane: &Pane) -> Option<[u8; 4]> {
+        let graphics = pane.graphics()?;
+        let image = graphics.images.first()?;
+        let bytes = image.rgba.get(0..4)?;
+        Some([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
+    fn wait_auto_hidden(pane: &Pane, hidden: bool) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let current = pane.call("current_file", json!({})).unwrap();
+            if current["auto_hidden"] == hidden {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "auto_hidden never became {hidden}: {current}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     fn screen_lines(pane: &Pane) -> Vec<String> {
         let screen = pane
             .call("screen", json!({"columns": 80, "rows": 24}))
@@ -3947,13 +4013,21 @@ mod tests {
         serde_json::from_value(screen["lines"].clone()).unwrap()
     }
 
-    fn write_gif(path: &std::path::Path, frames: &[([u8; 3], u32)]) {
+    fn write_gif_sized(
+        path: &std::path::Path,
+        width: u32,
+        height: u32,
+        frames: &[([u8; 3], u32)],
+    ) {
         let file = File::create(path).unwrap();
         let mut encoder = image::codecs::gif::GifEncoder::new(file);
         encoder.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
         for (rgb, delay_ms) in frames {
-            let image =
-                image::RgbaImage::from_pixel(4, 4, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
+            let image = image::RgbaImage::from_pixel(
+                width,
+                height,
+                image::Rgba([rgb[0], rgb[1], rgb[2], 255]),
+            );
             let frame = image::Frame::from_parts(
                 image,
                 0,
@@ -3962,6 +4036,10 @@ mod tests {
             );
             encoder.encode_frame(frame).unwrap();
         }
+    }
+
+    fn write_gif(path: &std::path::Path, frames: &[([u8; 3], u32)]) {
+        write_gif_sized(path, 4, 4, frames);
     }
 
     fn start_viewer() -> Rex {
@@ -6364,6 +6442,249 @@ mod tests {
         );
         pane.wait(|pane| pane.picture().is_some());
 
+        let _ = rex;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_animated_gif_advances_uploads_and_pauses_when_hidden() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-anim-hidden");
+        let gif = dir.join("anim.gif");
+        write_gif_sized(
+            &gif,
+            16,
+            16,
+            &[
+                ([255, 0, 0], 300),
+                ([0, 255, 0], 300),
+                ([0, 0, 255], 300),
+            ],
+        );
+        let markdown = dir.join("doc.md");
+        std::fs::write(&markdown, "![anim](anim.gif)\n").unwrap();
+        let rex = start_viewer();
+        let pane = open_markdown_pane(&rex, &dir, &markdown);
+        pane.wait(|pane| {
+            placement_count(pane) == 1
+                && first_graphics_pixel(pane) == Some([255, 0, 0, 255])
+        });
+        let uploads_initial = upload_count(&pane);
+        pane.wait(|pane| first_graphics_pixel(pane) == Some([0, 255, 0, 255]));
+        assert!(
+            upload_count(&pane) > uploads_initial,
+            "frame advance must upload the new frame"
+        );
+        let graphics = pane.graphics().unwrap();
+        assert_eq!(graphics.images.len(), 1);
+        assert_eq!(graphics.placements.len(), 1);
+        assert_eq!((graphics.images[0].width, graphics.images[0].height), (16, 16));
+        assert_eq!(graphics.images[0].rgba.len(), 16 * 16 * 4);
+        let placement = &graphics.placements[0];
+        assert_eq!(
+            placement.area,
+            rex_block::ratatui::layout::Rect::new(1, 1, 2, 1)
+        );
+        assert_eq!(placement.image, graphics.images[0].id);
+        assert_eq!(placement.z, -1);
+        pane.wait(|pane| first_graphics_pixel(pane) == Some([0, 0, 255, 255]));
+
+        // Hiding the pane pauses the frame timer. If frames kept advancing
+        // while hidden, two steps would have moved blue to green.
+        pane.hide();
+        wait_auto_hidden(&pane, true);
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        pane.view();
+        pane.wait(|pane| placement_count(pane) == 1);
+        assert_eq!(first_graphics_pixel(&pane), Some([0, 0, 255, 255]));
+        let uploads_after_show = upload_count(&pane);
+        pane.wait(|pane| first_graphics_pixel(pane) != Some([0, 0, 255, 255]));
+        assert!(
+            upload_count(&pane) > uploads_after_show,
+            "showing the pane must resume frame updates"
+        );
+        let _ = rex;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_animated_gif_pauses_when_closed_and_resumes_on_undo() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-anim-closed");
+        let gif = dir.join("anim.gif");
+        write_gif_sized(
+            &gif,
+            16,
+            16,
+            &[
+                ([255, 0, 0], 800),
+                ([0, 255, 0], 800),
+                ([0, 0, 255], 800),
+            ],
+        );
+        let markdown = dir.join("doc.md");
+        std::fs::write(&markdown, "![anim](anim.gif)\n\ntext after\n\n").unwrap();
+        let rex = start_viewer();
+        let pane = open_markdown_pane(&rex, &dir, &markdown);
+        pane.wait(|pane| first_graphics_pixel(pane) == Some([255, 0, 0, 255]));
+        pane.close();
+        wait_auto_hidden(&pane, true);
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        pane.undo_close();
+        wait_auto_hidden(&pane, false);
+        let drawings_before_key = pane.drawings();
+        pane.key("G");
+        pane.wait(|pane| pane.drawings() > drawings_before_key);
+        assert_eq!(
+            first_graphics_pixel(&pane),
+            Some([255, 0, 0, 255]),
+            "closed pane must not advance frames"
+        );
+        pane.key("g");
+        pane.wait(|pane| placement_count(pane) == 1);
+        pane.wait(|pane| first_graphics_pixel(pane) != Some([255, 0, 0, 255]));
+        let _ = rex;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_animated_gif_partial_visibility_does_not_advance_or_upload() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-anim-partial");
+        let gif = dir.join("tall.gif");
+        write_gif_sized(
+            &gif,
+            16,
+            32,
+            &[
+                ([255, 0, 0], 300),
+                ([0, 255, 0], 300),
+                ([0, 0, 255], 300),
+            ],
+        );
+        let markdown = dir.join("doc.md");
+        std::fs::write(
+            &markdown,
+            "![anim](tall.gif)\n\nline one\n\nline two\n\nline three\n\n",
+        )
+        .unwrap();
+        let rex = start_viewer();
+        let pane = open_markdown_pane(&rex, &dir, &markdown);
+        pane.wait(|pane| {
+            placement_count(pane) == 1
+                && first_graphics_pixel(pane) == Some([255, 0, 0, 255])
+        });
+        pane.key("j");
+        pane.wait(|pane| {
+            pane.graphics().is_some_and(|graphics| {
+                graphics.placements.is_empty() && graphics.images.len() == 1
+            })
+        });
+        let uploads_partial = upload_count(&pane);
+        assert_eq!(first_graphics_pixel(&pane), Some([255, 0, 0, 255]));
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert_eq!(
+            upload_count(&pane),
+            uploads_partial,
+            "partially visible animated image must not advance or upload frames"
+        );
+        assert_eq!(first_graphics_pixel(&pane), Some([255, 0, 0, 255]));
+        pane.key("k");
+        pane.wait(|pane| placement_count(pane) == 1);
+        pane.wait(|pane| first_graphics_pixel(pane) != Some([255, 0, 0, 255]));
+        assert!(
+            upload_count(&pane) > uploads_partial,
+            "fully visible animated image must resume advancing"
+        );
+        let _ = rex;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_animated_gif_pauses_on_inactive_tab_and_rerenders_on_return() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-anim-tabs");
+        let gif = dir.join("anim.gif");
+        write_gif_sized(
+            &gif,
+            16,
+            16,
+            &[
+                ([255, 0, 0], 300),
+                ([0, 255, 0], 300),
+                ([0, 0, 255], 300),
+            ],
+        );
+        let markdown = dir.join("doc.md");
+        let text = dir.join("notes.txt");
+        std::fs::write(&markdown, "![anim](anim.gif)\n").unwrap();
+        std::fs::write(&text, "notes\n").unwrap();
+        let rex = start_viewer();
+        let pane = rex.open(CREATOR, json!({"root": dir.to_str().unwrap()}));
+        pane.call(
+            "open",
+            json!({
+                "items": [
+                    {"kind": "file", "path": markdown.to_str().unwrap()},
+                    {"kind": "file", "path": text.to_str().unwrap()}
+                ],
+                "index": 0,
+            }),
+        )
+        .unwrap();
+        pane.wait(|pane| {
+            placement_count(pane) == 1
+                && first_graphics_pixel(pane) == Some([255, 0, 0, 255])
+        });
+        let uploads_before_switch = upload_count(&pane);
+        pane.key("2");
+        pane.wait(|pane| {
+            pane.call("current_file", json!({}))
+                .is_ok_and(|current| current["tab_index"] == 1 && current["image"] == false)
+        });
+        pane.wait_for("notes");
+        pane.wait(|pane| pane.graphics().is_none());
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        pane.key("1");
+        pane.wait(|pane| {
+            pane.call("current_file", json!({}))
+                .is_ok_and(|current| current["tab_index"] == 0)
+        });
+        pane.wait(|pane| {
+            placement_count(pane) == 1
+                && first_graphics_pixel(pane) == Some([255, 0, 0, 255])
+        });
+        assert!(
+            upload_count(&pane) > uploads_before_switch,
+            "returning to the tab must re-render the dropped animated image"
+        );
+        pane.wait(|pane| first_graphics_pixel(pane) != Some([255, 0, 0, 255]));
+        let _ = rex;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_static_image_stays_still_without_frame_timers() {
+        let _worker = crate::imaging::test_support::worker_test_guard();
+        let _guard = IMAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("md-static-timer");
+        write_png(&dir.join("still.png"), 16, 16, |_, _| [20, 200, 120]);
+        let markdown = dir.join("doc.md");
+        std::fs::write(&markdown, "![still](still.png)\n").unwrap();
+        let rex = start_viewer();
+        let pane = open_markdown_pane(&rex, &dir, &markdown);
+        pane.wait(|pane| {
+            placement_count(pane) == 1
+                && first_graphics_pixel(pane) == Some([20, 200, 120, 255])
+        });
+        let uploads = upload_count(&pane);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(upload_count(&pane), uploads);
+        assert_eq!(first_graphics_pixel(&pane), Some([20, 200, 120, 255]));
         let _ = rex;
         let _ = std::fs::remove_dir_all(&dir);
     }

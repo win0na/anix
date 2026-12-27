@@ -3654,11 +3654,13 @@ mod tests {
         for _ in 0..width * height {
             rgba.extend_from_slice(&pixel);
         }
+        let rgba = Arc::new(rgba);
         Arc::new(imaging::GraphicRendered {
             meta: sample_meta(),
             width,
             height,
-            rgba: Arc::new(rgba),
+            rgba: rgba.clone(),
+            frames: Arc::new(vec![imaging::GraphicFrame { rgba, delay_ms: 0 }]),
         })
     }
 

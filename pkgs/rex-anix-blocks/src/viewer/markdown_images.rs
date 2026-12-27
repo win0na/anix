@@ -13,15 +13,23 @@ use super::markdown::{MarkdownDoc, MarkdownImage};
 use super::style::line_text;
 use crate::imaging::fetch::{FetchJobs, FetchOutcome, MAX_REMOTE_BYTES};
 use crate::imaging::{
-    self, GraphicOutcome, GraphicRendered, GraphicSource, Meta,
+    self, GraphicOutcome, GraphicRenderMode, GraphicRendered, GraphicSource, Meta,
 };
 
 /// Per active Markdown tab memory budget for retained RGBA, fetched bytes and
 /// pending submitted bytes plus work reservations.
 pub const IMAGE_MEMORY_BUDGET: usize = 32 * 1024 * 1024;
 /// Conservative reservation for one in-flight graphic render (probe or final):
-/// the largest RGBA a `GraphicRendered` may hold.
-pub const RENDER_RESERVATION_BYTES: usize = imaging::GRAPHIC_MAX_PIXELS as usize * 4;
+/// the largest RGBA a `GraphicRendered` may hold (all frames of an animated
+/// render, bounded by the animation byte cap).
+pub const RENDER_RESERVATION_BYTES: usize = {
+    let still = imaging::GRAPHIC_MAX_PIXELS as usize * 4;
+    if still > imaging::GRAPHIC_ANIM_MAX_BYTES {
+        still
+    } else {
+        imaging::GRAPHIC_ANIM_MAX_BYTES
+    }
+};
 /// Conservative reservation for one in-flight remote fetch.
 pub const FETCH_RESERVATION_BYTES: usize = MAX_REMOTE_BYTES;
 /// Maximum retained ready slots per active tab.
@@ -290,10 +298,29 @@ fn ceil_div(numerator: u64, denominator: u64) -> u64 {
     numerator.div_ceil(denominator)
 }
 
-fn within_graphic_caps(width_px: u64, height_px: u64) -> bool {
+fn within_graphic_caps(width_px: u64, height_px: u64, max_pixels: u64) -> bool {
     width_px <= u64::from(imaging::GRAPHIC_MAX_SIDE)
         && height_px <= u64::from(imaging::GRAPHIC_MAX_SIDE)
-        && width_px.saturating_mul(height_px) <= imaging::GRAPHIC_MAX_PIXELS
+        && width_px.saturating_mul(height_px) <= max_pixels
+}
+
+/// Graphics pixel cap for a render of `meta`: animated images use the smaller
+/// per-frame animation cap, still images keep the still cap.
+pub fn graphic_pixel_cap(meta: &Meta) -> u64 {
+    if meta.frames > 1 || meta.animated {
+        imaging::GRAPHIC_ANIM_MAX_FRAME_PIXELS
+    } else {
+        imaging::GRAPHIC_MAX_PIXELS
+    }
+}
+
+/// Render mode for the final inline graphic of `meta`.
+pub fn final_render_mode(meta: &Meta) -> GraphicRenderMode {
+    if meta.frames > 1 || meta.animated {
+        GraphicRenderMode::Animated
+    } else {
+        GraphicRenderMode::Still
+    }
 }
 
 /// Computes the exact cell and pixel box for an inline image from its source
@@ -317,9 +344,10 @@ pub fn image_layout_for_meta(
     let ph = u64::from(meta.height);
     let max_cols = u64::from(content_cols.saturating_sub(2).min(80).max(1));
     let max_rows = u64::from(content_rows.min(24).max(1));
+    let max_pixels = graphic_pixel_cap(meta);
     if cw > u64::from(imaging::GRAPHIC_MAX_SIDE)
         || ch > u64::from(imaging::GRAPHIC_MAX_SIDE)
-        || cw.saturating_mul(ch) > imaging::GRAPHIC_MAX_PIXELS
+        || cw.saturating_mul(ch) > max_pixels
     {
         return Err(LayoutFit::TooLarge(
             "image cell size exceeds graphics limits".into(),
@@ -338,7 +366,7 @@ pub fn image_layout_for_meta(
 
     let mut box_w = cols * cw;
     let mut box_h = rows * ch;
-    while !within_graphic_caps(box_w, box_h) {
+    while !within_graphic_caps(box_w, box_h, max_pixels) {
         if cols <= 1 && rows <= 1 {
             return Err(LayoutFit::TooLarge(
                 "image cell size exceeds graphics limits".into(),
@@ -347,7 +375,7 @@ pub fn image_layout_for_meta(
         let scale_w = f64::from(imaging::GRAPHIC_MAX_SIDE) / box_w as f64;
         let scale_h = f64::from(imaging::GRAPHIC_MAX_SIDE) / box_h as f64;
         let scale_p =
-            (imaging::GRAPHIC_MAX_PIXELS as f64 / (box_w as f64 * box_h as f64)).sqrt();
+            (max_pixels as f64 / (box_w as f64 * box_h as f64)).sqrt();
         let scale = 1.0_f64.min(scale_w).min(scale_h).min(scale_p);
         let scaled_cols = ((cols as f64 * scale).floor() as u64).clamp(1, cols);
         let scaled_rows = ((rows as f64 * scale).floor() as u64).clamp(1, rows);
@@ -596,6 +624,7 @@ pub struct InlineRequest {
     pub width: u32,
     pub height: u32,
     pub key: String,
+    pub mode: GraphicRenderMode,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -636,6 +665,8 @@ pub struct InlineImageState {
     pub meta: Option<Meta>,
     pub rendered: Option<Arc<GraphicRendered>>,
     pub rendered_version: u64,
+    pub frame: usize,
+    pub next_frame_due: Option<Instant>,
     pub layout: Option<ImageLayout>,
     pub last_used: u64,
     pub retry_due: Option<Instant>,
@@ -662,6 +693,8 @@ impl InlineImageState {
             meta: None,
             rendered: None,
             rendered_version: 0,
+            frame: 0,
+            next_frame_due: None,
             layout: None,
             last_used: 0,
             retry_due: None,
@@ -713,13 +746,61 @@ impl InlineImageState {
 
     pub fn caption_text(&self) -> String {
         if let Some(meta) = &self.meta {
-            format!(
-                "[image: {} — {}x{} {}]",
+            let mut text = format!(
+                "[image: {} — {}x{} {}",
                 self.alt, meta.width, meta.height, meta.format
-            )
+            );
+            if meta.frames > 1 {
+                text.push_str(&format!(", {} frames", meta.frames));
+            }
+            if let Some(rendered) = &self.rendered
+                && rendered.frames.len() > 1
+            {
+                text.push_str(&format!(
+                    ", frame {}/{}",
+                    self.frame % rendered.frames.len() + 1,
+                    rendered.frames.len()
+                ));
+            }
+            text.push(']');
+            text
         } else {
             format!("[image: {}]", self.alt)
         }
+    }
+
+    /// Current frame RGBA for the rendered graphic. Falls back to the legacy
+    /// `rgba` field when the frame list is empty, and rejects buffers whose
+    /// length does not match the render box.
+    pub fn rendered_frame(&self) -> Option<&Arc<Vec<u8>>> {
+        let rendered = self.rendered.as_ref()?;
+        let expected = (rendered.width as usize)
+            .checked_mul(rendered.height as usize)?
+            .checked_mul(4)?;
+        if !rendered.frames.is_empty() {
+            let frame = &rendered.frames[self.frame % rendered.frames.len()];
+            if frame.rgba.len() == expected {
+                return Some(&frame.rgba);
+            }
+        }
+        (rendered.rgba.len() == expected).then_some(&rendered.rgba)
+    }
+
+    /// Whether this slot holds a ready multi-frame render.
+    pub fn is_animated_rendered(&self) -> bool {
+        matches!(self.status, InlineStatus::Ready)
+            && self
+                .rendered
+                .as_ref()
+                .is_some_and(|rendered| rendered.frames.len() > 1)
+    }
+
+    fn current_frame_delay(&self) -> Duration {
+        let rendered = self.rendered.as_ref();
+        let delay_ms = rendered
+            .and_then(|rendered| rendered.frames.get(self.frame % rendered.frames.len().max(1)))
+            .map_or(1, |frame| frame.delay_ms.max(1));
+        Duration::from_millis(u64::from(delay_ms))
     }
 
     pub fn graphic_source(&self) -> Option<GraphicSource> {
@@ -757,6 +838,8 @@ impl InlineImageState {
         self.status = InlineStatus::Pending;
         self.meta = None;
         self.rendered = None;
+        self.frame = 0;
+        self.next_frame_due = None;
         self.layout = None;
         self.fetched = None;
         self.fetch_request = None;
@@ -768,6 +851,8 @@ impl InlineImageState {
         self.status = InlineStatus::Error(message);
         self.meta = None;
         self.rendered = None;
+        self.frame = 0;
+        self.next_frame_due = None;
         self.layout = None;
         self.fetched = None;
         self.fetch_request = None;
@@ -804,7 +889,14 @@ impl InlineImageState {
         let meta = rendered.meta.clone();
         self.meta = Some(meta.clone());
         self.retry_due = None;
+        self.frame = 0;
+        self.next_frame_due = None;
         if was_probe {
+            // A still-mode probe never carries animation frames; even when its
+            // box already matches the layout, animated sources need the final
+            // Animated render.
+            let probe_complete = final_render_mode(&meta) == GraphicRenderMode::Still
+                || rendered.frames.len() > 1;
             match geometry.map(|geometry| {
                 image_layout_for_meta(
                     &meta,
@@ -816,7 +908,10 @@ impl InlineImageState {
             }) {
                 Some(Ok(layout)) => {
                     self.layout = Some(layout);
-                    if layout.width_px == rendered.width && layout.height_px == rendered.height {
+                    if probe_complete
+                        && layout.width_px == rendered.width
+                        && layout.height_px == rendered.height
+                    {
                         self.rendered = Some(rendered);
                         self.status = InlineStatus::Ready;
                         self.rendered_version = self.rendered_version.wrapping_add(1);
@@ -934,6 +1029,90 @@ impl MarkdownImagesState {
         }
     }
 
+    /// Clears animation timers on every slot without dropping rendered pixels.
+    pub fn pause_animations(&mut self) {
+        for slot in self.slots.values_mut() {
+            slot.next_frame_due = None;
+        }
+    }
+
+    /// Arms frame timers for ready animated slots that currently have an
+    /// active placement. Slots that are partial, offscreen, non-animated or
+    /// when animations are disabled have their timers cleared.
+    pub fn sync_animation(&mut self, placed: &[usize], enabled: bool, now: Instant) -> bool {
+        let placed: BTreeSet<usize> = placed.iter().copied().collect();
+        let mut changed = false;
+        for (id, slot) in self.slots.iter_mut() {
+            let animated_ready = slot.is_animated_rendered();
+            if !enabled || !animated_ready || !placed.contains(id) {
+                if slot.next_frame_due.take().is_some() {
+                    changed = true;
+                }
+                continue;
+            }
+            if slot.next_frame_due.is_none() {
+                slot.next_frame_due = Some(now + slot.current_frame_delay());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Advances every animated ready slot whose frame timer is due, using
+    /// cumulative frame delays and skipping elapsed steps up to a cap. Bumps
+    /// each advanced slot's rendered version once.
+    pub fn advance_animation(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        for slot in self.slots.values_mut() {
+            let Some(rendered) = slot.rendered.clone() else {
+                if slot.next_frame_due.take().is_some() {
+                    changed = true;
+                }
+                continue;
+            };
+            if !matches!(slot.status, InlineStatus::Ready) || rendered.frames.len() <= 1 {
+                if slot.next_frame_due.take().is_some() {
+                    changed = true;
+                }
+                continue;
+            }
+            let Some(mut due) = slot.next_frame_due else {
+                continue;
+            };
+            if due > now {
+                continue;
+            }
+            let frames = &rendered.frames;
+            let len = frames.len();
+            let mut frame = slot.frame % len;
+            let mut steps = 0usize;
+            while due <= now && steps < 1000 {
+                frame = (frame + 1) % len;
+                let delay =
+                    Duration::from_millis(u64::from(frames[frame].delay_ms.max(1)));
+                due = due + delay;
+                steps += 1;
+            }
+            if due <= now {
+                let delay = Duration::from_millis(u64::from(frames[frame].delay_ms.max(1)));
+                due = now + delay;
+            }
+            slot.frame = frame;
+            slot.next_frame_due = Some(due);
+            slot.rendered_version = slot.rendered_version.wrapping_add(1);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Earliest frame timer among slots, for scheduling the next wake.
+    pub fn earliest_frame_due(&self) -> Option<Instant> {
+        self.slots
+            .values()
+            .filter_map(|slot| slot.next_frame_due)
+            .min()
+    }
+
     pub fn touch_visible(&mut self, visible_top_most: &[usize]) {
         for id in visible_top_most.iter().rev() {
             self.usage = self.usage.wrapping_add(1);
@@ -952,9 +1131,13 @@ impl MarkdownImagesState {
         let mut total = 0usize;
         for slot in self.slots.values() {
             if let Some(rendered) = &slot.rendered {
-                let ptr = Arc::as_ptr(&rendered.rgba) as *const () as usize;
-                if seen_rendered.insert(ptr) {
-                    total = total.saturating_add(rendered.rgba.len());
+                for rgba in std::iter::once(&rendered.rgba)
+                    .chain(rendered.frames.iter().map(|frame| &frame.rgba))
+                {
+                    let ptr = Arc::as_ptr(rgba) as *const () as usize;
+                    if seen_rendered.insert(ptr) {
+                        total = total.saturating_add(rgba.len());
+                    }
                 }
             }
         }
@@ -1292,6 +1475,7 @@ pub struct MarkdownSync<'a> {
     pub next_stream: &'a mut u64,
     pub image_jobs: &'a mut imaging::Jobs,
     pub fetch_jobs: &'a mut FetchJobs,
+    pub animations_enabled: bool,
     pub now: Instant,
 }
 
@@ -1349,16 +1533,19 @@ pub fn sync_markdown_images(
         next_stream,
         image_jobs,
         fetch_jobs,
+        animations_enabled,
         now,
     } = sync;
     let mut changed = state.ensure_slots(doc, next_stream, remote_enabled);
     let mut blocked: BTreeSet<usize> = BTreeSet::new();
     changed |= enforce_initial_budget(state, doc, geometry, scroll, now, &mut blocked);
     let Some(geometry) = geometry else {
+        state.pause_animations();
         return changed;
     };
     let visible_rows = usize::from(geometry.content_rows);
     if visible_rows == 0 {
+        state.pause_animations();
         return changed;
     }
     let mut layout = MarkdownLayout::compute(doc, Some(state));
@@ -1493,14 +1680,19 @@ pub fn sync_markdown_images(
         if !matches!(slot.status, InlineStatus::Ready) {
             continue;
         }
+        let mode = slot
+            .meta
+            .as_ref()
+            .map_or(GraphicRenderMode::Still, final_render_mode);
         let generation = next_generation(slot);
-        match image_jobs.render_graphic(
+        match image_jobs.render_graphic_mode(
             cx,
             slot.stream,
             generation,
             &source,
             new_layout.width_px,
             new_layout.height_px,
+            mode,
         ) {
             Some(seq) => {
                 slot.next_generation = generation;
@@ -1510,9 +1702,12 @@ pub fn sync_markdown_images(
                     width: new_layout.width_px,
                     height: new_layout.height_px,
                     key,
+                    mode,
                 });
                 slot.layout = Some(new_layout);
                 slot.rendered = None;
+                slot.frame = 0;
+                slot.next_frame_due = None;
                 slot.status = InlineStatus::Rendering;
                 slot.retry_due = None;
                 changed = true;
@@ -1547,6 +1742,7 @@ pub fn sync_markdown_images(
             key: String,
             width: u32,
             height: u32,
+            mode: GraphicRenderMode,
             final_render: bool,
         },
     }
@@ -1603,6 +1799,7 @@ pub fn sync_markdown_images(
                             key,
                             width: PROBE_WIDTH,
                             height: PROBE_HEIGHT,
+                            mode: GraphicRenderMode::Still,
                             final_render: false,
                         }
                     } else if matches!(slot.status, InlineStatus::MetaKnown) {
@@ -1632,11 +1829,16 @@ pub fn sync_markdown_images(
                         let Some(slot_layout) = slot.layout else {
                             continue;
                         };
+                        let mode = slot
+                            .meta
+                            .as_ref()
+                            .map_or(GraphicRenderMode::Still, final_render_mode);
                         FlowAction::Render {
                             source: GraphicSource::Local(path),
                             key,
                             width: slot_layout.width_px,
                             height: slot_layout.height_px,
+                            mode,
                             final_render: true,
                         }
                     } else {
@@ -1666,6 +1868,7 @@ pub fn sync_markdown_images(
                                 key,
                                 width: PROBE_WIDTH,
                                 height: PROBE_HEIGHT,
+                                mode: GraphicRenderMode::Still,
                                 final_render: false,
                             }
                         } else if matches!(slot.status, InlineStatus::MetaKnown) {
@@ -1695,6 +1898,10 @@ pub fn sync_markdown_images(
                             let Some(slot_layout) = slot.layout else {
                                 continue;
                             };
+                            let mode = slot
+                                .meta
+                                .as_ref()
+                                .map_or(GraphicRenderMode::Still, final_render_mode);
                             FlowAction::Render {
                                 source: GraphicSource::Bytes {
                                     key: key.clone(),
@@ -1703,6 +1910,7 @@ pub fn sync_markdown_images(
                                 key,
                                 width: slot_layout.width_px,
                                 height: slot_layout.height_px,
+                                mode,
                                 final_render: true,
                             }
                         } else {
@@ -1752,16 +1960,18 @@ pub fn sync_markdown_images(
                 key,
                 width,
                 height,
+                mode,
                 final_render,
             } => {
                 let generation = next_generation(slot);
-                match image_jobs.render_graphic(
+                match image_jobs.render_graphic_mode(
                     cx,
                     slot.stream,
                     generation,
                     &source,
                     width,
                     height,
+                    mode,
                 ) {
                     Some(seq) => {
                         slot.next_generation = generation;
@@ -1771,6 +1981,7 @@ pub fn sync_markdown_images(
                             width,
                             height,
                             key,
+                            mode,
                         });
                         if final_render {
                             slot.status = InlineStatus::Rendering;
@@ -1789,15 +2000,32 @@ pub fn sync_markdown_images(
         *scroll = layout.content_len.saturating_sub(1);
         changed = true;
     }
-    let visible_after = layout.visible_slots(*scroll, visible_rows);
+    let mut visible_after = layout.visible_slots(*scroll, visible_rows);
     state.touch_visible(&visible_after);
     if state.enforce_budget_with(now, &mut blocked) {
         changed = true;
-        let after = MarkdownLayout::compute(doc, Some(state));
-        if *scroll >= after.content_len {
-            *scroll = after.content_len.saturating_sub(1);
+        layout = MarkdownLayout::compute(doc, Some(state));
+        if *scroll >= layout.content_len {
+            *scroll = layout.content_len.saturating_sub(1);
         }
+        visible_after = layout.visible_slots(*scroll, visible_rows);
+        state.touch_visible(&visible_after);
     }
+    let placed: Vec<usize> = visible_after
+        .into_iter()
+        .filter(|id| {
+            layout
+                .placement_area(
+                    *id,
+                    *scroll,
+                    geometry.content_start,
+                    geometry.content_cols,
+                    geometry.content_rows,
+                )
+                .is_some()
+        })
+        .collect();
+    state.sync_animation(&placed, animations_enabled, now);
     changed
 }
 
@@ -1833,6 +2061,82 @@ mod tests {
         }
     }
 
+    fn animated_meta(width: u32, height: u32, frames: usize) -> Meta {
+        Meta {
+            format: "gif".into(),
+            width,
+            height,
+            frames,
+            animated: true,
+            bytes: 10,
+        }
+    }
+
+    fn still_rendered(
+        meta: Meta,
+        width: u32,
+        height: u32,
+        rgba: Arc<Vec<u8>>,
+    ) -> Arc<GraphicRendered> {
+        let frames = Arc::new(vec![crate::imaging::GraphicFrame {
+            rgba: rgba.clone(),
+            delay_ms: 0,
+        }]);
+        Arc::new(GraphicRendered {
+            meta,
+            width,
+            height,
+            rgba,
+            frames,
+        })
+    }
+
+    fn animated_rendered(
+        meta: Meta,
+        width: u32,
+        height: u32,
+        frame_data: Vec<(Vec<u8>, u32)>,
+    ) -> Arc<GraphicRendered> {
+        assert!(!frame_data.is_empty());
+        let frames: Vec<crate::imaging::GraphicFrame> = frame_data
+            .into_iter()
+            .map(|(bytes, delay_ms)| crate::imaging::GraphicFrame {
+                rgba: Arc::new(bytes),
+                delay_ms,
+            })
+            .collect();
+        let rgba = frames[0].rgba.clone();
+        Arc::new(GraphicRendered {
+            meta,
+            width,
+            height,
+            rgba,
+            frames: Arc::new(frames),
+        })
+    }
+
+    fn color_frame(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        rgba.repeat(width as usize * height as usize)
+    }
+
+    fn animated_slot(
+        image: usize,
+        layout: ImageLayout,
+        frame_data: Vec<(Vec<u8>, u32)>,
+    ) -> InlineImageState {
+        let mut slot = ready_slot(image, &format!("a{image}"), layout);
+        let meta = animated_meta(layout.width_px, layout.height_px, frame_data.len());
+        slot.meta = Some(meta.clone());
+        slot.rendered = Some(animated_rendered(
+            meta,
+            layout.width_px,
+            layout.height_px,
+            frame_data,
+        ));
+        slot.rendered_version = 1;
+        slot
+    }
+
     fn ready_slot(image: usize, alt: &str, layout: ImageLayout) -> InlineImageState {
         let mut slot = InlineImageState::new(
             &MarkdownImage {
@@ -1848,12 +2152,12 @@ mod tests {
         slot.status = InlineStatus::Ready;
         slot.layout = Some(layout);
         slot.meta = Some(meta(layout.width_px, layout.height_px));
-        slot.rendered = Some(Arc::new(GraphicRendered {
-            meta: meta(layout.width_px, layout.height_px),
-            width: layout.width_px,
-            height: layout.height_px,
-            rgba: Arc::new(vec![0u8; layout.width_px as usize * layout.height_px as usize * 4]),
-        }));
+        slot.rendered = Some(still_rendered(
+            meta(layout.width_px, layout.height_px),
+            layout.width_px,
+            layout.height_px,
+            Arc::new(vec![0u8; layout.width_px as usize * layout.height_px as usize * 4]),
+        ));
         slot.rendered_version = 1;
         slot
     }
@@ -2301,6 +2605,7 @@ mod tests {
                 width: PROBE_WIDTH,
                 height: PROBE_HEIGHT,
                 key: key.clone(),
+                mode: GraphicRenderMode::Still,
             });
         }
         let probe = GraphicOutcome {
@@ -2308,12 +2613,12 @@ mod tests {
             seq: 11,
             stream,
             generation: 1,
-            result: Ok(Arc::new(GraphicRendered {
-                meta: meta(16, 16),
-                width: 64,
-                height: 64,
-                rgba: Arc::new(vec![0u8; 64 * 64 * 4]),
-            })),
+            result: Ok(still_rendered(
+                meta(16, 16),
+                64,
+                64,
+                Arc::new(vec![0u8; 64 * 64 * 4]),
+            )),
         };
         // Wrong seq/generation/key are ignored.
         let wrong_probe = GraphicOutcome {
@@ -2351,6 +2656,7 @@ mod tests {
                 width: 16,
                 height: 16,
                 key,
+                mode: GraphicRenderMode::Still,
             });
         }
         let final_outcome = GraphicOutcome {
@@ -2358,12 +2664,12 @@ mod tests {
             seq: 13,
             stream,
             generation: 2,
-            result: Ok(Arc::new(GraphicRendered {
-                meta: meta(16, 16),
-                width: 16,
-                height: 16,
-                rgba: Arc::new(vec![7u8; 16 * 16 * 4]),
-            })),
+            result: Ok(still_rendered(
+                meta(16, 16),
+                16,
+                16,
+                Arc::new(vec![7u8; 16 * 16 * 4]),
+            )),
         };
         assert!(state.apply_graphic_outcome(&final_outcome, Some(geometry)));
         let slot = &state.slots[&0];
@@ -2402,6 +2708,7 @@ mod tests {
             width: 16,
             height: 16,
             key: "k".into(),
+            mode: GraphicRenderMode::Still,
         });
         let superseded = GraphicOutcome {
             epoch: 1,
@@ -2434,6 +2741,7 @@ mod tests {
                 width: PROBE_WIDTH,
                 height: PROBE_HEIGHT,
                 key: "bad".into(),
+                mode: GraphicRenderMode::Still,
             });
         }
         let failed = GraphicOutcome {
@@ -2509,12 +2817,12 @@ mod tests {
         // Byte budget evicts a single oversized retained ready slot.
         let mut heavy = MarkdownImagesState::new();
         let mut slot = ready_slot(0, "heavy", layout);
-        slot.rendered = Some(Arc::new(GraphicRendered {
-            meta: meta(16, 16),
-            width: 1,
-            height: 1,
-            rgba: Arc::new(vec![0u8; IMAGE_MEMORY_BUDGET + 1]),
-        }));
+        slot.rendered = Some(still_rendered(
+            meta(16, 16),
+            1,
+            1,
+            Arc::new(vec![0u8; IMAGE_MEMORY_BUDGET + 1]),
+        ));
         heavy.slots.insert(0, slot);
         assert!(heavy.enforce_budget());
         assert!(matches!(heavy.slots[&0].status, InlineStatus::Pending));
@@ -2585,12 +2893,12 @@ mod tests {
         slot.fetched = None;
         slot.status = InlineStatus::Ready;
         slot.meta = Some(meta(16, 16));
-        slot.rendered = Some(Arc::new(GraphicRendered {
-            meta: meta(16, 16),
-            width: 16,
-            height: 16,
-            rgba: Arc::new(vec![0u8; rgba_bytes]),
-        }));
+        slot.rendered = Some(still_rendered(
+            meta(16, 16),
+            16,
+            16,
+            Arc::new(vec![0u8; rgba_bytes]),
+        ));
         slot
     }
 
@@ -2602,12 +2910,7 @@ mod tests {
         for id in 0..2 {
             let mut slot = slot_fetched(id, bytes.clone(), id as u64 + 1);
             slot.status = InlineStatus::Ready;
-            slot.rendered = Some(Arc::new(GraphicRendered {
-                meta: meta(16, 16),
-                width: 16,
-                height: 16,
-                rgba: rgba.clone(),
-            }));
+            slot.rendered = Some(still_rendered(meta(16, 16), 16, 16, rgba.clone()));
             let key = slot.fetched.as_ref().unwrap().key.clone();
             let stream = slot.stream;
             slot.render_request = Some(InlineRequest {
@@ -2616,6 +2919,7 @@ mod tests {
                 width: PROBE_WIDTH,
                 height: PROBE_HEIGHT,
                 key,
+                mode: GraphicRenderMode::Still,
             });
             slot.next_generation = 1;
             assert_eq!(stream, id as u64 + 1);
@@ -2728,6 +3032,7 @@ mod tests {
             width: PROBE_WIDTH,
             height: PROBE_HEIGHT,
             key: key.into(),
+            mode: GraphicRenderMode::Still,
         });
         slot.next_generation = 1;
         slot.last_used = 42;
@@ -2777,12 +3082,12 @@ mod tests {
             seq: 11,
             stream: 1,
             generation: 1,
-            result: Ok(Arc::new(GraphicRendered {
-                meta: meta(4, 4),
-                width: 4,
-                height: 4,
-                rgba: Arc::new(vec![0u8; 4 * 4 * 4]),
-            })),
+            result: Ok(still_rendered(
+                meta(4, 4),
+                4,
+                4,
+                Arc::new(vec![0u8; 4 * 4 * 4]),
+            )),
         };
         assert!(!state.apply_graphic_outcome(&stale_graphic, None));
         let slot = &state.slots[&0];
@@ -2938,5 +3243,383 @@ mod tests {
             assert!(state.slots[&1].fetched.is_some());
             assert!(!state.can_reserve(RENDER_RESERVATION_BYTES));
         }
+    }
+
+    #[test]
+    fn animated_layout_uses_per_frame_pixel_cap() {
+        let still_meta = meta(960, 960);
+        let still = image_layout_for_meta(&still_meta, 20, 20, 60, 60).unwrap();
+        assert_eq!(
+            still,
+            ImageLayout {
+                rows: 16,
+                cols: 16,
+                width_px: 960,
+                height_px: 960
+            }
+        );
+        let animated = image_layout_for_meta(&animated_meta(960, 960, 3), 20, 20, 60, 60)
+            .ok()
+            .expect("animated layout reduces to animation cap");
+        assert!(
+            u64::from(animated.width_px) * u64::from(animated.height_px)
+                <= imaging::GRAPHIC_ANIM_MAX_FRAME_PIXELS
+        );
+        assert!(animated.width_px < still.width_px);
+        assert!(animated.width_px > 0 && animated.height_px > 0);
+        assert_eq!(animated.width_px % 60, 0);
+        assert_eq!(animated.height_px % 60, 0);
+
+        // A cell that fits the still cap can exceed the animated frame cap.
+        let wide_cell_still = image_layout_for_meta(&meta(16, 16), 80, 23, 1000, 1000)
+            .expect("1M px cell fits still cap");
+        assert_eq!((wide_cell_still.width_px, wide_cell_still.height_px), (1000, 1000));
+        assert!(matches!(
+            image_layout_for_meta(&animated_meta(16, 16, 2), 80, 23, 1000, 1000),
+            Err(LayoutFit::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn render_mode_follows_meta_and_animated_probe_still_needs_final() {
+        assert_eq!(final_render_mode(&meta(16, 16)), GraphicRenderMode::Still);
+        assert_eq!(
+            final_render_mode(&animated_meta(16, 16, 3)),
+            GraphicRenderMode::Animated
+        );
+        let mut animated_flag = meta(16, 16);
+        animated_flag.animated = true;
+        assert_eq!(final_render_mode(&animated_flag), GraphicRenderMode::Animated);
+
+        let geometry = MarkdownGeometry {
+            content_start: 1,
+            content_cols: 80,
+            content_rows: 23,
+            cell_width: 8,
+            cell_height: 16,
+        };
+
+        // Still-mode probe of an animated source whose 64x64 box happens to
+        // equal its final layout must not be reused as a finished still image.
+        let mut slot = InlineImageState::new(
+            &MarkdownImage {
+                id: 0,
+                alt: "anim".into(),
+                source: "anim.gif".into(),
+                title: None,
+                line: 0,
+            },
+            1,
+            true,
+        );
+        let probe = still_rendered(
+            animated_meta(64, 64, 3),
+            64,
+            64,
+            Arc::new(vec![1u8; 64 * 64 * 4]),
+        );
+        slot.accept_rendered(probe, Some(geometry));
+        assert!(matches!(slot.status, InlineStatus::MetaKnown));
+        assert!(slot.rendered.is_none());
+        assert_eq!(slot.frame, 0);
+        assert_eq!(slot.next_frame_due, None);
+
+        let frames = vec![
+            (color_frame(64, 64, [255, 0, 0, 255]), 40),
+            (color_frame(64, 64, [0, 255, 0, 255]), 60),
+            (color_frame(64, 64, [0, 0, 255, 255]), 100),
+        ];
+        let final_render = animated_rendered(
+            animated_meta(64, 64, 3),
+            64,
+            64,
+            frames,
+        );
+        slot.accept_rendered(final_render, Some(geometry));
+        assert!(matches!(slot.status, InlineStatus::Ready));
+        let rendered = slot.rendered.as_ref().unwrap();
+        assert_eq!(rendered.frames.len(), 3);
+        assert!(Arc::ptr_eq(&rendered.rgba, &rendered.frames[0].rgba));
+        assert_eq!(slot.rendered_version, 1);
+        assert_eq!((slot.frame, slot.next_frame_due), (0, None));
+        assert!(slot.is_animated_rendered());
+        assert_eq!(
+            slot.caption_text(),
+            "[image: anim — 64x64 gif, 3 frames, frame 1/3]"
+        );
+
+        // A non-animated source can still reuse a matching still-mode probe.
+        let mut still_slot = InlineImageState::new(
+            &MarkdownImage {
+                id: 1,
+                alt: "still".into(),
+                source: "still.png".into(),
+                title: None,
+                line: 1,
+            },
+            2,
+            true,
+        );
+        let still_probe = still_rendered(
+            meta(64, 64),
+            64,
+            64,
+            Arc::new(vec![2u8; 64 * 64 * 4]),
+        );
+        still_slot.accept_rendered(still_probe, Some(geometry));
+        assert!(matches!(still_slot.status, InlineStatus::Ready));
+        assert_eq!(still_slot.rendered.as_ref().unwrap().frames.len(), 1);
+        assert!(!still_slot.is_animated_rendered());
+    }
+
+    #[test]
+    fn sync_animation_arms_only_placed_slots_and_pause_clears_timers() {
+        let layout = ImageLayout {
+            rows: 1,
+            cols: 2,
+            width_px: 16,
+            height_px: 16,
+        };
+        let make_frames = |delay: u32| {
+            vec![
+                (color_frame(16, 16, [255, 0, 0, 255]), delay),
+                (color_frame(16, 16, [0, 255, 0, 255]), delay + 20),
+            ]
+        };
+        let mut state = MarkdownImagesState::new();
+        let mut first = animated_slot(0, layout, make_frames(40));
+        first.rendered_version = 1;
+        let mut second = animated_slot(1, layout, make_frames(70));
+        second.rendered_version = 1;
+        let static_slot = ready_slot(2, "still", layout);
+        state.slots.insert(0, first);
+        state.slots.insert(1, second);
+        state.slots.insert(2, static_slot);
+
+        let t0 = Instant::now();
+        assert!(state.sync_animation(&[0, 2], true, t0));
+        assert_eq!(state.slots[&0].next_frame_due, Some(t0 + Duration::from_millis(40)));
+        assert_eq!(state.slots[&1].next_frame_due, None);
+        assert_eq!(state.slots[&2].next_frame_due, None);
+        assert_eq!(state.slots[&0].rendered_version, 1);
+        assert_eq!(state.earliest_frame_due(), Some(t0 + Duration::from_millis(40)));
+
+        // Repeated sync preserves an already-armed timer.
+        assert!(!state.sync_animation(&[0, 2], true, t0 + Duration::from_millis(10)));
+        assert_eq!(state.slots[&0].next_frame_due, Some(t0 + Duration::from_millis(40)));
+
+        // Slot that scrolls out or becomes partially visible loses its timer
+        // without bumping the rendered version.
+        assert!(state.sync_animation(&[2], true, t0 + Duration::from_millis(20)));
+        assert_eq!(state.slots[&0].next_frame_due, None);
+        assert_eq!(state.slots[&0].rendered_version, 1);
+        assert_eq!(state.slots[&0].frame, 0);
+        assert_eq!(state.earliest_frame_due(), None);
+
+        assert!(state.sync_animation(&[0, 1], true, t0 + Duration::from_millis(30)));
+        assert_eq!(state.slots[&0].next_frame_due, Some(t0 + Duration::from_millis(70)));
+        assert_eq!(state.slots[&1].next_frame_due, Some(t0 + Duration::from_millis(100)));
+
+        // Disabled animations clear every timer.
+        assert!(state.sync_animation(&[0, 1], false, t0 + Duration::from_millis(40)));
+        assert_eq!(state.slots[&0].next_frame_due, None);
+        assert_eq!(state.slots[&1].next_frame_due, None);
+        assert!(!state.sync_animation(&[0, 1], false, t0 + Duration::from_millis(50)));
+
+        assert!(state.sync_animation(&[0, 1], true, t0 + Duration::from_millis(60)));
+        state.pause_animations();
+        assert_eq!(state.slots[&0].next_frame_due, None);
+        assert_eq!(state.slots[&1].next_frame_due, None);
+        assert_eq!(state.earliest_frame_due(), None);
+    }
+
+    #[test]
+    fn advance_animation_uses_cumulative_delays_and_bumps_version_once() {
+        let layout = ImageLayout {
+            rows: 1,
+            cols: 2,
+            width_px: 16,
+            height_px: 16,
+        };
+        let frames = vec![
+            (color_frame(16, 16, [255, 0, 0, 255]), 40),
+            (color_frame(16, 16, [0, 255, 0, 255]), 60),
+            (color_frame(16, 16, [0, 0, 255, 255]), 100),
+        ];
+        let mut slot = animated_slot(0, layout, frames);
+        slot.rendered_version = 1;
+        let mut state = MarkdownImagesState::new();
+        state.slots.insert(0, slot);
+
+        let t0 = Instant::now();
+        assert!(!state.advance_animation(t0));
+        assert!(state.sync_animation(&[0], true, t0));
+        let slot = &state.slots[&0];
+        assert_eq!(slot.frame, 0);
+        assert_eq!(slot.next_frame_due, Some(t0 + Duration::from_millis(40)));
+        let frame0 = slot.rendered_frame().unwrap().clone();
+        assert_eq!(&frame0[0..4], &[255, 0, 0, 255]);
+
+        assert!(!state.advance_animation(t0 + Duration::from_millis(39)));
+        assert_eq!(state.slots[&0].frame, 0);
+        assert_eq!(state.slots[&0].rendered_version, 1);
+
+        assert!(state.advance_animation(t0 + Duration::from_millis(40)));
+        let slot = &state.slots[&0];
+        assert_eq!(slot.frame, 1);
+        assert_eq!(slot.rendered_version, 2);
+        assert_eq!(slot.next_frame_due, Some(t0 + Duration::from_millis(100)));
+        let frame1 = slot.rendered_frame().unwrap().clone();
+        assert_eq!(&frame1[0..4], &[0, 255, 0, 255]);
+        assert!(!Arc::ptr_eq(&frame0, &frame1));
+
+        // Late wake skips elapsed steps in one advance and bumps once.
+        assert!(state.advance_animation(t0 + Duration::from_millis(210)));
+        let slot = &state.slots[&0];
+        assert_eq!(slot.frame, 0);
+        assert_eq!(slot.rendered_version, 3);
+        assert_eq!(slot.next_frame_due, Some(t0 + Duration::from_millis(240)));
+        let frame2wrap = slot.rendered_frame().unwrap().clone();
+        assert_eq!(&frame2wrap[0..4], &[255, 0, 0, 255]);
+
+        // Very late wake is capped at 1000 skipped steps and clamped past now
+        // so wake scheduling never spins at zero delay.
+        let far = t0 + Duration::from_secs(1_000_000);
+        assert!(state.advance_animation(far));
+        let slot = &state.slots[&0];
+        assert_eq!(slot.rendered_version, 4);
+        let due = slot.next_frame_due.unwrap();
+        assert!(due > far, "late clamp must move the next due past now");
+        let current_delay = slot
+            .rendered
+            .as_ref()
+            .unwrap()
+            .frames[slot.frame]
+            .delay_ms;
+        assert_eq!(
+            due,
+            far + Duration::from_millis(u64::from(current_delay.max(1)))
+        );
+
+        // A static slot never arms or advances.
+        let mut static_state = MarkdownImagesState::new();
+        static_state.slots.insert(0, ready_slot(0, "still", layout));
+        assert!(!static_state.sync_animation(&[0], true, t0));
+        assert_eq!(static_state.slots[&0].next_frame_due, None);
+        assert!(!static_state.advance_animation(t0 + Duration::from_secs(10)));
+        assert_eq!(static_state.slots[&0].rendered_version, 1);
+    }
+
+    #[test]
+    fn retained_bytes_counts_unique_animation_frames_once() {
+        let layout = ImageLayout {
+            rows: 1,
+            cols: 2,
+            width_px: 16,
+            height_px: 16,
+        };
+        let frame_len = 16 * 16 * 4;
+        let frames = vec![
+            (color_frame(16, 16, [1, 2, 3, 255]), 10),
+            (color_frame(16, 16, [4, 5, 6, 255]), 20),
+            (color_frame(16, 16, [7, 8, 9, 255]), 30),
+        ];
+        let mut first = animated_slot(0, layout, frames.clone());
+        first.fetched = Some(FetchedHandle {
+            key: "https://example.com/a.gif#1".into(),
+            bytes: Arc::new(vec![0u8; 500]),
+            final_url: "https://example.com/a.gif".into(),
+            version: 1,
+        });
+        let mut state = MarkdownImagesState::new();
+        state.slots.insert(0, first);
+        assert_eq!(state.retained_bytes(), frame_len * 3 + 500);
+
+        // A second slot sharing the same rendered Arc does not double count.
+        let mut shared = animated_slot(1, layout, frames);
+        shared.rendered = state.slots[&0].rendered.clone();
+        state.slots.insert(1, shared);
+        assert_eq!(state.retained_bytes(), frame_len * 3 + 500);
+        let rendered = state.slots[&0].rendered.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&rendered.rgba, &rendered.frames[0].rgba));
+        assert_eq!(rendered.bytes(), frame_len * 3);
+    }
+
+    #[test]
+    fn accept_render_deactivate_eviction_and_error_reset_frame_and_due() {
+        let layout = ImageLayout {
+            rows: 1,
+            cols: 2,
+            width_px: 16,
+            height_px: 16,
+        };
+        let geometry = MarkdownGeometry {
+            content_start: 1,
+            content_cols: 80,
+            content_rows: 23,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let frames = vec![
+            (color_frame(16, 16, [255, 0, 0, 255]), 40),
+            (color_frame(16, 16, [0, 255, 0, 255]), 60),
+        ];
+        let mut slot = animated_slot(0, layout, frames.clone());
+        slot.frame = 1;
+        slot.next_frame_due = Some(Instant::now());
+        let final_render = animated_rendered(animated_meta(16, 16, 2), 16, 16, frames.clone());
+        slot.rendered_version = 3;
+        slot.accept_rendered(final_render, Some(geometry));
+        assert!(matches!(slot.status, InlineStatus::Ready));
+        assert_eq!((slot.frame, slot.next_frame_due), (0, None));
+        assert_eq!(slot.rendered_version, 4);
+
+        slot.frame = 1;
+        slot.next_frame_due = Some(Instant::now());
+        slot.fail_render("decode failed");
+        assert!(matches!(slot.status, InlineStatus::Error(_)));
+        assert_eq!((slot.frame, slot.next_frame_due), (0, None));
+        assert!(slot.rendered.is_none());
+
+        // Deactivate clears frame and due.
+        let mut state = MarkdownImagesState::new();
+        let mut animated = animated_slot(0, layout, frames.clone());
+        animated.frame = 1;
+        animated.next_frame_due = Some(Instant::now());
+        state.slots.insert(0, animated);
+        state.deactivate();
+        assert_eq!((state.slots[&0].frame, state.slots[&0].next_frame_due), (0, None));
+        assert!(state.slots[&0].rendered.is_none());
+
+        // Budget eviction clears frame and due on the evicted slot.
+        let mut state = MarkdownImagesState::new();
+        for id in 0..10 {
+            let mut slot = ready_slot(
+                id,
+                &format!("i{id}"),
+                layout,
+            );
+            slot.last_used = (id + 1) as u64;
+            state.slots.insert(id, slot);
+        }
+        let mut animated = animated_slot(0, layout, frames);
+        animated.last_used = 1;
+        animated.frame = 1;
+        animated.next_frame_due = Some(Instant::now());
+        state.slots.insert(0, animated);
+        state.usage = 10;
+        assert!(state.enforce_budget());
+        let evicted = &state.slots[&0];
+        assert!(matches!(evicted.status, InlineStatus::Pending));
+        assert_eq!((evicted.frame, evicted.next_frame_due), (0, None));
+        assert!(evicted.rendered.is_none());
+    }
+
+    #[test]
+    fn render_reservation_covers_animated_frame_bytes() {
+        assert_eq!(RENDER_RESERVATION_BYTES, 8 * 1024 * 1024);
+        assert!(RENDER_RESERVATION_BYTES >= imaging::GRAPHIC_ANIM_MAX_BYTES);
+        assert_eq!(IMAGE_MEMORY_BUDGET, 32 * 1024 * 1024);
+        assert_eq!(IMAGE_MEMORY_BUDGET / RENDER_RESERVATION_BYTES, 4);
     }
 }
