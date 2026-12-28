@@ -269,6 +269,28 @@ for name in "${trees_needed[@]}"; do
   write_values_file "$name"
 done
 
+echo "==> nix: flake inputs"
+prefetched=0
+for attempt in 1 2 3; do
+  if nix "${nix_flags[@]}" flake archive --json \
+      --option stalled-download-timeout 120 \
+      --option filetransfer-retry-attempts 3 \
+      "git+file://$trees/off" >"$tmp_dir/flake-archive.json" \
+      2>"$tmp_dir/flake-archive.err"; then
+    prefetched=1
+    break
+  fi
+  if (( attempt < 3 )); then
+    sleep 5
+  fi
+done
+if (( !prefetched )); then
+  if [[ -s $tmp_dir/flake-archive.err ]]; then
+    sed 's/^/    /' "$tmp_dir/flake-archive.err" >&2 || true
+  fi
+  fail "could not fetch the flake inputs"
+fi
+
 echo "==> nix: values and configurations (parallel)"
 if command -v jq >/dev/null 2>&1; then
   jq_cli() { jq "$@"; }
@@ -278,18 +300,51 @@ else
   }
 fi
 
-job_names=()
-job_pids=()
-job_msgs=()
-job_errs=()
+# Running every nix command at once oversubscribes two-core WSL hosts and can
+# stall several evaluators on the same cold flake fetch. Keep a small fixed
+# batch instead; macOS has no nproc, so fall back to sysctl.
+max_jobs=8
+cpus=
+if command -v nproc >/dev/null 2>&1; then
+  cpus=$(nproc 2>/dev/null || true)
+elif command -v sysctl >/dev/null 2>&1; then
+  cpus=$(sysctl -n hw.ncpu 2>/dev/null || true)
+fi
+if [[ $cpus =~ ^[0-9]+$ ]] && (( cpus > 0 && cpus < max_jobs )); then
+  max_jobs=$cpus
+fi
+(( max_jobs >= 1 )) || max_jobs=1
+
+failed=0
+pending_pids=()
+pending_msgs=()
+pending_errs=()
+flush_jobs() {
+  local count=${#pending_pids[@]} i
+  for (( i = 0; i < count; i++ )); do
+    if ! wait "${pending_pids[$i]}"; then
+      failed=1
+      echo "check: ${pending_msgs[$i]}" >&2
+      if [[ -s ${pending_errs[$i]} ]]; then
+        sed 's/^/    /' "${pending_errs[$i]}" >&2 || true
+      fi
+    fi
+  done
+  pending_pids=()
+  pending_msgs=()
+  pending_errs=()
+}
 start_job() {
   local name=$1 message=$2
   shift 2
-  job_names+=("$name")
-  job_msgs+=("$message")
-  job_errs+=("$tmp_dir/job-$name.err")
-  "$@" >"$tmp_dir/job-$name.out" 2>"$tmp_dir/job-$name.err" &
-  job_pids+=("$!")
+  local err="$tmp_dir/job-$name.err"
+  "$@" >"$tmp_dir/job-$name.out" 2>"$err" &
+  pending_pids+=("$!")
+  pending_msgs+=("$message")
+  pending_errs+=("$err")
+  if (( ${#pending_pids[@]} >= max_jobs )); then
+    flush_jobs
+  fi
 }
 
 eval_values() {
@@ -340,16 +395,7 @@ for config in amac amac-intel; do
     dry_build no-hcli-key "darwinConfigurations.$config"
 done
 
-failed=0
-for i in "${!job_names[@]}"; do
-  if ! wait "${job_pids[$i]}"; then
-    failed=1
-    echo "check: ${job_msgs[$i]}" >&2
-    if [[ -s ${job_errs[$i]} ]]; then
-      sed 's/^/    /' "${job_errs[$i]}" >&2 || true
-    fi
-  fi
-done
+flush_jobs
 (( failed == 0 )) || exit 1
 
 values_off="$tmp_dir/values-off.json"
