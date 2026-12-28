@@ -154,9 +154,12 @@ mod tests {
     use super::*;
 
     fn wait_for(block_id: &str, wanted: usize) -> Vec<JobResult> {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut results = Vec::new();
         loop {
-            let results = take_results(block_id);
+            // take_results drains the queue; keep earlier arrivals instead of
+            // dropping them when the next result lands on a later poll.
+            results.extend(take_results(block_id));
             if results.len() >= wanted || Instant::now() >= deadline {
                 return results;
             }
