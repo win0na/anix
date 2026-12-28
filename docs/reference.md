@@ -580,9 +580,10 @@ Capture a simulator screenshot
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `anix` | `$USER` | Linux login on the anix host |
+| `anix` | `$USER` | Linux login on the anix or awsl host |
 | `amac` | `$USER` | macOS short name on amac |
 | `macHost` | `amac` | Tailscale or MagicDNS name of the Mac |
+| `anixHost` | `awsl` on WSL, else `anix` | Tailscale or MagicDNS name of the Linux host used by the Mac |
 | `projectsDir` | `src` | Shared project root, relative to the home directory or absolute under it or `/mnt/<letter>/<path>` |
 | `timeZone` | `UTC` | IANA zone written to `time.timeZone`; `UTC` or `Area/City` |
 
@@ -590,8 +591,8 @@ The `anix` login is `[a-z_][a-z0-9_-]*`. `amac` accepts letters, digits, dot, un
 
 | `local/host.toml` key | Absent | Meaning |
 | --- | --- | --- |
-| `tailscale` | `false` | Run this host's Tailscale node (`anix` or `amac`) for SSH, NFS, and Screen Sharing; on WSL, `anix tailscale enable` also installs or renames the Windows node `apc` |
-| `rex` | `false` | Run the Rex server on the built-in tsnet node (`rex-anix` or `rex-amac`; a numeric collision suffix is accepted) |
+| `tailscale` | `false` | Run this host's Tailscale node (`anix`, `awsl`, or `amac`) for SSH, NFS, and Screen Sharing; on WSL, `anix tailscale enable` also installs or renames the Windows node `apc` |
+| `rex` | `false` | Run the Rex server on the built-in tsnet node (`rex-anix`, `rex-awsl`, or `rex-amac`; a numeric collision suffix is accepted) |
 
 A fresh install writes both as `true`. An existing checkout with no `host.toml` keeps both off until `anix tailscale enable` or `anix install --tailscale` (host node) or `anix rex enable` (Rex). A Mac with a copied `local/` counts as existing. `--no-tailscale` writes both off. The file is host-local and machine-written: comments survive a rewrite, and an unknown key is rejected.
 

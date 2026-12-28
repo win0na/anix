@@ -4,10 +4,16 @@ param(
   [int]$EspSizeGB = 1,
   [int]$StagingSizeGB = 4,
   [int]$RootSizeGB = 300,
-  [switch]$DryRun
+  [switch]$DryRun,
+  [switch]$Reset,
+  [switch]$ForceRollback
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Reset -and $DryRun) {
+  Write-Output '-Reset cannot be combined with -DryRun'
+  exit 2
+}
 $LogPath = Join-Path $WorkRoot 'stage.log'
 $JournalPath = Join-Path $WorkRoot 'state.json'
 $BackupDir = Join-Path $WorkRoot 'backup'
@@ -116,9 +122,172 @@ function Set-EfiBytes {
 
 function Remove-EfiVar {
   param([string]$Name)
-  if ($DryRun) { return }
+  if ($DryRun) { return $true }
+  if (-not (Test-EfiExists -Name $Name)) {
+    Write-Log "rollback: $Name already absent"
+    return $true
+  }
   $ok = [EfiNative]::SetFirmwareEnvironmentVariableEx($Name, $EfiGlobalGuid, $null, 0, 0)
   if (-not $ok) { Write-Log "warning: could not delete $Name" }
+  return $ok
+}
+
+function Remove-BundlePayload {
+  param([string]$Bundle)
+  $payload = Join-Path $Bundle 'payload'
+  if (Test-Path -LiteralPath $payload) {
+    Remove-Item -LiteralPath $payload -Recurse -Force
+    Write-Log "removed Windows bundle payload after staging copy: $payload"
+  }
+}
+
+function Get-EfiDescription {
+  param([byte[]]$Bytes)
+  if ($null -eq $Bytes -or $Bytes.Length -lt 8) { return '' }
+  $text = New-Object System.Text.StringBuilder
+  for ($i = 6; $i + 1 -lt $Bytes.Length; $i += 2) {
+    $code = [BitConverter]::ToUInt16($Bytes, $i)
+    if ($code -eq 0) { break }
+    [void]$text.Append([char]$code)
+  }
+  return $text.ToString()
+}
+
+function Test-ConvertedInstallation {
+  param([hashtable]$State)
+  if ($State.ContainsKey('espMount') -and $State.espMount) {
+    $marker = Join-Path $State.espMount 'anix-install-complete'
+    if (Test-Path -LiteralPath $marker -PathType Leaf) {
+      Write-Log "reset guard: found $marker"
+      return $true
+    }
+    $entries = Join-Path $State.espMount 'loader\entries'
+    if (Test-Path -LiteralPath $entries -PathType Container) {
+      $nixosEntries = Get-ChildItem -LiteralPath $entries -Filter '*.conf' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne 'anix-installer.conf' }
+      if ($nixosEntries) {
+        Write-Log "reset guard: found NixOS loader entries in $entries"
+        return $true
+      }
+    }
+  }
+  if ($State.ContainsKey('stageMount') -and $State.stageMount) {
+    $stageMarker = Join-Path $State.stageMount 'anix\install-complete'
+    if (Test-Path -LiteralPath $stageMarker -PathType Leaf) {
+      Write-Log "reset guard: found $stageMarker"
+      return $true
+    }
+  }
+  try {
+    $orderBytes = Get-EfiBytes -Name 'BootOrder'
+    if ($null -ne $orderBytes) {
+      foreach ($id in (Get-Uint16Array -Bytes $orderBytes)) {
+        $name = 'Boot{0:X4}' -f $id
+        $bytes = Get-EfiBytes -Name $name
+        if ($null -ne $bytes) {
+          $description = Get-EfiDescription -Bytes $bytes
+          if ($description -match 'Linux Boot Manager|systemd-boot' -and $description -notmatch 'anix') {
+            Write-Log "reset guard: found firmware entry $name ($description)"
+            return $true
+          }
+        }
+      }
+    }
+  } catch {
+    Write-Log "reset guard: could not inspect firmware entries: $($_.Exception.Message)"
+  }
+  if ($State.ContainsKey('status') -and $State.status -eq 'armed' -and
+    $State.ContainsKey('newBootEntry') -and $State.newBootEntry -and
+    -not (Test-EfiExists -Name $State.newBootEntry)) {
+    Write-Log "reset guard: installer entry $($State.newBootEntry) was removed after arming"
+    return $true
+  }
+  return $false
+}
+
+function Restore-StageState {
+  param([hashtable]$State)
+  if ($DryRun) {
+    Write-Log 'dry-run: would remove created partitions, restore C: size, and restore UEFI variables'
+    return $false
+  }
+  $complete = $true
+  try {
+    [EfiNative]::EnablePrivilege('SeSystemEnvironmentPrivilege')
+  } catch {
+    $complete = $false
+    Write-Log "rollback could not enable firmware privilege: $($_.Exception.Message)"
+  }
+  if ($State.ContainsKey('createdPartitions') -and $null -ne $State.createdPartitions) {
+    $diskNumber = [int]$State.diskNumber
+    foreach ($partNumber in (@($State.createdPartitions) | Sort-Object -Descending)) {
+      if ($null -eq $partNumber) { continue }
+      $number = [int]$partNumber
+      try {
+        $existing = Get-Partition -DiskNumber $diskNumber -PartitionNumber $number -ErrorAction SilentlyContinue
+        if ($null -ne $existing) {
+          $accessPaths = @()
+          if ($existing.PSObject.Properties.Name -contains 'AccessPaths') {
+            $accessPaths += @($existing.AccessPaths)
+          }
+          if ($State.ContainsKey('espPartition') -and [int]$State.espPartition -eq $number -and $State.ContainsKey('espMount')) {
+            $accessPaths += $State.espMount
+          }
+          if ($State.ContainsKey('stagePartition') -and [int]$State.stagePartition -eq $number -and $State.ContainsKey('stageMount')) {
+            $accessPaths += $State.stageMount
+          }
+          foreach ($accessPath in ($accessPaths | Where-Object { $_ } | Select-Object -Unique)) {
+            try {
+              Remove-PartitionAccessPath -DiskNumber $diskNumber -PartitionNumber $number -AccessPath $accessPath -ErrorAction Stop
+              Write-Log "rollback removed access path $accessPath"
+            } catch {
+              Write-Log "rollback could not remove access path $($accessPath): $($_.Exception.Message)"
+            }
+          }
+          try {
+            if (Get-Command Dismount-Volume -ErrorAction SilentlyContinue) {
+              $existing | Get-Volume -ErrorAction SilentlyContinue | Dismount-Volume -ErrorAction SilentlyContinue
+            }
+          } catch {}
+          Remove-Partition -DiskNumber $diskNumber -PartitionNumber $number -Confirm:$false -ErrorAction Stop
+          Write-Log "rollback removed partition $number"
+        }
+      } catch {
+        $complete = $false
+        Write-Log "rollback could not remove partition $($number): $($_.Exception.Message)"
+      }
+    }
+  }
+  if ($State.ContainsKey('originalCSize') -and $null -ne $State.originalCSize) {
+    try {
+      $original = [uint64]$State.originalCSize
+      $cNow = Get-Partition -DriveLetter C
+      if ($cNow.Size -lt $original) {
+        Resize-Partition -DriveLetter C -Size $original
+        Write-Log "rollback restored C: size to $original"
+      }
+    } catch {
+      $complete = $false
+      Write-Log "rollback could not restore C: size: $($_.Exception.Message)"
+    }
+  }
+  if ($State.ContainsKey('backup') -and $null -ne $State.backup) {
+    try {
+      if ($State.ContainsKey('newBootEntry')) {
+        if (-not (Remove-EfiVar -Name $State.newBootEntry)) { $complete = $false }
+      }
+      if ($State.backup.bootOrder) { Set-EfiBytes -Name 'BootOrder' -Bytes ([Convert]::FromBase64String($State.backup.bootOrder)) }
+      if ($State.backup.bootNext) { Set-EfiBytes -Name 'BootNext' -Bytes ([Convert]::FromBase64String($State.backup.bootNext)) }
+      else {
+        if (-not (Remove-EfiVar -Name 'BootNext')) { $complete = $false }
+      }
+      Write-Log 'rollback restored UEFI boot variables'
+    } catch {
+      $complete = $false
+      Write-Log "rollback failed for UEFI boot variables: $($_.Exception.Message)"
+    }
+  }
+  return $complete
 }
 
 function Convert-PartitionToEfiDevicePath {
@@ -195,23 +364,59 @@ $state = @{
 
 try {
   New-Item -ItemType Directory -Force -Path $WorkRoot | Out-Null
+  [EfiNative]::EnablePrivilege('SeSystemEnvironmentPrivilege')
+  Write-Log 'firmware privilege enabled'
+  if ($Reset) {
+    if (-not (Test-Path $JournalPath)) {
+      Write-Log 'reset: no journal found'
+      exit 0
+    }
+    $oldState = Get-Content -Raw -Path $JournalPath -Encoding UTF8 | ConvertFrom-Json
+    $resetState = @{ status = $oldState.status }
+    foreach ($property in $oldState.PSObject.Properties) { $resetState[$property.Name] = $property.Value }
+    if (-not $ForceRollback -and (Test-ConvertedInstallation -State $resetState)) {
+      Write-Log 'reset refused: detected a completed NixOS installation; pass -Reset -ForceRollback to roll back partitions and EFI'
+      exit 1
+    }
+    if ($ForceRollback) { Write-Log 'rollback forced by -ForceRollback' }
+    if (-not (Restore-StageState -State $resetState)) {
+      Write-Log "reset failed: rollback incomplete; journal status remains $($oldState.status)"
+      exit 1
+    }
+    $resetState.status = 'reset'
+    $resetState | ConvertTo-Json -Depth 8 | Set-Content -Path $JournalPath -Encoding UTF8
+    Write-Log "reset complete from journal status $($oldState.status)"
+    exit 0
+  }
   if (-not $DryRun) {
     New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
   }
   if (Test-Path $JournalPath) {
     $old = Get-Content -Raw -Path $JournalPath -Encoding UTF8 | ConvertFrom-Json
     if ($old.status -in @('armed', 'complete')) {
-      throw "Refusing to run: journal status is $($old.status)"
+      throw "Refusing to run: journal status is $($old.status). Run with -Reset to restore C: and partitions before retrying."
     }
   }
   Write-Log "starting stage script dryRun=$DryRun bundle=$BundleRoot"
-  if (-not (Test-Path (Join-Path $BundleRoot 'esp'))) { throw "Missing bundle esp directory: $BundleRoot\esp" }
-  if (-not (Test-Path (Join-Path $BundleRoot 'payload\anix\install.json'))) { throw "Missing bundle payload install.json" }
+  $requiredFiles = @(
+    'esp\EFI\BOOT\BOOTX64.EFI',
+    'esp\EFI\systemd\systemd-bootx64.efi',
+    'esp\EFI\anix\vmlinuz',
+    'esp\EFI\anix\initrd',
+    'esp\loader\loader.conf',
+    'esp\loader\entries\anix-installer.conf',
+    'payload\anix\nix-store.squashfs',
+    'payload\anix\install.json',
+    'payload\anix\repo.tar',
+    'payload\anix\host_keys.tar',
+    'payload\anix\authorized_keys'
+  )
+  foreach ($relative in $requiredFiles) {
+    $required = Join-Path $BundleRoot $relative
+    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Missing bundle file: $required" }
+  }
   Save-Journal $state
   Write-Log 'journal initialized'
-
-  [EfiNative]::EnablePrivilege('SeSystemEnvironmentPrivilege')
-  Write-Log 'firmware privilege enabled'
 
   $bootOrderBytes = Get-EfiBytes -Name 'BootOrder'
   Write-Log "BootOrder raw length: $($bootOrderBytes.Length)"
@@ -270,7 +475,11 @@ try {
   }
 
   $partsSize = ([uint64]$EspSizeGB + [uint64]$StagingSizeGB) * 1GB
+  $state.diskNumber = $diskNumber
+  $state.originalCSize = [uint64]$c.Size
+  $state.createdPartitions = @()
   if (-not $DryRun) {
+    Save-Journal $state
     Resize-Partition -DriveLetter C -Size $newSize
     Start-Sleep -Seconds 2
     $c = Get-Partition -DriveLetter C
@@ -294,12 +503,21 @@ try {
 
   if (-not $DryRun) {
     $espPart = New-Partition -DiskNumber $diskNumber -Offset $espOffset -Size ([uint64]$EspSizeGB * 1GB) -GptType $EspTypeGuid
+    $state.espPartition = [int]$espPart.PartitionNumber
+    $state.createdPartitions = @([int]$espPart.PartitionNumber)
+    Save-Journal $state
     $stagePart = New-Partition -DiskNumber $diskNumber -Offset $stageOffset -Size ([uint64]$StagingSizeGB * 1GB) -GptType $BasicDataGuid
+    $state.stagePartition = [int]$stagePart.PartitionNumber
+    $state.createdPartitions = @([int]$espPart.PartitionNumber, [int]$stagePart.PartitionNumber)
+    Save-Journal $state
     Start-Sleep -Seconds 2
     Format-Volume -Partition $espPart -FileSystem FAT32 -NewFileSystemLabel ANIXESP -Force | Out-Null
     Format-Volume -Partition $stagePart -FileSystem FAT32 -NewFileSystemLabel ANIXSTAGE -Force | Out-Null
     $espMount = Join-Path $WorkRoot 'esp'
     $stageMount = Join-Path $WorkRoot 'stage'
+    $state.espMount = $espMount
+    $state.stageMount = $stageMount
+    Save-Journal $state
     New-Item -ItemType Directory -Force -Path $espMount | Out-Null
     New-Item -ItemType Directory -Force -Path $stageMount | Out-Null
     Add-PartitionAccessPath -InputObject $espPart -AccessPath $espMount
@@ -317,6 +535,25 @@ try {
     $jsonText = $install | ConvertTo-Json -Depth 10
     [IO.File]::WriteAllText($installPath, $jsonText, (New-Object Text.UTF8Encoding($false)))
     Write-Log "formatted and populated ESP=$($espPart.Guid) staging=$($stagePart.Guid)"
+    foreach ($relative in @('EFI\BOOT\BOOTX64.EFI', 'EFI\systemd\systemd-bootx64.efi', 'EFI\anix\vmlinuz', 'EFI\anix\initrd', 'loader\loader.conf', 'loader\entries\anix-installer.conf')) {
+      $source = Join-Path $BundleRoot (Join-Path 'esp' $relative)
+      $staged = Join-Path $espMount $relative
+      if (-not (Test-Path -LiteralPath $staged -PathType Leaf)) { throw "Staged ESP file missing: $staged" }
+      if ((Get-Item -LiteralPath $staged).Length -ne (Get-Item -LiteralPath $source).Length) { throw "Staged ESP file size mismatch: $relative" }
+    }
+    foreach ($name in @('nix-store.squashfs', 'repo.tar', 'host_keys.tar', 'authorized_keys')) {
+      $source = Join-Path $BundleRoot "payload\anix\$name"
+      $staged = Join-Path $stageMount "anix\$name"
+      if (-not (Test-Path -LiteralPath $staged -PathType Leaf)) { throw "Staged payload file missing: $staged" }
+      if ((Get-Item -LiteralPath $staged).Length -ne (Get-Item -LiteralPath $source).Length) { throw "Staged payload file size mismatch: $name" }
+    }
+    $verifyInstall = Get-Content -Raw -Path $installPath -Encoding UTF8 | ConvertFrom-Json
+    if ($verifyInstall.esp_partition_uuid -ne $install.esp_partition_uuid -or
+      $verifyInstall.staging_partition_uuid -ne $install.staging_partition_uuid -or
+      $verifyInstall.root_size_gb -ne $RootSizeGB) {
+      throw 'Staged install.json verification failed'
+    }
+    Write-Log "verified staged copy"
   } else {
     $espPart = [pscustomobject]@{
       PartitionNumber = 99
@@ -353,6 +590,7 @@ try {
     Save-Journal $state
     Write-Log "armed one-shot boot to $newName; rebooting"
     Start-Sleep -Seconds 2
+    Remove-BundlePayload -Bundle $BundleRoot
     Restart-Computer -Force
   } else {
     $state.status = 'dry-run'
@@ -363,16 +601,10 @@ try {
 catch {
   $state.status = 'failed'
   $state.error = $_.Exception.Message
-  try { Save-Journal $state } catch {}
   Write-Log "ERROR: $($_.Exception.Message)"
-  if (-not $DryRun -and $state.ContainsKey('backup') -and $null -ne $state.backup) {
-    try {
-      if ($state.ContainsKey('newBootEntry')) { Remove-EfiVar -Name $state.newBootEntry }
-      if ($state.backup.bootOrder) { Set-EfiBytes -Name 'BootOrder' -Bytes ([Convert]::FromBase64String($state.backup.bootOrder)) }
-      if ($state.backup.bootNext) { Set-EfiBytes -Name 'BootNext' -Bytes ([Convert]::FromBase64String($state.backup.bootNext)) }
-      else { Remove-EfiVar -Name 'BootNext' }
-      Write-Log 'restored UEFI boot variables after failure'
-    } catch { Write-Log "rollback failed: $($_.Exception.Message)" }
+  if (-not $DryRun) {
+    Restore-StageState -State $state
   }
+  try { Save-Journal $state } catch {}
   exit 1
 }

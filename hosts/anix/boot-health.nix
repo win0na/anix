@@ -31,7 +31,7 @@
       windows_id=""
       entries=$(efibootmgr 2>/dev/null || true)
       if [ -n "$entries" ]; then
-        nixos_id=$(printf '%s\n' "$entries" | awk '/^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*? / { id=substr($1,5,4); line=$0; sub(/^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*? /, "", line); if (line ~ /Linux Boot Manager|systemd-boot|anix/) { print id; exit } }')
+        nixos_id=$(printf '%s\n' "$entries" | awk '/^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*? / { id=substr($1,5,4); line=$0; sub(/^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*? /, "", line); if (line ~ /Linux Boot Manager|systemd-boot/ && line !~ /anix/) { print id; exit } }')
         windows_id=$(printf '%s\n' "$entries" | awk '/^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*? / { id=substr($1,5,4); line=$0; sub(/^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*? /, "", line); if (line ~ /Windows Boot Manager/) { print id; exit } }')
       fi
 
@@ -52,12 +52,23 @@
           order=$(efibootmgr 2>/dev/null | awk '/^BootOrder:/ { print $2 }')
           if [ -n "$order" ]; then
             new_order=$(printf '%s\n' "$order" | tr ',' '\n' | awk -v n="$nixos_id" 'BEGIN { printf "%s", n } $0 != n { printf ",%s", $0 }')
-            efibootmgr -o "$new_order" >/dev/null 2>&1 || true
+          else
+            new_order="$nixos_id"
           fi
-          rm -f "$state/promote"
-          date -Is > "$state/promoted"
-        fi
-        if [ -n "$nixos_id" ]; then
+          if efibootmgr -o "$new_order" >/dev/null 2>&1; then
+            current=$(efibootmgr 2>/dev/null | awk '/^BootOrder:/ { print $2 }')
+            first=$(printf '%s\n' "$current" | cut -d, -f1)
+            if [ "$first" = "$nixos_id" ]; then
+              efibootmgr -N >/dev/null 2>&1 || true
+              rm -f "$state/promote"
+              date -Is > "$state/promoted"
+            else
+              echo "anix-boot-health: promotion did not make $nixos_id first; keeping $state/promote"
+            fi
+          else
+            echo "anix-boot-health: efibootmgr -o failed; keeping $state/promote"
+          fi
+        elif [ ! -e "$state/promoted" ] && [ -n "$nixos_id" ]; then
           efibootmgr -n "$nixos_id" >/dev/null 2>&1 || true
         fi
         systemctl start boot-complete.target >/dev/null 2>&1 || true

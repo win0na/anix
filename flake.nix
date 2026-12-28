@@ -104,6 +104,7 @@
             anix = "anix";
             amac = "amac";
             macHost = "amac";
+            anixHost = "anix";
             projectsDir = "src";
           };
           localFile = ./local/anix.toml;
@@ -254,7 +255,7 @@
         specialArgs = {
           inherit inputs hostSystem projectsDir builderKey timeZone;
           macHost = users.macHost or "amac";
-          anixHost = users.anixHost or "anix";
+          anixHost = users.anixHost;
           anixUser = users.anix;
           userName = users.amac;
           rexEnabled = hostFlags.rex;

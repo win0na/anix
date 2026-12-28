@@ -824,7 +824,7 @@ pub fn mount_src(ui: &Ui, cfg: &Config) -> Result<u8> {
                 .unwrap_or_else(|| PathBuf::from("/tmp"))
                 .join(&name)
         });
-    let host = env::var("ANIX_NFS_HOST").unwrap_or_else(|_| "anix".to_string());
+    let host = env::var("ANIX_NFS_HOST").unwrap_or_else(|_| cfg.anix_host.clone());
 
     // A dry run is only a plan: do it before the platform check, the `mount`
     // probe, `create_dir_all`, and the 60-second `nc` poll. The plan can be

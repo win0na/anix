@@ -19,6 +19,8 @@ pub struct Config {
     pub amac: String,
     #[serde(default = "default_mac_host")]
     pub mac_host: String,
+    #[serde(default = "default_anix_host")]
+    pub anix_host: String,
     #[serde(default = "default_projects_dir")]
     pub projects_dir: String,
     #[serde(default = "default_time_zone")]
@@ -37,6 +39,14 @@ fn default_mac_host() -> String {
     "amac".to_string()
 }
 
+fn default_anix_host() -> String {
+    if crate::probe::is_wsl() {
+        "awsl".to_string()
+    } else {
+        "anix".to_string()
+    }
+}
+
 pub fn current_user() -> String {
     env::var("USER")
         .or_else(|_| env::var("LOGNAME"))
@@ -50,6 +60,7 @@ impl Default for Config {
             anix: user.clone(),
             amac: user,
             mac_host: default_mac_host(),
+            anix_host: default_anix_host(),
             projects_dir: default_projects_dir(),
             time_zone: default_time_zone(),
         }
@@ -60,10 +71,24 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         validate_user("anix", &self.anix)?;
         validate_user("amac", &self.amac)?;
+        validate_host("anixHost", &self.anix_host)?;
         validate_projects_dir(self)?;
         validate_time_zone(&self.time_zone)?;
         Ok(())
     }
+}
+
+fn validate_host(key: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 253
+        || value.starts_with('-')
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        bail!("{key} is not a host name: {value:?}");
+    }
+    Ok(())
 }
 
 fn validate_user(key: &str, value: &str) -> Result<()> {
@@ -579,6 +604,7 @@ mod tests {
             anix: anix.to_string(),
             amac: amac.to_string(),
             mac_host: "amac".to_string(),
+            anix_host: default_anix_host(),
             projects_dir: projects.to_string(),
             time_zone: "UTC".to_string(),
         }
@@ -591,6 +617,19 @@ mod tests {
                 .unwrap();
         assert_eq!(parsed, config("winona", "winona", "src"));
         parsed.validate().unwrap();
+    }
+
+    #[test]
+    fn validates_anix_host() {
+        for name in ["anix", "awsl", "mac.local", "host_1"] {
+            assert!(validate_host("anixHost", name).is_ok(), "{name}");
+        }
+        for name in ["", "-bad", "bad host", "a/b"] {
+            assert!(validate_host("anixHost", name).is_err(), "{name}");
+        }
+        let mut cfg = config("anix", "amac", "src");
+        cfg.anix_host = "bad host".to_string();
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

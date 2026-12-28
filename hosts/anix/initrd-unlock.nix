@@ -69,6 +69,8 @@ in
   boot.initrd.systemd.contents =
     {
       "/etc/resolv.conf".text = "nameserver 1.1.1.1\nnameserver 9.9.9.9\n";
+      "/etc/ssl/certs/ca-certificates.crt".source = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+      "/etc/ssl/certs/ca-bundle.crt".source = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
     }
     // lib.optionalAttrs wpaReady {
       "/etc/anix/wpa_supplicant.conf".source = wpaConf;
@@ -109,6 +111,7 @@ in
     preStart = "mkdir -p /run/anix-tailscale /run/tailscale";
     serviceConfig = {
       Type = "simple";
+      Environment = "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
       ExecStart = "${pkgs.tailscale}/bin/tailscaled --state=/run/anix-tailscale/state --socket=/run/tailscale/tailscaled.sock";
       Restart = "on-failure";
       RestartSec = "2s";
@@ -124,11 +127,12 @@ in
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
+      TimeoutStartSec = "0";
       Environment = [
         "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
         "PATH=${pkgs.coreutils}/bin"
       ];
-      ExecStart = "${pkgs.bash}/bin/bash -c 'for i in $(seq 1 30); do ${pkgs.tailscale}/bin/tailscale --socket=/run/tailscale/tailscaled.sock status >/dev/null 2>&1 && break; sleep 1; done; ${pkgs.tailscale}/bin/tailscale --socket=/run/tailscale/tailscaled.sock up --auth-key=file:/etc/anix/initrd-tailscale-authkey --hostname=anix-initrd --accept-dns=false --accept-routes=false --operator=root'";
+      ExecStart = "${pkgs.bash}/bin/bash -c 'for i in $(seq 1 30); do ${pkgs.tailscale}/bin/tailscale --socket=/run/tailscale/tailscaled.sock status >/dev/null 2>&1 && break; sleep 1; done; for i in $(seq 1 30); do ${pkgs.tailscale}/bin/tailscale --socket=/run/tailscale/tailscaled.sock up --auth-key=file:/etc/anix/initrd-tailscale-authkey --hostname=anix-initrd --accept-dns=false --accept-routes=false --operator=root && exit 0; sleep 5; done; exit 1'";
     };
   };
 }

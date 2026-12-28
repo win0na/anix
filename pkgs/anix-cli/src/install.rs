@@ -1787,6 +1787,7 @@ mod tests {
             anix: "winona".into(),
             amac: "winona".into(),
             mac_host: "amac".into(),
+            anix_host: "anix".into(),
             projects_dir: "src".into(),
             time_zone: "Europe/Paris".into(),
         };

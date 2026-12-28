@@ -232,12 +232,13 @@ fn inspect(facts: &Facts, loaded: &Loaded, requested: Option<Host>) -> Vec<Check
     if configured_user == &facts.user {
         checks.push(Check::ok("user", facts.user.clone()));
     } else {
+        let host = probe::host();
         let key = if cfg!(target_os = "macos") { "amac" } else { "anix" };
         checks.push(
             Check::warn(
                 "user",
                 format!(
-                    "configured {key} user is {configured_user}, but the current user is {}",
+                    "configured {key} user on {host} is {configured_user}, but the current user is {}",
                     facts.user
                 ),
             )

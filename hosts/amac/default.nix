@@ -435,7 +435,7 @@ in
       EnvironmentVariables = {
         ANIX_ROOT = "/Users/${userName}/.config/anix";
         ANIX_MAC_HOME = "/Users/${userName}";
-        ANIX_NFS_HOST = "anix";
+        ANIX_NFS_HOST = anixHost;
         ANIX_MOUNT_POINT = mountPoint;
         ANIX_PROJECTS_DIR = projectsDir;
         ANIX_SRC_ROOT = mountPoint;

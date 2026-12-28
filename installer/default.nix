@@ -20,6 +20,8 @@ let
       nixos-install-tools
       ntfs3g
       parted
+      sops
+      ssh-to-age
       systemd
       tailscale
       util-linux

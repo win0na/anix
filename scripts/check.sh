@@ -13,8 +13,8 @@ Validate the repository without installing anything:
   - run bash -n on the shell files in scripts/ (skipping .nix and .ps1)
   - run bash -n on the E2E helper and stubs
   - run shellcheck on the shell files in scripts/ from PATH or nixpkgs
-  - run bash -n and shellcheck on install.sh
-  - parse install.ps1 with pwsh
+  - run bash -n and shellcheck on install.sh and installer/*.sh
+  - parse install.ps1 and installer/windows/stage.ps1 with pwsh
   - run the brew-shim Rust tests
   - run the anix-cli Rust tests
   - run the rex-anix-blocks Rust tests
@@ -898,18 +898,23 @@ while IFS= read -r -d '' file; do
   fi
 done < <(find "$repo_root/scripts" -maxdepth 2 -type f ! -name '*.ps1' ! -name '*.nix' -print0)
 
-echo "==> bash -n install.sh"
+echo "==> bash -n install.sh and installer/*.sh"
 bash -n "$repo_root/install.sh" || fail "syntax error in install.sh"
+for file in "$repo_root/installer/install.sh" "$repo_root/installer/stage.sh"; do
+  bash -n "$file" || fail "syntax error in ${file#"$repo_root"/}"
+done
 
-echo "==> shellcheck install.sh"
-if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck "$repo_root/install.sh" || fail "shellcheck failed for install.sh"
-else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#shellcheck" -c \
-    shellcheck "$repo_root/install.sh" || fail "shellcheck failed for install.sh"
-fi
+echo "==> shellcheck install.sh and installer/*.sh"
+for file in "$repo_root/install.sh" "$repo_root/installer/install.sh" "$repo_root/installer/stage.sh"; do
+  if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck "$file" || fail "shellcheck failed for ${file#"$repo_root"/}"
+  else
+    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#shellcheck" -c \
+      shellcheck "$file" || fail "shellcheck failed for ${file#"$repo_root"/}"
+  fi
+done
 
-echo "==> pwsh parse install.ps1"
+echo "==> pwsh parse install.ps1 and installer/windows/stage.ps1"
 # Only PowerShell 7 is available here. Reject the common 7-only AST nodes and
 # the null-coalescing operators below; this is a heuristic, not a 5.1 runtime.
 if command -v pwsh >/dev/null 2>&1; then
@@ -917,20 +922,21 @@ if command -v pwsh >/dev/null 2>&1; then
 else
   pwsh_bin=""
 fi
-ps_parse='$e = $null; $t = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "install.ps1"), [ref]$t, [ref]$e); if ($e) { $e | ForEach-Object { Write-Error $_ }; exit 1 }; $bad = $ast.FindAll({ param($n) $n.GetType().Name -match "TernaryExpressionAst|PipelineChainAst|NullConditionalExpressionAst" }, $true); if ($bad) { $bad | ForEach-Object { Write-Error "PowerShell 7-only syntax: $($_.Extent.Text)" }; exit 1 }'
+ps_parse='$files = @("install.ps1", "installer/windows/stage.ps1"); foreach ($file in $files) { $e = $null; $t = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$t, [ref]$e); if ($e) { $e | ForEach-Object { Write-Error ($file + ": " + $_) }; exit 1 }; $bad = $ast.FindAll({ param($n) $n.GetType().Name -match "TernaryExpressionAst|PipelineChainAst|NullConditionalExpressionAst" }, $true); if ($bad) { $bad | ForEach-Object { Write-Error ("PowerShell 7-only syntax in " + $file + ": " + $_.Extent.Text) }; exit 1 } }'
 if [[ -n $pwsh_bin ]]; then
   "$pwsh_bin" -NoProfile -Command "$ps_parse" ||
-    fail "PowerShell parse failed for install.ps1"
+    fail "PowerShell parse failed for install.ps1 or stage.ps1"
 else
   nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#powershell" -c \
     pwsh -NoProfile -Command "$ps_parse" ||
-    fail "PowerShell parse failed for install.ps1"
+    fail "PowerShell parse failed for install.ps1 or stage.ps1"
 fi
 
 # PowerShell 7's null-coalescing operators parse as ordinary binary or
 # assignment nodes, so the AST filter above does not catch them.
-if grep -Fq '??' "$repo_root/install.ps1"; then
-  fail "install.ps1 uses PowerShell 7-only ?? or ??= syntax"
+if grep -Fq '??' "$repo_root/install.ps1" ||
+  grep -Fq '??' "$repo_root/installer/windows/stage.ps1"; then
+  fail "install.ps1 or stage.ps1 uses PowerShell 7-only ?? or ??= syntax"
 fi
 
 echo "==> install.ps1 elevation flags"
