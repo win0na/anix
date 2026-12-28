@@ -23,6 +23,13 @@ final: prev:
   # shared set gives amac the same roaming transport as anix.
   tsshd = final.callPackage ../pkgs/tsshd { };
 }
+// prev.lib.optionalAttrs (builtins.elem prev.stdenv.hostPlatform.system [
+  "x86_64-linux"
+  "aarch64-linux"
+  "aarch64-darwin"
+]) {
+  blood = final.callPackage ../pkgs/blood { };
+}
 // prev.lib.optionalAttrs prev.stdenv.hostPlatform.isDarwin {
   brew-shim = final.callPackage ../pkgs/brew-shim { };
   nuvio = final.callPackage ../pkgs/nuvio { };

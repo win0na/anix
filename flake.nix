@@ -310,6 +310,7 @@
           x86_64-linux.ttt = (pkgsFor nixpkgs "x86_64-linux").ttt;
           x86_64-linux.ttt-editor = (pkgsFor nixpkgs "x86_64-linux").ttt-editor;
           x86_64-linux.tsshd = (pkgsFor nixpkgs "x86_64-linux").tsshd;
+          x86_64-linux.blood = (pkgsFor nixpkgs "x86_64-linux").blood;
           aarch64-darwin.anix = (pkgsFor nixpkgs-2605 "aarch64-darwin").anix-cli;
           aarch64-darwin.brew-shim = (pkgsFor nixpkgs-2605 "aarch64-darwin").brew-shim;
           aarch64-darwin.fff-mcp = (pkgsFor nixpkgs-2605 "aarch64-darwin").fff-mcp;
@@ -321,6 +322,7 @@
           aarch64-darwin.herdr = (pkgsFor nixpkgs-2605 "aarch64-darwin").herdr;
           aarch64-darwin.herdr-sidebar = (pkgsFor nixpkgs-2605 "aarch64-darwin").herdr-sidebar;
           aarch64-darwin.ttt = (pkgsFor nixpkgs-2605 "aarch64-darwin").ttt;
+          aarch64-darwin.blood = (pkgsFor nixpkgs-2605 "aarch64-darwin").blood;
           x86_64-darwin.anix = (pkgsFor nixpkgs-2605 "x86_64-darwin").anix-cli;
           x86_64-darwin.brew-shim = (pkgsFor nixpkgs-2605 "x86_64-darwin").brew-shim;
           x86_64-darwin.fff-mcp = (pkgsFor nixpkgs-2605 "x86_64-darwin").fff-mcp;

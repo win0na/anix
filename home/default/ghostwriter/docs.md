@@ -59,6 +59,7 @@ No "simply", "just", or "easy".
 | `troubleshooting.md` | 115 | 660 |
 | `how-it-works.md` | 190 | 1350 |
 | `rex.md` | 160 | 1200 |
+| `blood.md` | 70 | 450 |
 | `reference.md` | generated | - |
 
 `scripts/check.sh` enforces the ceilings. Change the numbers in

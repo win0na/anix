@@ -72,7 +72,7 @@ in
     (lib.hiPrio pkgs.rust-analyzer)
     pkgs.rustup
     pkgs.trzsz-ssh
-  ] ++ reaPackages ++ lib.optional (rom != null) rom;
+  ] ++ reaPackages ++ optionalPkg "blood" ++ lib.optional (rom != null) rom;
 
   # Only a host with the rom package gets rom's config. xdg.configFile follows
   # XDG_CONFIG_HOME, which home.file.$HOME/.config does not.

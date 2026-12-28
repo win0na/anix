@@ -1,4 +1,4 @@
-{ config, inputs, ... }:
+{ config, inputs, pkgs, ... }:
 
 # Third-party skills, pinned through flake inputs and refreshed on
 # demand by `anix rebuild --update` (or `nix flake update`). Each skill lands
@@ -15,6 +15,7 @@
 #   emil-skills     github:emilkowalski/skills, MIT, skills/<name>/ for all 22
 #                   skill directories. Each skill links its own directory so
 #                   sibling Markdown files resolve relative to it.
+#   blood           anomalyco/blood, MIT, share/skill from the pinned toolchain.
 #
 # If a real directory already exists at an agent skill path, home-manager backs
 # it up as <name>.hm-backup inside the scanned directory. Remove that backup:
@@ -47,6 +48,14 @@ let
     "review-animations"
     "write-swift"
   ];
+  bloodSkill = pkgs.lib.optionalAttrs (builtins.hasAttr "blood" pkgs) {
+    "anix/skills/blood".source = "${pkgs.blood.skill}";
+  };
+  bloodLink = pkgs.lib.optionalAttrs (builtins.hasAttr "blood" pkgs) {
+    "opencode/skills/blood".source =
+      config.lib.file.mkOutOfStoreSymlink
+        "${config.xdg.dataHome}/anix/skills/blood";
+  };
 in
 {
   xdg.dataFile =
@@ -61,7 +70,8 @@ in
         name = "anix/skills/${name}";
         value.source = "${inputs.emil-skills-src}/skills/${name}";
       }) emilSkills
-    );
+    )
+    // bloodSkill;
 
   # oh-my-opencode-slim owns ~/.config/opencode/skills and syncs its own eight
   # skills there, so only third-party names are added as links. The neutral
@@ -82,5 +92,6 @@ in
         value.source = config.lib.file.mkOutOfStoreSymlink
           "${config.xdg.dataHome}/anix/skills/${name}";
       }) emilSkills
-    );
+    )
+    // bloodLink;
 }
