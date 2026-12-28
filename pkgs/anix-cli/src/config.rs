@@ -40,7 +40,7 @@ fn default_mac_host() -> String {
 }
 
 fn default_anix_host() -> String {
-    if crate::probe::is_wsl() {
+    if crate::probe::host() == "awsl" {
         "awsl".to_string()
     } else {
         "anix".to_string()

@@ -465,7 +465,7 @@ SH
   e2e_run_split "$ANIX_CLI" mount-src --dry-run
   [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
   [ -z "$output" ] || { echo "stdout was not empty: $output"; return 1; }
-  assert_contains "$stderr" "would mount anix:/ at $ANIX_MOUNT_POINT"
+  assert_contains "$stderr" "would mount awsl:/ at $ANIX_MOUNT_POINT"
   [[ ! -e "$ANIX_MOUNT_POINT" ]] || { echo "dry run created the mount point"; return 1; }
 }
 
