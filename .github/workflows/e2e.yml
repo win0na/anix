@@ -38,6 +38,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CACHIX_CACHE: ${{ vars.CACHIX_CACHE || 'anix' }}
+  CACHIX_PUBLIC_KEY: ${{ vars.CACHIX_PUBLIC_KEY || 'anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k=' }}
+
 concurrency:
   group: e2e-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
@@ -189,6 +193,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup-nix
+        with:
+          cachix_cache: ${{ env.CACHIX_CACHE }}
+          cachix_public_key: ${{ env.CACHIX_PUBLIC_KEY }}
       - name: Check this revision on macOS
         run: ./scripts/check.sh
 
@@ -203,6 +210,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - uses: $/.github/actions/setup-nix
+        with:
+          cachix_cache: ${{ env.CACHIX_CACHE }}
+          cachix_public_key: ${{ env.CACHIX_PUBLIC_KEY }}
       - name: Run the macOS install path
         run: ./.github/scripts/macos-install.sh
       - name: Check the CLI on macOS

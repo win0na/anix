@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CACHIX_CACHE: ${{ vars.CACHIX_CACHE || 'anix' }}
+  CACHIX_PUBLIC_KEY: ${{ vars.CACHIX_PUBLIC_KEY || 'anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k=' }}
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -49,6 +53,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup-nix
+        with:
+          cachix_cache: ${{ env.CACHIX_CACHE }}
+          cachix_public_key: ${{ env.CACHIX_PUBLIC_KEY }}
       - name: Check docs
         run: ./scripts/check.sh --docs
 
@@ -62,6 +69,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup-nix
+        with:
+          cachix_cache: ${{ env.CACHIX_CACHE }}
+          cachix_public_key: ${{ env.CACHIX_PUBLIC_KEY }}
       - name: Run the repository gate
         run: ./scripts/check.sh
       - name: Check the flake
@@ -77,6 +87,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup-nix
+        with:
+          cachix_cache: ${{ env.CACHIX_CACHE }}
+          cachix_public_key: ${{ env.CACHIX_PUBLIC_KEY }}
       - name: Install pipeline against a stubbed Windows/WSL/Mac boundary
         run: ./tests/e2e/run.sh tests/e2e/*.bats --print-output-on-failure
 
@@ -88,6 +101,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup-nix
+        with:
+          cachix_cache: ${{ env.CACHIX_CACHE }}
+          cachix_public_key: ${{ env.CACHIX_PUBLIC_KEY }}
       - name: Lint workflows and actions
         run: ./.github/scripts/workflow-lint.sh
 

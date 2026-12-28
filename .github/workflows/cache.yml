@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CACHIX_CACHE: ${{ vars.CACHIX_CACHE || 'anix' }}
+  CACHIX_PUBLIC_KEY: ${{ vars.CACHIX_PUBLIC_KEY || 'anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k=' }}
+
 concurrency:
   group: cache-${{ github.ref }}
   cancel-in-progress: false
@@ -36,6 +40,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup-nix
+        with:
+          cachix_cache: ${{ env.CACHIX_CACHE }}
+          cachix_public_key: ${{ env.CACHIX_PUBLIC_KEY }}
       - name: Build
         run: nix build --print-out-paths ".#packages.${{ matrix.system }}.anix" > "$RUNNER_TEMP/anix-path"
       - name: Push
