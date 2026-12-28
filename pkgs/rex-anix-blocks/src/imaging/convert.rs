@@ -2931,7 +2931,6 @@ mod tests {
         // A plain /bin/sh wrapper may inject a default PATH; what matters is
         // that env_clear removed the caller's environment (private HOME,
         // private temp dirs, LC_ALL=C, and no inherited variables).
-        assert!(!err.contains(&format!("HOME:{}", std::env::var("HOME").unwrap_or_default())));
         assert!(err.contains("CONFIG:") && err.contains("TEMPPATH:"));
         let field = |name: &str| -> String {
             let prefix = format!("{name}:");
@@ -2944,6 +2943,9 @@ mod tests {
         let temppath = field("TEMPPATH");
         let home = field("HOME");
         let tmpdir = field("TMPDIR");
+        // The private home can sit under TMPDIR, which lives under the CI
+        // runner's HOME. Compare the whole value instead of a substring.
+        assert_ne!(home, std::env::var("HOME").unwrap_or_default());
         assert!(config.ends_with("/cfg"), "{config}");
         assert!(temppath.ends_with("/tmp"), "{temppath}");
         assert!(home.ends_with("/home"), "{home}");
