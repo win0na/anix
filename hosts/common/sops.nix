@@ -14,6 +14,11 @@ let
     file = sopsFile;
     key = "apify-api-key";
   };
+  hasWifiKey = import ../sops-key.nix {
+    inherit lib;
+    file = sopsFile;
+    key = "wifi-ciaobella-env";
+  };
 in
 {
   imports = lib.optional enabled inputs.sops-nix.nixosModules.sops;
@@ -44,6 +49,10 @@ in
 
     secrets."apify-api-key" = lib.mkIf hasApifyKey {
       owner = userName;
+      mode = "0400";
+    };
+
+    secrets."wifi-ciaobella-env" = lib.mkIf hasWifiKey {
       mode = "0400";
     };
   };

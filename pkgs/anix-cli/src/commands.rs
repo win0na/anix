@@ -39,11 +39,13 @@ pub fn rebuild(
     update: bool,
     cfg: &Config,
 ) -> Result<u8> {
-    let host = host.unwrap_or(if env::consts::OS == "macos" {
-        "amac"
-    } else {
-        "anix"
-    });
+    let host: &'static str = match host {
+        Some("anix") => "anix",
+        Some("awsl") => "awsl",
+        Some("amac") => "amac",
+        Some(other) => bail!("unknown host: {other}"),
+        None => crate::probe::host(),
+    };
     // The flake imports the sops module only when the file exists, so a
     // missing file switches the host without secrets and without an error.
     // `anix install` lets the user decline secret creation, so this warns
@@ -57,22 +59,22 @@ pub fn rebuild(
             secrets.display()
         ));
     }
-    let nix = nix::Nix::new(ui, root, if host == "amac" { "amac" } else { "anix" });
+    let nix = nix::Nix::new(ui, root, host);
 
     match host {
-        "anix" => {
+        "anix" | "awsl" => {
             // A Mac can drive the Linux host remotely. The Mac checkout is
             // synced first (minus host-local state), then the switch runs on
-            // anix itself; no Linux builder is needed.
+            // that host; no Linux builder is needed.
             if env::consts::OS == "macos" {
                 if update {
                     update_lock(ui, root)?;
                 }
                 if ui.dry_run {
-                    ui.would(&format!("sync the checkout to {}", ANIX_HOST));
-                    ui.would("run sudo nixos-rebuild switch on anix");
-                    rebuild_json(ui, "anix", true, true, "would rebuild anix");
-                    ui.summary("would rebuild anix");
+                    ui.would(&format!("sync the checkout to {host}"));
+                    ui.would(&format!("run sudo nixos-rebuild switch on {host}"));
+                    rebuild_json(ui, host, true, true, &format!("would rebuild {host}"));
+                    ui.summary(&format!("would rebuild {host}"));
                     return Ok(0);
                 }
                 if !std::io::stdin().is_terminal() {
@@ -80,8 +82,8 @@ pub fn rebuild(
                         "stdin is not a terminal: remote sudo needs cached credentials or NOPASSWD; run the switch once interactively",
                     );
                 }
-                let target = format!("{}@{}", cfg.anix, ANIX_HOST);
-                ui.step(&format!("syncing the checkout to {}", ANIX_HOST));
+                let target = format!("{}@{}", cfg.anix, host);
+                ui.step(&format!("syncing the checkout to {host}"));
                 let tar = format!(
                     "tar -C {} --exclude=.git --exclude=node_modules --exclude=target --exclude='result*' --exclude=local -cf - .",
                     quote(&root.display().to_string())
@@ -106,10 +108,10 @@ pub fn rebuild(
                     &["-c", &format!("set -o pipefail; {tar} | {ssh}")],
                 )?;
                 if !ran.ok() {
-                    bail!("could not sync the checkout to anix");
+                    bail!("could not sync the checkout to {host}");
                 }
-                let script = remote_linux_rebuild_script(ui.json);
-                ui.step(&format!("switching {}", ANIX_HOST));
+                let script = remote_linux_rebuild_script(host, ui.json);
+                ui.step(&format!("switching {host}"));
                 let ran = ui.run_narration(
                     "ssh",
                     &[
@@ -128,22 +130,28 @@ pub fn rebuild(
                     &[],
                 )?;
                 if !ran.ok() {
-                    ui.fail("rebuild of anix failed");
+                    ui.fail(&format!("rebuild of {host} failed"));
                     if ui.json {
                         ui.hint(&format!(
-                            "full log on {}: {}",
-                            ANIX_HOST, REMOTE_REBUILD_LOG_HINT
+                            "full log on {host}: {}",
+                            REMOTE_REBUILD_LOG_HINT
                         ));
                     }
-                    rebuild_json(ui, "anix", false, false, "rebuild of anix failed");
+                    rebuild_json(
+                        ui,
+                        host,
+                        false,
+                        false,
+                        &format!("rebuild of {host} failed"),
+                    );
                     return Ok(1);
                 }
-                rebuild_json(ui, "anix", true, false, "rebuilt anix");
-                ui.summary("rebuilt anix");
+                rebuild_json(ui, host, true, false, &format!("rebuilt {host}"));
+                ui.summary(&format!("rebuilt {host}"));
                 return Ok(0);
             }
             if env::consts::OS != "linux" {
-                bail!("anix is the NixOS-WSL host; rebuild it on Linux or from a Mac");
+                bail!("{host} is a Linux host; rebuild it on Linux or from a Mac");
             }
             if !nix::on_path("nixos-rebuild") {
                 bail!("nixos-rebuild is not on PATH (is this NixOS?)");
@@ -170,8 +178,8 @@ pub fn rebuild(
                 Some(stage_checkout(root)?)
             };
             let flake = match &staged {
-                Some(staged) => staged.flake("anix"),
-                None => format!("{}#anix", nix.flake()),
+                Some(staged) => staged.flake(host),
+                None => format!("{}#{host}", nix.flake()),
             };
             // `/tmp` is a tmpfs and a from-source build fills it, which
             // shows up as SIGBUS or EIO. `/var/lib/anix-build` and
@@ -219,7 +227,7 @@ pub fn rebuild(
             if !ran.ok() {
                 ui.fail("rebuild failed");
                 tail_failed(ui, &log);
-                rebuild_json(ui, "anix", false, ui.dry_run, "rebuild failed");
+                rebuild_json(ui, host, false, ui.dry_run, "rebuild failed");
                 return Ok(1);
             }
             // The switch already applied, so the post-switch steps only
@@ -235,12 +243,12 @@ pub fn rebuild(
             }
             crate::tailscale::repair_host_name(ui, root);
             let message = if ui.dry_run {
-                "would rebuild anix"
+                format!("would rebuild {host}")
             } else {
-                "rebuilt anix"
+                format!("rebuilt {host}")
             };
-            rebuild_json(ui, "anix", true, ui.dry_run, message);
-            ui.summary(message);
+            rebuild_json(ui, host, true, ui.dry_run, &message);
+            ui.summary(&message);
             Ok(0)
         }
         "amac" => {
@@ -382,15 +390,10 @@ pub fn rebuild(
 const REMOTE_REBUILD_LOG_HINT: &str =
     "$HOME/.local/state/anix/rebuild.log (or $XDG_STATE_HOME/anix/rebuild.log)";
 
-/// The Linux host a Mac drives for `anix rebuild anix`. MagicDNS gives this
-/// name a tailnet address; the builder key and SSH alias come from the host
-/// configuration.
-const ANIX_HOST: &str = "anix";
-
-/// The script `ssh -t` runs on anix when a Mac drives the rebuild. The Mac's
-/// checkout has just been unpacked, minus `local/`, so the remote host keeps
-/// its own config, secrets, and host flags.
-fn remote_linux_rebuild_script(json: bool) -> String {
+/// The script `ssh -t` runs on the Linux host when a Mac drives the rebuild.
+/// The Mac's checkout has just been unpacked, minus `local/`, so the remote
+/// host keeps its own config, secrets, and host flags.
+fn remote_linux_rebuild_script(host: &str, json: bool) -> String {
     let failure_tail = if json {
         ""
     } else {
@@ -406,10 +409,11 @@ fn remote_linux_rebuild_script(json: bool) -> String {
          sudo install -d -m 700 /var/lib/anix-tmp\n\
          sudo install -d -m 755 /var/lib/anix-build\n\
          sudo env TMPDIR=/var/lib/anix-tmp PATH=/run/current-system/sw/bin:/usr/bin:/bin \\\n\
-           nixos-rebuild switch --flake \"path:$HOME/.config/anix#anix\" \\\n\
+           nixos-rebuild switch --flake \"path:$HOME/.config/anix#{host}\" \\\n\
            --option build-dir /var/lib/anix-build 2>&1 | tee \"$log\"\n\
          rc=$?\n\
-         {failure_tail}exit $rc"
+         {failure_tail}exit $rc",
+        host = host,
     )
 }
 
@@ -749,7 +753,7 @@ fn remote(ui: &Ui, args: &[&str]) -> Result<String> {
 /// sops recipient locally before the synced checkout is switched, matching
 /// `anix mac` and a local `anix rebuild`.
 fn add_remote_mac_recipient(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
-    let nix = nix::Nix::new(ui, root, "anix");
+    let nix = nix::Nix::new(ui, root, crate::probe::host());
     let secrets = Secrets::new(&nix);
     let file = secrets.file();
     let text = match fs::read_to_string(&file) {
@@ -1006,10 +1010,21 @@ mod tests {
     }
 
     #[test]
+    fn the_remote_linux_rebuild_script_targets_the_requested_host() {
+        for host in ["anix", "awsl"] {
+            let script = remote_linux_rebuild_script(host, false);
+            assert!(
+                script.contains(&format!("path:$HOME/.config/anix#{host}")),
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
     fn the_generated_rebuild_scripts_do_not_assign_read_only_status() {
         for script in [
-            remote_linux_rebuild_script(false),
-            remote_linux_rebuild_script(true),
+            remote_linux_rebuild_script("anix", false),
+            remote_linux_rebuild_script("awsl", true),
             remote_rebuild_script("amac", false, false),
             remote_rebuild_script("amac", true, true),
         ] {
@@ -1065,7 +1080,7 @@ mod tests {
             std::env::var("PATH").unwrap_or_default()
         );
         for script in [
-            remote_linux_rebuild_script(false),
+            remote_linux_rebuild_script("anix", false),
             remote_rebuild_script("amac", true, false),
         ] {
             let output = std::process::Command::new("zsh")

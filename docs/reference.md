@@ -274,7 +274,7 @@ Check this machine and report what is missing
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `[host]` |  | Machine to inspect. Defaults to the detected machine [possible values: anix, amac] |
+| `[host]` |  | Machine to inspect. Defaults to the detected machine [possible values: anix, awsl, amac] |
 
 ### `anix tailscale`
 
@@ -467,7 +467,7 @@ Rebuild a host
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `[host]` |  | Host to rebuild: anix or amac. Defaults to this machine |
+| `[host]` |  | Host to rebuild: anix, awsl, or amac. Defaults to this machine |
 | `--update` |  | Update every flake input, then rebuild the host |
 
 ### `anix mount-src`

@@ -108,7 +108,7 @@ pub fn run(ui: &Ui, options: Options, root: &Path) -> Result<u8> {
         );
     }
 
-    let nix = Nix::new(ui, root, "anix");
+    let nix = Nix::new(ui, root, crate::probe::host());
     let secrets = Secrets::new(&nix);
 
     if !ui.dry_run {
@@ -414,7 +414,7 @@ fn first_switch_script(stage: &str) -> String {
     // `/var/tmp`. TMPDIR covers nixos-rebuild's own Python temporaries, which
     // would otherwise still land on the tmpfs `/tmp`.
     format!(
-        "set -euo pipefail\nrm -rf {stage} && install -d -m 700 {stage}\ntrap 'rm -rf {stage}' EXIT\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo install -d -m 700 /var/lib/anix-tmp && sudo install -d -m 755 /var/lib/anix-build && sudo env \"PATH=/nix/var/nix/profiles/default/bin:$PATH\" TMPDIR=/var/lib/anix-tmp NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:{stage}#anix --option build-dir /var/lib/anix-build"
+        "set -euo pipefail\nrm -rf {stage} && install -d -m 700 {stage}\ntrap 'rm -rf {stage}' EXIT\ntar -xf - -C {stage}\nrm -f {stage}/local/secrets/secrets.yaml\nsudo install -d -m 700 /var/lib/anix-tmp && sudo install -d -m 755 /var/lib/anix-build && sudo env \"PATH=/nix/var/nix/profiles/default/bin:$PATH\" TMPDIR=/var/lib/anix-tmp NIX_CONFIG='experimental-features = nix-command flakes' nixos-rebuild boot --flake path:{stage}#awsl --option build-dir /var/lib/anix-build"
     )
 }
 
@@ -884,6 +884,10 @@ mod tests {
         assert!(trap < tar, "the trap must be armed before the tree lands");
         let build = script.find("nixos-rebuild boot").unwrap();
         assert!(trap < build, "{script}");
+        assert!(
+            script.contains("path:/tmp/anix#awsl"),
+            "the first switch must build the WSL host: {script}"
+        );
     }
 
     #[test]

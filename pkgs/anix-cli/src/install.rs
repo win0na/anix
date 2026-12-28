@@ -41,12 +41,6 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
         return Ok(1);
     }
 
-    if let Some(error) = nixos_host_error(os, is_nixos(), crate::probe::is_wsl()) {
-        ui.fail(error);
-        ui.hint("the anix configuration targets NixOS-WSL; run anix install inside Ubuntu WSL");
-        return Ok(1);
-    }
-
     if os == "linux" && !is_nixos() && crate::probe::is_wsl() {
         if !crate::probe::is_wsl2() {
             if ui.dry_run {
@@ -152,14 +146,9 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
             }
         }
     }
-    let platform = if os == "macos" {
-        "switch amac"
-    } else if is_nixos() {
-        "switch anix"
-    } else {
-        "import NixOS-WSL and switch anix"
-    };
-    if !review(ui, &cfg, flags, platform)? {
+    let host = crate::probe::host();
+    let platform = install_platform(os, is_nixos(), host);
+    if !review(ui, &cfg, flags, &platform)? {
         ui.summary("install cancelled");
         return Ok(1);
     }
@@ -172,7 +161,6 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
         let _ = crate::commands::hooks(&root);
     }
 
-    let host = if os == "macos" { "amac" } else { "anix" };
     let nix = Nix::new(ui, &root, host);
     let secrets = Secrets::new(&nix);
 
@@ -297,11 +285,15 @@ fn is_nixos() -> bool {
     Path::new("/etc/NIXOS").exists()
 }
 
-/// The only NixOS configuration here is NixOS-WSL; a bare NixOS host has no
-/// matching flake attribute, so refuse it before anything is written.
-fn nixos_host_error(os: &str, nixos: bool, wsl: bool) -> Option<&'static str> {
-    (os == "linux" && nixos && !wsl)
-        .then_some("only NixOS-WSL is supported; this NixOS host is not WSL")
+/// What the install plan says it will switch. Pure, for tests.
+fn install_platform(os: &str, nixos: bool, host: &str) -> String {
+    if os == "macos" {
+        "switch amac".to_string()
+    } else if nixos {
+        format!("switch {host}")
+    } else {
+        format!("import NixOS-WSL and switch {host}")
+    }
 }
 
 /// nix-darwin configures the account named by `amac`. Reaching it as another
@@ -326,7 +318,7 @@ fn warn_intel(ui: &Ui) {
 fn configure(ui: &Ui, root: &Path, cfg: &mut Config) -> Result<()> {
     ui.step("configuration");
     ui.detail(&format!("checkout: {}", root.display()));
-    ui.detail(&format!("host: {}", crate::probe::host(env::consts::OS)));
+    ui.detail(&format!("host: {}", crate::probe::host()));
 
     if ui.dry_run {
         ui.note(&describe(cfg));
@@ -647,7 +639,7 @@ pub fn prepare(ui: &Ui, secrets: &Secrets) -> Result<()> {
 /// a dry run, and a run without a terminal never prompt.
 fn review(ui: &Ui, cfg: &Config, flags: HostFlags, platform: &str) -> Result<bool> {
     ui.step("plan");
-    ui.detail(&format!("host: {}", crate::probe::host(env::consts::OS)));
+    ui.detail(&format!("host: {}", crate::probe::host()));
     ui.detail(&format!("Linux user: {}", cfg.anix));
     ui.detail(&format!(
         "macOS: {} with SSH host {}",
@@ -1537,19 +1529,21 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
     // `tailscale key`, `tailscale enable`, and `rex enable` all get it.
     let secrets = Secrets::new(nix);
     ensure_host_recipient(ui, &secrets)?;
+    let host = nix.host;
     if ui.dry_run {
         ui.would(&format!(
-            "run sudo nixos-rebuild switch --flake {}#anix",
+            "run sudo nixos-rebuild switch --flake {}#{host}",
             nix.flake()
         ));
         return Ok(());
     }
-    // The Linux node can only claim `anix` once Windows has released it, and
-    // the switch can drop an SSH session before any post-switch step runs.
+    // The Linux node can only claim its tailnet name once Windows has released
+    // it, and the switch can drop an SSH session before any post-switch step
+    // runs.
     let windows_named = crate::tailscale::prepare_host_switch(ui, nix.root)?;
-    ui.step("switching anix");
+    ui.step(&format!("switching {host}"));
     let staged = crate::commands::stage_checkout(nix.root)?;
-    let flake = staged.flake("anix");
+    let flake = staged.flake(host);
     // `/tmp` is a tmpfs and a from-source build fills it, which shows up
     // as SIGBUS or EIO. `/var/lib/anix-build` and `/var/lib/anix-tmp` are on
     // the root disk, and their parent `/var/lib` is 0755, not world-writable:
@@ -1580,7 +1574,7 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
             "/var/lib/anix-build",
         ],
         &log,
-        "rebuilding anix",
+        &format!("rebuilding {host}"),
     )?;
     drop(staged);
     match ran.code() {
@@ -1629,11 +1623,11 @@ pub(crate) fn switch_anix(ui: &Ui, nix: &Nix) -> Result<()> {
         }
         Some(code) => {
             crate::commands::tail_failed(ui, &log);
-            bail!("the anix switch failed (status {code})");
+            bail!("the {host} switch failed (status {code})");
         }
         None => {
             crate::commands::tail_failed(ui, &log);
-            bail!("the anix switch was killed");
+            bail!("the {host} switch was killed");
         }
     }
     // The switch already applied, so every post-switch step only warns. A
@@ -1861,13 +1855,14 @@ mod tests {
     }
 
     #[test]
-    fn bare_nixos_is_rejected() {
-        let error = nixos_host_error("linux", true, false).unwrap();
-        assert!(error.contains("only NixOS-WSL is supported"));
-        assert_eq!(nixos_host_error("linux", true, true), None);
-        assert_eq!(nixos_host_error("linux", false, true), None);
-        assert_eq!(nixos_host_error("linux", false, false), None);
-        assert_eq!(nixos_host_error("macos", false, false), None);
+    fn install_plan_names_the_host_it_switches() {
+        assert_eq!(install_platform("linux", true, "anix"), "switch anix");
+        assert_eq!(install_platform("linux", true, "awsl"), "switch awsl");
+        assert_eq!(
+            install_platform("linux", false, "awsl"),
+            "import NixOS-WSL and switch awsl"
+        );
+        assert_eq!(install_platform("macos", false, "amac"), "switch amac");
     }
 
     #[test]

@@ -9,6 +9,9 @@ The shell installer adds Nix when it is missing. `anix install` detects your
 user and time zone, defaults the project root and Mac identity, and shows one
 plan before the first switch.
 
+## Bare metal
+Build the generic installer for hands-on installs or a sealed image for remote conversion. See [Bare metal](bare-metal.md).
+
 ## Windows
 
 1. Open PowerShell.

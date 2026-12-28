@@ -190,7 +190,7 @@ pub struct HelpArgs {
 
 #[derive(Debug, Args)]
 pub struct RebuildArgs {
-    /// Host to rebuild: anix or amac. Defaults to this machine.
+    /// Host to rebuild: anix, awsl, or amac. Defaults to this machine.
     pub host: Option<String>,
 
     /// Update every flake input, then rebuild the host.
@@ -213,8 +213,10 @@ pub struct DoctorArgs {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Host {
-    /// The NixOS-WSL machine.
+    /// The bare-metal NixOS machine.
     Anix,
+    /// The NixOS-WSL machine.
+    Awsl,
     /// The macOS machine.
     Amac,
 }
@@ -223,7 +225,20 @@ impl Host {
     pub fn name(self) -> &'static str {
         match self {
             Host::Anix => "anix",
+            Host::Awsl => "awsl",
             Host::Amac => "amac",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Host;
+
+    #[test]
+    fn host_names_match_the_flake_attributes() {
+        assert_eq!(Host::Anix.name(), "anix");
+        assert_eq!(Host::Awsl.name(), "awsl");
+        assert_eq!(Host::Amac.name(), "amac");
     }
 }

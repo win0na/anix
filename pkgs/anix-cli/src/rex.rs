@@ -704,6 +704,12 @@ fn status_error_json(code: u8, error: &str) -> Result<()> {
     Ok(())
 }
 
+/// The builtin tsnet node's name on this Linux host. Pure apart from the
+/// platform probe; the host configuration names it `rex-<hostName>`.
+fn rex_hostname() -> String {
+    format!("rex-{}", crate::probe::host())
+}
+
 fn status(ui: &Ui) -> Result<u8> {
     let flags = match checkout().as_deref().map(HostFlags::load).transpose() {
         Ok(flags) => flags,
@@ -779,7 +785,8 @@ fn status(ui: &Ui) -> Result<u8> {
         }
     };
     let ts = tsnet(&raw);
-    let identity_ok = identity_ok(&ts, "rex-anix");
+    let node = rex_hostname();
+    let identity_ok = identity_ok(&ts, &node);
     let code = if healthy(&ts) && identity_ok {
         0
     } else if needs_action(&ts)
@@ -855,7 +862,9 @@ fn status(ui: &Ui) -> Result<u8> {
             ui.hint("the server is running without tsnet; run `anix rebuild` to apply Rex");
         }
         if healthy(&ts) && !identity_ok {
-            ui.hint("the tsnet node is not rex-anix or rex-anix-<n>; rerun the host switch");
+            ui.hint(&format!(
+                "the tsnet node is not {node} or {node}-<n>; rerun the host switch"
+            ));
         }
         if code == 1 {
             ui.hint("start it with `anix rex start`, or run the host switch");
@@ -1040,7 +1049,7 @@ fn host_fallback(ui: &Ui) -> Result<u8> {
         ui.fail("Rex is down; host Tailscale reports no MagicDNS suffix");
         return Ok(3);
     };
-    let name = rex_peer_dns(&status, suffix, "rex-anix");
+    let name = rex_peer_dns(&status, suffix, &rex_hostname());
     let url = format!("https://{name}");
     ui.result(&format!("Rex service is down; Rex-node fallback (unverified): {url}"));
     ui.hint("start Rex with `anix rex start`, then verify with `anix rex endpoint`");
@@ -1281,7 +1290,7 @@ fn probe_builtin(ui: &Ui, rex: &Rex, route: &Value) -> Result<u8> {
         ui.would("probe the builtin Rex endpoint with `whoami`");
         return Ok(0);
     }
-    let name = rex_peer_dns(route, suffix, "rex-anix");
+    let name = rex_peer_dns(route, suffix, &rex_hostname());
     let url = format!("https://{name}");
     ui.result(&format!("no hosts; probing {url}"));
     let output = rex.capture_target(&url, &["whoami"])?;
@@ -1582,12 +1591,13 @@ fn doctor(ui: &Ui) -> Result<u8> {
     if let Some(raw) = &raw {
         let ts = tsnet(raw);
         if healthy(&ts) {
-            if identity_ok(&ts, "rex-anix") {
+            let node = rex_hostname();
+            if identity_ok(&ts, &node) {
                 ui.result("builtin tsnet: healthy");
             } else {
                 ui.result("builtin tsnet: unexpected DNS name");
                 ui.result(&format!(
-                    "expected rex-anix or rex-anix-<n>, got {}",
+                    "expected {node} or {node}-<n>, got {}",
                     ts.dns_name.as_deref().unwrap_or("none")
                 ));
                 ui.hint("check /etc/rex/init.lua and the tailnet DNS name");
@@ -1785,7 +1795,8 @@ fn needs_tailscale_key(already_healthy: bool, secrets_file: bool, key_present: b
 
 fn enable(ui: &Ui) -> Result<u8> {
     let root = require_checkout()?;
-    let nix = Nix::new(ui, &root, "anix");
+    let host = crate::probe::host();
+    let nix = Nix::new(ui, &root, host);
     let secrets = Secrets::new(&nix);
     let mut flags = HostFlags::load(&root)?;
     if flags.tailscale && crate::probe::is_wsl() {
@@ -1820,7 +1831,9 @@ fn enable(ui: &Ui) -> Result<u8> {
             host::path(&root).display(),
             flags.tailscale
         ));
-        ui.would("switch anix; Rex may restart and end running sessions");
+        ui.would(&format!(
+            "switch {host}; Rex may restart and end running sessions"
+        ));
         return Ok(0);
     }
     flags.write(&root)?;

@@ -250,7 +250,7 @@ mod tests {
         );
 
         assert!(
-            text.contains("[possible values: anix, amac]"),
+            text.contains("[possible values: anix, awsl, amac]"),
             "doctor lost the host values"
         );
         assert!(

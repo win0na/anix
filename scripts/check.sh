@@ -6,8 +6,8 @@ usage() {
 Usage: scripts/check.sh [--fast]
 
 Validate the repository without installing anything:
-  - evaluate the anix and both amac system derivations
-  - when local/anix.toml exists, evaluate anix from a copy that includes
+  - evaluate the anix, awsl, and both amac system derivations
+  - when local/anix.toml exists, evaluate both Linux hosts from a copy that includes
     local/ and require the sops module whenever local/secrets/secrets.yaml
     exists
   - run bash -n on the shell files in scripts/ (skipping .nix and .ps1)
@@ -368,6 +368,8 @@ done
 
 start_job build-off-anix "anix configuration eval failed" \
   dry_build off nixosConfigurations.anix
+start_job build-off-awsl "awsl configuration eval failed" \
+  dry_build off nixosConfigurations.awsl
 start_job build-off-amac "amac configuration eval failed" \
   dry_build off darwinConfigurations.amac
 start_job build-off-amac-intel "amac-intel configuration eval failed" \
@@ -375,21 +377,29 @@ start_job build-off-amac-intel "amac-intel configuration eval failed" \
 if (( has_local )); then
   start_job build-local-anix "anix configuration eval failed through the local tree" \
     dry_build local nixosConfigurations.anix
+  start_job build-local-awsl "awsl configuration eval failed through the local tree" \
+    dry_build local nixosConfigurations.awsl
 fi
 start_job build-on-anix "nixosConfigurations.anix flags-on configuration eval failed" \
   dry_build on nixosConfigurations.anix
+start_job build-on-awsl "nixosConfigurations.awsl flags-on configuration eval failed" \
+  dry_build on nixosConfigurations.awsl
 for config in amac amac-intel; do
   start_job "build-on-$config" "$config flags-on configuration eval failed" \
     dry_build on "darwinConfigurations.$config"
 done
 start_job build-no-secrets-anix "anix flags-on eval without secrets failed" \
   dry_build no-secrets nixosConfigurations.anix
+start_job build-no-secrets-awsl "awsl flags-on eval without secrets failed" \
+  dry_build no-secrets nixosConfigurations.awsl
 for config in amac amac-intel; do
   start_job "build-no-secrets-$config" "$config flags-on eval without secrets failed" \
     dry_build no-secrets "darwinConfigurations.$config"
 done
 start_job build-no-hcli-key-anix "anix eval with secrets lacking hcli-api-key failed" \
   dry_build no-hcli-key nixosConfigurations.anix
+start_job build-no-hcli-key-awsl "awsl eval with secrets lacking hcli-api-key failed" \
+  dry_build no-hcli-key nixosConfigurations.awsl
 for config in amac amac-intel; do
   start_job "build-no-hcli-key-$config" "$config eval with secrets lacking hcli-api-key failed" \
     dry_build no-hcli-key "darwinConfigurations.$config"
@@ -406,10 +416,12 @@ mac_keys=(amac amacIntel)
 # The absent host.toml must genuinely disable both features; an eval alone
 # would also pass if the flags were hard-coded on.
 echo "==> nix eval (flags off)"
-[[ $(jq_cli -r '.anix.rex.enable' "$values_off") == false ]] ||
-  fail "flags-off anix enables services.rex"
-[[ $(jq_cli -r '.anix.tailscale.enable' "$values_off") == false ]] ||
-  fail "flags-off anix enables services.tailscale"
+for config in anix awsl; do
+  [[ $(jq_cli -r ".$config.rex.enable" "$values_off") == false ]] ||
+    fail "flags-off $config enables services.rex"
+  [[ $(jq_cli -r ".$config.tailscale.enable" "$values_off") == false ]] ||
+    fail "flags-off $config enables services.tailscale"
+done
 for i in "${!mac_configs[@]}"; do
   config=${mac_configs[$i]}
   key=${mac_keys[$i]}
@@ -464,75 +476,83 @@ if (( has_local )); then
   if [[ -e "$repo_root/local/secrets/secrets.yaml" ]]; then
     jq_cli -e '.anix.sops.names != null' "$values_local" >/dev/null ||
       fail "the secrets file exists but the sops module is not imported"
+    jq_cli -e '.awsl.sops.names != null' "$values_local" >/dev/null ||
+      fail "the secrets file exists but the awsl sops module is not imported"
     jq_cli -e '.amac.sopsNames != null' "$values_local" >/dev/null ||
       fail "the secrets file exists but amac does not import the sops module"
   fi
 fi
 
 echo "==> nix eval (flags on)"
-[[ $(jq_cli -r '.anix.rex.enable' "$values_on") == true ]] ||
-  fail "flags-on anix does not enable services.rex"
-[[ $(jq_cli -r '.anix.tailscale.enable' "$values_on") == true ]] ||
-  fail "flags-on anix does not enable services.tailscale"
-[[ $(jq_cli -r '.anix.rex.socketPath' "$values_on") == "/run/rex/server.sock" ]] ||
-  fail "flags-on anix does not use /run/rex/server.sock"
-[[ $(jq_cli -r '.anix.rex.tailscale.hostname' "$values_on") == "rex-anix" ]] ||
-  fail "flags-on anix does not name the Rex node rex-anix"
-[[ $(jq_cli -r '.anix.rex.user' "$values_on") != "root" ]] ||
-  fail "flags-on anix runs Rex as root"
-[[ $(jq_cli -r '.anix.rex.socketMode' "$values_on") == "0660" ]] ||
-  fail "flags-on anix does not use socket mode 0660"
-[[ $(jq_cli -r '.anix.rex.group' "$values_on") == "rex" ]] ||
-  fail "flags-on anix does not use the rex group"
-[[ $(jq_cli -r '.anix.rex.rexConfig' "$values_on") == "/etc/rex/init.lua" ]] ||
-  fail "flags-on anix does not point Rex at /etc/rex/init.lua"
-[[ $(jq_cli -r '.anix.wsl.generateResolvConf' "$values_on") == false ]] ||
-  fail "flags-on anix does not hand resolv.conf to tailscaled"
-jq_cli -r '.anix.resolvedDns[]' "$values_on" >"$tmp_dir/dns.json" ||
+for config in anix awsl; do
+  [[ $(jq_cli -r ".$config.rex.enable" "$values_on") == true ]] ||
+    fail "flags-on $config does not enable services.rex"
+  [[ $(jq_cli -r ".$config.tailscale.enable" "$values_on") == true ]] ||
+    fail "flags-on $config does not enable services.tailscale"
+  [[ $(jq_cli -r ".$config.rex.socketPath" "$values_on") == "/run/rex/server.sock" ]] ||
+    fail "flags-on $config does not use /run/rex/server.sock"
+  [[ $(jq_cli -r ".$config.rex.tailscale.hostname" "$values_on") == "rex-$config" ]] ||
+    fail "flags-on $config does not name the Rex node rex-$config"
+  [[ $(jq_cli -r ".$config.rex.user" "$values_on") != "root" ]] ||
+    fail "flags-on $config runs Rex as root"
+  [[ $(jq_cli -r ".$config.rex.socketMode" "$values_on") == "0660" ]] ||
+    fail "flags-on $config does not use socket mode 0660"
+  [[ $(jq_cli -r ".$config.rex.group" "$values_on") == "rex" ]] ||
+    fail "flags-on $config does not use the rex group"
+  [[ $(jq_cli -r ".$config.rex.rexConfig" "$values_on") == "/etc/rex/init.lua" ]] ||
+    fail "flags-on $config does not point Rex at /etc/rex/init.lua"
+  [[ $(jq_cli -r ".$config.rex.allowAnonymous" "$values_on") == false ]] ||
+    fail "flags-on $config allows anonymous Rex clients"
+  [[ $(jq_cli -r ".$config.rex.tailnetAllowIdentified" "$values_on") == false ]] ||
+    fail "flags-on $config allows identified tailnet clients"
+  [[ $(jq_cli -r ".$config.rex.tailscale.allowTailnetMembers" "$values_on") == false ]] ||
+    fail "flags-on $config allows tailnet members into Rex"
+  jq_cli -e ".${config}.sops.names != null" "$values_on" >/dev/null ||
+    fail "could not evaluate the flags-on $config sops secrets"
+  jq_cli -e ".${config}.sops.names | index(\"tailscale-authkey\") != null" "$values_on" >/dev/null ||
+    fail "flags-on $config does not declare sops.secrets.tailscale-authkey"
+  [[ $(jq_cli -r ".$config.sops.modes[\"tailscale-authkey\"]" "$values_on") == "0400" ]] ||
+    fail "flags-on $config does not set tailscale-authkey mode 0400"
+  jq_cli -e ".${config}.sops.names | index(\"hcli-api-key\") != null" "$values_on" >/dev/null ||
+    fail "flags-on $config does not declare sops.secrets.hcli-api-key"
+  [[ $(jq_cli -r ".$config.sops.modes[\"hcli-api-key\"]" "$values_on") == "0400" ]] ||
+    fail "flags-on $config does not set hcli-api-key mode 0400"
+  [[ $(jq_cli -r ".$config.sops.owners[\"hcli-api-key\"]" "$values_on") == "anix" ]] ||
+    fail "flags-on $config does not own hcli-api-key by anix"
+  jq_cli -e ".${config}.sops.names | index(\"apify-api-key\") != null" "$values_on" >/dev/null ||
+    fail "flags-on $config does not declare sops.secrets.apify-api-key"
+  [[ $(jq_cli -r ".$config.sops.modes[\"apify-api-key\"]" "$values_on") == "0400" ]] ||
+    fail "flags-on $config does not set apify-api-key mode 0400"
+  [[ $(jq_cli -r ".$config.sops.owners[\"apify-api-key\"]" "$values_on") == "anix" ]] ||
+    fail "flags-on $config does not own apify-api-key by anix"
+done
+[[ $(jq_cli -r '.awsl.wsl.generateResolvConf' "$values_on") == false ]] ||
+  fail "flags-on awsl does not hand resolv.conf to tailscaled"
+jq_cli -r '.awsl.resolvedDns[]' "$values_on" >"$tmp_dir/dns.json" ||
   fail "could not evaluate the flags-on resolved DNS"
 grep -q '10.255.255.254' "$tmp_dir/dns.json" ||
-  fail "flags-on anix does not use the WSL DNS-tunnelling gateway"
+  fail "flags-on awsl does not use the WSL DNS-tunnelling gateway"
 grep -Eq '^const HOSTNAME: &str = "rex-amac";$' "$repo_root/pkgs/anix-cli/src/rex_mac.rs" ||
   fail "rex_mac HOSTNAME is not rex-amac"
-[[ $(jq_cli -r '.anix.rex.allowAnonymous' "$values_on") == false ]] ||
-  fail "flags-on anix allows anonymous Rex clients"
-[[ $(jq_cli -r '.anix.rex.tailnetAllowIdentified' "$values_on") == false ]] ||
-  fail "flags-on anix allows identified tailnet clients"
-[[ $(jq_cli -r '.anix.rex.tailscale.allowTailnetMembers' "$values_on") == false ]] ||
-  fail "flags-on anix allows tailnet members into Rex"
-jq_cli -r '.anix.tailscale.extraUpFlags[]' "$values_on" >"$tmp_dir/upflags.json" ||
-  fail "could not evaluate the host Tailscale up flags"
-grep -q -- '--hostname=anix' "$tmp_dir/upflags.json" ||
-  fail "flags-on anix does not name the host node anix"
-jq_cli -e '.anix.sops.names != null' "$values_on" >/dev/null ||
-  fail "could not evaluate the flags-on sops secrets"
-jq_cli -e '.anix.sops.names | index("tailscale-authkey") != null' "$values_on" >/dev/null ||
-  fail "flags-on anix does not declare sops.secrets.tailscale-authkey"
-[[ $(jq_cli -r '.anix.sops.modes["tailscale-authkey"]' "$values_on") == "0400" ]] ||
-  fail "flags-on anix does not set tailscale-authkey mode 0400"
-jq_cli -e '.anix.sops.names | index("hcli-api-key") != null' "$values_on" >/dev/null ||
-  fail "flags-on anix does not declare sops.secrets.hcli-api-key"
-[[ $(jq_cli -r '.anix.sops.modes["hcli-api-key"]' "$values_on") == "0400" ]] ||
-  fail "flags-on anix does not set hcli-api-key mode 0400"
-[[ $(jq_cli -r '.anix.sops.owners["hcli-api-key"]' "$values_on") == "anix" ]] ||
-  fail "flags-on anix does not own hcli-api-key by anix"
-jq_cli -e '.anix.sops.names | index("apify-api-key") != null' "$values_on" >/dev/null ||
-  fail "flags-on anix does not declare sops.secrets.apify-api-key"
-[[ $(jq_cli -r '.anix.sops.modes["apify-api-key"]' "$values_on") == "0400" ]] ||
-  fail "flags-on anix does not set apify-api-key mode 0400"
-[[ $(jq_cli -r '.anix.sops.owners["apify-api-key"]' "$values_on") == "anix" ]] ||
-  fail "flags-on anix does not own apify-api-key by anix"
-jq_cli -e '
-  def rawHcli:
-    ((.packageNames | map(select(
-      . == "hcli" or . == "ida-hcli"
-      or (test("^(ida-)?hcli-") and . != "hcli-with-sops")
-    ))) | length == 0)
-    and ((.packagePnames | map(select(. == "hcli" or . == "ida-hcli"))) | length == 0);
-  (.anix.hm.packageNames | index("hcli-with-sops") != null)
-  and (.anix.hm | rawHcli)
-' "$values_on" >/dev/null ||
-  fail "flags-on anix does not install only the hcli-with-sops wrapper"
+for config in anix awsl; do
+  jq_cli -r ".${config}.tailscale.extraUpFlags[]" "$values_on" >"$tmp_dir/upflags-$config.json" ||
+    fail "could not evaluate the $config host Tailscale up flags"
+  grep -q -- "--hostname=$config" "$tmp_dir/upflags-$config.json" ||
+    fail "flags-on $config does not name the host node $config"
+done
+for config in anix awsl; do
+  jq_cli -e --arg c "$config" '
+    def rawHcli:
+      ((.packageNames | map(select(
+        . == "hcli" or . == "ida-hcli"
+        or (test("^(ida-)?hcli-") and . != "hcli-with-sops")
+      ))) | length == 0)
+      and ((.packagePnames | map(select(. == "hcli" or . == "ida-hcli"))) | length == 0);
+    (.[$c].hm.packageNames | index("hcli-with-sops") != null)
+    and (.[$c].hm | rawHcli)
+  ' "$values_on" >/dev/null ||
+    fail "flags-on $config does not install only the hcli-with-sops wrapper"
+done
 for i in "${!mac_configs[@]}"; do
   config=${mac_configs[$i]}
   key=${mac_keys[$i]}
@@ -562,15 +582,17 @@ for i in "${!mac_configs[@]}"; do
   ' "$values_on" >/dev/null ||
     fail "$config flags-on does not install only the hcli-with-sops wrapper"
 done
-for key in services.rex.tailscale.authKeyFile services.tailscale.authKeyFile; do
-  case $key in
-    services.rex.tailscale.authKeyFile) query='.anix.rex.tailscale.authKeyFile' ;;
-    services.tailscale.authKeyFile) query='.anix.tailscale.authKeyFile' ;;
-  esac
-  value=$(jq_cli -er "$query" "$values_on") ||
-    fail "could not evaluate anix $key"
-  grep -q 'tailscale-authkey' <<<"$value" ||
-    fail "flags-on anix $key does not use the sops key"
+for config in anix awsl; do
+  for key in services.rex.tailscale.authKeyFile services.tailscale.authKeyFile; do
+    case $key in
+      services.rex.tailscale.authKeyFile) query=".$config.rex.tailscale.authKeyFile" ;;
+      services.tailscale.authKeyFile) query=".$config.tailscale.authKeyFile" ;;
+    esac
+    value=$(jq_cli -er "$query" "$values_on") ||
+      fail "could not evaluate $config $key"
+    grep -q 'tailscale-authkey' <<<"$value" ||
+      fail "flags-on $config $key does not use the sops key"
+  done
 done
 for i in "${!mac_configs[@]}"; do
   config=${mac_configs[$i]}
@@ -598,13 +620,15 @@ done
 
 values_no_hcli_key="$tmp_dir/values-no-hcli-key.json"
 echo "==> nix eval (flags on, secrets without hcli-api-key)"
-jq_cli -e '
-  .anix.sops.names != null
-  and (.anix.sops.names | index("hcli-api-key") == null)
-  and (.anix.sops.names | index("apify-api-key") == null)
-  and (.anix.sops.names | index("mac-builder-key") != null)
-' "$values_no_hcli_key" >/dev/null ||
-  fail "anix declares hcli-api-key when the secrets file lacks it"
+for config in anix awsl; do
+  jq_cli -e --arg c "$config" '
+    .[$c].sops.names != null
+    and (.[$c].sops.names | index("hcli-api-key") == null)
+    and (.[$c].sops.names | index("apify-api-key") == null)
+    and (.[$c].sops.names | index("mac-builder-key") != null)
+  ' "$values_no_hcli_key" >/dev/null ||
+    fail "$config declares hcli-api-key when the secrets file lacks it"
+done
 for i in "${!mac_configs[@]}"; do
   config=${mac_configs[$i]}
   key=${mac_keys[$i]}
@@ -620,10 +644,12 @@ done
 # Each feature must follow its own flag, not just the both-on/both-off pair.
 values_ts="$tmp_dir/values-ts.json"
 echo "==> nix eval (tailscale on, rex off)"
-[[ $(jq_cli -r '.anix.tailscale.enable' "$values_ts") == true ]] ||
-  fail "tailscale=true, rex=false does not enable host Tailscale"
-[[ $(jq_cli -r '.anix.rex.enable' "$values_ts") == false ]] ||
-  fail "tailscale=true, rex=false enables Rex"
+for config in anix awsl; do
+  [[ $(jq_cli -r ".$config.tailscale.enable" "$values_ts") == true ]] ||
+    fail "$config tailscale=true, rex=false does not enable host Tailscale"
+  [[ $(jq_cli -r ".$config.rex.enable" "$values_ts") == false ]] ||
+    fail "$config tailscale=true, rex=false enables Rex"
+done
 for i in "${!mac_configs[@]}"; do
   config=${mac_configs[$i]}
   key=${mac_keys[$i]}
@@ -644,10 +670,12 @@ for i in "${!mac_configs[@]}"; do
 done
 values_rex="$tmp_dir/values-rex.json"
 echo "==> nix eval (tailscale off, rex on)"
-[[ $(jq_cli -r '.anix.tailscale.enable' "$values_rex") == false ]] ||
-  fail "tailscale=false, rex=true enables host Tailscale"
-[[ $(jq_cli -r '.anix.rex.enable' "$values_rex") == true ]] ||
-  fail "tailscale=false, rex=true does not enable Rex"
+for config in anix awsl; do
+  [[ $(jq_cli -r ".$config.tailscale.enable" "$values_rex") == false ]] ||
+    fail "$config tailscale=false, rex=true enables host Tailscale"
+  [[ $(jq_cli -r ".$config.rex.enable" "$values_rex") == true ]] ||
+    fail "$config tailscale=false, rex=true does not enable Rex"
+done
 for i in "${!mac_configs[@]}"; do
   config=${mac_configs[$i]}
   key=${mac_keys[$i]}
@@ -800,21 +828,23 @@ done
 # neither service may point at a nonexistent sops credential.
 values_no_secrets="$tmp_dir/values-no-secrets.json"
 echo "==> nix eval (flags on, no secrets)"
-for key in services.rex.tailscale.authKeyFile services.tailscale.authKeyFile; do
-  case $key in
-    services.rex.tailscale.authKeyFile) query='.anix.rex.tailscale.authKeyFile' ;;
-    services.tailscale.authKeyFile) query='.anix.tailscale.authKeyFile' ;;
-  esac
-  [[ $(jq_cli -r "$query" "$values_no_secrets") == null ]] ||
-    fail "anix $key is set without a secrets file"
-done
-for service in services.rex.enable services.tailscale.enable; do
-  case $service in
-    services.rex.enable) query='.anix.rex.enable' ;;
-    services.tailscale.enable) query='.anix.tailscale.enable' ;;
-  esac
-  [[ $(jq_cli -r "$query" "$values_no_secrets") == true ]] ||
-    fail "anix $service is off without a secrets file"
+for config in anix awsl; do
+  for key in services.rex.tailscale.authKeyFile services.tailscale.authKeyFile; do
+    case $key in
+      services.rex.tailscale.authKeyFile) query=".$config.rex.tailscale.authKeyFile" ;;
+      services.tailscale.authKeyFile) query=".$config.tailscale.authKeyFile" ;;
+    esac
+    [[ $(jq_cli -r "$query" "$values_no_secrets") == null ]] ||
+      fail "$config $key is set without a secrets file"
+  done
+  for service in services.rex.enable services.tailscale.enable; do
+    case $service in
+      services.rex.enable) query=".$config.rex.enable" ;;
+      services.tailscale.enable) query=".$config.tailscale.enable" ;;
+    esac
+    [[ $(jq_cli -r "$query" "$values_no_secrets") == true ]] ||
+      fail "$config $service is off without a secrets file"
+  done
 done
 for i in "${!mac_configs[@]}"; do
   config=${mac_configs[$i]}
@@ -976,7 +1006,7 @@ while read -r doc max_lines max_words; do
   (( actual_words <= max_words )) || fail "$doc is $actual_words words (limit $max_words)"
 done <<'EOF'
 README.md 60 300
-docs/install.md 70 450
+docs/install.md 75 480
 docs/operate.md 85 500
 docs/herdr.md 75 450
 docs/troubleshooting.md 115 660
@@ -984,6 +1014,7 @@ docs/how-it-works.md 190 1350
 docs/rex.md 160 1200
 docs/rea.md 70 450
 docs/blood.md 70 450
+docs/bare-metal.md 82 800
 EOF
 
 echo "==> docs voice"

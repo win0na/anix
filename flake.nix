@@ -1,5 +1,5 @@
 {
-  description = "anix: one flake for anix (NixOS-WSL) and amac (nix-darwin)";
+  description = "anix: one flake for anix (bare-metal NixOS), awsl (NixOS-WSL), and amac (nix-darwin)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -261,11 +261,28 @@
           tailscaleEnabled = hostFlags.tailscale;
         };
       };
+      installerSystem = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [ ./installer ];
+      };
     in
     {
       nixosConfigurations.anix = nixpkgs.lib.nixosSystem {
         system = "x86_64-linux";
         modules = [ ./hosts/anix ];
+        specialArgs = {
+          inherit inputs projectsDir builderKey builderHostKey timeZone;
+          macHost = users.macHost or "amac";
+          userName = users.anix;
+          macUserName = users.amac;
+          rexEnabled = hostFlags.rex;
+          tailscaleEnabled = hostFlags.tailscale;
+        };
+      };
+      nixosConfigurations.anix-installer = installerSystem;
+      nixosConfigurations.awsl = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [ ./hosts/awsl ];
         specialArgs = {
           inherit inputs projectsDir builderKey builderHostKey timeZone;
           macHost = users.macHost or "amac";
@@ -297,6 +314,8 @@
         in
         {
           x86_64-linux.anix = (pkgsFor nixpkgs "x86_64-linux").anix-cli;
+          x86_64-linux.anix-installer = installerSystem.config.system.build.anixInstallerStaging;
+          x86_64-linux.anix-installer-squashfs = installerSystem.config.system.build.anixInstallerSquashfs;
           x86_64-linux.fff-mcp = (pkgsFor nixpkgs "x86_64-linux").fff-mcp;
           x86_64-linux.jadx-headless-mcp = (pkgsFor nixpkgs "x86_64-linux").jadx-headless-mcp;
           x86_64-linux.kuna = (pkgsFor nixpkgs "x86_64-linux").kuna;

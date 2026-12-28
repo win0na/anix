@@ -120,7 +120,7 @@ fn exit_code(checks: &[Check]) -> u8 {
     }
 }
 
-/// `NixOS-WSL` marks itself with `/etc/NIXOS`, not `os-release`.
+/// NixOS and NixOS-WSL mark themselves with `/etc/NIXOS`, not `os-release`.
 fn nixos() -> bool {
     std::path::Path::new("/etc/NIXOS").exists()
 }
@@ -136,7 +136,7 @@ fn inspect(facts: &Facts, loaded: &Loaded, requested: Option<Host>) -> Vec<Check
     } else {
         checks.push(
             Check::fail("platform", format!("unsupported platform: {}", facts.os))
-                .fix("anix runs on NixOS-WSL and macOS only"),
+                .fix("anix runs on NixOS, NixOS-WSL, and macOS only"),
         );
     }
 
@@ -270,14 +270,14 @@ fn inspect(facts: &Facts, loaded: &Loaded, requested: Option<Host>) -> Vec<Check
         checks.push(secrets_check(loaded, facts.host));
     }
 
-    add_host_feature_checks(&mut checks, loaded);
+    add_host_feature_checks(&mut checks, loaded, facts.host);
 
     checks
 }
 
 /// Rex and host Tailscale are host-local features. Disabled flags add no
 /// checks, so the existing no-flag doctor run still passes.
-fn add_host_feature_checks(checks: &mut Vec<Check>, loaded: &Loaded) {
+fn add_host_feature_checks(checks: &mut Vec<Check>, loaded: &Loaded, host: &'static str) {
     // The Linux checks below are not meaningful on macOS (no systemctl, no
     // /run/rex socket, no sops key requirement). The Mac pass adds its own
     // app/LaunchAgent/pref checks; until then, a Mac with host.toml enabled
@@ -304,10 +304,10 @@ fn add_host_feature_checks(checks: &mut Vec<Check>, loaded: &Loaded) {
         }
     };
     if flags.tailscale {
-        tailscale_checks(checks);
+        tailscale_checks(checks, host);
     }
     if flags.rex {
-        rex_checks(checks, &flags);
+        rex_checks(checks, &flags, host);
     }
 }
 
@@ -404,7 +404,7 @@ fn mac_feature_checks(checks: &mut Vec<Check>, loaded: &Loaded) {
     }
 }
 
-fn tailscale_checks(checks: &mut Vec<Check>) {
+fn tailscale_checks(checks: &mut Vec<Check>, host: &str) {
     if let Err(error) = tailscale::bin() {
         checks.push(
             Check::action("tailscale", "host Tailscale is not installed")
@@ -428,7 +428,12 @@ fn tailscale_checks(checks: &mut Vec<Check>) {
         }
     };
 
-    tailscale_node_check(checks, &status, "anix", tailscale::host_identity_ok(&status));
+    tailscale_node_check(
+        checks,
+        &status,
+        host,
+        tailscale::host_identity_named(&status, host),
+    );
     magicdns_check(checks, &status);
 
     let expiry = status
@@ -601,7 +606,7 @@ fn has_peer(status: &serde_json::Value, wanted: &str) -> bool {
         })
 }
 
-fn rex_checks(checks: &mut Vec<Check>, flags: &HostFlags) {
+fn rex_checks(checks: &mut Vec<Check>, flags: &HostFlags, host: &str) {
     let ui = Ui::new(false, true);
     let mut have_binary = false;
     if let Err(error) = rex::bin() {
@@ -672,7 +677,8 @@ fn rex_checks(checks: &mut Vec<Check>, flags: &HostFlags) {
             Ok(raw) => {
                 let ts = rex::tsnet(&raw);
                 if rex::healthy(&ts) {
-                    if rex::identity_ok(&ts, "rex-anix") {
+                    let node = format!("rex-{host}");
+                    if rex::identity_ok(&ts, &node) {
                         checks.push(Check::ok("rex-tsnet", "builtin tsnet is healthy"));
                     } else {
                         checks.push(
@@ -681,7 +687,7 @@ fn rex_checks(checks: &mut Vec<Check>, flags: &HostFlags) {
                                 "builtin tsnet uses an unexpected DNS name",
                             )
                             .detail(format!(
-                                "expected rex-anix or rex-anix-<n>, got {}",
+                                "expected {node} or {node}-<n>, got {}",
                                 ts.dns_name.as_deref().unwrap_or("none")
                             ))
                             .fix("check /etc/rex/init.lua and the tailnet DNS name"),

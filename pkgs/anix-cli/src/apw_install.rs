@@ -49,7 +49,7 @@ fn run_linux(ui: &Ui, args: InstallArgs) -> Result<u8> {
     let cwd = env::current_dir()?;
     let root = config::find_root(&cwd).context("run this from the anix checkout")?;
     nix::require(ui)?;
-    let nix = Nix::new(ui, &root, "anix");
+    let nix = Nix::new(ui, &root, crate::probe::host());
 
     let home = env::var_os("HOME")
         .map(PathBuf::from)

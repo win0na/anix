@@ -19,7 +19,7 @@ fn push(ui: &Ui) -> Result<u8> {
     let root = config::find_root(&cwd).context("run this from the anix checkout")?;
     nix::require(ui)?;
 
-    let nix = Nix::new(ui, &root, crate::probe::host(std::env::consts::OS));
+    let nix = Nix::new(ui, &root, crate::probe::host());
     let secrets = Secrets::new(&nix);
     let mut token = String::new();
     if ui.dry_run {

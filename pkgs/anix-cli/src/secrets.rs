@@ -767,7 +767,7 @@ impl<'a> Secrets<'a> {
         }
 
         let builder = builder_key()?;
-        if self.nix.host == "anix" && self.has("mac-builder-key") {
+        if self.nix.host != "amac" && self.has("mac-builder-key") {
             let stored = self.get("mac-builder-key").unwrap_or_default();
             let current = fs::read_to_string(&builder).unwrap_or_default();
             if stored.trim_end() != current.trim_end() {
@@ -848,7 +848,7 @@ impl<'a> Secrets<'a> {
     /// `local/host.toml`. macOS never needs it here: the app can log in
     /// through its GUI.
     fn tailscale_key_required(&self) -> Result<bool> {
-        if self.nix.host != "anix" {
+        if self.nix.host == "amac" {
             return Ok(false);
         }
         let flags = crate::host::HostFlags::load(self.nix.root)?;
@@ -1840,5 +1840,29 @@ mod tests {
                 assert!(!error.contains(bad.trim()), "{error}");
             }
         }
+    }
+
+    #[test]
+    fn both_linux_hosts_require_the_tailscale_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "anix-cli-host-semantics-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("local")).unwrap();
+        fs::write(dir.join("local/host.toml"), "tailscale = true\nrex = false\n").unwrap();
+        let ui = Ui::new(false, true);
+        for host in ["anix", "awsl"] {
+            let nix = Nix::new(&ui, &dir, host);
+            let secrets = Secrets::new(&nix);
+            assert!(secrets.tailscale_key_required().unwrap(), "{host}");
+        }
+        let nix = Nix::new(&ui, &dir, "amac");
+        let secrets = Secrets::new(&nix);
+        assert!(!secrets.tailscale_key_required().unwrap());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,7 +1,8 @@
 # Folded values for scripts/check.sh.
 #
-# One `nix eval` per tree evaluates all three configurations, so the gate does
-# not spawn a process per value. The caller passes the flake ref of the tree:
+# One `nix eval` per tree evaluates both Linux configurations and both Mac
+# configurations, so the gate does not spawn a process per value. The caller
+# passes the flake ref of the tree:
 # `import ./check-values.nix { root = "git+file:///abs/tree"; }`.
 #
 # Attributes that legitimately disappear when a flag is off (the Rex
@@ -64,40 +65,48 @@ let
     };
   };
 
-  anix = flake.nixosConfigurations.anix.config;
-  rex = anix.services.rex;
-  tailscale = anix.services.tailscale;
-in
-{
-  anix = {
-    hm = homeManager anix;
-    rex = {
-      enable = rex.enable;
-      socketPath = rex.socketPath or null;
-      socketMode = rex.socketMode or null;
-      user = rex.user or null;
-      group = rex.group or null;
-      rexConfig = rex.environment.REX_CONFIG or null;
-      allowAnonymous = rex.allowAnonymous or null;
-      tailnetAllowIdentified = rex.tailnetAllowIdentified or null;
+  linux = config:
+    let
+      rex = config.services.rex;
+      tailscale = config.services.tailscale;
+    in
+    {
+      hm = homeManager config;
+      rex = {
+        enable = rex.enable;
+        socketPath = rex.socketPath or null;
+        socketMode = rex.socketMode or null;
+        user = rex.user or null;
+        group = rex.group or null;
+        rexConfig = rex.environment.REX_CONFIG or null;
+        allowAnonymous = rex.allowAnonymous or null;
+        tailnetAllowIdentified = rex.tailnetAllowIdentified or null;
+        tailscale = {
+          authKeyFile = rex.tailscale.authKeyFile or null;
+          hostname = rex.tailscale.hostname or null;
+          allowTailnetMembers = rex.tailscale.allowTailnetMembers or null;
+        };
+      };
       tailscale = {
-        authKeyFile = rex.tailscale.authKeyFile or null;
-        hostname = rex.tailscale.hostname or null;
-        allowTailnetMembers = rex.tailscale.allowTailnetMembers or null;
+        enable = tailscale.enable;
+        authKeyFile = tailscale.authKeyFile or null;
+        extraUpFlags = tailscale.extraUpFlags or [ ];
+      };
+      sops = {
+        names = sopsNames config;
+        modes = sopsModes config;
+        owners = sopsOwners config;
       };
     };
-    tailscale = {
-      enable = tailscale.enable;
-      authKeyFile = tailscale.authKeyFile or null;
-      extraUpFlags = tailscale.extraUpFlags or [ ];
-    };
-    wsl.generateResolvConf = anix.wsl.wslConf.network.generateResolvConf or null;
-    resolvedDns = anix.services.resolved.settings.Resolve.DNS or null;
-    sops = {
-      names = sopsNames anix;
-      modes = sopsModes anix;
-      owners = sopsOwners anix;
-    };
+
+  anix = flake.nixosConfigurations.anix.config;
+  awsl = flake.nixosConfigurations.awsl.config;
+in
+{
+  anix = linux anix;
+  awsl = (linux awsl) // {
+    wsl.generateResolvConf = awsl.wsl.wslConf.network.generateResolvConf or null;
+    resolvedDns = awsl.services.resolved.settings.Resolve.DNS or null;
   };
 
   amac = darwin flake.darwinConfigurations.amac.config;

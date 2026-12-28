@@ -53,13 +53,14 @@ No "simply", "just", or "easy".
 | Page | Lines | Words |
 | --- | --- | --- |
 | `README.md` | 60 | 300 |
-| `install.md` | 70 | 450 |
+| `install.md` | 75 | 480 |
 | `operate.md` | 85 | 500 |
 | `herdr.md` | 75 | 450 |
 | `troubleshooting.md` | 115 | 660 |
 | `how-it-works.md` | 190 | 1350 |
 | `rex.md` | 160 | 1200 |
 | `blood.md` | 70 | 450 |
+| `bare-metal.md` | 82 | 800 |
 | `reference.md` | generated | - |
 
 `scripts/check.sh` enforces the ceilings. Change the numbers in

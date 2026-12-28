@@ -27,11 +27,7 @@ pub fn run(ui: &Ui, args: Args) -> Result<u8> {
 }
 
 fn host() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "amac"
-    } else {
-        "anix"
-    }
+    crate::probe::host()
 }
 
 fn checkout() -> Option<PathBuf> {
@@ -50,7 +46,8 @@ fn key(ui: &Ui) -> Result<u8> {
         return Ok(1);
     }
     let root = require_checkout()?;
-    let nix = Nix::new(ui, &root, host());
+    let host = host();
+    let nix = Nix::new(ui, &root, host);
     let secrets = Secrets::new(&nix);
     if ui.dry_run {
         ui.would("prompt for an Apify API token and store it as apify-api-key");
@@ -58,7 +55,7 @@ fn key(ui: &Ui) -> Result<u8> {
             ui.would("run the first or normal darwin-rebuild switch");
         } else {
             ui.would(&format!(
-                "run sudo nixos-rebuild switch --flake {}#anix",
+                "run sudo nixos-rebuild switch --flake {}#{host}",
                 nix.flake()
             ));
         }

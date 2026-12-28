@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Minimal tailscale CLI: a running host node named anix.
+# Minimal tailscale CLI: a running host node named awsl.
 set -u
 state=${ANIX_E2E_TAILSCALE_STATE:-}
 mode=${ANIX_E2E_TAILSCALE:-running}
@@ -12,18 +12,18 @@ counter=${ANIX_E2E_TAILSCALE_COUNTER:-${state:+$state.starting}}
 case "${1:-}" in
   status)
     if [[ " $* " != *" --json "* ]]; then
-      printf '100.64.0.1  anix  linux  -\n'
+      printf '100.64.0.1  awsl  linux  -\n'
       exit 0
     fi
     case "$mode" in
       needs-login)
         cat <<'JSON'
-{"BackendState":"NeedsLogin","MagicDNSSuffix":"","Self":{"HostName":"anix","DNSName":""},"Peer":{}}
+{"BackendState":"NeedsLogin","MagicDNSSuffix":"","Self":{"HostName":"awsl","DNSName":""},"Peer":{}}
 JSON
         ;;
       collision)
         cat <<'JSON'
-{"BackendState":"Running","MagicDNSSuffix":"tailnet.ts.net","Self":{"HostName":"anix","DNSName":"anix-1.tailnet.ts.net"},"Peer":{}}
+{"BackendState":"Running","MagicDNSSuffix":"tailnet.ts.net","Self":{"HostName":"awsl","DNSName":"awsl-1.tailnet.ts.net"},"Peer":{}}
 JSON
         ;;
       starting)
@@ -34,17 +34,17 @@ JSON
         if [[ -n $counter ]]; then printf '%s\n' "$count" >"$counter"; fi
         if (( count == 1 )); then
           cat <<'JSON'
-{"BackendState":"Starting","MagicDNSSuffix":"","Self":{"HostName":"anix","DNSName":""},"Peer":{}}
+{"BackendState":"Starting","MagicDNSSuffix":"","Self":{"HostName":"awsl","DNSName":""},"Peer":{}}
 JSON
         else
           cat <<'JSON'
-{"BackendState":"Running","MagicDNSSuffix":"tailnet.ts.net","Self":{"HostName":"anix","DNSName":"anix-1.tailnet.ts.net"},"Peer":{}}
+{"BackendState":"Running","MagicDNSSuffix":"tailnet.ts.net","Self":{"HostName":"awsl","DNSName":"awsl-1.tailnet.ts.net"},"Peer":{}}
 JSON
         fi
         ;;
       *)
         cat <<'JSON'
-{"BackendState":"Running","MagicDNSSuffix":"tailnet.ts.net","Self":{"HostName":"anix","DNSName":"anix.tailnet.ts.net"},"Peer":{}}
+{"BackendState":"Running","MagicDNSSuffix":"tailnet.ts.net","Self":{"HostName":"awsl","DNSName":"awsl.tailnet.ts.net"},"Peer":{}}
 JSON
         ;;
     esac

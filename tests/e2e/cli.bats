@@ -86,7 +86,7 @@ SH
   e2e_run_json "$ANIX_CLI" doctor --json
   [ "$status" -eq 0 ] || { echo "$output"; echo "$stderr" >&2; return 1; }
   jq -e '.ok == true and .exit_code == 0' <<<"$output" >/dev/null
-  jq -e '.facts.host == "anix"' <<<"$output" >/dev/null
+  jq -e '.facts.host == "awsl"' <<<"$output" >/dev/null
   jq -e '.facts.config | contains("local/anix.toml")' <<<"$output" >/dev/null
 }
 
@@ -147,7 +147,7 @@ SH
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   assert_contains "$output" "Rex"
   assert_contains "$output" "healthy"
-  assert_contains "$output" "rex-anix.tailnet.ts.net"
+  assert_contains "$output" "rex-awsl.tailnet.ts.net"
 }
 
 @test "rex status --json without a checkout still prints JSON" {
@@ -279,7 +279,7 @@ SH
   export ANIX_E2E_REQUIRE_WINDOWS_BEFORE_SWITCH=1
   run "$ANIX_CLI" tailscale enable --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  assert_contains "$output" "host Tailscale is up as anix"
+  assert_contains "$output" "host Tailscale is up as awsl"
   assert_file "$ANIX_E2E_WIN_ROOT/windows-action.ok"
   log="$ANIX_E2E_WIN_ROOT/Users/e2e/AppData/Local/Temp/anix/anix-install.log"
   assert_file "$log"
@@ -296,7 +296,7 @@ SH
   export ANIX_E2E_TAILSCALE_STATE=$fx/tailscale.state
   run "$ANIX_CLI" tailscale enable --yes
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  assert_contains "$output" "host Tailscale is up as anix"
+  assert_contains "$output" "host Tailscale is up as awsl"
 }
 
 @test "tailscale enable reports a failed up when the node stays logged out" {
@@ -332,8 +332,8 @@ SH
   export ANIX_E2E_TAILSCALE=collision
   run "$ANIX_CLI" tailscale status
   [ "$status" -eq 3 ] || { echo "$output"; return 1; }
-  assert_contains "$output" "expected anix"
-  assert_contains "$output" "anix-1.tailnet.ts.net"
+  assert_contains "$output" "expected awsl"
+  assert_contains "$output" "awsl-1.tailnet.ts.net"
 }
 
 @test "rex endpoint asks the human to enable Rex" {
@@ -404,7 +404,7 @@ SH
   run "$ANIX_CLI" rebuild
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   assert_file "$fx/tailscale.state.set"
-  grep -qxF -- 'set --hostname=anix --accept-dns=true --accept-routes=false' \
+  grep -qxF -- 'set --hostname=awsl --accept-dns=true --accept-routes=false' \
     "$fx/tailscale.state.set"
   [[ $output != *"Tailscale is up"* ]] || { echo "$output"; return 1; }
 
@@ -414,14 +414,14 @@ SH
   export ANIX_E2E_TAILSCALE_STATE=$fx/tailscale-json.state
   e2e_run_json "$ANIX_CLI" rebuild --json
   [ "$status" -eq 0 ] || { echo "$output"; echo "$stderr" >&2; return 1; }
-  jq -e '.ok == true and .host == "anix" and .dry_run == false' <<<"$output" >/dev/null
+  jq -e '.ok == true and .host == "awsl" and .dry_run == false' <<<"$output" >/dev/null
   [[ $output != *"host Tailscale"* ]] || { echo "$output"; return 1; }
   # The PowerShell stub narrates on stdout like install.ps1. Under --json that
   # stream must land on stderr, so stdout stays one object.
   assert_contains "$stderr" "==> using the staged Tailscale key"
   [[ $stderr != *"Tailscale is up"* ]] || { echo "$stderr"; return 1; }
   assert_file "$fx/tailscale-json.state.set"
-  grep -qxF -- 'set --hostname=anix --accept-dns=true --accept-routes=false' \
+  grep -qxF -- 'set --hostname=awsl --accept-dns=true --accept-routes=false' \
     "$fx/tailscale-json.state.set"
 }
 
@@ -438,7 +438,7 @@ SH
   assert_file "$ANIX_E2E_TAILSCALE_COUNTER"
   [ "$(cat "$ANIX_E2E_TAILSCALE_COUNTER")" = "2" ]
   assert_file "$fx/tailscale.state.set"
-  grep -qxF -- 'set --hostname=anix --accept-dns=true --accept-routes=false' \
+  grep -qxF -- 'set --hostname=awsl --accept-dns=true --accept-routes=false' \
     "$fx/tailscale.state.set"
   [[ $output != *"Tailscale is up"* ]] || { echo "$output"; return 1; }
 }
@@ -548,7 +548,7 @@ SH
 
   e2e_run_json "$ANIX_CLI" rebuild --json
   [ "$status" -eq 1 ] || { echo "$output"; echo "$stderr" >&2; return 1; }
-  jq -e '.ok == false and .exit_code == 1 and .host == "anix"' <<<"$output" >/dev/null
+  jq -e '.ok == false and .exit_code == 1 and .host == "awsl"' <<<"$output" >/dev/null
   assert_contains "$stderr" "rebuild failed"
   assert_contains "$stderr" "error: the e2e switch failed"
   assert_contains "$stderr" "full log:"
@@ -600,7 +600,7 @@ SH
   e2e_run_split "$ANIX_CLI" tailscale status
   [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
   plain=$output
-  assert_contains "$plain" "anix.tailnet.ts.net"
+  assert_contains "$plain" "awsl.tailnet.ts.net"
 
   e2e_run_split "$ANIX_CLI" tailscale status -q
   [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
@@ -624,7 +624,7 @@ SH
   e2e_run_split "$ANIX_CLI" rex status -q
   [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
   assert_contains "$output" "healthy"
-  assert_contains "$output" "rex-anix.tailnet.ts.net"
+  assert_contains "$output" "rex-awsl.tailnet.ts.net"
 }
 
 @test "rex doctor -q still prints the check report" {
@@ -666,7 +666,7 @@ SH
   export ANIX_REX_BIN=$ANIX_E2E_STUBS/rex
   e2e_run_split "$ANIX_CLI" rex endpoint -q
   [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
-  assert_contains "$output" "Rex endpoint: https://rex-anix.tailnet.ts.net"
+  assert_contains "$output" "Rex endpoint: https://rex-awsl.tailnet.ts.net"
 }
 
 @test "NO_COLOR overrides CLICOLOR_FORCE" {

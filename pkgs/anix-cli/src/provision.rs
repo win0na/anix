@@ -48,7 +48,7 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
         ui.note(&describe(&cfg));
         ui.would(&format!("write {}", config::CONFIG_RELATIVE));
         ui.would(
-            "run install -d -m 700 /var/lib/anix-tmp && install -d -m 755 /var/lib/anix-build && TMPDIR=/var/lib/anix-tmp nixos-rebuild boot --flake path:<checkout>#anix --option build-dir /var/lib/anix-build",
+            "run install -d -m 700 /var/lib/anix-tmp && install -d -m 755 /var/lib/anix-build && TMPDIR=/var/lib/anix-tmp nixos-rebuild boot --flake path:<checkout>#awsl --option build-dir /var/lib/anix-build",
         );
         return Ok(0);
     };
@@ -70,7 +70,7 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
             )),
         }
         ui.would(&format!(
-            "run install -d -m 700 /var/lib/anix-tmp && install -d -m 755 /var/lib/anix-build && TMPDIR=/var/lib/anix-tmp nixos-rebuild boot --flake path:{}#anix --option build-dir /var/lib/anix-build",
+            "run install -d -m 700 /var/lib/anix-tmp && install -d -m 755 /var/lib/anix-build && TMPDIR=/var/lib/anix-tmp nixos-rebuild boot --flake path:{}#awsl --option build-dir /var/lib/anix-build",
             root.display()
         ));
         return Ok(0);
@@ -99,7 +99,7 @@ pub fn run(ui: &Ui, raw: &str) -> Result<u8> {
     } else {
         "nixos-rebuild"
     };
-    let flake = format!("path:{}#anix", root.display());
+    let flake = format!("path:{}#awsl", root.display());
     // `/tmp` is a tmpfs and a from-source NixOS build (herdr/vscode/
     // home-manager) fills it, which shows up as SIGBUS or EIO.
     // `/var/lib/anix-build` and `/var/lib/anix-tmp` are on the root disk, and

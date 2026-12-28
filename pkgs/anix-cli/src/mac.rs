@@ -326,7 +326,7 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     }
 
     nix::require(ui)?;
-    let nix = Nix::new(ui, &root, "anix");
+    let nix = Nix::new(ui, &root, crate::probe::host());
     let secrets = Secrets::new(&nix);
     let remote = Remote::new(ui, &config.mac_host, &config.amac)?;
 

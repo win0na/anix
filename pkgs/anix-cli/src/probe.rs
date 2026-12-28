@@ -146,13 +146,20 @@ fn nix_os(os: &str) -> &str {
     }
 }
 
-/// The machine this host is configured to be.
-pub fn host(os: &str) -> &'static str {
+/// The host a platform/OS pair is configured to be. Pure, for tests.
+pub fn host_name(os: &str, wsl: bool) -> &'static str {
     if os == "macos" {
         "amac"
+    } else if wsl {
+        "awsl"
     } else {
         "anix"
     }
+}
+
+/// The machine this host is configured to be.
+pub fn host() -> &'static str {
+    host_name(std::env::consts::OS, is_wsl())
 }
 
 pub fn facts(loaded: &Loaded) -> Facts {
@@ -161,7 +168,7 @@ pub fn facts(loaded: &Loaded) -> Facts {
         os,
         arch: std::env::consts::ARCH,
         system: system(),
-        host: host(os),
+        host: host(),
         hostname: hostname(),
         user: config::current_user(),
         wsl: is_wsl(),
@@ -262,8 +269,10 @@ mod tests {
 
     #[test]
     fn picks_the_configured_host() {
-        assert_eq!(host("linux"), "anix");
-        assert_eq!(host("macos"), "amac");
+        assert_eq!(host_name("linux", false), "anix");
+        assert_eq!(host_name("linux", true), "awsl");
+        assert_eq!(host_name("macos", false), "amac");
+        assert_eq!(host_name("macos", true), "amac");
     }
 
     #[test]

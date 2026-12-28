@@ -209,4 +209,13 @@ mod tests {
         let nix = Nix::new(&ui, Path::new("/tmp/repo"), "amac");
         assert_eq!(nix.input(), "nixpkgs-2605");
     }
+
+    #[test]
+    fn both_linux_hosts_use_unstable() {
+        let ui = Ui::new(true, true);
+        let anix = Nix::new(&ui, Path::new("/tmp/repo"), "anix");
+        let awsl = Nix::new(&ui, Path::new("/tmp/repo"), "awsl");
+        assert_eq!(anix.input(), "nixpkgs");
+        assert_eq!(awsl.input(), "nixpkgs");
+    }
 }
