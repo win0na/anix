@@ -1,9 +1,9 @@
 //! Bounded child-process execution for external image converters.
 //!
 //! Every command runs in its own process group with a cleared environment, a
-//! wall-clock deadline, optional RLIMIT_FSIZE/RLIMIT_CPU/RLIMIT_AS, bounded
-//! stdout and stderr capture, and a process-group SIGKILL on timeout or
-//! output overflow.
+//! wall-clock deadline, optional RLIMIT_FSIZE/RLIMIT_CPU/RLIMIT_AS on Linux,
+//! bounded stdout and stderr capture, and a process-group SIGKILL on timeout
+//! or output overflow.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -63,6 +63,7 @@ pub(crate) struct CommandSpec {
     pub fsize_limit: Option<u64>,
     pub cpu_limit_secs: Option<u64>,
     /// Hard address-space limit in bytes (`RLIMIT_AS`), set cur and max.
+    /// Applied on Linux only; macOS `setrlimit(RLIMIT_AS)` returns EINVAL.
     pub memory_limit: Option<u64>,
 }
 
@@ -137,6 +138,7 @@ pub(crate) fn run_process(spec: CommandSpec) -> Result<CommandOutput, ExecError>
                         return Err(std::io::Error::last_os_error());
                     }
                 }
+                #[cfg(target_os = "linux")]
                 if let Some(limit) = memory {
                     let lim = libc::rlimit {
                         rlim_cur: limit as libc::rlim_t,

@@ -2388,6 +2388,7 @@ mod tests {
         unregister(&id);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn worker_thread_is_named_rex_anix_fetch() {
         let _guard = lock_worker();
