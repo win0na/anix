@@ -146,10 +146,14 @@ in
           /bin/rm -f -- "$macports_link"
       done
       for macports_cellar in "$macports_prefix"/Cellar/*; do
-        [ -d "$macports_cellar" ] && [ ! -L "$macports_cellar" ] || continue
+        if [ ! -d "$macports_cellar" ] || [ -L "$macports_cellar" ]; then
+          continue
+        fi
         macports_name=''${macports_cellar##*/}
         for macports_version_dir in "$macports_cellar"/*; do
-          [ -d "$macports_version_dir" ] && [ ! -L "$macports_version_dir" ] || continue
+          if [ ! -d "$macports_version_dir" ] || [ -L "$macports_version_dir" ]; then
+            continue
+          fi
           macports_version=''${macports_version_dir##*/}
           if ! /usr/bin/awk -v n="$macports_name" -v v="$macports_version" \
             '$1 == n && $2 == v { found = 1 } END { exit !found }' "$macports_map"; then
