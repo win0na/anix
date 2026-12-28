@@ -107,6 +107,10 @@
                         }
                         Err(_) => break,
                     };
+                    // The listener is nonblocking; accept can inherit that on
+                    // macOS, so reading would race the client's request and
+                    // close the socket before it arrives.
+                    stream.set_nonblocking(false).unwrap();
                     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                     let mut request = Vec::new();
                     let mut buf = [0u8; 512];
