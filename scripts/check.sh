@@ -12,7 +12,7 @@ Validate the repository without installing anything:
     exists
   - run bash -n on the shell files in scripts/ (skipping .nix and .ps1) and .github/scripts/
   - run bash -n on the E2E helper and stubs
-  - run shellcheck on the shell files in scripts/ and .github/scripts/ from PATH or nixpkgs
+  - run shellcheck on the shell files in scripts/ and .github/scripts/ from pinned nixpkgs
   - run bash -n and shellcheck on install.sh and installer/*.sh
   - parse install.ps1, installer/windows/stage.ps1, and .github/scripts/*.ps1 with pwsh
   - run the brew-shim Rust tests
@@ -113,6 +113,17 @@ tool_nixpkgs=nixpkgs
 if [[ $(uname -s) == Darwin ]]; then
   tool_nixpkgs=nixpkgs-2605
 fi
+
+shellcheck_path=""
+shellcheck_cmd() {
+  if [[ -z $shellcheck_path ]]; then
+    local out
+    out=$(nix "${nix_flags[@]}" build --no-link --print-out-paths --inputs-from "$repo_root" "${tool_nixpkgs}#shellcheck^bin") ||
+      fail "could not resolve shellcheck from $tool_nixpkgs"
+    shellcheck_path="$out/bin/shellcheck"
+  fi
+  "$shellcheck_path" "$@"
+}
 
 run_docs_checks() {
   echo "==> docs/reference.md command block"
@@ -791,12 +802,7 @@ check_fragment() {
   jq_cli -er --arg k "$key" ".[\$k].$field" "$values" >>"$file" ||
     fail "could not evaluate the $name activation fragment"
   bash_syntax_check "$file" || fail "syntax error in the $name activation fragment"
-  if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck -s bash "$file" || fail "shellcheck failed for the $name activation fragment"
-  else
-    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#shellcheck" -c \
-      shellcheck -s bash "$file" || fail "shellcheck failed for the $name activation fragment"
-  fi
+  shellcheck_cmd -s bash "$file" || fail "shellcheck failed for the $name activation fragment"
 }
 
 # Run the generated Rex.app install block, not just its text. The first mkdir
@@ -959,32 +965,16 @@ else
 fi
 
 echo "==> shellcheck home/default/rootshell/xdg-open"
-if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck "$repo_root/home/default/rootshell/xdg-open" || fail "shellcheck failed for home/default/rootshell/xdg-open"
-else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#shellcheck" -c \
-    shellcheck "$repo_root/home/default/rootshell/xdg-open" ||
-    fail "shellcheck failed for home/default/rootshell/xdg-open"
-fi
+shellcheck_cmd "$repo_root/home/default/rootshell/xdg-open" || fail "shellcheck failed for home/default/rootshell/xdg-open"
 
 echo "==> shellcheck scripts/*"
 while IFS= read -r -d '' file; do
-  if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck "$file" || fail "shellcheck failed for ${file#"$repo_root"/}"
-  else
-    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#shellcheck" -c shellcheck "$file" ||
-      fail "shellcheck failed for ${file#"$repo_root"/}"
-  fi
+  shellcheck_cmd "$file" || fail "shellcheck failed for ${file#"$repo_root"/}"
 done < <(find "$repo_root/scripts" -maxdepth 2 -type f ! -name '*.ps1' ! -name '*.nix' -print0)
 
 echo "==> shellcheck .github/scripts"
 while IFS= read -r -d '' file; do
-  if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck "$file" || fail "shellcheck failed for ${file#"$repo_root"/}"
-  else
-    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#shellcheck" -c shellcheck "$file" ||
-      fail "shellcheck failed for ${file#"$repo_root"/}"
-  fi
+  shellcheck_cmd "$file" || fail "shellcheck failed for ${file#"$repo_root"/}"
 done < <(find "$repo_root/.github/scripts" -type f -name '*.sh' -print0)
 
 echo "==> bash -n install.sh and installer/*.sh"
@@ -995,12 +985,7 @@ done
 
 echo "==> shellcheck install.sh and installer/*.sh"
 for file in "$repo_root/install.sh" "$repo_root/installer/install.sh" "$repo_root/installer/stage.sh"; do
-  if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck "$file" || fail "shellcheck failed for ${file#"$repo_root"/}"
-  else
-    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#shellcheck" -c \
-      shellcheck "$file" || fail "shellcheck failed for ${file#"$repo_root"/}"
-  fi
+  shellcheck_cmd "$file" || fail "shellcheck failed for ${file#"$repo_root"/}"
 done
 
 echo "==> pwsh parse install.ps1, installer/windows/stage.ps1, and .github/scripts/*.ps1"
