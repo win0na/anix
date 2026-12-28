@@ -1,0 +1,10 @@
+name: wait-nixos-install
+description: Wait for the NixOS install status to report completion
+
+runs:
+  using: composite
+  steps:
+    - name: Wait for the install inside NixOS
+      shell: pwsh
+      timeout-minutes: 65
+      run: '& "$env:GITHUB_WORKSPACE/.github/scripts/wait-nixos-install.ps1"'

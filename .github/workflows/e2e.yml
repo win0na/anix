@@ -1,544 +1,211 @@
-name: e2e
+name: E2E
 
+# Nightly and manual real-OS suite. Pull requests run the stub suite in CI.
 on:
-  pull_request:
-  push:
-    branches: [main]
   schedule:
     - cron: "0 6 * * *"
   workflow_dispatch:
+    inputs:
+      wsl_ubuntu_install:
+        description: Run the Ubuntu-WSL install lane
+        type: boolean
+        default: true
+      wsl_ubuntu_ssh:
+        description: Run the Ubuntu-WSL SSH install lane
+        type: boolean
+        default: true
+      wsl_nixos_install:
+        description: Run the NixOS-WSL install lane
+        type: boolean
+        default: true
+      wsl_nixos_ssh:
+        description: Run the NixOS-WSL SSH install lane
+        type: boolean
+        default: true
+      windows_tailscale_key:
+        description: Run the Windows Tailscale key lane
+        type: boolean
+        default: true
+      macos_check:
+        description: Run the macOS check lane
+        type: boolean
+        default: true
+      macos_install:
+        description: Run the macOS install lane
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
 
 concurrency:
   group: e2e-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 jobs:
-  install:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - uses: cachix/install-nix-action@v31
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-            extra-substituters = https://${{ vars.CACHIX_CACHE || 'anix' }}.cachix.org
-            extra-trusted-public-keys = ${{ vars.CACHIX_PUBLIC_KEY || 'anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k=' }}
-      - name: Install pipeline against a stubbed Windows/WSL/Mac boundary
-        run: ./tests/e2e/run.sh tests/e2e/*.bats --print-output-on-failure
-
-  ubuntu:
-    # Every pull request runs a fresh Ubuntu-WSL import: install.sh starts in
-    # the Ubuntu console, imports NixOS, and copies the projects across. What
-    # the stubs only approximate is covered here: the real Ubuntu distro, the
-    # inner NixOS-WSL import, and the install's interop extra. The SSH lanes
-    # stay schedule-only.
-    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+  wsl-ubuntu-install:
+    # Fresh Ubuntu-WSL import through the Ubuntu console, project copy, and
+    # interop settings.
+    if: github.event_name == 'schedule' || inputs.wsl_ubuntu_install == true
     runs-on: windows-2025
-    # The post-install wait can add 60 minutes to the inner NixOS build.
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v5
-      - name: Raise the WSL2 build limits
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $path = Join-Path $env:USERPROFILE '.wslconfig'
-          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB', 'networkingMode=nat', 'dnsTunneling=true') | Set-Content -LiteralPath $path -Encoding ascii
-          wsl --shutdown
-          if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
-      - name: Put WSL data on the large drive
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path 'D:\anix' | Out-Null
-          New-Item -ItemType Directory -Force -Path 'D:\anix-temp' | Out-Null
-          $local = Join-Path $env:LOCALAPPDATA 'anix'
-          if (-not (Test-Path -LiteralPath $local)) {
-            New-Item -ItemType Junction -Path $local -Target 'D:\anix' | Out-Null
-          }
-          "TEMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "TMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Get-PSDrive -Name C,D | Format-Table Name,Used,Free
-      - uses: ./.github/actions/ubuntu-wsl
-      - name: Seed a project for the copy
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          wsl -d Ubuntu -u winona --exec bash -lc 'mkdir -p ~/src/ci-proj && echo ok > ~/src/ci-proj/marker'
-          if ($LASTEXITCODE -ne 0) { throw "could not seed the Ubuntu project" }
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/windows-wsl-env
+      - uses: $/.github/actions/ubuntu-wsl
       - name: Install from the Ubuntu console
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $inner = @'
-          set -euo pipefail
-          curl -fsSL --retry 5 --retry-delay 2 "https://raw.githubusercontent.com/win0na/anix/__SHA__/install.sh" -o /tmp/install.sh
-          # The outer CLI passes this to the install it starts in NixOS, so the
-          # inner `nix run` also builds the tested revision, not main.
-          export ANIX_FLAKE='github:win0na/anix/__SHA__#anix'
-          exec bash /tmp/install.sh --yes --no-mac --no-tailscale
-          '@
-          $inner = $inner.Replace('__SHA__', $env:GITHUB_SHA)
-          # A Windows here-string keeps CRLF; bash rejects the CR before set -e.
-          $inner = $inner -replace "`r`n", "`n" -replace "`r", "`n"
-          $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($inner))
-          # --yes takes every default, so the console needs no prompt answers.
-          wsl -d Ubuntu -u winona --exec bash -lc "echo $encoded | base64 -d > /tmp/anix-step.sh && exec bash /tmp/anix-step.sh"
-          if ($LASTEXITCODE -ne 0) { throw "the console install failed with $LASTEXITCODE" }
-      - name: Wait for the install inside NixOS
-        shell: pwsh
-        timeout-minutes: 65
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $status = '/home/winona/.config/anix/install.status'
-          $deadline = (Get-Date).AddMinutes(60)
-          # The tmux session starts the install detached and returns at once;
-          # only a numeric install.status proves the inner run finished, so the
-          # pre-tmux `started` marker must not end the wait.
-          $code = $null
-          while ((Get-Date) -lt $deadline) {
-            $text = (wsl -d NixOS -u winona -- cat $status 2>$null | Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $text -match '^\d+$') { $code = $text; break }
-            Start-Sleep -Seconds 30
-          }
-          if ($null -eq $code) {
-            wsl -d NixOS -u winona --exec bash -lc 'tmux capture-pane -p -t anix-install 2>/dev/null || echo "no anix-install pane left to capture"'
-            throw "the install inside NixOS wrote no finished install.status within 60 minutes"
-          }
-          if ($code -ne '0') {
-            wsl -d NixOS -u winona --exec bash -lc 'tmux capture-pane -p -t anix-install 2>/dev/null || echo "no anix-install pane left to capture"'
-            throw "the install inside NixOS failed with status $code"
-          }
-          Write-Host "the install inside NixOS finished with status $code"
-      - name: Check the imported distro
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && test -f ~/src/ci-proj/marker && test "$(cat ~/.config/anix/install.status)" = 0'
-          if ($LASTEXITCODE -ne 0) { throw "the fresh install did not reach the NixOS distro" }
-      - name: Assert the interop settings
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # The inner install's `anix install` runs install.ps1 -Action Interop,
-          # which rewrites [interop]. The CLI's `wsl --shutdown` note is
-          # best-effort (printed on InteropOutcome::Changed, silent on exit 3),
-          # so the rewritten file is the durable assertion here; the PS1
-          # guidance has its own test.
-          $path = Join-Path $env:USERPROFILE '.wslconfig'
-          if (-not (Test-Path -LiteralPath $path)) { throw "$path is missing after the install" }
-          $wslconfig = Get-Content -LiteralPath $path -Raw
-          # Set-Interop writes CRLF; `$` lands after the `\r` in .NET, so allow it.
-          if ($wslconfig -notmatch '(?m)^\[interop\]\r?$') {
-            throw "$path has no [interop] section"
-          }
-          if ($wslconfig -notmatch '(?m)^appendWindowsPath=false\r?$') {
-            throw "$path does not set appendWindowsPath=false"
-          }
+        run: '& "$env:GITHUB_WORKSPACE/.github/scripts/wsl-ubuntu-install.ps1"'
+      - uses: $/.github/actions/wait-nixos-install
+      - uses: $/.github/actions/assert-wsl-install
+        with:
+          distro: "true"
+          project-marker: "true"
+          interop: "true"
       - name: Show the WSL state on failure
         if: failure()
         continue-on-error: true
         shell: pwsh
-        run: |
-          Get-PSDrive -Name C,D -ErrorAction SilentlyContinue | Format-Table Name,Used,Free
-          wsl -d NixOS -u root --exec bash -lc 'df -h / /nix/store /tmp; free -h; dmesg | tail -60; du -sh /nix/store 2>/dev/null'
+        run: '& "$env:GITHUB_WORKSPACE/.github/scripts/show-wsl-state.ps1"'
 
-  ubuntu-ssh:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+  wsl-ubuntu-ssh:
+    # Ubuntu-WSL install over SSH without a pty.
+    if: github.event_name == 'schedule' || inputs.wsl_ubuntu_ssh == true
     runs-on: windows-2025
-    # The post-install wait can add 60 minutes to the inner NixOS build.
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v5
-      - name: Raise the WSL2 build limits
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $path = Join-Path $env:USERPROFILE '.wslconfig'
-          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB', 'networkingMode=nat', 'dnsTunneling=true') | Set-Content -LiteralPath $path -Encoding ascii
-          wsl --shutdown
-          if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
-      - name: Put WSL data on the large drive
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path 'D:\anix' | Out-Null
-          New-Item -ItemType Directory -Force -Path 'D:\anix-temp' | Out-Null
-          $local = Join-Path $env:LOCALAPPDATA 'anix'
-          if (-not (Test-Path -LiteralPath $local)) {
-            New-Item -ItemType Junction -Path $local -Target 'D:\anix' | Out-Null
-          }
-          "TEMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "TMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Get-PSDrive -Name C,D | Format-Table Name,Used,Free
-      - uses: ./.github/actions/ubuntu-wsl
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/windows-wsl-env
+      - uses: $/.github/actions/ubuntu-wsl
       - name: Install over SSH without a pty
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $sha = $env:GITHUB_SHA
-          # Check out the tested revision, not main: install.sh and the
-          # `path:` flake below both read this checkout.
-          wsl -d Ubuntu -u winona --exec bash -lc "mkdir -p ~/.config && git init -q ~/.config/anix && git -C ~/.config/anix remote add origin https://github.com/win0na/anix.git && git -C ~/.config/anix fetch -q --depth 1 origin $sha && git -C ~/.config/anix checkout -q FETCH_HEAD"
-          if ($LASTEXITCODE -ne 0) { throw "git checkout $sha in the Ubuntu distro failed" }
-          $inner = @'
-          set -euo pipefail
-          mkdir -p /run/sshd
-          /usr/sbin/sshd
-          sleep 2
-          su - winona -c "cd ~/.config/anix && ssh -o StrictHostKeyChecking=no -o BatchMode=yes -i ~/.ssh/id_ed25519 localhost 'export PATH=/mnt/c/Windows/System32:/mnt/c/Windows/System32/WindowsPowerShell/v1.0:\$PATH; cd ~/.config/anix && export ANIX_FLAKE=path:\$HOME/.config/anix#anix && export WSL_DISTRO_NAME=Ubuntu; exec ./install.sh --yes'"
-          '@
-          # A Windows here-string keeps CRLF; bash rejects the CR before set -e.
-          $inner = $inner -replace "`r`n", "`n" -replace "`r", "`n"
-          $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($inner))
-          wsl -d Ubuntu -u root --exec bash -lc "echo $encoded | base64 -d > /tmp/anix-step.sh && exec bash /tmp/anix-step.sh"
-          if ($LASTEXITCODE -ne 0) { throw "the SSH install failed with $LASTEXITCODE" }
-      - name: Wait for the install inside NixOS
-        shell: pwsh
-        timeout-minutes: 65
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $status = '/home/winona/.config/anix/install.status'
-          $deadline = (Get-Date).AddMinutes(60)
-          # The tmux session starts the install detached and returns at once;
-          # only a numeric install.status proves the inner run finished, so the
-          # pre-tmux `started` marker must not end the wait.
-          $code = $null
-          while ((Get-Date) -lt $deadline) {
-            $text = (wsl -d NixOS -u winona -- cat $status 2>$null | Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $text -match '^\d+$') { $code = $text; break }
-            Start-Sleep -Seconds 30
-          }
-          if ($null -eq $code) {
-            wsl -d NixOS -u winona --exec bash -lc 'tmux capture-pane -p -t anix-install 2>/dev/null || echo "no anix-install pane left to capture"'
-            throw "the install inside NixOS wrote no finished install.status within 60 minutes"
-          }
-          if ($code -ne '0') {
-            wsl -d NixOS -u winona --exec bash -lc 'tmux capture-pane -p -t anix-install 2>/dev/null || echo "no anix-install pane left to capture"'
-            throw "the install inside NixOS failed with status $code"
-          }
-          Write-Host "the install inside NixOS finished with status $code"
-      - name: Check the imported distro
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          wsl -d NixOS -u winona --exec bash -lc 'test -f ~/.config/anix/local/anix.toml && test -s ~/.ssh/authorized_keys && test "$(cat ~/.config/anix/install.status)" = 0'
-          if ($LASTEXITCODE -ne 0) { throw "the fresh install did not reach the NixOS distro" }
+        run: '& "$env:GITHUB_WORKSPACE/.github/scripts/wsl-ubuntu-ssh-install.ps1"'
+      - uses: $/.github/actions/wait-nixos-install
+      - uses: $/.github/actions/assert-wsl-install
+        with:
+          distro: "true"
       - name: Show the WSL state on failure
         if: failure()
         continue-on-error: true
         shell: pwsh
-        run: |
-          Get-PSDrive -Name C,D -ErrorAction SilentlyContinue | Format-Table Name,Used,Free
-          wsl -d NixOS -u root --exec bash -lc 'df -h / /nix/store /tmp; free -h; dmesg | tail -60; du -sh /nix/store 2>/dev/null'
+        run: '& "$env:GITHUB_WORKSPACE/.github/scripts/show-wsl-state.ps1"'
 
-  macos:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - uses: cachix/install-nix-action@v31
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-            extra-substituters = https://${{ vars.CACHIX_CACHE || 'anix' }}.cachix.org
-            extra-trusted-public-keys = ${{ vars.CACHIX_PUBLIC_KEY || 'anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k=' }}
-      - name: Create a throwaway age key
-        run: |
-          mkdir -p "$HOME/.config/sops/age"
-          nix shell nixpkgs#age -c age-keygen -o "$HOME/.config/sops/age/keys.txt"
-          chmod 600 "$HOME/.config/sops/age/keys.txt"
-      - name: Check this revision on macOS
-        working-directory: ${{ github.workspace }}
-        run: ./scripts/check.sh
-      - name: Run the macOS install path
-        working-directory: ${{ github.workspace }}
-        run: ANIX_FLAKE="path:${{ github.workspace }}#anix" ./install.sh --dry-run --yes
-      - name: Rerun the macOS install path
-        working-directory: ${{ github.workspace }}
-        run: |
-          # A dry run writes nothing, so a second one must be a clean rerun: the
-          # same exit code and no local/anix.toml, hook, or checkout change. A
-          # configured host is what proves the state-preserving rerun, and this
-          # job starts from a bare checkout.
-          ANIX_FLAKE="path:${{ github.workspace }}#anix" ./install.sh --dry-run --yes
-          git diff --quiet
-          test -z "$(git status --porcelain)"
-          test ! -e local/anix.toml
-      - name: Check the CLI on macOS
-        run: |
-          set +e
-          nix run .#anix -- doctor --json > "$RUNNER_TEMP/doctor.json"
-          code=$?
-          set -e
-          # A bare checkout has no local/secrets, which doctor reports as a
-          # human step (exit 3), not a failure. Fail only on a failed check.
-          if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then
-            cat "$RUNNER_TEMP/doctor.json"
-            exit "$code"
-          fi
-          jq -e 'all(.checks[]; .status != "fail")' "$RUNNER_TEMP/doctor.json" >/dev/null
-          jq -r '.checks[] | "\(.status)\t\(.id)\t\(.summary)"' "$RUNNER_TEMP/doctor.json"
-      - name: Adapter self-test
-        run: nix run .#anix -- apw self-test
-
-  windows:
-    # The only job that runs install.ps1's fresh import on every pull request.
-    # The `ubuntu` job also runs on PRs (the fresh Ubuntu-WSL import); the SSH
-    # lanes stay on schedule/dispatch to keep the cost bounded.
-    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+  wsl-nixos-install:
+    # Fresh NixOS-WSL import from an elevated Windows console, then a
+    # state-preserving rerun.
+    if: github.event_name == 'schedule' || inputs.wsl_nixos_install == true
     runs-on: windows-2025
     timeout-minutes: 240
     steps:
-      - uses: actions/checkout@v5
-      - name: Raise the WSL2 build limits
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $path = Join-Path $env:USERPROFILE '.wslconfig'
-          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB', 'networkingMode=nat', 'dnsTunneling=true') | Set-Content -LiteralPath $path -Encoding ascii
-          wsl --shutdown
-          if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
-      - name: Put WSL data on the large drive
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path 'D:\anix' | Out-Null
-          New-Item -ItemType Directory -Force -Path 'D:\anix-temp' | Out-Null
-          $local = Join-Path $env:LOCALAPPDATA 'anix'
-          if (-not (Test-Path -LiteralPath $local)) {
-            New-Item -ItemType Junction -Path $local -Target 'D:\anix' | Out-Null
-          }
-          "TEMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "TMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Get-PSDrive -Name C,D | Format-Table Name,Used,Free
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/windows-wsl-env
       - name: Import the NixOS image without a user
         shell: pwsh
         env:
           ANIX_FLAKE: "github:win0na/anix/${{ github.sha }}#anix"
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $flake = "github:win0na/anix/$env:GITHUB_SHA#anix"
-          # The same destination the CLI uses, so the Install step reuses it.
-          $destination = Join-Path $env:LOCALAPPDATA 'anix\NixOS'
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Import -Distro NixOS -Destination $destination -Yes -Flake $flake
-          if ($LASTEXITCODE -ne 0) { throw "the image import failed with $LASTEXITCODE" }
+        run: '& "$env:GITHUB_WORKSPACE/.github/scripts/import-nixos-image.ps1"'
       - name: Install from an elevated console
         shell: pwsh
         env:
           ANIX_FLAKE: "github:win0na/anix/${{ github.sha }}#anix"
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-          if (-not $admin) { throw "the runner is not elevated; the console job needs an administrator token" }
-          $flake = "github:win0na/anix/$env:GITHUB_SHA#anix"
-          # Reuse the imported distro: it has no user yet, so the install must
-          # provision winona instead of assuming a previous run did.
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Install -Distro NixOS -User winona -Yes -NoMac -NoTailscale -Flake $flake
-          if ($LASTEXITCODE -ne 0) { throw "the console install failed with $LASTEXITCODE" }
-      - name: Assert the Windows extras
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $task = Get-ScheduledTask -TaskName 'anix-wsl' -ErrorAction SilentlyContinue
-          if (-not $task) { throw "the anix-wsl logon task is missing" }
-          if ([string]$task.Principal.RunLevel -ne 'Highest') { throw "the anix-wsl logon task is not elevated" }
-          if ($task.State -eq 'Disabled') { throw "the anix-wsl logon task is disabled" }
-          if (-not (Get-NetFirewallHyperVRule -Name 'WSL-nfsd-2049' -ErrorAction SilentlyContinue)) {
-            throw "the WSL-nfsd-2049 firewall rule is missing"
-          }
-          wsl -d NixOS -u winona -- test -s /home/winona/.ssh/authorized_keys
-          if ($LASTEXITCODE -ne 0) { throw "winona's authorized_keys is missing" }
-          $wslconfig = Get-Content (Join-Path $env:USERPROFILE '.wslconfig') -Raw
-          if ($wslconfig -notmatch 'appendWindowsPath=false') {
-            throw ".wslconfig does not set appendWindowsPath=false"
-          }
-      - name: Check the installed host
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && timeout --kill-after=10s 3600s ./scripts/check.sh'
-          if ($LASTEXITCODE -ne 0) { throw "check.sh failed in the new distro with $LASTEXITCODE" }
+        run: '& "$env:GITHUB_WORKSPACE/.github/scripts/wsl-nixos-install.ps1"'
+      - uses: $/.github/actions/assert-wsl-install
+        with:
+          windows-extras: "true"
+          host-check: "true"
       - name: Rerun the install on the provisioned host
         shell: pwsh
         timeout-minutes: 45
         env:
           ANIX_FLAKE: "github:win0na/anix/${{ github.sha }}#anix"
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $flake = "github:win0na/anix/$env:GITHUB_SHA#anix"
-          $config = '/home/winona/.config/anix/local/anix.toml'
-          $before = (wsl -d NixOS -u winona -- sha256sum $config | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or -not $before) { throw "could not hash $config before the rerun" }
-          # docs/operate.md makes a rerun the update path, so the same command
-          # must succeed on a provisioned distro and leave the config alone.
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Install -Distro NixOS -User winona -Yes -NoMac -NoTailscale -Flake $flake
-          if ($LASTEXITCODE -ne 0) { throw "the install rerun failed with $LASTEXITCODE" }
-          $after = (wsl -d NixOS -u winona -- sha256sum $config | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or -not $after) { throw "could not hash $config after the rerun" }
-          if ($before -ne $after) { throw "the install rerun changed $config" }
+        run: '& "$env:GITHUB_WORKSPACE/.github/scripts/wsl-nixos-rerun.ps1"'
       - name: Show the WSL state on failure
         if: failure()
         continue-on-error: true
         shell: pwsh
-        run: |
-          Get-PSDrive -Name C,D -ErrorAction SilentlyContinue | Format-Table Name,Used,Free
-          wsl -d NixOS -u root --exec bash -lc 'df -h / /nix/store /tmp; free -h; dmesg | tail -60; du -sh /nix/store 2>/dev/null'
+        run: '& "$env:GITHUB_WORKSPACE/.github/scripts/show-wsl-state.ps1"'
 
-  windows-tailscale:
-    # The install jobs pass -NoTailscale to stay off the tailnet, so this
-    # scheduled lane exercises the PowerShell action and its key handling.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: windows-2025
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - name: Reject an invalid key without leaving the staged file
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $key = Join-Path $env:TEMP 'anix-tailscale-smoke.key'
-          $staged = Join-Path $env:TEMP 'anix-tailscale-*.key'
-          $log = Join-Path $env:TEMP 'anix-tailscale-smoke.log'
-          Set-Content -LiteralPath $key -Value 'tskey-invalid-smoke-key' -NoNewline
-          Write-Host "running install.ps1 -Action Tailscale with an invalid key"
-          try {
-            # Tee the child's output as it arrives: a capture that only prints
-            # on failure loses everything when the step dies without a message.
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Tailscale -AuthKeyFile $key 2>&1 |
-              Tee-Object -FilePath $log | Out-Null
-            $code = $LASTEXITCODE
-          } finally {
-            Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue
-          }
-          Write-Host "install.ps1 exited $code"
-          if ($code -ne 3) {
-            Get-Content -LiteralPath $log -Tail 40 -ErrorAction SilentlyContinue | Write-Host
-            throw "the Tailscale action should report a rejected key as exit 3, got $code"
-          }
-          if (-not (Select-String -LiteralPath $log -Pattern 'using the staged Tailscale key' -Quiet)) {
-            Get-Content -LiteralPath $log -Tail 40 -ErrorAction SilentlyContinue | Write-Host
-            throw "the Tailscale action failed before it exercised the key"
-          }
-          $left = Get-ChildItem -Path $staged -ErrorAction SilentlyContinue
-          if ($left) {
-            Write-Host ($left | ForEach-Object FullName)
-            throw "the Tailscale action left a staged key file behind"
-          }
-          Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue
-          # The runner appends `exit $LASTEXITCODE`; the child's expected 3 must
-          # not become the step's exit code.
-          $global:LASTEXITCODE = 0
-
-  windows-ssh:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+  wsl-nixos-ssh:
+    # NixOS-WSL install over SSH without a pty, exercising gsudo elevation.
+    if: github.event_name == 'schedule' || inputs.wsl_nixos_ssh == true
     runs-on: windows-2025
     timeout-minutes: 240
     steps:
-      - uses: actions/checkout@v5
-      - name: Raise the WSL2 build limits
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $path = Join-Path $env:USERPROFILE '.wslconfig'
-          @('[wsl2]', 'memory=12GB', 'processors=2', 'swap=4GB', 'networkingMode=nat', 'dnsTunneling=true') | Set-Content -LiteralPath $path -Encoding ascii
-          wsl --shutdown
-          if ($LASTEXITCODE -ne 0) { Write-Warning "wsl --shutdown returned $LASTEXITCODE; no distribution was running" }
-      - name: Put WSL data on the large drive
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path 'D:\anix' | Out-Null
-          New-Item -ItemType Directory -Force -Path 'D:\anix-temp' | Out-Null
-          $local = Join-Path $env:LOCALAPPDATA 'anix'
-          if (-not (Test-Path -LiteralPath $local)) {
-            New-Item -ItemType Junction -Path $local -Target 'D:\anix' | Out-Null
-          }
-          "TEMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "TMP=D:\anix-temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Get-PSDrive -Name C,D | Format-Table Name,Used,Free
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/windows-wsl-env
       - name: Enable sshd and the gsudo cache
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          choco install gsudo -y --no-progress
-          if ($LASTEXITCODE -ne 0) { throw "choco install gsudo failed" }
-
-          # gsudo cannot show UAC from an SSH session. Cache one elevation here,
-          # in the elevated runner, so the SSH child reuses it.
-          gsudo config CacheDuration 03:00:00
-          gsudo cache on
-          if ($LASTEXITCODE -ne 0) { throw "gsudo cache on failed with $LASTEXITCODE" }
-
-          Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null
-          Set-Service sshd -StartupType Automatic
-          Start-Service sshd
-
-          $key = Join-Path $env:USERPROFILE '.ssh\anix_ci'
-          New-Item -ItemType Directory -Force -Path (Split-Path $key) | Out-Null
-          $keygen = Start-Process -FilePath 'ssh-keygen.exe' -ArgumentList @('-q', '-t', 'ed25519', '-N', '""', '-f', $key) -Wait -NoNewWindow -PassThru
-          if ($keygen.ExitCode -ne 0) { throw "ssh-keygen failed with $($keygen.ExitCode)" }
-
-          $adminKeys = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
-          New-Item -ItemType Directory -Force -Path (Split-Path $adminKeys) | Out-Null
-          Get-Content "$key.pub" | Add-Content $adminKeys
-          icacls $adminKeys /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
-          Add-Content -Path $env:GITHUB_ENV -Value "ANIX_CI_KEY=$key"
+        run: '& "$env:GITHUB_WORKSPACE/.github/scripts/wsl-nixos-ssh-setup.ps1"'
       - name: Import the NixOS image without a user
         shell: pwsh
         env:
           ANIX_FLAKE: "github:win0na/anix/${{ github.sha }}#anix"
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $flake = "github:win0na/anix/$env:GITHUB_SHA#anix"
-          # The same destination the CLI uses, so the SSH install reuses it.
-          $destination = Join-Path $env:LOCALAPPDATA 'anix\NixOS'
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Import -Distro NixOS -Destination $destination -Yes -Flake $flake
-          if ($LASTEXITCODE -ne 0) { throw "the image import failed with $LASTEXITCODE" }
+        run: '& "$env:GITHUB_WORKSPACE/.github/scripts/import-nixos-image.ps1"'
       - name: Install NixOS-WSL over SSH
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $file = Join-Path $env:GITHUB_WORKSPACE 'install.ps1'
-          # The SSH child starts with a fresh environment, so pass the tested
-          # revision explicitly instead of relying on ANIX_FLAKE inheritance.
-          $flake = "github:win0na/anix/$env:GITHUB_SHA#anix"
-          $command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$file`" " +
-            "-Action Install -Distro NixOS -User winona -Yes -NoMac -NoTailscale -Flake `"$flake`""
-          # No pty, no administrator token: install.ps1 must restart under gsudo.
-          ssh -i $env:ANIX_CI_KEY -o StrictHostKeyChecking=no -o BatchMode=yes runneradmin@localhost $command
-          if ($LASTEXITCODE -ne 0) { throw "the SSH install failed with $LASTEXITCODE" }
-      - name: Assert the Windows extras
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $task = Get-ScheduledTask -TaskName 'anix-wsl' -ErrorAction SilentlyContinue
-          if (-not $task) { throw "the anix-wsl logon task is missing" }
-          if ([string]$task.Principal.RunLevel -ne 'Highest') { throw "the anix-wsl logon task is not elevated" }
-          if ($task.State -eq 'Disabled') { throw "the anix-wsl logon task is disabled" }
-          if (-not (Get-NetFirewallHyperVRule -Name 'WSL-nfsd-2049' -ErrorAction SilentlyContinue)) {
-            throw "the WSL-nfsd-2049 firewall rule is missing"
-          }
-          wsl -d NixOS -u winona -- test -s /home/winona/.ssh/authorized_keys
-          if ($LASTEXITCODE -ne 0) { throw "winona's authorized_keys is missing" }
-          $wslconfig = Get-Content (Join-Path $env:USERPROFILE '.wslconfig') -Raw
-          if ($wslconfig -notmatch 'appendWindowsPath=false') {
-            throw ".wslconfig does not set appendWindowsPath=false"
-          }
-      - name: Check the installed host
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && timeout --kill-after=10s 3600s ./scripts/check.sh'
-          if ($LASTEXITCODE -ne 0) { throw "check.sh failed in the new distro with $LASTEXITCODE" }
+        run: '& "$env:GITHUB_WORKSPACE/.github/scripts/wsl-nixos-ssh-install.ps1"'
+      - uses: $/.github/actions/assert-wsl-install
+        with:
+          windows-extras: "true"
+          host-check: "true"
       - name: Show the WSL state on failure
         if: failure()
         continue-on-error: true
         shell: pwsh
-        run: |
-          Get-PSDrive -Name C,D -ErrorAction SilentlyContinue | Format-Table Name,Used,Free
-          wsl -d NixOS -u root --exec bash -lc 'df -h / /nix/store /tmp; free -h; dmesg | tail -60; du -sh /nix/store 2>/dev/null'
+        run: '& "$env:GITHUB_WORKSPACE/.github/scripts/show-wsl-state.ps1"'
+
+  windows-tailscale-key:
+    # Invalid Tailscale key handling must leave no staged key behind.
+    if: github.event_name == 'schedule' || inputs.windows_tailscale_key == true
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Reject an invalid key without leaving the staged file
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/.github/scripts/windows-tailscale-smoke.ps1"'
+
+  macos-check:
+    # Repository gate on both macOS architectures.
+    if: github.event_name == 'schedule' || inputs.macos_check == true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-nix
+      - name: Check this revision on macOS
+        run: ./scripts/check.sh
+
+  macos-install:
+    # Install dry-run and rerun check on macOS.
+    if: github.event_name == 'schedule' || inputs.macos_install == true
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: $/.github/actions/setup-nix
+      - name: Run the macOS install path
+        run: ./.github/scripts/macos-install.sh
+      - name: Check the CLI on macOS
+        run: ./.github/scripts/macos-doctor.sh
+      - name: Adapter self-test
+        run: nix run .#anix -- apw self-test

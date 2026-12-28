@@ -1,0 +1,9 @@
+name: windows-wsl-env
+description: Configure WSL2 limits and storage on a Windows runner
+
+runs:
+  using: composite
+  steps:
+    - name: Configure WSL2 and storage
+      shell: pwsh
+      run: '& "$env:GITHUB_WORKSPACE/.github/scripts/windows-wsl-env.ps1"'

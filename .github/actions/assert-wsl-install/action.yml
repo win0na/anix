@@ -1,0 +1,32 @@
+name: assert-wsl-install
+description: Assert the imported WSL distribution and install state
+
+inputs:
+  distro:
+    description: Check the NixOS config, SSH key, and install status
+    default: "false"
+  project-marker:
+    description: Require the seeded Ubuntu project under ~/src/ci-proj
+    default: "false"
+  interop:
+    description: Check the WSL interop settings in .wslconfig
+    default: "false"
+  windows-extras:
+    description: Check the logon task, firewall rule, and WSL path setting
+    default: "false"
+  host-check:
+    description: Run scripts/check.sh inside NixOS
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Assert the installed distribution
+      shell: pwsh
+      env:
+        ASSERT_DISTRO: ${{ inputs.distro }}
+        ASSERT_PROJECT_MARKER: ${{ inputs.project-marker }}
+        ASSERT_INTEROP: ${{ inputs.interop }}
+        ASSERT_WINDOWS_EXTRAS: ${{ inputs.windows-extras }}
+        ASSERT_HOST_CHECK: ${{ inputs.host-check }}
+      run: '& "$env:GITHUB_WORKSPACE/.github/scripts/assert-wsl-install.ps1"'

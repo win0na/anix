@@ -1,0 +1,114 @@
+name: CI
+
+# Fast pull-request and main-branch gates. Docs-only PRs run the docs lane;
+# the slow real-OS suite lives in E2E, and the NixOS boot test in E2E NixOS.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.changes.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Classify changed files
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            ./.github/scripts/changes.sh "$BASE_SHA" "$HEAD_SHA"
+          else
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  docs:
+    needs: changes
+    if: needs.changes.outputs.docs_only == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-nix
+      - name: Check docs
+        run: ./scripts/check.sh --docs
+
+  check-linux:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-nix
+      - name: Run the repository gate
+        run: ./scripts/check.sh
+      - name: Check the flake
+        run: nix flake check --no-build --all-systems --extra-experimental-features 'nix-command flakes'
+
+  e2e-stub:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-nix
+      - name: Install pipeline against a stubbed Windows/WSL/Mac boundary
+        run: ./tests/e2e/run.sh tests/e2e/*.bats --print-output-on-failure
+
+  workflow-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-nix
+      - name: Lint workflows and actions
+        run: ./.github/scripts/workflow-lint.sh
+
+  ci-required:
+    if: always()
+    needs: [changes, docs, check-linux, e2e-stub, workflow-lint]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the CI results
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          DOCS: ${{ needs.docs.result }}
+          CHECK_LINUX: ${{ needs.check-linux.result }}
+          E2E_STUB: ${{ needs.e2e-stub.result }}
+          WORKFLOW_LINT: ${{ needs.workflow-lint.result }}
+        run: |
+          test "$CHANGES" = success
+          test "$WORKFLOW_LINT" = success
+          if [ "$DOCS" = success ]; then
+            exit 0
+          fi
+          test "$CHECK_LINUX" = success
+          test "$E2E_STUB" = success

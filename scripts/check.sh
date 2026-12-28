@@ -3,18 +3,18 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/check.sh [--fast]
+Usage: scripts/check.sh [--fast | --docs]
 
 Validate the repository without installing anything:
   - evaluate the anix, awsl, and both amac system derivations
   - when local/anix.toml exists, evaluate both Linux hosts from a copy that includes
     local/ and require the sops module whenever local/secrets/secrets.yaml
     exists
-  - run bash -n on the shell files in scripts/ (skipping .nix and .ps1)
+  - run bash -n on the shell files in scripts/ (skipping .nix and .ps1) and .github/scripts/
   - run bash -n on the E2E helper and stubs
-  - run shellcheck on the shell files in scripts/ from PATH or nixpkgs
+  - run shellcheck on the shell files in scripts/ and .github/scripts/ from PATH or nixpkgs
   - run bash -n and shellcheck on install.sh and installer/*.sh
-  - parse install.ps1 and installer/windows/stage.ps1 with pwsh
+  - parse install.ps1, installer/windows/stage.ps1, and .github/scripts/*.ps1 with pwsh
   - run the brew-shim Rust tests
   - run the anix-cli Rust tests
   - run the rex-anix-blocks Rust tests
@@ -37,15 +37,22 @@ Options:
                suites. Skips the system evaluations, the docs drift, budget and
                voice checks, shell and PowerShell lint, typos, the apw self-test,
                and all e2e tests.
+  --docs       Run only the docs checks: reference drift, docs budgets, docs
+               voice, and typos. Skips system evaluations, shell and PowerShell
+               lint, unit tests, and e2e tests.
   -h, --help   Show this help and exit.
 EOF
 }
 
 fast=0
+docs=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --fast)
       fast=1
+      ;;
+    --docs)
+      docs=1
       ;;
     -h|--help)
       usage
@@ -59,6 +66,11 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+
+if (( fast && docs )); then
+  echo "error: --fast and --docs cannot be combined" >&2
+  exit 2
+fi
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(git -C "$script_dir/.." rev-parse --show-toplevel 2>/dev/null || true)"
@@ -102,6 +114,60 @@ if [[ $(uname -s) == Darwin ]]; then
   tool_nixpkgs=nixpkgs-2605
 fi
 
+run_docs_checks() {
+  echo "==> docs/reference.md command block"
+  cargo_cli run --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" -- help --markdown >"$tmp_dir/reference.generated" ||
+    fail "anix help --markdown failed"
+  sed -n '/<!-- cli:start -->/,/<!-- cli:end -->/p' "$repo_root/docs/reference.md" |
+    sed '1d;$d' | grep -v '^$' >"$tmp_dir/reference.embedded"
+  grep -v '^$' "$tmp_dir/reference.generated" >"$tmp_dir/reference.generated.trim"
+  diff -u "$tmp_dir/reference.embedded" "$tmp_dir/reference.generated.trim" ||
+    fail "docs/reference.md drifted; replace the cli block with anix help --markdown"
+
+  echo "==> docs budgets"
+  while read -r doc max_lines max_words; do
+    [ -n "$doc" ] || continue
+    actual_lines=$(wc -l <"$repo_root/$doc")
+    actual_words=$(wc -w <"$repo_root/$doc")
+    (( actual_lines <= max_lines )) || fail "$doc is $actual_lines lines (limit $max_lines)"
+    (( actual_words <= max_words )) || fail "$doc is $actual_words words (limit $max_words)"
+  done <<'EOF'
+README.md 60 300
+docs/install.md 75 480
+docs/operate.md 85 500
+docs/herdr.md 75 450
+docs/troubleshooting.md 115 660
+docs/how-it-works.md 190 1350
+docs/rex.md 160 1200
+docs/rea.md 70 450
+docs/blood.md 70 450
+docs/bare-metal.md 82 800
+EOF
+
+  echo "==> docs voice"
+  if command -v vale >/dev/null 2>&1; then
+    vale_cmd=(vale)
+  else
+    vale_cmd=(nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#vale" -c vale)
+  fi
+  if [[ ! -d "$repo_root/styles/Google" ]]; then
+    "${vale_cmd[@]}" sync >/dev/null || fail "vale sync failed"
+  fi
+  "${vale_cmd[@]}" --minAlertLevel=error "$repo_root/README.md" "$repo_root"/docs/*.md ||
+    fail "docs failed the voice check; run: vale --minAlertLevel=error README.md docs/*.md"
+}
+
+run_typos_check() {
+  echo "==> typos"
+  if command -v typos >/dev/null 2>&1; then
+    typos --force-exclude --exclude 'pkgs/*/target' || fail "typos found spelling errors"
+  else
+    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#typos" -c typos --force-exclude --exclude 'pkgs/*/target' ||
+      fail "typos found spelling errors"
+  fi
+}
+
+
 if (( fast )); then
   echo "==> fast: cargo test pkgs/brew-shim"
   cargo_cli test --quiet --manifest-path "$repo_root/pkgs/brew-shim/Cargo.toml" ||
@@ -123,6 +189,14 @@ if (( fast )); then
   fi
 
   echo "check: fast ok"
+  exit 0
+fi
+
+if (( docs )); then
+  run_docs_checks
+  run_typos_check
+
+  echo "check: docs ok"
   exit 0
 fi
 
@@ -858,6 +932,11 @@ while IFS= read -r -d '' file; do
   bash -n "$file" || fail "syntax error in ${file#"$repo_root"/}"
 done < <(find "$repo_root/scripts" -type f ! -name '*.ps1' ! -name '*.nix' -print0)
 
+echo "==> bash -n .github/scripts"
+while IFS= read -r -d '' file; do
+  bash -n "$file" || fail "syntax error in ${file#"$repo_root"/}"
+done < <(find "$repo_root/.github/scripts" -type f -name '*.sh' -print0)
+
 echo "==> bash -n tests/e2e"
 while IFS= read -r -d '' file; do
   bash -n "$file" || fail "syntax error in ${file#"$repo_root"/}"
@@ -898,6 +977,16 @@ while IFS= read -r -d '' file; do
   fi
 done < <(find "$repo_root/scripts" -maxdepth 2 -type f ! -name '*.ps1' ! -name '*.nix' -print0)
 
+echo "==> shellcheck .github/scripts"
+while IFS= read -r -d '' file; do
+  if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck "$file" || fail "shellcheck failed for ${file#"$repo_root"/}"
+  else
+    nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#shellcheck" -c shellcheck "$file" ||
+      fail "shellcheck failed for ${file#"$repo_root"/}"
+  fi
+done < <(find "$repo_root/.github/scripts" -type f -name '*.sh' -print0)
+
 echo "==> bash -n install.sh and installer/*.sh"
 bash -n "$repo_root/install.sh" || fail "syntax error in install.sh"
 for file in "$repo_root/installer/install.sh" "$repo_root/installer/stage.sh"; do
@@ -914,7 +1003,7 @@ for file in "$repo_root/install.sh" "$repo_root/installer/install.sh" "$repo_roo
   fi
 done
 
-echo "==> pwsh parse install.ps1 and installer/windows/stage.ps1"
+echo "==> pwsh parse install.ps1, installer/windows/stage.ps1, and .github/scripts/*.ps1"
 # Only PowerShell 7 is available here. Reject the common 7-only AST nodes and
 # the null-coalescing operators below; this is a heuristic, not a 5.1 runtime.
 if command -v pwsh >/dev/null 2>&1; then
@@ -922,14 +1011,14 @@ if command -v pwsh >/dev/null 2>&1; then
 else
   pwsh_bin=""
 fi
-ps_parse='$files = @("install.ps1", "installer/windows/stage.ps1"); foreach ($file in $files) { $e = $null; $t = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$t, [ref]$e); if ($e) { $e | ForEach-Object { Write-Error ($file + ": " + $_) }; exit 1 }; $bad = $ast.FindAll({ param($n) $n.GetType().Name -match "TernaryExpressionAst|PipelineChainAst|NullConditionalExpressionAst" }, $true); if ($bad) { $bad | ForEach-Object { Write-Error ("PowerShell 7-only syntax in " + $file + ": " + $_.Extent.Text) }; exit 1 } }'
+ps_parse='$files = @("install.ps1", "installer/windows/stage.ps1") + @(Get-ChildItem -Path ".github/scripts" -Filter "*.ps1" | ForEach-Object { $_.FullName }); foreach ($file in $files) { $e = $null; $t = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$t, [ref]$e); if ($e) { $e | ForEach-Object { Write-Error ($file + ": " + $_) }; exit 1 }; $bad = $ast.FindAll({ param($n) $n.GetType().Name -match "TernaryExpressionAst|PipelineChainAst|NullConditionalExpressionAst" }, $true); if ($bad) { $bad | ForEach-Object { Write-Error ("PowerShell 7-only syntax in " + $file + ": " + $_.Extent.Text) }; exit 1 } }'
 if [[ -n $pwsh_bin ]]; then
   "$pwsh_bin" -NoProfile -Command "$ps_parse" ||
-    fail "PowerShell parse failed for install.ps1 or stage.ps1"
+    fail "PowerShell parse failed for install.ps1, stage.ps1, or .github/scripts/*.ps1"
 else
   nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#powershell" -c \
     pwsh -NoProfile -Command "$ps_parse" ||
-    fail "PowerShell parse failed for install.ps1 or stage.ps1"
+    fail "PowerShell parse failed for install.ps1, stage.ps1, or .github/scripts/*.ps1"
 fi
 
 # PowerShell 7's null-coalescing operators parse as ordinary binary or
@@ -994,46 +1083,7 @@ CARGO_TARGET_DIR="$tmp_dir/rex-block-target" cargo_cli test --quiet --locked \
   --manifest-path "$repo_root/pkgs/rex-anix-blocks/vendor/rex-block/Cargo.toml" ||
   fail "rex-block tests failed"
 
-echo "==> docs/reference.md command block"
-cargo_cli run --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" -- help --markdown >"$tmp_dir/reference.generated" ||
-  fail "anix help --markdown failed"
-sed -n '/<!-- cli:start -->/,/<!-- cli:end -->/p' "$repo_root/docs/reference.md" |
-  sed '1d;$d' | grep -v '^$' >"$tmp_dir/reference.embedded"
-grep -v '^$' "$tmp_dir/reference.generated" >"$tmp_dir/reference.generated.trim"
-diff -u "$tmp_dir/reference.embedded" "$tmp_dir/reference.generated.trim" ||
-  fail "docs/reference.md drifted; replace the cli block with anix help --markdown"
-
-echo "==> docs budgets"
-while read -r doc max_lines max_words; do
-  [ -n "$doc" ] || continue
-  actual_lines=$(wc -l <"$repo_root/$doc")
-  actual_words=$(wc -w <"$repo_root/$doc")
-  (( actual_lines <= max_lines )) || fail "$doc is $actual_lines lines (limit $max_lines)"
-  (( actual_words <= max_words )) || fail "$doc is $actual_words words (limit $max_words)"
-done <<'EOF'
-README.md 60 300
-docs/install.md 75 480
-docs/operate.md 85 500
-docs/herdr.md 75 450
-docs/troubleshooting.md 115 660
-docs/how-it-works.md 190 1350
-docs/rex.md 160 1200
-docs/rea.md 70 450
-docs/blood.md 70 450
-docs/bare-metal.md 82 800
-EOF
-
-echo "==> docs voice"
-if command -v vale >/dev/null 2>&1; then
-  vale_cmd=(vale)
-else
-  vale_cmd=(nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#vale" -c vale)
-fi
-if [[ ! -d "$repo_root/styles/Google" ]]; then
-  "${vale_cmd[@]}" sync >/dev/null || fail "vale sync failed"
-fi
-"${vale_cmd[@]}" --minAlertLevel=error "$repo_root/README.md" "$repo_root"/docs/*.md ||
-  fail "docs failed the voice check; run: vale --minAlertLevel=error README.md docs/*.md"
+run_docs_checks
 
 
 echo "==> OpenCode plugin layout"
@@ -1071,12 +1121,7 @@ echo "==> apw adapter self-test"
 cargo_cli run --quiet --manifest-path "$repo_root/pkgs/anix-cli/Cargo.toml" -- apw self-test ||
   fail "apw adapter self-test failed"
 
-echo "==> typos"
-if command -v typos >/dev/null 2>&1; then
-  typos --force-exclude --exclude 'pkgs/*/target' || fail "typos found spelling errors"
-else
-  nix "${nix_flags[@]}" shell --inputs-from "$repo_root" "${tool_nixpkgs}#typos" -c typos --force-exclude --exclude 'pkgs/*/target' ||
-    fail "typos found spelling errors"
-fi
+run_typos_check
+
 
 echo "check: ok"
