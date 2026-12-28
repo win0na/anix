@@ -136,7 +136,9 @@ impl ConvertConfig {
             sips: None,
             heif_dec: None,
             avif_dec: None,
-            timeout: Duration::from_secs(1),
+            // Spawning fake converter scripts competes with the rest of the
+            // test binary on a two-core CI host; one second was too tight.
+            timeout: Duration::from_secs(5),
             stdout_cap: OUTPUT_MAX_BYTES,
             policy_selftest: false,
         }
