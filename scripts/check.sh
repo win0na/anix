@@ -300,7 +300,10 @@ eval_values() {
 
 dry_build() {
   local tree=$1 config=$2
-  nix "${nix_flags[@]}" build --dry-run --no-link \
+  # Evaluate and instantiate without querying binary caches. This is the same
+  # build plan, but it does not wait on substituters that a CI runner may stall
+  # on; the gate checks evaluation, not cache availability.
+  nix "${nix_flags[@]}" build --dry-run --no-link --option substituters '' \
     "git+file://$trees/$tree#$config.config.system.build.toplevel"
 }
 

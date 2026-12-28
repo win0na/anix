@@ -73,7 +73,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $inner = @'
           set -euo pipefail
-          curl -fsSL "https://raw.githubusercontent.com/win0na/anix/__SHA__/install.sh" -o /tmp/install.sh
+          curl -fsSL --retry 5 --retry-delay 2 "https://raw.githubusercontent.com/win0na/anix/__SHA__/install.sh" -o /tmp/install.sh
           # The outer CLI passes this to the install it starts in NixOS, so the
           # inner `nix run` also builds the tested revision, not main.
           export ANIX_FLAKE='github:win0na/anix/__SHA__#anix'
@@ -361,7 +361,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && ./scripts/check.sh'
+          wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && timeout --kill-after=10s 3600s ./scripts/check.sh'
           if ($LASTEXITCODE -ne 0) { throw "check.sh failed in the new distro with $LASTEXITCODE" }
       - name: Rerun the install on the provisioned host
         shell: pwsh
@@ -533,7 +533,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && ./scripts/check.sh'
+          wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && timeout --kill-after=10s 3600s ./scripts/check.sh'
           if ($LASTEXITCODE -ne 0) { throw "check.sh failed in the new distro with $LASTEXITCODE" }
       - name: Show the WSL state on failure
         if: failure()
