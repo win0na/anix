@@ -160,7 +160,7 @@ else
   trap 'rm -f "${installer:-}" "${conf:-}"' EXIT
   printf 'extra-substituters = %s\nextra-trusted-public-keys = %s\n' \
     "$cache" "$key" >"$conf"
-  curl --proto '=https' --tlsv1.2 -fsSL https://nixos.org/nix/install \
+  curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-delay 2 https://nixos.org/nix/install \
     -o "$installer" || die "could not download the Nix installer"
   sh "$installer" --daemon --yes --nix-extra-conf-file "$conf" ||
     die "the Nix installer failed"

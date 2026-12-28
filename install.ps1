@@ -737,12 +737,17 @@ function Test-Wsl {
 # wsl --exec has no id, hence the absolute path. Only id's own "no such user"
 # means the login is absent; a distro that cannot start is unknown, never absent.
 function Get-AnixLoginState([string]$Name, [string]$Login) {
-  $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-  $out = (& wsl.exe -d $Name -u root -- /run/current-system/sw/bin/id -u $Login 2>&1 | Out-String)
-  $code = $LASTEXITCODE
-  $ErrorActionPreference = $saved
-  if ($code -eq 0) { return 'Present' }
-  if ($out -match 'no such user|unknown user') { return 'Absent' }
+  # A distro started right after `wsl --shutdown` can fail once while the WSL
+  # VM settles; retry startup failures before treating the login as unknown.
+  for ($i = 1; $i -le 5; $i++) {
+    $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $out = (& wsl.exe -d $Name -u root -- /run/current-system/sw/bin/id -u $Login 2>&1 | Out-String)
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $saved
+    if ($code -eq 0) { return 'Present' }
+    if ($out -match 'no such user|unknown user') { return 'Absent' }
+    if ($i -lt 5) { Start-Sleep -Seconds 2 }
+  }
   'Unknown'
 }
 function Invoke-Install {
@@ -801,10 +806,17 @@ function Invoke-Install {
     # probe separates a working foreign NixOS from one that cannot start;
     # unregister advice is safe only for a distro that answers.
     if (-not (Test-AnixDistro $Distro $Destination)) {
-      $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-      $probeOut = (& wsl.exe -d $Distro -u root -- /bin/sh -c 'test -e /etc/NIXOS' 2>&1 | Out-String)
-      $probe = $LASTEXITCODE
-      $ErrorActionPreference = $saved
+      # Same post-shutdown start race as the login probe: retry until the
+      # marker probe returns a real 0/1 answer (or the attempts run out).
+      $probe = 1
+      for ($i = 1; $i -le 5; $i++) {
+        $saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        $probeOut = (& wsl.exe -d $Distro -u root -- /bin/sh -c 'test -e /etc/NIXOS' 2>&1 | Out-String)
+        $probe = $LASTEXITCODE
+        $ErrorActionPreference = $saved
+        if ($probe -eq 0 -or ($probe -eq 1 -and -not $probeOut.Trim())) { break }
+        if ($i -lt 5) { Start-Sleep -Seconds 2 }
+      }
       switch ($probe) {
         0 { Fail "the existing NixOS at $(Get-DistroPath $Distro) is not the anix distro; unregister it or choose another name" }
         1 { Fail "the existing $Distro is not the anix distro; unregister it or choose another name" }
