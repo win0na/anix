@@ -30,6 +30,12 @@ objects into conversation context. Set explicit timeouts on long `execute` and
 are available for bounded local file access, while `fetch` covers HTTP. Still
 prefer fff or targeted `rg` when faster, and keep scratch notes current.
 
+Scripted `agent()`/`agent.start()`/`llm()` fan-out is available through
+`experimental.codemode_agents`. Pass the agent ID explicitly (`explorer`,
+`oracle`, `fixer`, or `designer`; `general` and `explore` are disabled). Keep
+fan-out small and supervised, with one bounded question per worker, unique
+scratch paths, and a file-based claims ledger; do not recursively spawn workers.
+
 ## Shell commands and long scans
 
 Never run unbounded recursive searches or dumps. Do not use `grep -R` or

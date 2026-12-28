@@ -3,7 +3,8 @@
   "experimental": {
     "full_codemode": true,
     "codemode_shell_timeout": true,
-    "codemode_repl": true
+    "codemode_repl": true,
+    "codemode_agents": true
   },
   "permissions": [
     { "action": "*", "resource": "*", "effect": "allow" }
