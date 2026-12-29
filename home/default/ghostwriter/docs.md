@@ -56,6 +56,7 @@ No "simply", "just", or "easy".
 | `install.md` | 75 | 480 |
 | `operate.md` | 85 | 500 |
 | `herdr.md` | 75 | 450 |
+| `ios.md` | 85 | 480 |
 | `troubleshooting.md` | 115 | 660 |
 | `how-it-works.md` | 190 | 1350 |
 | `rex.md` | 160 | 1200 |

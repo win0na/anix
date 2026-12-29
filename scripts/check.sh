@@ -147,6 +147,7 @@ README.md 60 300
 docs/install.md 75 480
 docs/operate.md 85 500
 docs/herdr.md 75 450
+docs/ios.md 85 480
 docs/troubleshooting.md 115 660
 docs/how-it-works.md 190 1350
 docs/rex.md 160 1200

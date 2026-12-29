@@ -5,7 +5,7 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$root"
 
 mkdir -p "$HOME/.config/sops/age"
-nix shell nixpkgs#age -c age-keygen -o "$HOME/.config/sops/age/keys.txt"
+nix shell --inputs-from "$root" nixpkgs-2605#age -c age-keygen -o "$HOME/.config/sops/age/keys.txt"
 chmod 600 "$HOME/.config/sops/age/keys.txt"
 
 ANIX_FLAKE="path:$root#anix" ./install.sh --dry-run --yes

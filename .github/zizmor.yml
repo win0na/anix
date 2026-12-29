@@ -1,0 +1,6 @@
+# actionlint 1.7.12 rejects GitHub's "$/..." self-repository action refs, so
+# workflows use "./.github/actions/..." refs. Remove this when actionlint
+# accepts "$/" and the workflows can switch back.
+rules:
+  self-repository:
+    disable: true

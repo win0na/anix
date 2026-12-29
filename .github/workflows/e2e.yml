@@ -57,13 +57,14 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - uses: $/.github/actions/windows-wsl-env
-      - uses: $/.github/actions/ubuntu-wsl
+      - uses: ./.github/actions/windows-wsl-env
+      - uses: ./.github/actions/ubuntu-wsl
       - name: Install from the Ubuntu console
         shell: pwsh
         run: '& "$env:GITHUB_WORKSPACE/.github/scripts/wsl-ubuntu-install.ps1"'
-      - uses: $/.github/actions/wait-nixos-install
-      - uses: $/.github/actions/assert-wsl-install
+      - uses: ./.github/actions/wait-nixos-install
+        timeout-minutes: 65
+      - uses: ./.github/actions/assert-wsl-install
         with:
           distro: "true"
           project-marker: "true"
@@ -83,13 +84,14 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - uses: $/.github/actions/windows-wsl-env
-      - uses: $/.github/actions/ubuntu-wsl
+      - uses: ./.github/actions/windows-wsl-env
+      - uses: ./.github/actions/ubuntu-wsl
       - name: Install over SSH without a pty
         shell: pwsh
         run: '& "$env:GITHUB_WORKSPACE/.github/scripts/wsl-ubuntu-ssh-install.ps1"'
-      - uses: $/.github/actions/wait-nixos-install
-      - uses: $/.github/actions/assert-wsl-install
+      - uses: ./.github/actions/wait-nixos-install
+        timeout-minutes: 65
+      - uses: ./.github/actions/assert-wsl-install
         with:
           distro: "true"
       - name: Show the WSL state on failure
@@ -108,7 +110,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - uses: $/.github/actions/windows-wsl-env
+      - uses: ./.github/actions/windows-wsl-env
       - name: Import the NixOS image without a user
         shell: pwsh
         env:
@@ -119,7 +121,7 @@ jobs:
         env:
           ANIX_FLAKE: "github:win0na/anix/${{ github.sha }}#anix"
         run: '& "$env:GITHUB_WORKSPACE/.github/scripts/wsl-nixos-install.ps1"'
-      - uses: $/.github/actions/assert-wsl-install
+      - uses: ./.github/actions/assert-wsl-install
         with:
           windows-extras: "true"
           host-check: "true"
@@ -144,7 +146,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - uses: $/.github/actions/windows-wsl-env
+      - uses: ./.github/actions/windows-wsl-env
       - name: Enable sshd and the gsudo cache
         shell: pwsh
         run: '& "$env:GITHUB_WORKSPACE/.github/scripts/wsl-nixos-ssh-setup.ps1"'
@@ -156,7 +158,7 @@ jobs:
       - name: Install NixOS-WSL over SSH
         shell: pwsh
         run: '& "$env:GITHUB_WORKSPACE/.github/scripts/wsl-nixos-ssh-install.ps1"'
-      - uses: $/.github/actions/assert-wsl-install
+      - uses: ./.github/actions/assert-wsl-install
         with:
           windows-extras: "true"
           host-check: "true"
@@ -192,7 +194,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - uses: $/.github/actions/setup-nix
+      - uses: ./.github/actions/setup-nix
         with:
           cachix_cache: ${{ env.CACHIX_CACHE }}
           cachix_public_key: ${{ env.CACHIX_PUBLIC_KEY }}
@@ -209,7 +211,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: $/.github/actions/setup-nix
+      - uses: ./.github/actions/setup-nix
         with:
           cachix_cache: ${{ env.CACHIX_CACHE }}
           cachix_public_key: ${{ env.CACHIX_PUBLIC_KEY }}
