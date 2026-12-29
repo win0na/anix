@@ -123,7 +123,13 @@ in
   };
   swapDevices = [ ];
 
-  nix.settings.experimental-features = [ "nix-command" "flakes" ];
+  nix.settings = {
+    experimental-features = [ "nix-command" "flakes" ];
+    extra-substituters = [ "https://anix.cachix.org" ];
+    extra-trusted-public-keys = [
+      "anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k="
+    ];
+  };
 
   systemd.services.register-nix-paths = {
     description = "Register Nix Store Paths";
@@ -162,7 +168,11 @@ in
       PermitRootLogin = "prohibit-password";
     };
   };
-  services.tailscale.enable = true;
+  services.tailscale = {
+    enable = true;
+    # tailscaled mem: state registers the live node as ephemeral.
+    extraDaemonFlags = [ "--state=mem:" ];
+  };
   services.getty.autologinUser = "root";
 
   users.users.root = {

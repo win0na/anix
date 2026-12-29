@@ -20,17 +20,21 @@ $BackupDir = Join-Path $WorkRoot 'backup'
 $EfiGlobalGuid = '{8be4df61-93ca-11d2-aa0d-00e098032b8c}'
 $BasicDataGuid = '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'
 $EspTypeGuid = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
+$LinuxFsTypeGuid = '{0fc63daf-8483-4772-8e79-3d69d8477de4}'
 
 function Write-Log {
   param([string]$Message)
   $line = '{0:o} {1}' -f (Get-Date), $Message
   Add-Content -Path $LogPath -Value $line -Encoding UTF8
-  Write-Output $line
+  Write-Host $line
 }
 
 function Save-Journal {
   param([hashtable]$State)
-  $State | ConvertTo-Json -Depth 8 | Set-Content -Path $JournalPath -Encoding UTF8
+  if ($DryRun) { return }
+  $tempPath = "$JournalPath.tmp"
+  $State | ConvertTo-Json -Depth 8 | Set-Content -Path $tempPath -Encoding UTF8
+  Move-Item -Path $tempPath -Destination $JournalPath -Force
 }
 
 Add-Type @"
@@ -134,10 +138,16 @@ function Remove-EfiVar {
 
 function Remove-BundlePayload {
   param([string]$Bundle)
-  $payload = Join-Path $Bundle 'payload'
-  if (Test-Path -LiteralPath $payload) {
-    Remove-Item -LiteralPath $payload -Recurse -Force
-    Write-Log "removed Windows bundle payload after staging copy: $payload"
+  foreach ($name in @('payload', 'esp')) {
+    $path = Join-Path $Bundle $name
+    if (Test-Path -LiteralPath $path) {
+      Remove-Item -LiteralPath $path -Recurse -Force
+      Write-Log "removed Windows bundle directory after staging copy: $path"
+    }
+  }
+  if ((Test-Path -LiteralPath $Bundle) -and -not (Get-ChildItem -LiteralPath $Bundle -Force | Select-Object -First 1)) {
+    Remove-Item -LiteralPath $Bundle -Force
+    Write-Log "removed empty Windows bundle directory: $Bundle"
   }
 }
 
@@ -205,10 +215,70 @@ function Test-ConvertedInstallation {
   return $false
 }
 
+function Get-InstallerRootPartitions {
+  param([hashtable]$State)
+  $candidates = @()
+  if (-not $State.ContainsKey('diskNumber') -or $null -eq $State.diskNumber) {
+    return $candidates
+  }
+  $upperOffset = $null
+  if ($State.ContainsKey('plannedPartitions') -and $null -ne $State.plannedPartitions) {
+    foreach ($plan in @($State.plannedPartitions)) {
+      if ($null -eq $plan) { continue }
+      $planOffset = [uint64]$plan.offset
+      if ($planOffset -gt 0 -and ($null -eq $upperOffset -or $planOffset -lt $upperOffset)) {
+        $upperOffset = $planOffset
+      }
+    }
+  }
+  if ($null -eq $upperOffset) {
+    return $candidates
+  }
+  $c = Get-Partition -DriveLetter C -ErrorAction Stop
+  $cEnd = [uint64]$c.Offset + [uint64]$c.Size
+  $excluded = @()
+  if ($State.ContainsKey('createdPartitions') -and $null -ne $State.createdPartitions) {
+    foreach ($partNumber in @($State.createdPartitions)) {
+      if ($null -ne $partNumber) { $excluded += [int]$partNumber }
+    }
+  }
+  foreach ($key in @('espPartition', 'stagePartition')) {
+    if ($State.ContainsKey($key) -and $null -ne $State[$key]) { $excluded += [int]$State[$key] }
+  }
+  $linuxFsType = [guid]$LinuxFsTypeGuid
+  # Windows storage cmdlets expose GPT type and offset but not the GPT name.
+  # The installer creates anix-luks as Linux filesystem type 8300 between C:
+  # and the staged ESP, so match that type only inside the journal span.
+  foreach ($part in @(Get-Partition -DiskNumber ([int]$State.diskNumber) -ErrorAction SilentlyContinue | Sort-Object Offset)) {
+    if ($null -eq $part) { continue }
+    $number = [int]$part.PartitionNumber
+    if ($excluded -contains $number) { continue }
+    if ($part.PSObject.Properties.Name -contains 'DriveLetter' -and $part.DriveLetter) { continue }
+    $reserved = $false
+    foreach ($flag in @('IsSystem', 'IsBoot', 'IsActive')) {
+      if ($part.PSObject.Properties.Name -contains $flag -and [bool]$part.$flag) { $reserved = $true }
+    }
+    if ($reserved) { continue }
+    $partType = ''
+    if ($part.PSObject.Properties.Name -contains 'GptType' -and $part.GptType) {
+      $partType = [string]$part.GptType
+    }
+    $isLinuxFs = $false
+    if ($partType) {
+      try { $isLinuxFs = ([guid]::Parse($partType) -eq $linuxFsType) } catch { $isLinuxFs = $false }
+    }
+    if (-not $isLinuxFs) { continue }
+    $offset = [uint64]$part.Offset
+    if ($offset -lt $cEnd -or $offset -ge $upperOffset) { continue }
+    $candidates += $part
+  }
+  return $candidates
+}
+
 function Restore-StageState {
   param([hashtable]$State)
   if ($DryRun) {
-    Write-Log 'dry-run: would remove created partitions, restore C: size, and restore UEFI variables'
+    Write-Log 'dry-run: would remove created partitions and installer root partition, restore C: size, and restore UEFI variables'
     return $false
   }
   $complete = $true
@@ -218,11 +288,32 @@ function Restore-StageState {
     $complete = $false
     Write-Log "rollback could not enable firmware privilege: $($_.Exception.Message)"
   }
+  $removePartitions = @()
   if ($State.ContainsKey('createdPartitions') -and $null -ne $State.createdPartitions) {
+    foreach ($partNumber in @($State.createdPartitions)) {
+      if ($null -ne $partNumber) { $removePartitions += [int]$partNumber }
+    }
+  }
+  if ($State.ContainsKey('plannedPartitions') -and $null -ne $State.plannedPartitions -and
+    $State.ContainsKey('diskNumber') -and $null -ne $State.diskNumber) {
+    $planDisk = [int]$State.diskNumber
+    $diskParts = @(Get-Partition -DiskNumber $planDisk -ErrorAction SilentlyContinue)
+    foreach ($plan in @($State.plannedPartitions)) {
+      if ($null -eq $plan) { continue }
+      $planOffset = [uint64]$plan.offset
+      $planSize = [uint64]$plan.size
+      $match = $diskParts | Where-Object { [uint64]$_.Offset -eq $planOffset -and [uint64]$_.Size -eq $planSize } | Select-Object -First 1
+      if ($null -ne $match) {
+        Write-Log "rollback reconciling planned partition at offset $planOffset as partition $($match.PartitionNumber)"
+        $removePartitions += [int]$match.PartitionNumber
+      }
+    }
+  }
+  if ($removePartitions.Count -gt 0) {
     $diskNumber = [int]$State.diskNumber
-    foreach ($partNumber in (@($State.createdPartitions) | Sort-Object -Descending)) {
-      if ($null -eq $partNumber) { continue }
-      $number = [int]$partNumber
+    foreach ($number in ($removePartitions | Select-Object -Unique | Sort-Object -Descending)) {
+      if ($null -eq $number) { continue }
+      $number = [int]$number
       try {
         $existing = Get-Partition -DiskNumber $diskNumber -PartitionNumber $number -ErrorAction SilentlyContinue
         if ($null -ne $existing) {
@@ -258,17 +349,62 @@ function Restore-StageState {
       }
     }
   }
-  if ($State.ContainsKey('originalCSize') -and $null -ne $State.originalCSize) {
-    try {
-      $original = [uint64]$State.originalCSize
-      $cNow = Get-Partition -DriveLetter C
-      if ($cNow.Size -lt $original) {
-        Resize-Partition -DriveLetter C -Size $original
-        Write-Log "rollback restored C: size to $original"
+  $rootClear = $true
+  try {
+    $rootParts = @(Get-InstallerRootPartitions -State $State)
+    if ($rootParts.Count -eq 0) {
+      Write-Log 'rollback: installer root partition already absent'
+    } else {
+      $diskNumber = [int]$State.diskNumber
+      foreach ($rootPart in $rootParts) {
+        $number = [int]$rootPart.PartitionNumber
+        try {
+          $accessPaths = @()
+          if ($rootPart.PSObject.Properties.Name -contains 'AccessPaths') {
+            $accessPaths += @($rootPart.AccessPaths)
+          }
+          foreach ($accessPath in ($accessPaths | Where-Object { $_ } | Select-Object -Unique)) {
+            try {
+              Remove-PartitionAccessPath -DiskNumber $diskNumber -PartitionNumber $number -AccessPath $accessPath -ErrorAction Stop
+              Write-Log "rollback removed installer root access path $accessPath"
+            } catch {
+              Write-Log "rollback could not remove installer root access path $($accessPath): $($_.Exception.Message)"
+            }
+          }
+          try {
+            if (Get-Command Dismount-Volume -ErrorAction SilentlyContinue) {
+              $rootPart | Get-Volume -ErrorAction SilentlyContinue | Dismount-Volume -ErrorAction SilentlyContinue
+            }
+          } catch {}
+          Remove-Partition -DiskNumber $diskNumber -PartitionNumber $number -Confirm:$false -ErrorAction Stop
+          Write-Log "rollback removed installer root partition $number (anix-luks) before C: expansion"
+        } catch {
+          $complete = $false
+          $rootClear = $false
+          Write-Log "rollback could not remove installer root partition $($number): $($_.Exception.Message)"
+        }
       }
-    } catch {
-      $complete = $false
-      Write-Log "rollback could not restore C: size: $($_.Exception.Message)"
+    }
+  } catch {
+    $complete = $false
+    $rootClear = $false
+    Write-Log "rollback could not identify installer root partition: $($_.Exception.Message)"
+  }
+  if ($State.ContainsKey('originalCSize') -and $null -ne $State.originalCSize) {
+    if (-not $rootClear) {
+      Write-Log 'rollback skipping C: expansion: installer root partition removal failed'
+    } else {
+      try {
+        $original = [uint64]$State.originalCSize
+        $cNow = Get-Partition -DriveLetter C
+        if ($cNow.Size -lt $original) {
+          Resize-Partition -DriveLetter C -Size $original
+          Write-Log "rollback restored C: size to $original"
+        }
+      } catch {
+        $complete = $false
+        Write-Log "rollback could not restore C: size: $($_.Exception.Message)"
+      }
     }
   }
   if ($State.ContainsKey('backup') -and $null -ne $State.backup) {
@@ -361,9 +497,16 @@ $state = @{
   started = (Get-Date).ToString('o')
   dryRun = [bool]$DryRun
 }
+$journalOwned = $false
 
 try {
   New-Item -ItemType Directory -Force -Path $WorkRoot | Out-Null
+  if (-not $DryRun) {
+    & icacls.exe $WorkRoot /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      Write-Log "warning: could not restrict ACL on $WorkRoot (icacls exit $LASTEXITCODE)"
+    }
+  }
   [EfiNative]::EnablePrivilege('SeSystemEnvironmentPrivilege')
   Write-Log 'firmware privilege enabled'
   if ($Reset) {
@@ -383,8 +526,8 @@ try {
       Write-Log "reset failed: rollback incomplete; journal status remains $($oldState.status)"
       exit 1
     }
-    $resetState.status = 'reset'
-    $resetState | ConvertTo-Json -Depth 8 | Set-Content -Path $JournalPath -Encoding UTF8
+    Remove-Item -LiteralPath $JournalPath -Force
+    Remove-Item -LiteralPath "$JournalPath.tmp" -Force -ErrorAction SilentlyContinue
     Write-Log "reset complete from journal status $($oldState.status)"
     exit 0
   }
@@ -393,9 +536,7 @@ try {
   }
   if (Test-Path $JournalPath) {
     $old = Get-Content -Raw -Path $JournalPath -Encoding UTF8 | ConvertFrom-Json
-    if ($old.status -in @('armed', 'complete')) {
-      throw "Refusing to run: journal status is $($old.status). Run with -Reset to restore C: and partitions before retrying."
-    }
+    throw "Refusing to run: journal already exists at $JournalPath (status $($old.status)). Run with -Reset to roll back and clear it before retrying."
   }
   Write-Log "starting stage script dryRun=$DryRun bundle=$BundleRoot"
   $requiredFiles = @(
@@ -416,6 +557,7 @@ try {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Missing bundle file: $required" }
   }
   Save-Journal $state
+  if (-not $DryRun) { $journalOwned = $true }
   Write-Log 'journal initialized'
 
   $bootOrderBytes = Get-EfiBytes -Name 'BootOrder'
@@ -475,33 +617,29 @@ try {
   }
 
   $partsSize = ([uint64]$EspSizeGB + [uint64]$StagingSizeGB) * 1GB
+  $allParts = @(Get-Partition -DiskNumber $diskNumber | Sort-Object Offset)
+  $nextPart = $allParts | Where-Object { $_.Offset -gt $c.Offset } | Select-Object -First 1
+  $nextStart = if ($null -ne $nextPart) { [uint64]$nextPart.Offset } else { [uint64]$disk.Size }
+  $cursor = [uint64]($c.Offset + $newSize)
+  $start = [uint64]([Math]::Ceiling($cursor / 1MB) * 1MB)
+  if ($start + $partsSize -gt $nextStart) {
+    throw "Not enough contiguous free space: start=$start parts=$partsSize next=$nextStart"
+  }
+  $espOffset = $start
+  $stageOffset = $espOffset + ([uint64]$EspSizeGB * 1GB)
   $state.diskNumber = $diskNumber
   $state.originalCSize = [uint64]$c.Size
   $state.createdPartitions = @()
+  $state.plannedPartitions = @(
+    @{ role = 'esp'; offset = [uint64]$espOffset; size = [uint64]([uint64]$EspSizeGB * 1GB) },
+    @{ role = 'stage'; offset = [uint64]$stageOffset; size = [uint64]([uint64]$StagingSizeGB * 1GB) }
+  )
   if (-not $DryRun) {
     Save-Journal $state
     Resize-Partition -DriveLetter C -Size $newSize
     Start-Sleep -Seconds 2
     $c = Get-Partition -DriveLetter C
-    $allParts = @(Get-Partition -DiskNumber $diskNumber | Sort-Object Offset)
-    $nextPart = $allParts | Where-Object { $_.Offset -gt $c.Offset } | Select-Object -First 1
-    $nextStart = if ($null -ne $nextPart) { [uint64]$nextPart.Offset } else { [uint64]$disk.Size }
-    $cursor = [uint64]($c.Offset + $c.Size)
-    $start = [uint64]([Math]::Ceiling($cursor / 1MB) * 1MB)
-    if ($start + $partsSize -gt $nextStart) {
-      throw "Not enough contiguous free space: start=$start parts=$partsSize next=$nextStart"
-    }
     Write-Log "free span start=$start parts=$partsSize next=$nextStart"
-  } else {
-    Write-Log "dry-run: would Resize-Partition C: to $newSize"
-    $cursor = [uint64]($c.Offset + $newSize)
-    $start = [uint64]([Math]::Ceiling($cursor / 1MB) * 1MB)
-  }
-
-  $espOffset = $start
-  $stageOffset = $espOffset + ([uint64]$EspSizeGB * 1GB)
-
-  if (-not $DryRun) {
     $espPart = New-Partition -DiskNumber $diskNumber -Offset $espOffset -Size ([uint64]$EspSizeGB * 1GB) -GptType $EspTypeGuid
     $state.espPartition = [int]$espPart.PartitionNumber
     $state.createdPartitions = @([int]$espPart.PartitionNumber)
@@ -555,6 +693,7 @@ try {
     }
     Write-Log "verified staged copy"
   } else {
+    Write-Log "dry-run: would Resize-Partition C: to $newSize"
     $espPart = [pscustomobject]@{
       PartitionNumber = 99
       Offset = [uint64]$espOffset
@@ -583,6 +722,8 @@ try {
   $state.bootNextBytes = [Convert]::ToBase64String((ConvertTo-Uint16Bytes -Values @([uint16]$newId)))
 
   if (-not $DryRun) {
+    $state.status = 'arming'
+    Save-Journal $state
     Set-EfiBytes -Name $newName -Bytes $entryBytes
     Set-EfiBytes -Name 'BootOrder' -Bytes (ConvertTo-Uint16Bytes -Values $newOrder)
     Set-EfiBytes -Name 'BootNext' -Bytes (ConvertTo-Uint16Bytes -Values @([uint16]$newId))
@@ -594,7 +735,6 @@ try {
     Restart-Computer -Force
   } else {
     $state.status = 'dry-run'
-    Save-Journal $state
     Write-Log "dry-run complete; no changes made"
   }
 }
@@ -602,9 +742,11 @@ catch {
   $state.status = 'failed'
   $state.error = $_.Exception.Message
   Write-Log "ERROR: $($_.Exception.Message)"
-  if (-not $DryRun) {
+  if ($journalOwned -and -not $DryRun) {
     Restore-StageState -State $state
+    try { Save-Journal $state } catch {}
+  } else {
+    Write-Log 'journal not modified by this run'
   }
-  try { Save-Journal $state } catch {}
   exit 1
 }

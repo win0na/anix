@@ -73,12 +73,16 @@
         fi
         systemctl start boot-complete.target >/dev/null 2>&1 || true
       else
-        echo "anix-boot-health: unhealthy after 5 minutes; rebooting to Windows"
-        if [ -n "$windows_id" ]; then
-          efibootmgr -n "$windows_id" >/dev/null 2>&1 || true
+        if [ ! -e "$state/promoted" ]; then
+          echo "anix-boot-health: unhealthy after 5 minutes; rebooting to Windows"
+          if [ -n "$windows_id" ]; then
+            efibootmgr -n "$windows_id" >/dev/null 2>&1 || true
+          fi
+          sync
+          systemctl reboot -f
+        else
+          echo "anix-boot-health: unhealthy after 5 minutes; promotion complete, staying on NixOS"
         fi
-        sync
-        systemctl reboot -f
       fi
     '';
   };

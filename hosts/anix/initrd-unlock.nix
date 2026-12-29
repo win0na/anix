@@ -108,11 +108,12 @@ in
     after = [ "wpa_supplicant.service" "systemd-networkd.service" ];
     wants = [ "wpa_supplicant.service" ];
     unitConfig.DefaultDependencies = false;
-    preStart = "mkdir -p /run/anix-tailscale /run/tailscale";
+    preStart = "mkdir -p /run/tailscale";
     serviceConfig = {
       Type = "simple";
       Environment = "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-      ExecStart = "${pkgs.tailscale}/bin/tailscaled --state=/run/anix-tailscale/state --socket=/run/tailscale/tailscaled.sock";
+      # tailscaled mem: state registers the initrd node as ephemeral.
+      ExecStart = "${pkgs.tailscale}/bin/tailscaled --state=mem: --socket=/run/tailscale/tailscaled.sock";
       Restart = "on-failure";
       RestartSec = "2s";
     };

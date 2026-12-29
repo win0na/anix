@@ -4,6 +4,7 @@
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+"$repo_root/tests/e2e/bare-metal.sh"
 workdir=$(mktemp -d "${TMPDIR:-/tmp}/anix-nixos-e2e.XXXXXX")
 trap 'rm -rf "$workdir"' EXIT
 

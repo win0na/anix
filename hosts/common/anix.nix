@@ -280,6 +280,10 @@ in
 
   nix.settings = {
     experimental-features = [ "nix-command" "flakes" ];
+    extra-substituters = [ "https://anix.cachix.org" ];
+    extra-trusted-public-keys = [
+      "anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k="
+    ];
     auto-optimise-store = true;
     # /tmp is a tmpfs and a from-source NixOS build (herdr/vscode/
     # home-manager) fills it, producing SIGBUS or EIO. /var/lib/anix-build is

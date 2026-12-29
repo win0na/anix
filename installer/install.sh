@@ -12,10 +12,44 @@ fail() {
   exit 1
 }
 
+wipe_file() {
+  local file=$1
+  [ -f "$file" ] || return 0
+  shred -u -n 1 "$file" >/dev/null 2>&1 || {
+    local size
+    size=$(wc -c < "$file" 2>/dev/null || echo 0)
+    [ "$size" -gt 0 ] || size=1
+    dd if=/dev/zero of="$file" bs=1 count="$size" conv=notrunc status=none >/dev/null 2>&1 || true
+    rm -f "$file"
+  }
+}
+
+cleanup_staging_recovery() {
+  wipe_file "$stage/recovery.txt"
+}
+
+cleanup_staging_secrets() {
+  local file
+  for file in "$stage/install.json" "$stage/repo.tar" "$stage/host_keys.tar" \
+    "$stage/authorized_keys" "$stage/install.log"; do
+    wipe_file "$file"
+  done
+}
+
+record_root_uuid() {
+  local uuid=$1
+  local tmp_conf="$conf.tmp"
+  jq --arg uuid "$uuid" '.root_partition_uuid = $uuid' "$conf" > "$tmp_conf" ||
+    { rm -f "$tmp_conf"; return 1; }
+  mv "$tmp_conf" "$conf" || { rm -f "$tmp_conf"; return 1; }
+  sync
+}
+
 if [ ! -f "$conf" ]; then
   log "no $conf; starting interactive mode"
   exit 0
 fi
+trap 'rm -f /tmp/luks.key; cleanup_staging_secrets; cleanup_staging_recovery' EXIT
 
 host=$(jq -r '.host // "anix"' "$conf")
 user=$(jq -r '.user // empty' "$conf")
@@ -50,6 +84,9 @@ for _ in $(seq 1 60); do
   sleep 5
 done
 [ "$network_ready" -eq 1 ] || fail "no network path to cache.nixos.org"
+if ! curl -fsS --max-time 5 -o /dev/null https://anix.cachix.org/nix-cache-info; then
+  log "WARN: anix.cachix.org is unreachable; nixos-install may build missing paths from source"
+fi
 
 if [ -n "$ts_key" ]; then
   printf '%s\n' "$ts_key" > /run/anix-tailscale-key
@@ -63,6 +100,19 @@ fi
 esp_dev=$(readlink -f "/dev/disk/by-partuuid/$esp_uuid") || fail "ESP partition not found"
 esp_label=$(blkid -s LABEL -o value "$esp_dev" || true)
 [ "$esp_label" = "ANIXESP" ] || fail "refusing to format ESP $esp_dev with label $esp_label"
+
+mkdir -p /run/anix/repo
+tar -xf "$stage/repo.tar" -C /run/anix/repo
+# Use the installer image's locked /etc/nix/nix.conf (Cachix substituter and
+# trusted keys) to evaluate the target and fetch locked flake inputs before
+# any NTFS resize or partition change.
+log "preflighting target $host evaluation before disk changes"
+if ! nix eval --raw --no-write-lock-file \
+  "path:/run/anix/repo#nixosConfigurations.$host.config.system.build.toplevel.drvPath" \
+  > /run/anix/toplevel.drv || [ ! -s /run/anix/toplevel.drv ]; then
+  fail "target $host evaluation failed before disk changes"
+fi
+log "target $host evaluated to $(cat /run/anix/toplevel.drv)"
 
 if [ -z "$root_uuid" ]; then
   [ -n "$windows_uuid" ] || fail "install.json is missing root_partition_uuid and windows_partition_uuid"
@@ -81,51 +131,85 @@ if [ -z "$root_uuid" ]; then
   [ -n "$esp_pkname" ] || fail "could not identify ESP disk"
   [ "$esp_pkname" = "$win_pkname" ] ||
     fail "Windows partition $win_dev and ESP $esp_dev are on different disks"
-  win_name=$(basename "$win_dev")
-  esp_name=$(basename "$esp_dev")
-  [ -r "/sys/class/block/$win_name/start" ] && [ -r "/sys/class/block/$win_name/size" ] ||
-    fail "could not read Windows partition geometry for $win_dev"
-  [ -r "/sys/class/block/$esp_name/start" ] ||
-    fail "could not read ESP partition geometry for $esp_dev"
-  win_start_s=$(cat "/sys/class/block/$win_name/start")
-  win_size_s=$(cat "/sys/class/block/$win_name/size")
-  esp_start_s=$(cat "/sys/class/block/$esp_name/start")
   root_size_sectors=$((root_size_gb * 2097152))
-  release_sectors=$((root_size_sectors + 131072))
-  [ "$win_size_s" -gt "$release_sectors" ] ||
-    fail "Windows partition $win_dev is too small to shrink by $root_size_gb GB"
-  new_win_size_s=$((win_size_s - release_sectors))
-  new_win_end_s=$((win_start_s + new_win_size_s - 1))
-  new_win_size_bytes=$((new_win_size_s * 512))
-  root_start_s=$(( (new_win_end_s + 1 + 2047) / 2048 * 2048 ))
-  root_end_s=$((root_start_s + root_size_sectors - 1))
-  [ "$root_end_s" -lt "$esp_start_s" ] ||
-    fail "no room for root partition between Windows ($root_end_s) and ESP ($esp_start_s)"
-  log "shrinking Windows filesystem offline to $new_win_size_bytes bytes"
-  ntfsresize -n -s "$new_win_size_bytes" "$win_dev" >/dev/null ||
-    fail "ntfsresize dry run failed"
-  ntfsresize -f -s "$new_win_size_bytes" "$win_dev" ||
-    fail "ntfsresize failed"
-  parted -s "/dev/$win_pkname" unit s resizepart "$win_partn" "$new_win_end_s" ||
-    fail "could not shrink Windows partition"
-  partprobe "/dev/$win_pkname" || true
-  sleep 2
-  next_partn=$(lsblk -nr -o PARTN "/dev/$win_pkname" | sort -n | tail -n 1)
-  next_partn=$((next_partn + 1))
-  sgdisk -n "$next_partn:$root_start_s:$root_end_s" -t "$next_partn:8300" \
-    -c "$next_partn:anix-luks" "/dev/$win_pkname" ||
-    fail "could not create root partition"
-  partprobe "/dev/$win_pkname" || true
-  sleep 2
-  case "$win_pkname" in
-    nvme*|mmcblk*|loop*) root_dev="/dev/${win_pkname}p$next_partn" ;;
-    *) root_dev="/dev/${win_pkname}$next_partn" ;;
-  esac
-  for _ in $(seq 1 10); do
-    [ -b "$root_dev" ] && break
-    sleep 1
-  done
-  [ -b "$root_dev" ] || fail "new root partition $root_dev did not appear"
+  existing_partn=$(lsblk -nr -o PARTN,PARTLABEL "/dev/$win_pkname" |
+    awk '$2 == "anix-luks" { print $1; exit }')
+  if [ -n "$existing_partn" ]; then
+    next_partn=$existing_partn
+    case "$win_pkname" in
+      nvme*|mmcblk*|loop*) root_dev="/dev/${win_pkname}p$next_partn" ;;
+      *) root_dev="/dev/${win_pkname}$next_partn" ;;
+    esac
+    for _ in $(seq 1 10); do
+      [ -b "$root_dev" ] && break
+      sleep 1
+    done
+    [ -b "$root_dev" ] || fail "existing root partition $root_dev did not appear"
+    root_uuid=$(blkid -s PARTUUID -o value "$root_dev" || true)
+    [ -n "$root_uuid" ] || fail "could not read PARTUUID for existing root partition $root_dev"
+    record_root_uuid "$root_uuid" || fail "could not record root_partition_uuid in $conf"
+    log "reusing existing anix-luks partition $root_dev (PARTUUID $root_uuid)"
+  else
+    win_name=$(basename "$win_dev")
+    esp_name=$(basename "$esp_dev")
+    [ -r "/sys/class/block/$win_name/start" ] && [ -r "/sys/class/block/$win_name/size" ] ||
+      fail "could not read Windows partition geometry for $win_dev"
+    [ -r "/sys/class/block/$esp_name/start" ] ||
+      fail "could not read ESP partition geometry for $esp_dev"
+    win_start_s=$(cat "/sys/class/block/$win_name/start")
+    win_size_s=$(cat "/sys/class/block/$win_name/size")
+    esp_start_s=$(cat "/sys/class/block/$esp_name/start")
+    win_end_s=$((win_start_s + win_size_s - 1))
+    free_start_s=$(( (win_end_s + 1 + 2047) / 2048 * 2048 ))
+    free_sectors=$((esp_start_s - free_start_s))
+    if [ "$free_sectors" -ge "$root_size_sectors" ]; then
+      root_start_s=$free_start_s
+      root_end_s=$((root_start_s + root_size_sectors - 1))
+      [ "$root_end_s" -lt "$esp_start_s" ] ||
+        fail "no room for root partition between Windows ($root_end_s) and ESP ($esp_start_s)"
+      log "using existing free space for root partition"
+    else
+      release_sectors=$((root_size_sectors + 131072))
+      [ "$win_size_s" -gt "$release_sectors" ] ||
+        fail "Windows partition $win_dev is too small to shrink by $root_size_gb GB"
+      new_win_size_s=$((win_size_s - release_sectors))
+      new_win_end_s=$((win_start_s + new_win_size_s - 1))
+      new_win_size_bytes=$((new_win_size_s * 512))
+      root_start_s=$(( (new_win_end_s + 1 + 2047) / 2048 * 2048 ))
+      root_end_s=$((root_start_s + root_size_sectors - 1))
+      [ "$root_end_s" -lt "$esp_start_s" ] ||
+        fail "no room for root partition between Windows ($root_end_s) and ESP ($esp_start_s)"
+      log "shrinking Windows filesystem offline to $new_win_size_bytes bytes"
+      ntfsresize -n -s "$new_win_size_bytes" "$win_dev" >/dev/null ||
+        fail "ntfsresize dry run failed"
+      ntfsresize -f -s "$new_win_size_bytes" "$win_dev" ||
+        fail "ntfsresize failed"
+      parted -s "/dev/$win_pkname" unit s resizepart "$win_partn" "$new_win_end_s" ||
+        fail "could not shrink Windows partition"
+      partprobe "/dev/$win_pkname" || true
+      sleep 2
+    fi
+    next_partn=$(lsblk -nr -o PARTN "/dev/$win_pkname" | sort -n | tail -n 1)
+    next_partn=$((next_partn + 1))
+    sgdisk -n "$next_partn:$root_start_s:$root_end_s" -t "$next_partn:8300" \
+      -c "$next_partn:anix-luks" "/dev/$win_pkname" ||
+      fail "could not create root partition"
+    partprobe "/dev/$win_pkname" || true
+    sleep 2
+    case "$win_pkname" in
+      nvme*|mmcblk*|loop*) root_dev="/dev/${win_pkname}p$next_partn" ;;
+      *) root_dev="/dev/${win_pkname}$next_partn" ;;
+    esac
+    for _ in $(seq 1 10); do
+      [ -b "$root_dev" ] && break
+      sleep 1
+    done
+    [ -b "$root_dev" ] || fail "new root partition $root_dev did not appear"
+    root_uuid=$(blkid -s PARTUUID -o value "$root_dev" || true)
+    [ -n "$root_uuid" ] || fail "could not read PARTUUID for new root partition $root_dev"
+    record_root_uuid "$root_uuid" || fail "could not record root_partition_uuid in $conf"
+    log "created root partition $root_dev (PARTUUID $root_uuid)"
+  fi
 else
   root_dev=$(readlink -f "/dev/disk/by-partuuid/$root_uuid") || fail "root partition not found"
 fi
@@ -150,10 +234,10 @@ recovery=$(head -c 32 /dev/urandom | base64 | tr -d '\n=' | tr '+/' '-_')
 mkdir -p /run/anix
 printf '%s' "$recovery" > /tmp/luks.key
 chmod 600 /tmp/luks.key
-printf '%s\n' "$recovery" > "$stage/recovery.txt"
+cleanup_staging_recovery
 printf '%s\n' "$recovery" > /run/anix/recovery.txt
 chmod 600 /run/anix/recovery.txt
-log "LUKS recovery passphrase generated; readable at /run/anix/recovery.txt and $stage/recovery.txt"
+log "LUKS recovery passphrase generated; readable at /run/anix/recovery.txt"
 
 log "creating LUKS container on $root_dev"
 cryptsetup luksFormat --type luks2 --batch-mode --key-file /tmp/luks.key "$root_dev" >/dev/null
@@ -178,11 +262,12 @@ mount -o subvol=@var,compress=zstd:3,noatime /dev/mapper/cryptroot /mnt/var
 mount -o subvol=@swap,compress=no,noatime /dev/mapper/cryptroot /mnt/swap
 mount "$esp_dev" /mnt/boot
 btrfs filesystem mkswapfile --size 16G /mnt/swap/swapfile
+mkdir -p /mnt/var/lib/anix-build
+chmod 0755 /mnt/var/lib/anix-build
 
-mkdir -p /run/anix/repo
-tar -xf "$stage/repo.tar" -C /run/anix/repo
 log "installing NixOS $host"
-nixos-install --flake "path:/run/anix/repo#$host" --root /mnt --no-root-passwd --no-channel-copy ||
+nixos-install --flake "path:/run/anix/repo#$host" --root /mnt --no-root-passwd --no-channel-copy \
+  --option build-dir /mnt/var/lib/anix-build ||
   fail "nixos-install failed"
 
 if [ -f "$stage/host_keys.tar" ]; then
@@ -196,18 +281,20 @@ fi
 sops_config=/run/anix/repo/local/.sops.yaml
 [ -f "$sops_config" ] || sops_config=/run/anix/repo/.sops.yaml
 sops_key=/run/anix/sops-age-key
+sops_saved=0
 if [ -f "$sops_config" ] && [ -f /run/anix/repo/local/secrets/secrets.yaml ] &&
   [ -f /mnt/etc/ssh/ssh_host_ed25519_key ] &&
   (umask 077; ssh-to-age -private-key -i /mnt/etc/ssh/ssh_host_ed25519_key > "$sops_key") &&
   printf '%s' "$recovery" | jq -Rs . |
     SOPS_AGE_KEY_FILE="$sops_key" sops --config "$sops_config" set --value-stdin \
       /run/anix/repo/local/secrets/secrets.yaml '["luks-recovery-passphrase"]' >/dev/null; then
+  sops_saved=1
   log "LUKS recovery passphrase stored in sops as luks-recovery-passphrase"
 else
   log "ERROR: could not store LUKS recovery passphrase in sops; save /run/anix/recovery.txt offline and add it to local/secrets/secrets.yaml as luks-recovery-passphrase"
 fi
 rm -f "$sops_key"
-log "LUKS recovery passphrase is in /run/anix/recovery.txt and $stage/recovery.txt; read it over installer SSH and store it offline"
+log "LUKS recovery passphrase is in /run/anix/recovery.txt; read it over installer SSH and store it offline"
 
 uid=$(nixos-enter --root /mnt --command "id -u $user" 2>/dev/null | tr -d '\r' || true)
 gid=$(nixos-enter --root /mnt --command "id -g $user" 2>/dev/null | tr -d '\r' || true)
@@ -268,27 +355,30 @@ confirm=/run/anix/recovery-saved
 rm -f "$confirm"
 log "when the offline copy is saved, run over SSH: touch $confirm"
 waited=0
-while [ ! -e "$confirm" ] && [ "$waited" -lt 300 ]; do
-  sleep 5
-  waited=$((waited + 5))
-done
-recovery_confirmed=0
-if [ -e "$confirm" ]; then
-  recovery_confirmed=1
-  log "recovery copy confirmed; rebooting into NixOS"
+if [ "$sops_saved" -eq 1 ]; then
+  while [ ! -e "$confirm" ] && [ "$waited" -lt 300 ]; do
+    sleep 5
+    waited=$((waited + 5))
+  done
+  if [ -e "$confirm" ]; then
+    log "recovery copy confirmed; rebooting into NixOS"
+  else
+    log "WARN: no offline confirmation after 300s; recovery passphrase is stored in sops; rebooting into NixOS"
+  fi
 else
-  log "WARN: no recovery confirmation after 300s; keeping $stage/recovery.txt on staging"
+  log "ERROR: recovery passphrase is not stored in sops; waiting for $confirm before rebooting"
+  while [ ! -e "$confirm" ]; do
+    sleep 5
+    waited=$((waited + 5))
+    if [ $((waited % 60)) -eq 0 ]; then
+      log "waiting for recovery confirmation; touch $confirm after saving /run/anix/recovery.txt"
+    fi
+  done
+  log "recovery copy confirmed; rebooting into NixOS"
 fi
 umount -R /mnt || true
-for file in "$stage/install.json" "$stage/repo.tar" "$stage/host_keys.tar" \
-  "$stage/authorized_keys" "$stage/install.log"; do
-  if [ -f "$file" ]; then
-    shred -u -n 1 "$file" >/dev/null 2>&1 || rm -f "$file"
-  fi
-done
-if [ "$recovery_confirmed" -eq 1 ] && [ -f "$stage/recovery.txt" ]; then
-  shred -u -n 1 "$stage/recovery.txt" >/dev/null 2>&1 || rm -f "$stage/recovery.txt"
-fi
+cleanup_staging_secrets
+cleanup_staging_recovery
 rm -f /tmp/luks.key /run/anix-tailscale-key /run/anix/recovery.txt
 rm -rf /run/anix/repo
 sync
