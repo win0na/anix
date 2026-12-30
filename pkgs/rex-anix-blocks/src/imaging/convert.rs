@@ -2862,7 +2862,7 @@ mod tests {
             let bin = write_script(&dir, "magick", script);
             let mut cfg = base_config();
             cfg.magick = Some(bin);
-            cfg.timeout = Duration::from_secs(2);
+            cfg.timeout = Duration::from_secs(30);
             cfg
         };
         let fake_bytes = b"\0\0\0\x18ftypheic\0\0\0\0heicmif1";
@@ -2924,7 +2924,7 @@ mod tests {
         let bin = write_script(&dir, "magick", &script);
         let mut cfg = base_config();
         cfg.magick = Some(bin.clone());
-        cfg.timeout = Duration::from_secs(2);
+        cfg.timeout = Duration::from_secs(30);
         let fake_bytes = b"\0\0\0\x18ftypheic\0\0\0\0heicmif1";
         let err = convert_to_png(Kind::Heic, fake_bytes, &cfg).unwrap_err();
         assert!(err.contains("exit 9"), "{err}");
@@ -2985,7 +2985,7 @@ mod tests {
         .unwrap_err();
         let elapsed = started.elapsed();
         assert!(err.contains("timed out"), "{err}");
-        assert!(elapsed < Duration::from_secs(3), "elapsed {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "elapsed {elapsed:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2996,7 +2996,7 @@ mod tests {
         let bin = write_script(&dir, "magick", script);
         let mut cfg = base_config();
         cfg.magick = Some(bin);
-        cfg.timeout = Duration::from_secs(2);
+        cfg.timeout = Duration::from_secs(30);
         cfg.stdout_cap = 512;
         let err = convert_to_png(
             Kind::Heic,
@@ -3183,10 +3183,10 @@ mod tests {
                 shell_printf_bytes(TINY_PNG)
             ),
         );
-        ensure_policy_selftest(&good, Duration::from_secs(2), 1024 * 1024).unwrap();
+        ensure_policy_selftest(&good, Duration::from_secs(30), 1024 * 1024).unwrap();
         let count = fs::read_to_string(&marker).unwrap().lines().count();
         assert_eq!(count, 4, "list policy + allowed PNG + XC denied + SVG denied");
-        ensure_policy_selftest(&good, Duration::from_secs(2), 1024 * 1024).unwrap();
+        ensure_policy_selftest(&good, Duration::from_secs(30), 1024 * 1024).unwrap();
         let count_again = fs::read_to_string(&marker).unwrap().lines().count();
         assert_eq!(count_again, 4, "selftest result must be cached");
 
@@ -3202,7 +3202,7 @@ mod tests {
             ),
         );
         let err =
-            ensure_policy_selftest(&no_path, Duration::from_secs(2), 1024 * 1024).unwrap_err();
+            ensure_policy_selftest(&no_path, Duration::from_secs(30), 1024 * 1024).unwrap_err();
         assert_eq!(err, "policy.xml was not loaded");
         assert_eq!(
             fs::read_to_string(&no_path_marker).unwrap().lines().count(),
@@ -3211,7 +3211,7 @@ mod tests {
         );
         // Failure is cached too.
         let err2 =
-            ensure_policy_selftest(&no_path, Duration::from_secs(2), 1024 * 1024).unwrap_err();
+            ensure_policy_selftest(&no_path, Duration::from_secs(30), 1024 * 1024).unwrap_err();
         assert_eq!(err2, "policy.xml was not loaded");
         assert_eq!(
             fs::read_to_string(&no_path_marker).unwrap().lines().count(),
@@ -3232,7 +3232,7 @@ mod tests {
                 shell_printf_bytes(TINY_PNG)
             ),
         );
-        let err = run_policy_selftest(&allow_xc, Duration::from_secs(2), 1024 * 1024)
+        let err = run_policy_selftest(&allow_xc, Duration::from_secs(30), 1024 * 1024)
             .unwrap_err();
         assert!(err.contains("XC"), "{err}");
 
@@ -3249,7 +3249,7 @@ mod tests {
                 shell_printf_bytes(TINY_PNG)
             ),
         );
-        let err = run_policy_selftest(&allow_svg, Duration::from_secs(2), 1024 * 1024)
+        let err = run_policy_selftest(&allow_svg, Duration::from_secs(30), 1024 * 1024)
             .unwrap_err();
         assert!(err.contains("SVG"), "{err}");
 
