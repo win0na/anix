@@ -228,10 +228,25 @@ in
     user = userName;
   };
 
+  # nix-homebrew's setup runs as root and only repairs directories that root
+  # cannot write, so pre-existing root-owned /usr/local directories (such as
+  # the Tailscale man page directory) stay unwritable by the user. Claim every
+  # existing prefix directory for the user before Homebrew runs on Intel.
+  system.activationScripts.homebrew.text =
+    lib.mkIf (hostSystem == "x86_64-darwin") (lib.mkBefore ''
+      if [ -d /usr/local ]; then
+        /usr/bin/find /usr/local -mindepth 1 -type d \
+          -exec /usr/sbin/chown ${lib.escapeShellArg userName}:admin {} + 2>/dev/null || true
+        /usr/bin/find /usr/local -mindepth 1 -type d \
+          -exec /bin/chmod u+rwx {} + 2>/dev/null || true
+      fi
+    '');
+
   homebrew = {
     enable = true;
     onActivation.cleanup = "none";
-    brews = [ "xcodes" ];
+    # Homebrew publishes no Intel bottle for xcodes; casks are universal.
+    brews = lib.optional (hostSystem == "aarch64-darwin") "xcodes";
     casks = [
       "ghostty"
       "macs-fan-control"
