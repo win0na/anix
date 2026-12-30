@@ -2,12 +2,12 @@
 
 anix installs on Windows 11 with WSL2, Ubuntu 24.04 or newer on WSL2,
 NixOS-WSL, or macOS 15 or newer. Windows needs virtualization and admin rights;
-Ubuntu WSL needs systemd and elevated interop. Run as your user and allow about
+Ubuntu WSL needs systemd and elevated interop. Run as your user; allow about
 5 GB of disk.
 
-The shell installer adds Nix when it is missing. `anix install` detects your
+The shell installer adds Nix if missing. `anix install` detects your
 user and time zone, defaults the project root and Mac identity, and shows one
-plan before the first switch.
+plan before switching.
 
 ## Bare metal
 Build the generic installer for hands-on installs or a sealed image for remote conversion. See [Bare metal](bare-metal.md).
@@ -28,8 +28,8 @@ With Tailscale on, the installer also installs it and names the Windows node
 ## macOS
 
 An unsigned build cannot read the Apple Passwords item. The installer reads
-`ANIX_SOPS_BOOTSTRAP_FILE` first, then asks `apw` and the keychain, then the
-default 0600 file. On anix, run `anix apw bootstrap` once.
+`ANIX_SOPS_BOOTSTRAP_FILE` first, then asks `apw`, the keychain, and the default
+0600 file. On anix, run `anix apw bootstrap` once.
 
 1. Run `nix run github:win0na/anix#anix -- apw install`, then
    `~/.local/bin/apw login`, `~/.local/bin/apw join` if needed, and
@@ -40,7 +40,8 @@ default 0600 file. On anix, run `anix apw bootstrap` once.
 
 FileVault is off by default; `--keep-filevault` breaks auto-login. Standalone
 Tailscale.app is the default Mac backend and logs in through its GUI. For the
-daemon backend, remove Tailscale.app and reboot.
+daemon, remove it and reboot. The first SSH switch opens Terminal for App
+Management.
 
 ## Ubuntu WSL
 
@@ -55,9 +56,9 @@ and starts the install in tmux.
 4. Attach with `wsl -d NixOS -u USER --exec /run/current-system/sw/bin/tmux attach -t anix-install`.
 5. Run `anix doctor` inside NixOS.
 
-The installer stops on WSL1 and on WSL2 without systemd, and names the fix. It
-returns 3 when a `.wslconfig` change is pending: run `wsl --shutdown`, restart
-the distro, and rerun.
+The installer stops on WSL1 and WSL2 without systemd, and names the fix. It
+returns 3 when `.wslconfig` needs a change: run `wsl --shutdown`, restart the
+distro, and rerun.
 
 ## Updates and SSH
 

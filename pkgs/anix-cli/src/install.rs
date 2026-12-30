@@ -729,10 +729,6 @@ fn mac(
         }
     }
 
-    if env::var_os("SSH_CONNECTION").is_some() && !ui.dry_run && !nix::on_path("darwin-rebuild") {
-        bail!("run the first switch from Terminal.app, not SSH");
-    }
-
     ensure_mac_host_key(ui)?;
     ensure_authorized_keys(ui)?;
     if !secrets.personal_key_present() || !secrets.secrets_present() {
@@ -1735,6 +1731,11 @@ pub(crate) fn switch_mac(ui: &Ui, nix: &Nix) -> Result<SwitchOutcome> {
         if !ran.ok() {
             bail!("darwin-rebuild failed");
         }
+        return Ok(SwitchOutcome::Done);
+    }
+
+    if env::var_os("SSH_CONNECTION").is_some() {
+        crate::mac::first_switch_via_terminal(ui, nix.root)?;
         return Ok(SwitchOutcome::Done);
     }
 

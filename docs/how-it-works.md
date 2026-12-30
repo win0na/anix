@@ -67,9 +67,9 @@ It enables Screen Sharing, requires port 5900, applies `pmset` settings, and
 verifies auto-login and FileVault. A macOS update resets the `pmset` settings,
 and the next switch restores them.
 
-The Mac password goes to sops. The first switch runs from
-`~/anix-first-switch/first-switch.command`, writes `post.ok` or `post.fail`, and
-records the Mac host key while the CLI waits.
+The Mac password goes to sops. The first switch runs in Terminal from
+`~/anix-first-switch/first-switch.command`, writes `post.ok` or `post.fail`,
+and records the Mac host key while the CLI waits.
 
 ## Secrets and keys
 
@@ -83,7 +83,7 @@ when the encrypted file lists no other recipient; `--yes` skips that step.
 `anix-sops-bootstrap` item in Apple Passwords. A fresh Mac gets it from
 `apw export` or a 0600 file from another host before its first switch. It writes
 the key and bundle, then derives the builder key from the bundle. An unsigned
-build cannot read the item from the keychain itself.
+build cannot read the item from the keychain.
 
 A switch adds a missing host recipient before sops activation and refuses when
 it cannot update it, including a Mac without the personal key and without that
@@ -125,7 +125,7 @@ and launches its bundle identifier.
 
 ## Editor wiring
 
-Rootshell control mode sends raw terminal bytes, so TUI keys never fire.
+Rootshell control mode sends raw bytes, so TUI keys never fire.
 Shortcuts call `anix herdr action`: `ide` builds the layout, `bar` and `ttt`
 open panes, and `sidebar` shows the Explorer.
 

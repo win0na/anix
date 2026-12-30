@@ -287,15 +287,24 @@ esac
 [ "$fail" -eq 0 ]
 "#;
 
-const FIRST_SWITCH: &str = r#"#!/bin/zsh
+/// The first nix-darwin switch runs in a GUI Terminal so macOS can show the
+/// App Management prompt. Shared by `anix mac` (terminal opened over SSH) and
+/// local `anix install` running in an SSH session.
+pub(crate) fn first_switch_script(root: &str) -> String {
+    let root = crate::ssh::shell_word(root);
+    [
+        r#"#!/bin/zsh
 set -euo pipefail
 export PATH=/nix/var/nix/profiles/default/bin:$PATH
+root="#,
+        &root,
+        r#"
 dir="$HOME/anix-first-switch"
 mkdir -p "$dir"
 rm -f "$dir/post.ok" "$dir/post.fail"
 password_file="$dir/.password"
 if [ ! -s "$password_file" ]; then
-  echo "missing first-switch password; rerun anix mac from anix" >&2
+  echo "missing first-switch password; rerun anix install or anix mac" >&2
   date > "$dir/post.fail"
   exit 1
 fi
@@ -330,9 +339,112 @@ sudo mkdir -p /etc/nix
 sudo env PATH="/nix/var/nix/profiles/default/bin:$PATH" \
   NIX_CONFIG='experimental-features = nix-command flakes' \
   nix run github:LnL7/nix-darwin/nix-darwin-26.05#darwin-rebuild -- \
-  switch --flake "path:$HOME/.config/anix#$flake_attr"
+  switch --flake "path:$root#$flake_attr"
 date > "$dir/post.ok"
-"#;
+"#,
+    ]
+    .concat()
+}
+
+/// Run the first switch from an SSH session by opening Terminal on the Mac's
+/// logged-in desktop. `sshd` cannot own the App Management prompt; a script
+/// hosted by Terminal can. The CLI waits for the same `post.ok`/`post.fail`
+/// markers `anix mac` uses.
+pub(crate) fn first_switch_via_terminal(ui: &Ui, root: &Path) -> Result<()> {
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .context("HOME is not set")?;
+    let user = crate::config::current_user();
+    let uid = proc::probe("id", &["-u"]).unwrap_or_default();
+    let console = proc::probe("stat", &["-f%u", "/dev/console"]).unwrap_or_default();
+    if uid.trim().is_empty() || console.trim() != uid.trim() {
+        bail!(
+            "no GUI session for {user} on /dev/console; log in at the Mac desktop or enable auto-login, then rerun"
+        );
+    }
+    let nix = Nix::new(ui, root, "amac");
+    let secrets = Secrets::new(&nix);
+    let password = secrets
+        .get("mac-login-password")
+        .unwrap_or_default()
+        .trim_end_matches('\n')
+        .to_string();
+    if password.is_empty() {
+        bail!(
+            "mac-login-password is empty; store the Mac login password so the SSH first switch can run sudo in Terminal"
+        );
+    }
+    let dir = home.join("anix-first-switch");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&dir)
+        .with_context(|| format!("could not create {}", dir.display()))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    let script_path = dir.join("first-switch.command");
+    fs::write(
+        &script_path,
+        first_switch_script(&root.display().to_string()),
+    )
+    .with_context(|| format!("could not write {}", script_path.display()))?;
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))?;
+    let password_path = dir.join(".password");
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&password_path)
+            .with_context(|| format!("could not write {}", password_path.display()))?;
+        file.write_all(format!("{password}\n").as_bytes())?;
+        file.sync_all()?;
+    }
+    let _ = fs::remove_file(dir.join("post.ok"));
+    let _ = fs::remove_file(dir.join("post.fail"));
+
+    ui.step("Opening Terminal for the first switch");
+    ui.detail("approve App Management for Terminal in the Mac desktop session");
+    let script_arg = script_path.display().to_string();
+    let opened = ui.run("/usr/bin/open", &["-a", "Terminal", &script_arg])?;
+    if !opened.ok() {
+        let _ = fs::remove_file(&password_path);
+        bail!(
+            "could not open Terminal.app; log in at the Mac desktop or run `anix install` from Terminal there"
+        );
+    }
+
+    ui.step("Waiting for the Mac first switch");
+    let log = dir.join("first-switch.log");
+    for attempt in 1..=540 {
+        if dir.join("post.ok").exists() {
+            ui.ok("Mac first switch finished");
+            return Ok(());
+        }
+        if dir.join("post.fail").exists() {
+            let _ = fs::remove_file(&password_path);
+            if let Ok(text) = fs::read_to_string(&log) {
+                let lines: Vec<&str> = text
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .collect();
+                for line in lines.iter().rev().take(8).rev() {
+                    ui.hint(line);
+                }
+            }
+            bail!("the first switch failed; read {}", log.display());
+        }
+        if attempt % 60 == 0 {
+            ui.detail(&format!(
+                "still running after {} minutes; the first switch compiles Herdr from source",
+                attempt / 6
+            ));
+        }
+        sleep(Duration::from_secs(10));
+    }
+    let _ = fs::remove_file(&password_path);
+    bail!("timed out waiting for the first switch; read {}", log.display());
+}
 
 pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     let cwd = env::current_dir()?;
@@ -946,9 +1058,10 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     remote.key_run(&[
         "rm -f \"$HOME/anix-first-switch/post.ok\" \"$HOME/anix-first-switch/post.fail\"",
     ])?;
+    let first_switch = first_switch_script(&format!("/Users/{}/.config/anix", config.amac));
     remote.key_run_stdin(
         "cat > \"$HOME/anix-first-switch/first-switch.command\"",
-        FIRST_SWITCH.as_bytes(),
+        first_switch.as_bytes(),
     )?;
     remote.key_run(&["chmod +x \"$HOME/anix-first-switch/first-switch.command\""])?;
 
@@ -1867,4 +1980,32 @@ fn restore_mac_local(
         ui.ok("Mac Rex enrolment state preserved");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_switch_script_uses_the_checkout_root() {
+        let script = first_switch_script("/Users/winona/.config/anix");
+        assert!(
+            script.contains("root='/Users/winona/.config/anix'"),
+            "{script}"
+        );
+        assert!(
+            script.contains("switch --flake \"path:$root#$flake_attr\""),
+            "{script}"
+        );
+        assert!(!script.contains("path:$HOME/.config/anix"), "{script}");
+    }
+
+    #[test]
+    fn the_first_switch_script_quotes_spaces_in_the_root() {
+        let script = first_switch_script("/Users/winona/my anix");
+        assert!(
+            script.contains("root='/Users/winona/my anix'"),
+            "{script}"
+        );
+    }
 }
