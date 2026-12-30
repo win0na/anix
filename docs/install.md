@@ -27,16 +27,15 @@ With Tailscale on, the installer also installs it and names the Windows node
 
 ## macOS
 
-An unsigned build cannot read the Apple Passwords item. The installer reads
-`ANIX_SOPS_BOOTSTRAP_FILE` first, then asks `apw`, the keychain, and the default
-0600 file. On anix, run `anix apw bootstrap` once.
+`anix install` bootstraps the Mac itself: it generates the personal age key,
+builder key, secrets, and recovery key, then switches the host. An Apple
+Passwords bootstrap item or `ANIX_SOPS_BOOTSTRAP_FILE` is restored only when
+present; neither is required. An unsigned build cannot read the keychain item.
 
-1. Run `nix run github:win0na/anix#anix -- apw install`, then
-   `~/.local/bin/apw login`, `~/.local/bin/apw join` if needed, and
-   `~/.local/bin/apw sync`.
-2. Run `bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")`.
-3. Answer the prompts, wait for the switch. If `apw` cannot open the vault,
-   export on another host; [Troubleshooting](troubleshooting.md) has the path.
+1. Run `bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")`.
+2. Answer the prompts, wait for the switch, and approve App Management in
+   Terminal.
+3. Run `anix doctor`; it exits 0 when the host is ready.
 
 FileVault is off by default; `--keep-filevault` breaks auto-login. Standalone
 Tailscale.app is the default Mac backend and logs in through its GUI. For the

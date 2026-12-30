@@ -27,10 +27,10 @@ Mac identity, asks you to confirm them, and shows one plan before the switch.
 It writes `local/anix.toml`, `local/.sops.yaml`, `local/secrets/secrets.yaml`,
 `local/host.toml`, and `local/mac-builder.pub`, all gitignored.
 
-Run `anix apw install` and `anix apw bootstrap` on anix to store the age key
-and secrets bundle in Apple Passwords. The Mac installer asks an installed
-`apw`, then reads a 0600 file exported by `apw export`, because an unsigned
-build cannot read the item.
+`anix install` generates the keys and secrets on any host. `anix apw install`
+and `anix apw bootstrap` optionally back them up in Apple Passwords. A Mac
+restores that item, or a 0600 `ANIX_SOPS_BOOTSTRAP_FILE`, when present; an
+unsigned build cannot read the item itself.
 
 ## Command line
 

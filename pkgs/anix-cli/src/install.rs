@@ -583,9 +583,9 @@ fn anix(
         ui.warn("the Mac mount needs it; check: sudo modprobe nfsd");
     }
 
-    let public = secrets.ensure_personal_key(false)?;
+    let public = secrets.ensure_personal_key()?;
     secrets.ensure_builder_key()?;
-    secrets.ensure_secrets(false)?;
+    secrets.ensure_secrets()?;
     secrets.ensure_sops_personal(&public)?;
     secrets.ensure_recovery_key()?;
     ensure_host_key(ui)?;
@@ -652,10 +652,10 @@ fn anix(
 
 pub fn prepare(ui: &Ui, secrets: &Secrets) -> Result<()> {
     ui.step("preparing keys and secrets");
-    let public = secrets.ensure_personal_key(false)?;
+    let public = secrets.ensure_personal_key()?;
     secrets.ensure_builder_key()?;
     secrets.ensure_sops_personal(&public)?;
-    secrets.ensure_secrets(false)?;
+    secrets.ensure_secrets()?;
     secrets.ensure_recovery_key()?;
     Ok(())
 }
@@ -731,21 +731,27 @@ fn mac(
 
     ensure_mac_host_key(ui)?;
     ensure_authorized_keys(ui)?;
+    // A fresh install is self-contained: generate keys, secrets, and sops on
+    // this Mac. An Apple Passwords bootstrap item or a 0600 export is restored
+    // when present, but it is optional rather than an install prerequisite.
     if !secrets.personal_key_present() || !secrets.secrets_present() {
         if let Some(bootstrap) = crate::keychain::bootstrap()? {
             secrets.restore_bootstrap(&bootstrap.age_key, bootstrap.bundle.as_deref())?;
             ui.ok("loaded the sops bootstrap");
         }
     }
-    let public = secrets.ensure_personal_key(true)?;
-    if !secrets.secrets_present() {
-        bail!(
-            "{} is missing; run `anix apw bootstrap` on anix or set ANIX_SOPS_BOOTSTRAP_FILE to a 0600 export",
-            secrets.file().display()
-        );
-    }
+    let public = secrets.ensure_personal_key()?;
     secrets.ensure_sops_personal(&public)?;
-    secrets.ensure_secrets(true)?;
+    if !secrets.secrets_present()
+        || secrets
+            .get("mac-builder-key")
+            .map(|value| value.trim().is_empty())
+            .unwrap_or(true)
+    {
+        secrets.ensure_builder_key()?;
+    }
+    secrets.ensure_secrets()?;
+    secrets.ensure_recovery_key()?;
     secrets.restore_builder_key()?;
 
     if minimal {
@@ -1047,9 +1053,9 @@ pub(crate) fn ensure_mac_recipient(ui: &Ui, nix: &Nix) -> Result<()> {
         ui.detail(&format!("amac recipient: {recipient}"));
         return Ok(());
     }
-    let public = secrets.ensure_personal_key(true).with_context(|| {
+    let public = secrets.ensure_personal_key().with_context(|| {
         format!(
-            "the Mac host key {recipient} is not a recipient of {}; restore the personal age key on this Mac to update the sops recipients, or rerun `anix mac` from anix",
+            "the Mac host key {recipient} is not a recipient of {}; restore the personal age key for these secrets, then rerun",
             file.display()
         )
     })?;
@@ -1101,7 +1107,7 @@ pub(crate) fn ensure_host_recipient(ui: &Ui, secrets: &Secrets) -> Result<()> {
         // zero-byte one. Recreate it from the personal key before add_recipient
         // tries to read it.
         if secrets.config().metadata().map(|m| m.len()).unwrap_or(0) == 0 {
-            let public = secrets.ensure_personal_key(false)?;
+            let public = secrets.ensure_personal_key()?;
             secrets.ensure_sops_personal(&public)?;
         }
         if ui.dry_run {

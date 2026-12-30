@@ -103,7 +103,7 @@ Read and write Apple Passwords through apw (Linux; macOS stub)
 | `anix apw login` | Sign in to Apple Passwords |
 | `anix apw sync` | Force a sync |
 | `anix apw backup` | Check the local backup state |
-| `anix apw bootstrap` | Back up the age key and secrets bundle for a Mac install |
+| `anix apw bootstrap` | Back up the age key and secrets bundle for restore or migration |
 | `anix apw secret` | Inspect or change one secret |
 | `anix apw install` | Build on Linux or download the pinned release on macOS |
 | `anix apw self-test` | Run the adapter self-test |
@@ -130,11 +130,11 @@ Check the local backup state
 
 ### `anix apw bootstrap`
 
-Back up the age key and secrets bundle for a Mac install
+Back up the age key and secrets bundle for restore or migration
 
 | Argument | Default | What it does |
 | --- | --- | --- |
-| `--print` |  | Print the payload instead of storing it. On the Mac, the installer asks apw for the item, then reads a 0600 file; set ANIX_SOPS_BOOTSTRAP to pass the JSON directly |
+| `--print` |  | Print the payload instead of storing it. On the Mac, `anix install` restores the item when readable, or a 0600 `ANIX_SOPS_BOOTSTRAP_FILE`; set ANIX_SOPS_BOOTSTRAP to pass JSON directly |
 
 ### `anix apw secret`
 

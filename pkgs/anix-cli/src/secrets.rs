@@ -271,17 +271,14 @@ impl<'a> Secrets<'a> {
         Ok(())
     }
 
-    pub fn ensure_personal_key(&self, mac_side: bool) -> Result<String> {
+    /// Ensure the personal age key exists. A fresh checkout creates one on
+    /// every host; an existing encrypted secrets file still refuses a new key,
+    /// because that would make the file undecryptable.
+    pub fn ensure_personal_key(&self) -> Result<String> {
         let key = personal_key()?;
         let exists = key.metadata().map(|m| m.len() > 0).unwrap_or(false);
 
         if !exists {
-            if mac_side {
-                bail!(
-                    "restore the personal age key to {} first: on anix run `anix apw bootstrap`, or on this Mac set ANIX_SOPS_BOOTSTRAP_FILE to a 0600 export",
-                    key.display()
-                );
-            }
             if self.file_has_content() {
                 bail!(
                     "secrets exist but {} is missing; restore the key from your password manager",
@@ -678,7 +675,7 @@ impl<'a> Secrets<'a> {
         Ok(())
     }
 
-    pub fn ensure_secrets(&self, mac_side: bool) -> Result<()> {
+    pub fn ensure_secrets(&self) -> Result<()> {
         let file = self.file();
         let exists = file.metadata().map(|m| m.len() > 0).unwrap_or(false);
         // A zero-byte file is an interrupted write. The flake enables sops on
@@ -689,18 +686,12 @@ impl<'a> Secrets<'a> {
                 let _ = fs::remove_file(&target);
             }
         }
-        // The Linux side needs the key whenever host Tailscale or Rex is on.
-        // The Mac side is read-only and falls back to GUI login, so it never
-        // requires it.
-        let require_tailscale_key = !mac_side && self.tailscale_key_required()?;
+        // Linux needs the key whenever host Tailscale or Rex is on. A Mac
+        // falls back to GUI login, so `tailscale_key_required` returns false
+        // there and the key stays optional.
+        let require_tailscale_key = self.tailscale_key_required()?;
 
         if !exists {
-            if mac_side {
-                bail!(
-                    "{} is missing; run `anix apw bootstrap` on anix, or copy the file first",
-                    file.display()
-                );
-            }
             if self.ui().dry_run {
                 self.ui().would("create the encrypted secrets file");
                 return Ok(());
@@ -786,9 +777,6 @@ impl<'a> Secrets<'a> {
             }
         }
         if !self.has("mac-builder-key") {
-            if mac_side {
-                bail!("mac-builder-key is missing; add it on anix first");
-            }
             self.set_file("mac-builder-key", &builder)?;
         }
         if !self.has("cachix-token")
@@ -1059,11 +1047,9 @@ impl<'a> Secrets<'a> {
     /// The missing-key list, using the host flags to decide whether the
     /// Tailscale key is required. Kept separate so doctor can distinguish a
     /// missing Tailscale key (action) from any other broken secret (failure).
-    /// The missing-key list with the Mac exception: a Mac may use GUI login,
-    /// so the Tailscale key is optional there even when its flags are on.
-    pub fn missing_keys_for(&self, mac_side: bool) -> Result<Vec<String>> {
-        let require_tailscale = !mac_side && self.tailscale_key_required()?;
-        self.missing_keys(require_tailscale)
+    /// A Mac may use GUI login, so the Tailscale key is optional there.
+    pub fn missing_keys_for(&self) -> Result<Vec<String>> {
+        self.missing_keys(self.tailscale_key_required()?)
     }
 
     fn missing_keys(&self, require_tailscale_key: bool) -> Result<Vec<String>> {

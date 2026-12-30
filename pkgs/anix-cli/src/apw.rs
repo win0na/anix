@@ -39,11 +39,11 @@ pub enum Command {
     Sync,
     /// Check the local backup state.
     Backup,
-    /// Back up the age key and secrets bundle for a Mac install.
+    /// Back up the age key and secrets bundle for restore or migration.
     Bootstrap {
-        /// Print the payload instead of storing it. On the Mac, the installer
-        /// asks apw for the item, then reads a 0600 file; set
-        /// ANIX_SOPS_BOOTSTRAP to pass the JSON directly.
+        /// Print the payload instead of storing it. On the Mac, `anix install`
+        /// restores the item when readable, or a 0600 `ANIX_SOPS_BOOTSTRAP_FILE`;
+        /// set ANIX_SOPS_BOOTSTRAP to pass JSON directly.
         #[arg(long)]
         print: bool,
     },
@@ -280,7 +280,7 @@ fn check_backup(ui: &Ui) -> Result<u8> {
     let bootstrap = lookup(ui, &program, crate::keychain::BOOTSTRAP_ACCOUNT)?;
     if matches!(bootstrap, Lookup::Absent) {
         ui.warn(&format!(
-            "{} missing; run `anix apw bootstrap` so a Mac can install without copied files",
+            "{} missing; run `anix apw bootstrap` to back up the age key and secrets bundle",
             crate::keychain::BOOTSTRAP_ACCOUNT
         ));
     }

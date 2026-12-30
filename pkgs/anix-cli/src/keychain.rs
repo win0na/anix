@@ -21,7 +21,7 @@ fn default_bootstrap_file() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".config/anix/sops-bootstrap.json"))
 }
 
-/// The age key and encrypted secrets file a Mac needs before its first switch.
+/// An optional bootstrap payload: the age key and encrypted secrets file for restore or migration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bootstrap {
     pub age_key: String,

@@ -845,9 +845,9 @@ fn secrets_check(loaded: &Loaded, host: &'static str) -> Check {
             }
         }
         return Check::action("secrets", "the personal age key is missing on this Mac")
-            .fix("restore the personal key, or rerun `anix mac` from anix to add the host recipient");
+            .fix("restore the personal key from your backup; a fresh Mac generates one with `anix install`");
     }
-    match secrets.missing_keys_for(host == "amac") {
+    match secrets.missing_keys_for() {
         Ok(missing) if missing.is_empty() => Check::ok(
             "secrets",
             format!(

@@ -803,7 +803,7 @@ fn add_remote_mac_recipient(ui: &Ui, root: &Path, cfg: &Config) -> Result<()> {
     }
     // A restored checkout can be missing .sops.yaml; recreate it before
     // add_recipient reads it.
-    let personal = secrets.ensure_personal_key(false)?;
+    let personal = secrets.ensure_personal_key()?;
     secrets.ensure_sops_personal(&personal)?;
     ui.detail(&format!("amac recipient: {recipient}"));
     secrets.add_recipient("amac", &recipient)?;

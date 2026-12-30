@@ -822,7 +822,7 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     }
     // A restored checkout can be missing .sops.yaml or leave a zero-byte one;
     // recreate it before adding the Mac recipient, not after the swap.
-    let public = secrets.ensure_personal_key(false)?;
+    let public = secrets.ensure_personal_key()?;
     secrets.ensure_sops_personal(&public)?;
     secrets.add_recipient("amac", &recipient)?;
     remote.copy(
