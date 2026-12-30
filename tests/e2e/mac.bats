@@ -332,6 +332,26 @@ EOF
   grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
 }
 
+@test "a fresh Mac with Tailscale.app seeds the app backend" {
+  export ANIX_E2E_MAC_TAILSCALE_APP=1
+  rm -rf "$ANIX_E2E_MAC_HOME/.config/anix"
+  run mac --yes
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  grep -q '^tailscale = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  grep -q '^tailscaleBackend = "app"$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  grep -q '^rex = true$' "$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+}
+
+@test "the app backend without Tailscale.app stops before the switch" {
+  mkdir -p "$ANIX_E2E_MAC_HOME/.config/anix/local"
+  printf 'tailscale = true\ntailscaleBackend = "app"\nrex = false\n' \
+    >"$ANIX_E2E_MAC_HOME/.config/anix/local/host.toml"
+  run mac --yes
+  [ "$status" -eq 3 ] || { echo "$output"; return 1; }
+  assert_contains "$output" "Tailscale.app is not installed"
+  [[ ! -e $ANIX_E2E_MAC_HOME/anix-first-switch ]]
+}
+
 @test "--minimal seeds both host flags off and skips the service bring-up" {
   rm -rf "$ANIX_E2E_MAC_HOME/.config/anix"
   rm -f "$ANIX_E2E_MAC_HOME/anix-calls.log"

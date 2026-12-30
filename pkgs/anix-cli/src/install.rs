@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::{self, Config};
 use crate::gitops;
-use crate::host::{self, HostFlags};
+use crate::host::{self, HostFlags, TailscaleBackend};
 use crate::interop;
 use crate::nix::{self, Nix};
 use crate::probe;
@@ -119,12 +119,14 @@ pub fn run(ui: &Ui, args: &crate::cli::InstallArgs) -> Result<u8> {
         }
     }
 
+    let mac_app = os == "macos" && crate::tailscale::mac_app_installed();
     let flags = host_flags(
         fresh,
         existing_flags,
         args.tailscale,
         args.no_tailscale,
         args.minimal,
+        mac_app,
     );
     if args.no_tailscale && existing_flags.is_some_and(|existing| existing.rex) {
         ui.warn("--no-tailscale also disables Rex; the next switch ends its sessions");
@@ -224,11 +226,20 @@ fn host_flags(
     tailscale: bool,
     no_tailscale: bool,
     minimal: bool,
+    mac_app: bool,
 ) -> HostFlags {
+    // A fresh Mac with standalone Tailscale.app chooses the GUI backend. An
+    // explicit existing `tailscaleBackend` always wins; an absent one is the
+    // legacy daemon default, upgraded only when this is a Mac install that
+    // found Tailscale.app.
+    let detected = mac_app.then_some(TailscaleBackend::App);
     if no_tailscale || minimal {
         return HostFlags {
             tailscale: false,
             rex: false,
+            tailscale_backend: existing
+                .and_then(|flags| flags.tailscale_backend)
+                .or(detected),
         };
     }
     match existing {
@@ -237,18 +248,39 @@ fn host_flags(
         Some(flags) if tailscale => HostFlags {
             tailscale: true,
             rex: flags.rex,
+            tailscale_backend: flags.tailscale_backend.or(detected),
         },
-        Some(flags) => flags,
+        Some(flags) => {
+            let mut flags = flags;
+            if mac_app && flags.tailscale_backend.is_none() {
+                flags.tailscale_backend = Some(TailscaleBackend::App);
+            }
+            flags
+        }
         None if fresh => HostFlags {
             tailscale: true,
             rex: true,
+            tailscale_backend: detected,
         },
         None if tailscale => HostFlags {
             tailscale: true,
             rex: false,
+            tailscale_backend: detected,
         },
-        None => HostFlags::default(),
+        None => HostFlags {
+            tailscale: false,
+            rex: false,
+            tailscale_backend: detected,
+        },
     }
+}
+
+fn flags_label(flags: HostFlags) -> String {
+    let mut text = format!("tailscale = {}, rex = {}", flags.tailscale, flags.rex);
+    if let Some(backend) = flags.tailscale_backend {
+        text.push_str(&format!(", backend = {}", backend.as_str()));
+    }
+    text
 }
 
 /// Report the host flags on a dry run and write them otherwise. This runs
@@ -256,20 +288,14 @@ fn host_flags(
 fn write_host_flags(ui: &Ui, root: &Path, flags: HostFlags) -> Result<()> {
     let path = host::path(root);
     if ui.dry_run {
-        ui.would(&format!(
-            "write {}: tailscale = {}, rex = {}",
-            path.display(),
-            flags.tailscale,
-            flags.rex
-        ));
+        ui.would(&format!("write {}: {}", path.display(), flags_label(flags)));
         return Ok(());
     }
     flags.write(root)?;
     ui.detail(&format!(
-        "host flags: {} (tailscale = {}, rex = {})",
+        "host flags: {} ({})",
         path.display(),
-        flags.tailscale,
-        flags.rex
+        flags_label(flags)
     ));
     Ok(())
 }
@@ -647,10 +673,7 @@ fn review(ui: &Ui, cfg: &Config, flags: HostFlags, platform: &str) -> Result<boo
     ));
     ui.detail(&format!("project root: {}", cfg.projects_dir));
     ui.detail(&format!("time zone: {}", cfg.time_zone));
-    ui.detail(&format!(
-        "tailscale = {}, rex = {}",
-        flags.tailscale, flags.rex
-    ));
+    ui.detail(&flags_label(flags));
     ui.detail(&format!("action: {platform}"));
     if ui.json || ui.assume_yes || ui.dry_run || !std::io::stdin().is_terminal() {
         return Ok(true);
@@ -681,9 +704,10 @@ fn mac(
         return Ok(0);
     }
 
-    if std::path::Path::new("/Applications/Tailscale.app").is_dir() {
-        ui.fail("Tailscale.app is installed on the Mac");
-        ui.hint("remove it with its uninstaller, reboot, delete the old amac/amac-1 nodes, then rerun");
+    let target_flags = HostFlags::load(nix.root)?;
+    if target_flags.uses_tailscale_app() && !crate::tailscale::mac_app_installed() {
+        ui.fail("Tailscale.app is not installed");
+        ui.hint("install the standalone Tailscale.app from https://tailscale.com/download/mac, then rerun");
         return Ok(3);
     }
 
@@ -771,7 +795,10 @@ fn mac(
         ui.warn("FileVault stays on (--keep-filevault); auto-login will not work");
     }
 
-    switch_mac(ui, nix)?;
+    if switch_mac(ui, nix)? == SwitchOutcome::RebootScheduled {
+        ui.summary("reboot scheduled to finish the Tailscale daemon switch");
+        return Ok(0);
+    }
 
     let mac_flags = crate::host::HostFlags::load(nix.root)?;
     if mac_flags.tailscale {
@@ -1677,12 +1704,21 @@ fn mac_cli_after_switch() -> Option<PathBuf> {
         })
 }
 
-pub(crate) fn switch_mac(ui: &Ui, nix: &Nix) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwitchOutcome {
+    Done,
+    RebootScheduled,
+}
+
+pub(crate) fn switch_mac(ui: &Ui, nix: &Nix) -> Result<SwitchOutcome> {
     if ui.dry_run {
         ui.would("run the first or normal darwin-rebuild switch");
-        return Ok(());
+        return Ok(SwitchOutcome::Done);
     }
     ensure_mac_recipient(ui, nix)?;
+    if crate::tailscale::mac_switch_to_daemon(ui, nix.root)? {
+        return Ok(SwitchOutcome::RebootScheduled);
+    }
     let attr = match std::env::consts::ARCH {
         "aarch64" | "arm64" => "amac",
         "x86_64" => {
@@ -1699,7 +1735,7 @@ pub(crate) fn switch_mac(ui: &Ui, nix: &Nix) -> Result<()> {
         if !ran.ok() {
             bail!("darwin-rebuild failed");
         }
-        return Ok(());
+        return Ok(SwitchOutcome::Done);
     }
 
     for file in [
@@ -1735,7 +1771,7 @@ pub(crate) fn switch_mac(ui: &Ui, nix: &Nix) -> Result<()> {
     if !ran.ok() {
         bail!("the first darwin-rebuild failed");
     }
-    Ok(())
+    Ok(SwitchOutcome::Done)
 }
 
 fn ensure_code_tunnel(ui: &Ui) -> Result<()> {
@@ -2134,26 +2170,29 @@ mod tests {
     #[test]
     fn fresh_install_enables_tailscale_and_rex() {
         assert_eq!(
-            host_flags(true, None, false, false, false),
+            host_flags(true, None, false, false, false, false),
             HostFlags {
                 tailscale: true,
-                rex: true
+                rex: true,
+                tailscale_backend: None
             }
         );
         // --tailscale does not change a fresh install.
         assert_eq!(
-            host_flags(true, None, true, false, false),
+            host_flags(true, None, true, false, false, false),
             HostFlags {
                 tailscale: true,
-                rex: true
+                rex: true,
+                tailscale_backend: None
             }
         );
         // --no-tailscale is the CI/scratch branch.
         assert_eq!(
-            host_flags(true, None, false, true, false),
+            host_flags(true, None, false, true, false, false),
             HostFlags {
                 tailscale: false,
-                rex: false
+                rex: false,
+                tailscale_backend: None
             }
         );
     }
@@ -2161,10 +2200,11 @@ mod tests {
     #[test]
     fn minimal_turns_both_features_off() {
         assert_eq!(
-            host_flags(true, None, false, false, true),
+            host_flags(true, None, false, false, true, false),
             HostFlags {
                 tailscale: false,
-                rex: false
+                rex: false,
+                tailscale_backend: None
             }
         );
     }
@@ -2172,17 +2212,19 @@ mod tests {
     #[test]
     fn an_existing_checkout_without_host_flags_stays_off() {
         assert_eq!(
-            host_flags(false, None, false, false, false),
+            host_flags(false, None, false, false, false, false),
             HostFlags {
                 tailscale: false,
-                rex: false
+                rex: false,
+                tailscale_backend: None
             }
         );
         assert_eq!(
-            host_flags(false, None, true, false, false),
+            host_flags(false, None, true, false, false, false),
             HostFlags {
                 tailscale: true,
-                rex: false
+                rex: false,
+                tailscale_backend: None
             }
         );
     }
@@ -2192,13 +2234,15 @@ mod tests {
         let flags = HostFlags {
             tailscale: false,
             rex: false,
+            tailscale_backend: None
         };
-        assert_eq!(host_flags(true, Some(flags), false, false, false), flags);
+        assert_eq!(host_flags(true, Some(flags), false, false, false, false), flags);
         assert_eq!(
-            host_flags(true, Some(flags), true, false, false),
+            host_flags(true, Some(flags), true, false, false, false),
             HostFlags {
                 tailscale: true,
-                rex: false
+                rex: false,
+                tailscale_backend: None
             }
         );
     }
@@ -2249,21 +2293,65 @@ mod tests {
         let flags = HostFlags {
             tailscale: false,
             rex: true,
+            tailscale_backend: None
         };
-        assert_eq!(host_flags(false, Some(flags), false, false, false), flags);
+        assert_eq!(host_flags(false, Some(flags), false, false, false, false), flags);
         assert_eq!(
-            host_flags(false, Some(flags), true, false, false),
+            host_flags(false, Some(flags), true, false, false, false),
             HostFlags {
                 tailscale: true,
-                rex: true
+                rex: true,
+                tailscale_backend: None
             }
         );
         assert_eq!(
-            host_flags(false, Some(flags), false, true, false),
+            host_flags(false, Some(flags), false, true, false, false),
             HostFlags {
                 tailscale: false,
-                rex: false
+                rex: false,
+                tailscale_backend: None
             }
+        );
+    }
+
+    #[test]
+    fn a_fresh_mac_with_tailscale_app_selects_the_app_backend() {
+        assert_eq!(
+            host_flags(true, None, false, false, false, true),
+            HostFlags {
+                tailscale: true,
+                rex: true,
+                tailscale_backend: Some(TailscaleBackend::App)
+            }
+        );
+        // Without the app the legacy daemon default stays implicit.
+        assert_eq!(
+            host_flags(true, None, false, false, false, false),
+            HostFlags {
+                tailscale: true,
+                rex: true,
+                tailscale_backend: None
+            }
+        );
+        let existing = HostFlags {
+            tailscale: true,
+            rex: true,
+            tailscale_backend: None
+        };
+        assert_eq!(
+            host_flags(false, Some(existing), false, false, false, true)
+                .backend(),
+            TailscaleBackend::App
+        );
+        let daemon = HostFlags {
+            tailscale: true,
+            rex: true,
+            tailscale_backend: Some(TailscaleBackend::Daemon),
+        };
+        assert_eq!(
+            host_flags(false, Some(daemon), false, false, false, true),
+            daemon,
+            "an explicit daemon backend must win over app detection"
         );
     }
 }

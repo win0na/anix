@@ -2622,7 +2622,10 @@ fn enable(ui: &Ui) -> Result<u8> {
         flags.write(&root)?;
     }
     ui.info(&format!("wrote {}", host::path(&root).display()));
-    install::switch_mac(ui, &nix)?;
+    if install::switch_mac(ui, &nix)? == install::SwitchOutcome::RebootScheduled {
+        ui.ok("Rex is enabled in local/host.toml; the switch resumes after the reboot");
+        return Ok(0);
+    }
     ui.ok("Rex is enabled in local/host.toml and the switch applied");
     let secrets = Secrets::new(&nix);
     if secrets.tailscale_key().is_err() {

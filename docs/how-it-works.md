@@ -1,8 +1,7 @@
 # How it works
 
 This page holds the behavior behind the task pages. [Reference](reference.md)
-has flags, paths, and exit codes, and [Rex](rex.md) has Rex's service, app, and
-OpenCode hooks.
+has flags, paths, exit codes; [Rex](rex.md) covers its hooks.
 
 ## Install and first switch
 
@@ -11,7 +10,7 @@ OpenCode hooks.
 `install.sh` runs on Linux, WSL, and macOS. It refuses root, because sudo would
 put the checkout, keys, and secrets under `/root`. It stops on plain Linux
 without `/etc/NIXOS` and on WSL1 before Nix runs, and on WSL2 without systemd.
-On macOS it installs the Command Line Tools when they are missing.
+It also installs missing macOS Command Line Tools.
 
 It finds Nix on `PATH` or in the three profile locations, and installs it with
 the anix cachix substituter when missing. It strips any `#...` from `ANIX_FLAKE`
@@ -69,8 +68,8 @@ verifies auto-login and FileVault. A macOS update resets the `pmset` settings,
 and the next switch restores them.
 
 The Mac password goes to sops. The first switch runs from
-`~/anix-first-switch/first-switch.command` and writes `post.ok` or `post.fail`.
-The CLI waits while the switch runs and records the Mac host key.
+`~/anix-first-switch/first-switch.command`, writes `post.ok` or `post.fail`, and
+records the Mac host key while the CLI waits.
 
 ## Secrets and keys
 
@@ -81,11 +80,10 @@ builder key, `secrets.yaml`, and the host recipient. It creates a recovery key
 when the encrypted file lists no other recipient; `--yes` skips that step.
 
 `anix apw bootstrap` stores the age key and the encrypted bundle as one
-`anix-sops-bootstrap` item in Apple Passwords. A fresh Mac gets it through
-`apw export` (apw reads its own CloudKit snapshot), or from a 0600 file exported
-on another host, before its first switch. It writes the key and bundle, then
-derives the builder key from the bundle. An unsigned build cannot read the item
-from the keychain itself.
+`anix-sops-bootstrap` item in Apple Passwords. A fresh Mac gets it from
+`apw export` or a 0600 file from another host before its first switch. It writes
+the key and bundle, then derives the builder key from the bundle. An unsigned
+build cannot read the item from the keychain itself.
 
 A switch adds a missing host recipient before sops activation and refuses when
 it cannot update it, including a Mac without the personal key and without that
@@ -98,9 +96,12 @@ On Linux, `tailscale` or `rex` also require `tailscale-authkey`. A fresh
 `--yes` install with Tailscale on and no key continues with no secrets file and
 leaves both nodes in `needs_login`. One
 reusable key serves the host node, the Rex node, and Windows. On macOS the key
-is optional because the apps log in through their GUIs. The builder key is at
-`/etc/nix/mac-builder` with mode 0400, and a missing file warns and asks for
-another `anix rebuild`.
+is optional because the apps log in through their GUIs. `local/host.toml`
+picks the Mac backend: `daemon` runs the nix-darwin service; `app` uses
+standalone Tailscale.app. Switching to the daemon verifies auto-login, renames
+the app node, removes the app, and reboots.
+The builder key is at `/etc/nix/mac-builder` with mode 0400, and a missing file
+warns and asks for another `anix rebuild`.
 
 Both hosts set `SOPS_AGE_KEY_FILE`. The flow asks before generating a personal
 key. It refuses existing secrets without that key and advises restoring it from
@@ -128,8 +129,8 @@ Rootshell control mode sends raw terminal bytes, so TUI keys never fire.
 Shortcuts call `anix herdr action`: `ide` builds the layout, `bar` and `ttt`
 open panes, and `sidebar` shows the Explorer.
 
-Activation links four plugins. A failed link prints `herdr plugin link` but does
-not fail the switch.
+Activation links four plugins; a failure prints `herdr plugin link` without
+failing the switch.
 
 anix's sshd listens on 4597 and accepts keys only; the Mac uses port 22.
 

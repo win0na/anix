@@ -38,8 +38,9 @@ default 0600 file. On anix, run `anix apw bootstrap` once.
 3. Answer the prompts, wait for the switch. If `apw` cannot open the vault,
    export on another host; [Troubleshooting](troubleshooting.md) has the path.
 
-FileVault is off by default; `--keep-filevault` breaks auto-login. Remove the
-old Tailscale `amac` node first.
+FileVault is off by default; `--keep-filevault` breaks auto-login. Standalone
+Tailscale.app is the default Mac backend and logs in through its GUI. For the
+daemon backend, remove Tailscale.app and reboot.
 
 ## Ubuntu WSL
 

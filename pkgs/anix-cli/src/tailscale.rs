@@ -15,7 +15,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use serde_json::{json, Value};
 
 use crate::config;
-use crate::host::{self, HostFlags};
+use crate::host::{self, HostFlags, TailscaleBackend};
 use crate::install;
 use crate::nix::Nix;
 use crate::probe;
@@ -74,20 +74,47 @@ pub(crate) struct MacBin {
     pub env: Vec<(&'static str, &'static str)>,
 }
 
+pub(crate) const MAC_APP_DIR: &str = "/Applications/Tailscale.app";
 pub(crate) const MAC_APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 pub(crate) const MAC_HOMEBREW_ARM: &str = "/opt/homebrew/bin/tailscale";
 pub(crate) const MAC_HOMEBREW_INTEL: &str = "/usr/local/bin/tailscale";
 pub(crate) const MAC_SYSTEM: &str = "/run/current-system/sw/bin/tailscale";
 
+/// Whether the standalone Tailscale.app bundle is present. The install and
+/// transition checks use the bundle directory; command probes still require
+/// the bundled CLI to answer `status --json`.
+pub(crate) fn mac_app_installed() -> bool {
+    Path::new(MAC_APP_DIR).is_dir()
+}
+
+fn mac_prefers_app() -> bool {
+    checkout()
+        .and_then(|root| HostFlags::load(&root).ok())
+        .is_some_and(|flags| flags.uses_tailscale_app())
+}
+
+fn mac_candidates_for(prefer_app: bool) -> [(&'static str, bool); 4] {
+    if prefer_app {
+        [
+            (MAC_APP, true),
+            (MAC_SYSTEM, false),
+            (MAC_HOMEBREW_ARM, false),
+            (MAC_HOMEBREW_INTEL, false),
+        ]
+    } else {
+        [
+            // Daemon mode prefers the nix-darwin CLI; the app is only a
+            // fallback when no daemon is installed yet.
+            (MAC_SYSTEM, false),
+            (MAC_APP, true),
+            (MAC_HOMEBREW_ARM, false),
+            (MAC_HOMEBREW_INTEL, false),
+        ]
+    }
+}
+
 fn mac_candidates() -> [(&'static str, bool); 4] {
-    [
-        // Prefer the daemon installed by nix-darwin; the GUI app is the old
-        // topology and must not win once both are present.
-        (MAC_SYSTEM, false),
-        (MAC_APP, true),
-        (MAC_HOMEBREW_ARM, false),
-        (MAC_HOMEBREW_INTEL, false),
-    ]
+    mac_candidates_for(mac_prefers_app())
 }
 
 /// Which candidate to try, given which paths exist. Pure, for tests.
@@ -179,14 +206,18 @@ fn check_mac_features(ui: &Ui, bin: &MacBin) -> Result<()> {
     Ok(())
 }
 
-fn mac_status_json(ui: &Ui) -> Result<Value> {
-    let bin = mac_bin()?;
+fn mac_status_with(ui: &Ui, bin: &MacBin) -> Result<Value> {
     let output = ui.capture_env(&bin.program, &["status", "--json"], &bin.env)?;
     let text = output.stdout.trim();
     if text.is_empty() {
         bail!("tailscale status failed: {}", output.stderr.trim());
     }
     serde_json::from_str(text).context("could not parse tailscale status")
+}
+
+fn mac_status_json(ui: &Ui) -> Result<Value> {
+    let bin = mac_bin()?;
+    mac_status_with(ui, &bin)
 }
 
 fn mac_status(ui: &Ui) -> Result<u8> {
@@ -248,7 +279,7 @@ fn mac_status(ui: &Ui) -> Result<u8> {
             if mac_installed() {
                 ui.hint("Tailscale.app is installed but its CLI is not ready; open Tailscale once, then rerun `anix tailscale status`");
             } else {
-                ui.hint("install Tailscale with `anix tailscale enable` and the host switch");
+                ui.hint("install the standalone Tailscale.app from https://tailscale.com/download/mac, or use the daemon backend");
             }
         }
         return Ok(3);
@@ -381,22 +412,41 @@ fn mac_status(ui: &Ui) -> Result<u8> {
     Ok(code)
 }
 
-/// A cask that has never launched still has its app bundle but its CLI may not
-/// report a backend yet. Open the app once and retry briefly; keep "not
-/// installed" distinct from "installed but not running".
-fn mac_bin_with_app(ui: &Ui) -> Result<MacBin> {
-    if let Ok(bin) = mac_bin() {
+fn mac_app_bin() -> Result<MacBin> {
+    if !Path::new(MAC_APP).is_file() {
+        bail!(
+            "Tailscale.app is not installed; install the standalone app from https://tailscale.com/download/mac, or use the daemon backend"
+        );
+    }
+    Ok(MacBin {
+        program: MAC_APP.to_string(),
+        env: vec![("TAILSCALE_BE_CLI", "1")],
+    })
+}
+
+fn mac_daemon_bin() -> Result<MacBin> {
+    let bin = MacBin {
+        program: MAC_SYSTEM.to_string(),
+        env: Vec::new(),
+    };
+    if Path::new(MAC_SYSTEM).is_file() && mac_probe(&bin) {
         return Ok(bin);
     }
-    if !mac_installed() {
-        bail!(
-            "Tailscale is not installed; the host switch should install the cask, or install it from tailscale.com/download/mac"
-        );
+    bail!("the nix-darwin tailscale daemon is not running; run `anix tailscale enable` or the host switch")
+}
+
+/// The app may not have been launched since install, so its CLI has no
+/// backend yet. Open it once and retry briefly; keep "not installed" distinct
+/// from "installed but not running".
+fn mac_app_bin_with_app(ui: &Ui) -> Result<MacBin> {
+    let bin = mac_app_bin()?;
+    if mac_probe(&bin) {
+        return Ok(bin);
     }
     ui.info("Tailscale.app is installed but its CLI is not ready; opening it");
     let _ = ui.run("open", &["-a", "Tailscale"])?;
     for attempt in 0..15 {
-        if let Ok(bin) = mac_bin() {
+        if mac_probe(&bin) {
             return Ok(bin);
         }
         if attempt < 14 {
@@ -409,7 +459,7 @@ fn mac_bin_with_app(ui: &Ui) -> Result<MacBin> {
 }
 
 fn mac_installed() -> bool {
-    Path::new("/Applications/Tailscale.app").is_dir()
+    Path::new(MAC_APP_DIR).is_dir()
         || mac_candidates()
             .iter()
             .any(|(path, _)| Path::new(path).is_file())
@@ -421,6 +471,9 @@ fn mac_enable(ui: &Ui) -> Result<u8> {
     let nix = Nix::new(ui, &root, "amac");
     let mut flags = HostFlags::load(&root)?;
     flags.tailscale = true;
+    if flags.tailscale_backend.is_none() && mac_app_installed() {
+        flags.tailscale_backend = Some(TailscaleBackend::App);
+    }
     // `anix mac` already performed the first switch; the internal env asks for
     // only the node-up half.
     let no_switch = env::var_os("ANIX_TAILSCALE_NO_SWITCH").is_some();
@@ -439,16 +492,40 @@ fn mac_enable(ui: &Ui) -> Result<u8> {
     flags.write(&root)?;
     ui.info(&format!("wrote {}", host::path(&root).display()));
     if !no_switch {
-        install::switch_mac(ui, &nix)?;
+        if install::switch_mac(ui, &nix)? == install::SwitchOutcome::RebootScheduled {
+            return Ok(0);
+        }
     }
     mac_up(ui, &root)
+}
+
+fn mac_rename(ui: &Ui, bin: &MacBin) -> Result<()> {
+    if let Err(error) = check_mac_features(ui, bin) {
+        bail!("{error:#}");
+    }
+    let renamed = ui.run_env(&bin.program, &["set", "--hostname=amac"], &bin.env)?;
+    if !renamed.ok() {
+        bail!("`tailscale set --hostname=amac` failed");
+    }
+    Ok(())
 }
 
 /// After the first host switch, bring the host node up without rewriting
 /// `local/host.toml`. `mac.rs` can call this from the post-switch repair.
 pub(crate) fn mac_up(ui: &Ui, root: &Path) -> Result<u8> {
     let nix = Nix::new(ui, root, "amac");
-    let bin = match mac_bin_with_app(ui) {
+    let flags = HostFlags::load(root)?;
+    let app_mode = flags.backend() == TailscaleBackend::App;
+    if app_mode && !mac_app_installed() {
+        ui.fail("Tailscale.app is not installed");
+        ui.hint("install the standalone Tailscale.app from https://tailscale.com/download/mac, then rerun `anix tailscale enable`");
+        return Ok(3);
+    }
+    let bin = match if app_mode {
+        mac_app_bin_with_app(ui)
+    } else {
+        mac_daemon_bin()
+    } {
         Ok(bin) => bin,
         Err(error) => {
             ui.fail(&format!("{error:#}"));
@@ -456,14 +533,23 @@ pub(crate) fn mac_up(ui: &Ui, root: &Path) -> Result<u8> {
         }
     };
     // `tailscale up` can trip over unrelated accidental-setting drift. If the
-    // node is already running under the right name, there is nothing to do.
-    if let Ok(status) = mac_status_json(ui) {
+    // node is already running, there is nothing to enroll unless the app
+    // node still carries another name; then rename it in place.
+    if let Ok(status) = mac_status_with(ui, &bin) {
         let summary = summarize(&status);
-        if summary.backend_state.as_deref() == Some("Running")
-            && host_named(&summary, "amac")
-        {
-            ui.ok("host Tailscale is already running as amac");
-            return Ok(0);
+        if summary.backend_state.as_deref() == Some("Running") {
+            if host_named(&summary, "amac") {
+                ui.ok("host Tailscale is already running as amac");
+                return Ok(0);
+            }
+            if app_mode {
+                if let Err(error) = mac_rename(ui, &bin) {
+                    ui.fail(&format!("{error:#}"));
+                    return Ok(3);
+                }
+                ui.info("renamed the Tailscale.app node to amac");
+                return verify_mac_identity_with(ui, &bin);
+            }
         }
     }
     if let Err(error) = check_mac_features(ui, &bin) {
@@ -476,8 +562,12 @@ pub(crate) fn mac_up(ui: &Ui, root: &Path) -> Result<u8> {
         Ok(key) => key,
         Err(_) => {
             ui.warn("no readable tailscale-authkey on the Mac");
-            ui.hint("open Tailscale.app and log in; the host node is named amac");
-            ui.hint("or restore the age key from Apple Passwords, then rerun this command");
+            if app_mode {
+                ui.hint("open Tailscale.app and log in; the host node is named amac");
+                ui.hint("or store a key with `anix tailscale key`, then rerun this command");
+            } else {
+                ui.hint("run `anix tailscale key` to store the daemon auth key, then rerun this command");
+            }
             return Ok(3);
         }
     };
@@ -501,13 +591,13 @@ pub(crate) fn mac_up(ui: &Ui, root: &Path) -> Result<u8> {
         ui.fail("tailscale up failed; check the key, then rerun `anix tailscale enable`");
         return Ok(3);
     }
-    verify_mac_identity(ui)
+    verify_mac_identity_with(ui, &bin)
 }
 
-fn verify_mac_identity(ui: &Ui) -> Result<u8> {
+fn verify_mac_identity_with(ui: &Ui, bin: &MacBin) -> Result<u8> {
     let mut last: Option<Summary> = None;
     for attempt in 0..5 {
-        if let Ok(status) = mac_status_json(ui) {
+        if let Ok(status) = mac_status_with(ui, bin) {
             let summary = summarize(&status);
             if running_as(&summary, "amac") {
                 match (&summary.hostname, &summary.dns_name) {
@@ -532,7 +622,7 @@ fn verify_mac_identity(ui: &Ui) -> Result<u8> {
                 "Tailscale ended on {}, not amac",
                 host_label(&summary)
             ));
-            ui.hint("delete or rename the old amac node left by Tailscale.app in the tailnet admin console, then rerun anix tailscale enable");
+            ui.hint("delete or rename the other amac node in the tailnet admin console, then rerun anix tailscale enable");
         }
         None => {
             ui.fail("Tailscale did not report its node identity after `tailscale up`");
@@ -556,12 +646,250 @@ fn mac_key(ui: &Ui) -> Result<u8> {
     secrets.set_tailscale_key()?;
     if flags.tailscale || flags.rex {
         ui.info("applying tailscale-authkey with a host switch");
-        crate::install::switch_mac(ui, &nix)?;
+        if crate::install::switch_mac(ui, &nix)? == crate::install::SwitchOutcome::RebootScheduled {
+            ui.ok("stored tailscale-authkey; the daemon switch resumes after the reboot");
+            return Ok(0);
+        }
+        if flags.uses_tailscale_app() {
+            ui.ok("stored tailscale-authkey and applied the switch");
+            return mac_up(ui, &root);
+        }
         ui.ok("stored tailscale-authkey and applied the switch");
     } else {
         ui.ok("stored tailscale-authkey; host Tailscale and Rex are off");
     }
     Ok(0)
+}
+
+pub(crate) const MAC_RESUME_PLIST: &str = "/Library/LaunchDaemons/io.anix.tailscale-resume.plist";
+pub(crate) const MAC_RESUME_SCRIPT: &str = "/var/db/anix/tailscale-resume.sh";
+pub(crate) const MAC_RESUME_STATUS: &str = "/var/db/anix/tailscale-resume.status";
+const MAC_RESUME_LABEL: &str = "io.anix.tailscale-resume";
+
+pub(crate) fn mac_flake_attr() -> Result<&'static str> {
+    match env::consts::ARCH {
+        "aarch64" | "arm64" => Ok("amac"),
+        "x86_64" => Ok("amac-intel"),
+        other => bail!("unsupported Mac architecture: {other}"),
+    }
+}
+
+/// The one-shot root daemon that finishes an app -> daemon switch after the
+/// reboot. It runs as root before login, applies the switch that enables the
+/// nix-darwin tailscale service, waits for the node to come up, then removes
+/// its own plist so it cannot rerun.
+pub(crate) fn mac_resume_script_content(flake: &str) -> String {
+    let flake = crate::ssh::shell_word(flake);
+    format!(
+        r#"#!/bin/sh
+# Generated by anix: finish the Tailscale.app -> daemon switch after reboot.
+set -u
+status={status}
+plist={plist}
+log=/var/log/anix-tailscale-resume.log
+export PATH=/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/bin:/bin:/usr/sbin:/sbin
+exec >>"$log" 2>&1
+echo "==> anix tailscale resume $(/bin/date)"
+mkdir -p /var/db/anix
+for f in /etc/nix/nix.conf /etc/nix/nix.custom.conf /etc/bashrc /etc/zshrc /etc/zprofile /etc/shells; do
+  if [ -e "$f" ] && [ ! -e "$f.before-nix-darwin" ]; then
+    /bin/mv "$f" "$f.before-nix-darwin"
+  fi
+done
+i=0
+while [ ! -S /nix/var/nix/daemon-socket/socket ] && [ "$i" -lt 60 ]; do
+  i=$((i + 1))
+  /bin/sleep 2
+done
+rb=
+for candidate in /run/current-system/sw/bin/darwin-rebuild /nix/var/nix/profiles/system/sw/bin/darwin-rebuild /nix/var/nix/profiles/default/bin/darwin-rebuild; do
+  if [ -x "$candidate" ]; then rb=$candidate; break; fi
+done
+if [ -n "$rb" ]; then
+  "$rb" switch --flake {flake}
+else
+  nix=/nix/var/nix/profiles/default/bin/nix
+  if [ ! -x "$nix" ]; then
+    echo "neither darwin-rebuild nor nix is available" >&2
+    echo failed >"$status"
+    exit 1
+  fi
+  "$nix" --extra-experimental-features 'nix-command flakes' \
+    run github:LnL7/nix-darwin/nix-darwin-26.05#darwin-rebuild -- \
+    switch --flake {flake}
+fi
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  echo "darwin-rebuild failed with status $rc" >&2
+  echo failed >"$status"
+  exit "$rc"
+fi
+ts=/run/current-system/sw/bin/tailscale
+i=0
+while [ "$i" -lt 90 ]; do
+  if [ -x "$ts" ] && "$ts" status --json 2>/dev/null | /usr/bin/grep -Eq '"BackendState"[[:space:]]*:[[:space:]]*"Running"'; then
+    echo ok >"$status"
+    echo "tailscale daemon is running"
+    /bin/rm -f "$plist"
+    exit 0
+  fi
+  i=$((i + 1))
+  /bin/sleep 2
+done
+echo "tailscale daemon did not report Running" >&2
+echo failed >"$status"
+exit 1
+"#,
+        status = crate::ssh::shell_word(MAC_RESUME_STATUS),
+        plist = crate::ssh::shell_word(MAC_RESUME_PLIST),
+        flake = flake,
+    )
+}
+
+pub(crate) fn mac_resume_plist_content() -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>{script}</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>/var/log/anix-tailscale-resume.log</string>
+  <key>StandardErrorPath</key><string>/var/log/anix-tailscale-resume.log</string>
+</dict>
+</plist>
+"#,
+        label = MAC_RESUME_LABEL,
+        script = MAC_RESUME_SCRIPT,
+    )
+}
+
+fn mac_install_resume_local(ui: &Ui, flake: &str) -> Result<()> {
+    let dir = env::temp_dir().join(format!("anix-resume-{}", crate::ssh::suffix()));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let script = dir.join("tailscale-resume.sh");
+    let plist = dir.join("tailscale-resume.plist");
+    fs::write(&script, mac_resume_script_content(flake))?;
+    fs::write(&plist, mac_resume_plist_content())?;
+    let script_s = script.display().to_string();
+    let plist_s = plist.display().to_string();
+    let result = (|| -> Result<()> {
+        for args in [
+            vec!["/usr/bin/install", "-d", "-m", "755", "/var/db/anix"],
+            vec!["/usr/bin/install", "-m", "755", script_s.as_str(), MAC_RESUME_SCRIPT],
+            vec![
+                "/usr/bin/install", "-m", "644", "-o", "root", "-g", "wheel",
+                plist_s.as_str(), MAC_RESUME_PLIST,
+            ],
+            vec!["/bin/rm", "-f", MAC_RESUME_STATUS],
+        ] {
+            let ran = ui.run("sudo", &args)?;
+            if !ran.ok() {
+                bail!("could not install the Tailscale resume daemon");
+            }
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+/// Rename the app node out of the way, deactivate its system extension, and
+/// remove the bundle. The running extension finishes detaching at reboot.
+fn mac_teardown_app_local(ui: &Ui) -> Result<()> {
+    let env = [("TAILSCALE_BE_CLI", "1")];
+    if Path::new(MAC_APP).is_file() {
+        if let Ok(output) = ui.capture_env(MAC_APP, &["status", "--json"], &env) {
+            if let Ok(status) = serde_json::from_str::<Value>(output.stdout.trim()) {
+                let summary = summarize(&status);
+                if summary.backend_state.as_deref() == Some("Running")
+                    && !host_named(&summary, "amac-app")
+                {
+                    let renamed =
+                        ui.run_env(MAC_APP, &["set", "--hostname=amac-app"], &env)?;
+                    if !renamed.ok() {
+                        bail!(
+                            "could not rename the Tailscale.app node to amac-app; leaving the app in place"
+                        );
+                    }
+                    ui.info("renamed the Tailscale.app node to amac-app");
+                }
+            }
+        }
+        let _ = ui.run_env(MAC_APP, &["configure", "mac-vpn", "uninstall"], &env);
+        let _ = ui.run_env(MAC_APP, &["configure", "sysext", "deactivate"], &env);
+    }
+    let removed = ui.run("sudo", &["/bin/rm", "-rf", MAC_APP_DIR])?;
+    if !removed.ok() {
+        bail!("could not remove {MAC_APP_DIR}");
+    }
+    let _ = ui.run("sudo", &["/usr/bin/pkgutil", "--forget", "com.tailscale.ipn.macsys"]);
+    let _ = ui.run("sudo", &["/bin/rm", "-f", "/usr/local/bin/tailscale"]);
+    // Killing the app drops the tailnet connection, so it comes last.
+    let _ = ui.run("pkill", &["-x", "Tailscale"]);
+    let _ = ui.run("pkill", &["-f", "io.tailscale.ipn.macsys"]);
+    Ok(())
+}
+
+/// Automate the app -> daemon backend transition on the Mac itself: verify
+/// auto-login (required for a remote reboot), install the one-shot resume
+/// daemon, schedule the reboot, then remove and deactivate Tailscale.app.
+/// Returns true when a reboot was scheduled and the caller must stop.
+pub(crate) fn mac_switch_to_daemon(ui: &Ui, root: &Path) -> Result<bool> {
+    if !mac_app_installed() {
+        return Ok(false);
+    }
+    let flags = HostFlags::load(root)?;
+    if !flags.uses_tailscale_daemon() {
+        return Ok(false);
+    }
+    if ui.dry_run {
+        ui.would("rename the Tailscale.app node to amac-app, remove Tailscale.app, verify auto-login, rebuild and reboot");
+        return Ok(true);
+    }
+    let nix = Nix::new(ui, root, "amac");
+    let secrets = Secrets::new(&nix);
+    if !secrets.tailscale_key_present() {
+        bail!(
+            "tailscale-authkey is missing; store one with `anix tailscale key` before switching to the daemon backend"
+        );
+    }
+    let user = crate::config::current_user();
+    let password = secrets
+        .get("mac-login-password")
+        .unwrap_or_default()
+        .trim_end_matches('\n')
+        .to_string();
+    if password.is_empty() {
+        bail!("mac-login-password is empty; cannot verify auto-login before rebooting");
+    }
+    crate::mac::ensure_autologin_local(ui, &user, &password)?;
+    let flake = format!("path:{}#{}", root.display(), mac_flake_attr()?);
+    mac_install_resume_local(ui, &flake)?;
+    let scheduled = ui.run(
+        "sudo",
+        &[
+            "/sbin/shutdown",
+            "-r",
+            "+1",
+            "anix: switching Tailscale to the daemon backend",
+        ],
+    )?;
+    if !scheduled.ok() {
+        bail!("could not schedule the reboot; Tailscale.app was left in place");
+    }
+    if let Err(error) = mac_teardown_app_local(ui) {
+        let _ = ui.run("sudo", &["/sbin/shutdown", "-c"]);
+        return Err(error).context("removing Tailscale.app failed; reboot cancelled");
+    }
+    ui.ok("Tailscale.app removed; the Mac reboots in about a minute and the daemon switch resumes on boot");
+    Ok(true)
 }
 
 fn checkout() -> Option<PathBuf> {
@@ -2290,6 +2618,32 @@ mod tests {
         drop(keyfile);
         assert!(!path.exists());
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn mac_candidates_prefer_the_selected_backend() {
+        let app = mac_candidates_for(true);
+        assert_eq!(app[0], (MAC_APP, true));
+        assert_eq!(app[1], (MAC_SYSTEM, false));
+        let daemon = mac_candidates_for(false);
+        assert_eq!(daemon[0], (MAC_SYSTEM, false));
+        assert_eq!(daemon[1], (MAC_APP, true));
+    }
+
+    #[test]
+    fn the_daemon_resume_daemon_switches_and_cleans_up() {
+        let script = mac_resume_script_content("path:/Users/winona/.config/anix#amac-intel");
+        assert!(script.contains("darwin-rebuild"), "{script}");
+        assert!(
+            script.contains("switch --flake 'path:/Users/winona/.config/anix#amac-intel'"),
+            "{script}"
+        );
+        assert!(script.contains("rm -f \"$plist\""), "{script}");
+        assert!(script.contains("BackendState"), "{script}");
+        let plist = mac_resume_plist_content();
+        assert!(plist.contains(MAC_RESUME_LABEL), "{plist}");
+        assert!(plist.contains(MAC_RESUME_SCRIPT), "{plist}");
+        assert!(plist.contains("<key>RunAtLoad</key><true/>"), "{plist}");
     }
 
     #[test]

@@ -229,6 +229,11 @@
           file = ./local/host.toml;
           allowed = [
             "tailscale"
+            "tailscaleBackend"
+            "rex"
+          ];
+          boolKeys = [
+            "tailscale"
             "rex"
           ];
           data =
@@ -237,16 +242,22 @@
             else
               { };
           unknown = builtins.filter (name: !builtins.elem name allowed) (builtins.attrNames data);
-          notBool = builtins.filter (name: !builtins.isBool data.${name}) (builtins.attrNames data);
+          notBool = builtins.filter (
+            name: builtins.elem name boolKeys && !builtins.isBool data.${name}
+          ) (builtins.attrNames data);
+          backend = data.tailscaleBackend or "daemon";
         in
         if unknown != [ ] then
           throw "local/host.toml has unknown keys: ${lib.concatStringsSep ", " unknown}; allowed: ${lib.concatStringsSep ", " allowed}"
         else if notBool != [ ] then
           throw "local/host.toml values must be true or false: ${lib.concatStringsSep ", " notBool}"
+        else if !builtins.isString backend || !builtins.elem backend [ "app" "daemon" ] then
+          throw "local/host.toml tailscaleBackend must be \"app\" or \"daemon\""
         else
           {
             tailscale = data.tailscale or false;
             rex = data.rex or false;
+            tailscaleBackend = backend;
           };
 
       darwinFor = hostSystem: nix-darwin.lib.darwinSystem {
@@ -260,6 +271,7 @@
           userName = users.amac;
           rexEnabled = hostFlags.rex;
           tailscaleEnabled = hostFlags.tailscale;
+          tailscaleBackend = hostFlags.tailscaleBackend;
         };
       };
       installerSystem = nixpkgs.lib.nixosSystem {

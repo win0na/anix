@@ -1,6 +1,10 @@
-{ config, lib, pkgs, inputs, userName, macHost, anixHost, anixUser, hostSystem, projectsDir, builderKey, rexEnabled, tailscaleEnabled, timeZone, ... }:
+{ config, lib, pkgs, inputs, userName, macHost, anixHost, anixUser, hostSystem, projectsDir, builderKey, rexEnabled, tailscaleEnabled, tailscaleBackend, timeZone, ... }:
 
 let
+  # The app owns the system extension and backend; the nix-darwin service is
+  # only enabled for the daemon backend. The flake cannot inspect /Applications
+  # in pure eval, so local/host.toml carries the explicit choice.
+  tailscaleDaemon = tailscaleEnabled && tailscaleBackend != "app";
   secretsFile = ../../local/secrets/secrets.yaml;
   projectsName = baseNameOf (lib.removeSuffix "/" projectsDir);
   mountPoint = "/Users/${userName}/${projectsName}";
@@ -298,15 +302,16 @@ in
     '';
   };
 
-  # The host Tailscale node is a daemon, not the GUI app: it must come up
-  # before login and survive an unattended reboot. nix-darwin starts
-  # tailscaled; the agent below supplies the reusable key and login flags.
-  services.tailscale = lib.mkIf tailscaleEnabled {
+  # The daemon backend must come up before login and survive an unattended
+  # reboot. nix-darwin starts tailscaled; the agent below supplies the reusable
+  # key and login flags. The app backend disables both: Tailscale.app owns the
+  # system extension and logs in through its GUI (or an optional sops key).
+  services.tailscale = lib.mkIf tailscaleDaemon {
     enable = true;
     overrideLocalDns = true;
   };
 
-  launchd.daemons.anix-tailscale-up = lib.mkIf tailscaleEnabled {
+  launchd.daemons.anix-tailscale-up = lib.mkIf tailscaleDaemon {
     command = "${pkgs.writeShellScript "anix-tailscale-up" ''
       set -eu
       key=/run/secrets/tailscale-authkey
@@ -315,11 +320,11 @@ in
         exit 0
       fi
       tailscale=/run/current-system/sw/bin/tailscale
-      # The old GUI app enrolled this Mac as `amac`. Its node keeps the name
-      # after the daemon takes over, so the daemon can only become `amac-1`
-      # until that node is deleted or renamed in the admin console.
+      # Switching from the app renames its old node to `amac-app` so the
+      # daemon can claim `amac`. A stale app bundle still wins the network
+      # stack until it is removed and the Mac reboots.
       if [ -d /Applications/Tailscale.app ]; then
-        echo "anix: Tailscale.app is installed; remove it and reboot before using the daemon" >&2
+        echo "anix: Tailscale.app is still installed; remove it and reboot before using the daemon" >&2
         exit 0
       fi
       # tailscaled can still be starting after a boot or a switch.

@@ -59,6 +59,10 @@ case "$cmd" in
     exit 0
     ;;
   "test -x /nix/var/nix/profiles/default/bin/nix") exit 0 ;;
+  "test -d /Applications/Tailscale.app")
+    [[ ${ANIX_E2E_MAC_TAILSCALE_APP:-0} == 1 ]]
+    exit
+    ;;
   'test -e "$HOME/.config/anix/.git"'|"test -e \$HOME/.config/anix/.git") [[ -e $mac/.config/anix/.git ]]; exit ;;
   "cat /etc/ssh/ssh_host_ed25519_key.pub") cat "$msys/etc/ssh/ssh_host_ed25519_key.pub"; exit 0 ;;
   *"base64 -w0 /etc/ssh/ssh_host_ed25519_key.pub"*)

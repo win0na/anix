@@ -1,4 +1,4 @@
-{ inputs, lib, tailscaleEnabled, userName, ... }:
+{ inputs, lib, tailscaleEnabled, tailscaleBackend, userName, ... }:
 
 let
   sopsFile = ../../local/secrets/secrets.yaml;
@@ -36,9 +36,11 @@ in
       mode = "0400";
     };
 
-    # Reusable key for the host tailscaled node. The enrollment agent reads it
-    # from /run/secrets after sops-nix writes it.
-    secrets."tailscale-authkey" = lib.mkIf tailscaleEnabled {
+    # Reusable key for the host tailscaled daemon. The enrollment agent reads
+    # it from /run/secrets after sops-nix writes it. In app mode the key is
+    # optional and the CLI decrypts local/secrets directly when present, so
+    # do not declare a secret that may be absent from the bundle.
+    secrets."tailscale-authkey" = lib.mkIf (tailscaleEnabled && tailscaleBackend == "daemon") {
       mode = "0400";
     };
 

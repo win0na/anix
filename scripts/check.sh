@@ -297,7 +297,7 @@ if git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     fail "scripts/check-values.nix is not staged; run git add"
 fi
 
-trees_needed=(off on ts rex no-secrets no-hcli-key)
+trees_needed=(off on app ts rex no-secrets no-hcli-key)
 if (( has_local )); then
   trees_needed+=(local)
 fi
@@ -312,9 +312,15 @@ if (( has_local )); then
 fi
 
 write_host_flags() {
-  local name=$1 tailscale=$2 rex=$3
+  local name=$1 tailscale=$2 rex=$3 backend=${4:-}
   mkdir -p "$trees/$name/local"
-  printf 'tailscale = %s\nrex = %s\n' "$tailscale" "$rex" >"$trees/$name/local/host.toml"
+  {
+    printf 'tailscale = %s\n' "$tailscale"
+    if [[ -n $backend ]]; then
+      printf 'tailscaleBackend = "%s"\n' "$backend"
+    fi
+    printf 'rex = %s\n' "$rex"
+  } >"$trees/$name/local/host.toml"
 }
 
 placeholder_secrets() {
@@ -339,6 +345,9 @@ placeholder_secrets_without_hcli_key() {
 # The flags-on tree is the fresh-install path: both host flags on.
 write_host_flags on true true
 placeholder_secrets on
+# The app tree selects Tailscale.app on macOS: no nix-darwin daemon or cask.
+write_host_flags app true true app
+placeholder_secrets app
 # Each feature must follow its own flag, not just the both-on/both-off pair.
 write_host_flags ts true false
 placeholder_secrets ts
@@ -473,6 +482,8 @@ start_job build-on-awsl "nixosConfigurations.awsl flags-on configuration eval fa
 for config in amac amac-intel; do
   start_job "build-on-$config" "$config flags-on configuration eval failed" \
     dry_build on "darwinConfigurations.$config"
+  start_job "build-app-$config" "$config app-backend configuration eval failed" \
+    dry_build app "darwinConfigurations.$config"
 done
 start_job build-no-secrets-anix "anix flags-on eval without secrets failed" \
   dry_build no-secrets nixosConfigurations.anix
@@ -754,6 +765,32 @@ for i in "${!mac_configs[@]}"; do
     '.[$k].hm.count > 0 and (.[$k].hm.anyRex | not)' "$values_ts" >/dev/null ||
     fail "$config tailscale=true, rex=false enables programs.rex"
 done
+values_app="$tmp_dir/values-app.json"
+echo "==> nix eval (tailscale app backend)"
+for i in "${!mac_configs[@]}"; do
+  config=${mac_configs[$i]}
+  key=${mac_keys[$i]}
+  [[ $(jq_cli -r --arg k "$key" '.[$k].tailscale.enable' "$values_app") == false ]] ||
+    fail "$config app backend enables services.tailscale"
+  [[ $(jq_cli -r --arg k "$key" '.[$k].tailscale.daemon' "$values_app") == false ]] ||
+    fail "$config app backend installs the Tailscale launchd daemon"
+  jq_cli -e --arg k "$key" '.[$k].casks | index("tailscale-app") == null' \
+    "$values_app" >/dev/null ||
+    fail "$config app backend still installs the tailscale-app cask"
+  jq_cli -e --arg k "$key" '.[$k].sopsNames | index("tailscale-authkey") == null' \
+    "$values_app" >/dev/null ||
+    fail "$config app backend declares sops.secrets.tailscale-authkey"
+  jq_cli -er --arg k "$key" '.[$k].power' "$values_app" \
+    >"$tmp_dir/power-app-$config.sh" ||
+    fail "could not evaluate the $config app power activation"
+  grep -q 'disablesleep 1' "$tmp_dir/power-app-$config.sh" ||
+    fail "$config app backend does not keep the lid awake"
+  for label in anix-rex-login anix-rex-retry anix-rex-ttt anix-rex-float-omo; do
+    jq_cli -e --arg k "$key" --arg label "$label" \
+      '.[$k].agents | index($label) != null' "$values_app" >/dev/null ||
+      fail "$config app backend omits the Rex $label agent"
+  done
+done
 values_rex="$tmp_dir/values-rex.json"
 echo "==> nix eval (tailscale off, rex on)"
 for config in anix awsl; do
@@ -790,6 +827,10 @@ for key in tailscale rex; do
   grep -q "pub $key: bool" <<<"$struct" ||
     fail "host.rs HostFlags do not include $key"
 done
+grep -q '"tailscaleBackend"' <<<"$allowed" ||
+  fail "flake.nix allowed host flags do not include tailscaleBackend"
+grep -q 'pub tailscale_backend: Option<TailscaleBackend>' <<<"$struct" ||
+  fail "host.rs HostFlags do not include tailscale_backend"
 
 echo "==> Rex build number"
 rex_build=$(sed -n 's/.*version = ".*-\([0-9][0-9]*\)";/\1/p' "$repo_root/pkgs/rex-app/default.nix" | head -n 1)

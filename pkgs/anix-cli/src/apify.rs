@@ -63,7 +63,10 @@ fn key(ui: &Ui) -> Result<u8> {
     }
     secrets.set_apify_api_key()?;
     if cfg!(target_os = "macos") {
-        crate::install::switch_mac(ui, &nix)?;
+        if crate::install::switch_mac(ui, &nix)? == crate::install::SwitchOutcome::RebootScheduled {
+            ui.ok("stored apify-api-key; the daemon switch resumes after the reboot");
+            return Ok(0);
+        }
     } else {
         crate::install::switch_anix(ui, &nix)?;
     }

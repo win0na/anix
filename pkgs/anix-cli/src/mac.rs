@@ -192,6 +192,63 @@ pub fn disable_filevault_local(ui: &Ui, password: &str, user: &str) -> Result<()
     wait_filevault_off(ui)
 }
 
+/// Verify that the Mac will come back to a GUI session after a reboot. Used
+/// before the app -> daemon transition reboots a remote Mac: FileVault must be
+/// off, and auto-login must actually be configured for `user`.
+pub(crate) fn ensure_autologin_local(ui: &Ui, user: &str, password: &str) -> Result<()> {
+    let filevault = std::process::Command::new("fdesetup")
+        .arg("status")
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).to_lowercase())
+        .unwrap_or_default();
+    if !filevault.contains("filevault is off.") {
+        bail!(
+            "FileVault is on; disable it and verify auto-login before rebooting a remote Mac"
+        );
+    }
+    let verify = VERIFY_AUTOLOGIN.replace("@MAC_USER@", user);
+    let verified = || {
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&verify)
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    };
+    if verified() {
+        ui.ok("auto-login verified");
+        return Ok(());
+    }
+    let sudo = std::process::Command::new("sudo")
+        .arg("-v")
+        .status()
+        .context("could not run sudo to enable auto-login")?;
+    if !sudo.success() {
+        bail!("sudo authentication failed while enabling auto-login");
+    }
+    let script = format!(
+        "IFS= read -r pw; printf '%s\n' \"$pw\" | /usr/sbin/sysadminctl -autologin set -userName {} -password -",
+        crate::ssh::shell_word(user)
+    );
+    let mut child = std::process::Command::new("sudo")
+        .args(["/bin/sh", "-c", &script])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .context("could not run sysadminctl for auto-login")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(format!("{password}\n").as_bytes())?;
+    }
+    let status = child.wait()?;
+    if !status.success() || !verified() {
+        bail!(
+            "auto-login verification failed; refusing to reboot until {} can log in automatically",
+            user
+        );
+    }
+    ui.ok("auto-login verified");
+    Ok(())
+}
+
 /// Wait for FileVault to finish decrypting, whether this run started it or
 /// found it already in progress.
 pub fn wait_filevault_off(ui: &Ui) -> Result<()> {
@@ -359,15 +416,10 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     }
     ui.ok("key-only SSH works");
 
-    if remote
+    let remote_has_app = remote
         .key_capture(&["test", "-d", "/Applications/Tailscale.app"])
         .map(|output| output.success())
-        .unwrap_or(false)
-    {
-        ui.fail("Tailscale.app is installed on the Mac");
-        ui.hint("remove it with its uninstaller, reboot, delete the old amac/amac-1 nodes, then rerun");
-        return Ok(3);
-    }
+        .unwrap_or(false);
 
     let arch = remote
         .key_capture(&["uname", "-m"])
@@ -540,10 +592,11 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
             "the Mac's local/host.toml is invalid; fix it before replacing the checkout"
         })?;
     }
-    let mac_flags = if options.minimal {
+    let mut mac_flags = if options.minimal {
         crate::host::HostFlags {
             tailscale: false,
             rex: false,
+            tailscale_backend: None
         }
     } else {
         old_host
@@ -553,11 +606,31 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
                 (!checkout_existed).then_some(crate::host::HostFlags {
                     tailscale: true,
                     rex: true,
+                    tailscale_backend: remote_has_app
+                        .then_some(crate::host::TailscaleBackend::App),
                 })
             })
             .unwrap_or_default()
     };
-    if (mac_flags.tailscale || mac_flags.rex) && secrets.tailscale_key().is_err() {
+    if mac_flags.tailscale
+        && mac_flags.tailscale_backend.is_none()
+        && remote_has_app
+        && !options.minimal
+    {
+        mac_flags.tailscale_backend = Some(crate::host::TailscaleBackend::App);
+    }
+    if mac_flags.uses_tailscale_app() && !remote_has_app {
+        ui.fail("Tailscale.app is not installed on the Mac");
+        ui.hint("install the standalone Tailscale.app from https://tailscale.com/download/mac, then rerun");
+        return Ok(3);
+    }
+    let transition_to_daemon = mac_flags.uses_tailscale_daemon() && remote_has_app;
+    if transition_to_daemon && secrets.tailscale_key().is_err() {
+        ui.fail("cannot switch the Mac to the daemon backend without tailscale-authkey");
+        ui.hint("run `anix tailscale key` on anix, then rerun; the remote Mac must enroll on boot");
+        return Ok(3);
+    }
+    if mac_flags.uses_tailscale_daemon() && secrets.tailscale_key().is_err() {
         ui.warn("tailscale-authkey is missing on anix; the Mac switch will fail");
         ui.hint("run `anix tailscale key` on anix, then rerun");
     }
@@ -580,21 +653,29 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
 
     let seeded_host = if options.minimal {
         ui.warn("minimal first switch: Tailscale and Rex stay off; overriding the Mac's host flags");
-        Some("tailscale = false\nrex = false\n".to_string())
+        Some(host_flags_toml(mac_flags))
     } else if !checkout_existed {
-        Some("tailscale = true\nrex = true\n".to_string())
+        Some(host_flags_toml(mac_flags))
     } else {
         None
     };
     // Put the preserved files into the new checkout before the swap. If the
     // copy or the swap fails, the old checkout still has its flags and
     // enrolment record; a successful swap must never depend on a second SSH
-    // transfer.
-    let host_seeded = options.minimal || (old_host.is_none() && seeded_host.is_some());
+    // transfer. When detection adds a backend the old host.toml lacked (or a
+    // forced transition changes one), write the updated flags instead.
+    let old_flags = old_host
+        .as_deref()
+        .and_then(|text| crate::host::HostFlags::parse(text).ok());
+    let host_changed = old_flags.is_some_and(|flags| flags != mac_flags);
+    let host_seeded =
+        options.minimal || host_changed || (old_host.is_none() && seeded_host.is_some());
     let host_text = if options.minimal {
         seeded_host.clone()
+    } else if host_changed {
+        Some(host_flags_toml(mac_flags))
     } else {
-        old_host.or(seeded_host)
+        old_host.clone().or(seeded_host)
     };
     restore_mac_local(
         ui,
@@ -753,6 +834,30 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
         ui.warn("sysadminctl could not set auto-login; the sops password may not match the Mac login password");
     }
 
+    if transition_to_daemon {
+        if !autologin_verified || !filevault_off {
+            ui.fail("cannot switch Tailscale to the daemon backend: auto-login is not verified or FileVault is on");
+            ui.hint("fix auto-login and FileVault first; the Mac is remote and must log in unattended after the reboot");
+            return Ok(3);
+        }
+        match remote_switch_to_daemon(ui, &remote, &password, &config.amac, &arch) {
+            Ok(()) => {
+                return finish_remote_after_switch(
+                    ui,
+                    &remote,
+                    &password,
+                    &config.amac,
+                    mac_flags,
+                    &mut rex_agents,
+                );
+            }
+            Err(error) => {
+                ui.fail(&format!("could not switch Tailscale to the daemon backend: {error:#}"));
+                return Ok(1);
+            }
+        }
+    }
+
     ui.step("Checking the console user");
     let console_uid = remote
         .key_capture(&["stat", "-f%u", "/dev/console"])
@@ -878,71 +983,14 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
 
     if wait == 0 {
         ui.ok("Mac first switch finished");
-        // A switch can finish while sops-install-secrets is still starting or
-        // has failed silently. Do not call the install complete without the
-        // secrets every later step reads.
-        let secrets_dir = std::env::var("ANIX_E2E_SECRETS_DIR")
-            .unwrap_or_else(|_| "/run/secrets".to_string());
-        let secrets_check = |remote: &Remote| {
-            let mut names = vec!["mac-login-password", "mac-builder-key"];
-            if mac_flags.tailscale {
-                names.push("tailscale-authkey");
-            }
-            names.iter().all(|name| {
-                remote
-                    .key_capture(&["test", "-s", &format!("{secrets_dir}/{name}")])
-                    .map(|output| output.success())
-                    .unwrap_or(false)
-            })
-        };
-        let mut secrets_ok = secrets_check(&remote);
-        if !secrets_ok {
-            ui.warn("sops secrets are not installed yet; restarting sops-install-secrets");
-            let _ = remote.sudo(
-                &password,
-                "set -eu\nlaunchctl kickstart -k system/org.nixos.sops-install-secrets\n",
-            )?;
-            sleep(Duration::from_secs(10));
-            secrets_ok = secrets_check(&remote);
-        }
-        if !secrets_ok {
-            ui.fail(&format!("sops did not install {secrets_dir} on the Mac"));
-            ui.hint("read /var/log/sops-install-secrets.log and the first-switch log");
-            ui.hint("check that the Mac host key is an age recipient in local/secrets/secrets.yaml");
-            return Ok(1);
-        }
-        // The switch has loaded the new agents; a later failure must not
-        // re-bootstrap stale plists behind its back.
-        rex_agents.armed = false;
-        remote.key_run(&[
-            "uname -m; mount | grep \" on /Users/\" || true; herdr plugin list 2>/dev/null || true",
-        ])?;
-        if mac_flags.tailscale {
-            ui.step("Bringing up host Tailscale on the Mac");
-            let command = remote_anix(
-                &config.amac,
-                "env ANIX_TAILSCALE_NO_SWITCH=1 \"$cli\" tailscale enable",
-            );
-            let up = remote.key_run(&[command.as_str()])?;
-            if !up.ok() {
-                ui.warn("host Tailscale did not finish; run `anix tailscale enable` on the Mac");
-            }
-        }
-        if mac_flags.rex {
-            ui.step("Repairing Rex after the first switch");
-            let command = remote_anix(&config.amac, "\"$cli\" rex repair --login");
-            let repair = remote.key_run(&[command.as_str()])?;
-            if !repair.ok() {
-                ui.warn("Rex repair did not finish; the login LaunchAgent will retry");
-            }
-        }
-        ui.step("Installing the Herdr plugins");
-        let command = remote_anix(&config.amac, "\"$cli\" herdr plugins");
-        let ran = remote.key_run(&[command.as_str()])?;
-        if !ran.ok() {
-            ui.warn("Herdr plugin install failed; rerun it after the first GUI login");
-        }
-        return Ok(0);
+        return finish_remote_after_switch(
+            ui,
+            &remote,
+            &password,
+            &config.amac,
+            mac_flags,
+            &mut rex_agents,
+        );
     }
 
     if wait == 1 {
@@ -967,6 +1015,216 @@ pub fn run(ui: &Ui, options: &Options) -> Result<u8> {
     Ok(1)
 }
 
+/// Shared post-switch work for the normal first switch and the app -> daemon
+/// resume path: verify sops secrets, bring the host node up, repair Rex, and
+/// link the Herdr plugins.
+fn finish_remote_after_switch(
+    ui: &Ui,
+    remote: &Remote,
+    password: &str,
+    user: &str,
+    mac_flags: crate::host::HostFlags,
+    rex_agents: &mut RexAgentsGuard<'_, '_>,
+) -> Result<u8> {
+    // A switch can finish while sops-install-secrets is still starting or
+    // has failed silently. Do not call the install complete without the
+    // secrets every later step reads.
+    let secrets_dir = std::env::var("ANIX_E2E_SECRETS_DIR")
+        .unwrap_or_else(|_| "/run/secrets".to_string());
+    let secrets_check = |remote: &Remote| {
+        let mut names = vec!["mac-login-password", "mac-builder-key"];
+        if mac_flags.uses_tailscale_daemon() {
+            names.push("tailscale-authkey");
+        }
+        names.iter().all(|name| {
+            remote
+                .key_capture(&["test", "-s", &format!("{secrets_dir}/{name}")])
+                .map(|output| output.success())
+                .unwrap_or(false)
+        })
+    };
+    let mut secrets_ok = secrets_check(remote);
+    if !secrets_ok {
+        ui.warn("sops secrets are not installed yet; restarting sops-install-secrets");
+        let _ = remote.sudo(
+            password,
+            "set -eu\nsudo launchctl kickstart -k system/org.nixos.sops-install-secrets\n",
+        )?;
+        sleep(Duration::from_secs(10));
+        secrets_ok = secrets_check(remote);
+    }
+    if !secrets_ok {
+        ui.fail(&format!("sops did not install {secrets_dir} on the Mac"));
+        ui.hint("read /var/log/sops-install-secrets.log and the first-switch log");
+        ui.hint("check that the Mac host key is an age recipient in local/secrets/secrets.yaml");
+        return Ok(1);
+    }
+    // The switch has loaded the new agents; a later failure must not
+    // re-bootstrap stale plists behind its back.
+    rex_agents.armed = false;
+    remote.key_run(&[
+        "uname -m; mount | grep \" on /Users/\" || true; herdr plugin list 2>/dev/null || true",
+    ])?;
+    if mac_flags.tailscale {
+        ui.step("Bringing up host Tailscale on the Mac");
+        let command = remote_anix(
+            user,
+            "env ANIX_TAILSCALE_NO_SWITCH=1 \"$cli\" tailscale enable",
+        );
+        let up = remote.key_run(&[command.as_str()])?;
+        if !up.ok() {
+            ui.warn("host Tailscale did not finish; run `anix tailscale enable` on the Mac");
+        }
+    }
+    if mac_flags.rex {
+        ui.step("Repairing Rex after the first switch");
+        let command = remote_anix(user, "\"$cli\" rex repair --login");
+        let repair = remote.key_run(&[command.as_str()])?;
+        if !repair.ok() {
+            ui.warn("Rex repair did not finish; the login LaunchAgent will retry");
+        }
+    }
+    ui.step("Installing the Herdr plugins");
+    let command = remote_anix(user, "\"$cli\" herdr plugins");
+    let ran = remote.key_run(&[command.as_str()])?;
+    if !ran.ok() {
+        ui.warn("Herdr plugin install failed; rerun it after the first GUI login");
+    }
+    Ok(0)
+}
+
+/// Move the currently installed standalone Tailscale.app node out of the way
+/// and remove the app, as the first half of the app -> daemon transition.
+fn remote_teardown_tailscale_app(ui: &Ui, remote: &Remote, password: &str) -> Result<()> {
+    let app = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+    let status = remote
+        .key_capture(&[format!(
+            "TAILSCALE_BE_CLI=1 {app} status --json 2>/dev/null || true"
+        )])
+        .map(|output| output.stdout)
+        .unwrap_or_default();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(status.trim()) {
+        let backend = value.get("BackendState").and_then(|value| value.as_str());
+        let label = value
+            .pointer("/Self/DNSName")
+            .and_then(|value| value.as_str())
+            .and_then(|dns| dns.split('.').next())
+            .or_else(|| {
+                value
+                    .pointer("/Self/HostName")
+                    .and_then(|value| value.as_str())
+            });
+        if backend == Some("Running")
+            && !label.is_some_and(|name| name.eq_ignore_ascii_case("amac-app"))
+        {
+            let renamed = remote.key_run(&[format!(
+                "TAILSCALE_BE_CLI=1 {app} set --hostname=amac-app"
+            )])?;
+            if !renamed.ok() {
+                bail!("could not rename the Tailscale.app node to amac-app");
+            }
+            ui.info("renamed the Tailscale.app node to amac-app");
+        }
+    }
+    let _ = remote.key_run(&[format!(
+        "TAILSCALE_BE_CLI=1 {app} configure mac-vpn uninstall 2>/dev/null || true"
+    )]);
+    let _ = remote.key_run(&[format!(
+        "TAILSCALE_BE_CLI=1 {app} configure sysext deactivate 2>/dev/null || true"
+    )]);
+    // Remove the bundle while the tailnet still carries SSH, then kill the
+    // app last: that drops the connection we are talking over.
+    let removed = remote.sudo(
+        password,
+        "set -eu\nsudo /bin/rm -rf /Applications/Tailscale.app\nsudo /usr/bin/pkgutil --forget com.tailscale.ipn.macsys >/dev/null 2>&1 || true\nsudo /bin/rm -f /usr/local/bin/tailscale\n",
+    )?;
+    if !removed.ok() {
+        bail!("could not remove /Applications/Tailscale.app");
+    }
+    let _ = remote.key_run(&["pkill -x Tailscale 2>/dev/null || true"]);
+    let _ = remote.key_run(&["pkill -f io.tailscale.ipn.macsys 2>/dev/null || true"]);
+    Ok(())
+}
+
+/// Automate app -> daemon on a remote Mac: install the boot resume daemon,
+/// schedule the reboot, remove Tailscale.app, then wait for the Mac to return
+/// on the new daemon node. Auto-login and FileVault have already been checked.
+fn remote_switch_to_daemon(
+    ui: &Ui,
+    remote: &Remote,
+    password: &str,
+    user: &str,
+    arch: &str,
+) -> Result<()> {
+    ui.step("Switching Tailscale.app to the daemon backend");
+    let attr = match arch {
+        "arm64" | "aarch64" => "amac",
+        "x86_64" => "amac-intel",
+        other => bail!("unsupported Mac architecture: {other}"),
+    };
+    let flake = format!("path:/Users/{user}/.config/anix#{attr}");
+    let script = crate::tailscale::mac_resume_script_content(&flake);
+    let plist = crate::tailscale::mac_resume_plist_content();
+    let uploaded = remote.key_run_stdin(
+        "umask 077; cat > \"$HOME/anix-tailscale-resume.sh\"",
+        script.as_bytes(),
+    )?;
+    if !uploaded.ok() {
+        bail!("could not upload the Tailscale resume script");
+    }
+    let uploaded_plist = remote.key_run_stdin(
+        "umask 077; cat > \"$HOME/anix-tailscale-resume.plist\"",
+        plist.as_bytes(),
+    )?;
+    if !uploaded_plist.ok() {
+        bail!("could not upload the Tailscale resume plist");
+    }
+    let installed = remote.sudo(
+        password,
+        "set -eu\nsudo /usr/bin/install -d -m 755 /var/db/anix\nsudo /usr/bin/install -m 755 \"$HOME/anix-tailscale-resume.sh\" /var/db/anix/tailscale-resume.sh\nsudo /usr/bin/install -m 644 -o root -g wheel \"$HOME/anix-tailscale-resume.plist\" /Library/LaunchDaemons/io.anix.tailscale-resume.plist\nrm -f \"$HOME/anix-tailscale-resume.sh\" \"$HOME/anix-tailscale-resume.plist\"\nsudo /bin/rm -f /var/db/anix/tailscale-resume.status\n",
+    )?;
+    if !installed.ok() {
+        bail!("could not install the Tailscale resume daemon");
+    }
+    let scheduled = remote.sudo(
+        password,
+        "set -eu\nsudo /sbin/shutdown -r +1 \"anix: switching Tailscale to the daemon backend\"\n",
+    )?;
+    if !scheduled.ok() {
+        bail!("could not schedule the reboot; Tailscale.app was left in place");
+    }
+    if let Err(error) = remote_teardown_tailscale_app(ui, remote, password) {
+        let _ = remote.sudo(
+            password,
+            "set -eu\nsudo /sbin/shutdown -c >/dev/null 2>&1 || sudo /usr/bin/killall shutdown >/dev/null 2>&1 || true\n",
+        );
+        return Err(error).context("removing Tailscale.app failed; reboot cancelled");
+    }
+    ui.ok("Tailscale.app removed; waiting for the Mac to reboot into the daemon backend");
+    let mut down = false;
+    for _ in 0..24 {
+        if !remote.key_ok() {
+            down = true;
+            break;
+        }
+        sleep(Duration::from_secs(5));
+    }
+    if !down {
+        ui.detail("the old connection did not drop; waiting for the daemon node anyway");
+    }
+    for attempt in 0..120 {
+        if remote.key_ok() {
+            ui.ok("the Mac is back over the daemon backend");
+            return Ok(());
+        }
+        if attempt % 12 == 11 {
+            ui.detail("still waiting for the Mac to return over Tailscale; the resume daemon runs darwin-rebuild on boot");
+        }
+        sleep(Duration::from_secs(5));
+    }
+    bail!("the Mac did not return over the daemon backend; inspect /var/log/anix-tailscale-resume.log on the Mac");
+}
+
 fn validate(value: &str, label: &str) -> Result<()> {
     if value.is_empty()
         || !value
@@ -980,6 +1238,15 @@ fn validate(value: &str, label: &str) -> Result<()> {
 
 fn is_nonempty(path: &Path) -> bool {
     path.metadata().map(|meta| meta.len() > 0).unwrap_or(false)
+}
+
+fn host_flags_toml(flags: crate::host::HostFlags) -> String {
+    let mut text = format!("tailscale = {}\n", flags.tailscale);
+    if let Some(backend) = flags.tailscale_backend {
+        text.push_str(&format!("tailscaleBackend = \"{}\"\n", backend.as_str()));
+    }
+    text.push_str(&format!("rex = {}\n", flags.rex));
+    text
 }
 
 fn read_password(ui: &Ui, secrets: &Secrets) -> Result<(String, bool)> {

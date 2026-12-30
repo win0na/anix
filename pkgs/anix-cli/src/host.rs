@@ -10,6 +10,34 @@ use serde::{Deserialize, Serialize};
 /// the same file; keep the key list equal.
 pub const HOST_RELATIVE: &str = "local/host.toml";
 
+/// Which Tailscale process owns the macOS host node. The daemon is the
+/// nix-darwin service (and the default when the key is absent); the app is
+/// the standalone Tailscale.app GUI. Linux hosts ignore this key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TailscaleBackend {
+    App,
+    #[default]
+    Daemon,
+}
+
+impl TailscaleBackend {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "app" => Some(Self::App),
+            "daemon" => Some(Self::Daemon),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Daemon => "daemon",
+        }
+    }
+}
+
 /// The machine-local half of the configuration. `local/anix.toml` is shared;
 /// this file is per checkout and survives `anix mac`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -17,9 +45,29 @@ pub const HOST_RELATIVE: &str = "local/host.toml";
 pub struct HostFlags {
     pub tailscale: bool,
     pub rex: bool,
+    /// Absent means the legacy daemon backend. `anix install` writes `"app"`
+    /// on a fresh Mac when standalone Tailscale.app is already installed.
+    pub tailscale_backend: Option<TailscaleBackend>,
 }
 
 impl HostFlags {
+    /// The effective macOS backend. An absent key keeps the historical
+    /// nix-darwin daemon so existing checkouts do not change behavior.
+    pub fn backend(&self) -> TailscaleBackend {
+        self.tailscale_backend.unwrap_or_default()
+    }
+
+    /// True when host Tailscale is on and the Mac must use Tailscale.app.
+    pub fn uses_tailscale_app(&self) -> bool {
+        self.tailscale && self.backend() == TailscaleBackend::App
+    }
+
+    /// True when host Tailscale is on and the Mac must use the nix-darwin
+    /// daemon (Linux hosts ignore the backend field).
+    pub fn uses_tailscale_daemon(&self) -> bool {
+        self.tailscale && self.backend() == TailscaleBackend::Daemon
+    }
+
     /// Read the flags. An absent file means both features are off, which is
     /// the normal CI and pre-install state. A parse error or an unknown key is
     /// reported with the path so the user can fix the file.
@@ -45,11 +93,23 @@ impl HostFlags {
         let value: toml::Value = toml::from_str(text).context("invalid host.toml")?;
         let table = value.as_table().context("host.toml must be a table")?;
         for (key, value) in table {
-            if key != "tailscale" && key != "rex" {
-                bail!("local/host.toml has unknown keys: {key}; allowed: tailscale, rex");
-            }
-            if !value.is_bool() {
-                bail!("local/host.toml key {key} must be true or false");
+            match key.as_str() {
+                "tailscale" | "rex" => {
+                    if !value.is_bool() {
+                        bail!("local/host.toml key {key} must be true or false");
+                    }
+                }
+                "tailscaleBackend" => {
+                    let Some(text) = value.as_str() else {
+                        bail!("local/host.toml key tailscaleBackend must be \"app\" or \"daemon\"");
+                    };
+                    if TailscaleBackend::parse(text).is_none() {
+                        bail!("local/host.toml key tailscaleBackend must be \"app\" or \"daemon\"");
+                    }
+                }
+                _ => bail!(
+                    "local/host.toml has unknown keys: {key}; allowed: tailscale, tailscaleBackend, rex"
+                ),
             }
         }
         Ok(Self {
@@ -61,6 +121,10 @@ impl HostFlags {
                 .get("rex")
                 .and_then(toml::Value::as_bool)
                 .unwrap_or(false),
+            tailscale_backend: table
+                .get("tailscaleBackend")
+                .and_then(toml::Value::as_str)
+                .and_then(TailscaleBackend::parse),
         })
     }
 
@@ -169,6 +233,7 @@ fn render(existing: &str, flags: HostFlags) -> String {
     let mut out = String::new();
     let mut saw_tailscale = false;
     let mut saw_rex = false;
+    let mut saw_backend = false;
     for line in existing.split_inclusive('\n') {
         let raw = line.strip_suffix('\n').unwrap_or(line);
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
@@ -176,6 +241,22 @@ fn render(existing: &str, flags: HostFlags) -> String {
             out.push_str(&replaced);
             out.push_str(ending);
             saw_tailscale = true;
+        } else if key_matches(raw, "tailscaleBackend") {
+            saw_backend = true;
+            if let Some(backend) = flags.tailscale_backend {
+                let replaced = replace_key_line_str(
+                    raw,
+                    "tailscaleBackend",
+                    &format!("\"{}\"", backend.as_str()),
+                )
+                .unwrap_or_else(|| raw.to_string());
+                out.push_str(&replaced);
+            } else {
+                // A missing field means the legacy daemon default. Do not
+                // erase an explicit key the caller did not carry forward.
+                out.push_str(raw);
+            }
+            out.push_str(ending);
         } else if let Some(replaced) = replace_key_line(raw, "rex", flags.rex) {
             out.push_str(&replaced);
             out.push_str(ending);
@@ -193,31 +274,53 @@ fn render(existing: &str, flags: HostFlags) -> String {
     if !saw_rex {
         out.push_str(&format!("rex = {}{ending}", flags.rex));
     }
+    if !saw_backend {
+        if let Some(backend) = flags.tailscale_backend {
+            out.push_str(&format!(
+                "tailscaleBackend = \"{}\"{ending}",
+                backend.as_str()
+            ));
+        }
+    }
     out
 }
 
-fn replace_key_line(line: &str, key: &str, value: bool) -> Option<String> {
-    let (found, rest) = line.split_once('=')?;
+fn normalized_key(line: &str) -> Option<&str> {
+    let (found, _) = line.split_once('=')?;
     let found = found.trim();
-    let found = found
-        .strip_prefix('"')
-        .and_then(|quoted| quoted.strip_suffix('"'))
-        .or_else(|| {
-            found
-                .strip_prefix('\'')
-                .and_then(|quoted| quoted.strip_suffix('\''))
-        })
-        .unwrap_or(found);
-    if found != key {
+    Some(
+        found
+            .strip_prefix('"')
+            .and_then(|quoted| quoted.strip_suffix('"'))
+            .or_else(|| {
+                found
+                    .strip_prefix('\'')
+                    .and_then(|quoted| quoted.strip_suffix('\''))
+            })
+            .unwrap_or(found),
+    )
+}
+
+fn key_matches(line: &str, key: &str) -> bool {
+    normalized_key(line) == Some(key)
+}
+
+fn replace_key_line(line: &str, key: &str, value: bool) -> Option<String> {
+    replace_key_line_str(line, key, &value.to_string())
+}
+
+fn replace_key_line_str(line: &str, key: &str, rendered: &str) -> Option<String> {
+    if !key_matches(line, key) {
         return None;
     }
+    let (_, rest) = line.split_once('=')?;
     let comment = rest
         .find(|character: char| character == '#' || character == ';')
         .map(|index| rest[index..].trim())
         .filter(|comment| !comment.is_empty());
     Some(match comment {
-        Some(comment) => format!("{key} = {value} {comment}"),
-        None => format!("{key} = {value}"),
+        Some(comment) => format!("{key} = {rendered} {comment}"),
+        None => format!("{key} = {rendered}"),
     })
 }
 
@@ -268,7 +371,8 @@ mod tests {
             HostFlags::load(&dir).unwrap(),
             HostFlags {
                 tailscale: true,
-                rex: true
+                rex: true,
+                tailscale_backend: None
             }
         );
     }
@@ -289,6 +393,7 @@ mod tests {
         let flags = HostFlags {
             tailscale: true,
             rex: false,
+            tailscale_backend: None
         };
         flags.write(&dir).unwrap();
         assert_eq!(HostFlags::load(&dir).unwrap(), flags);
@@ -308,6 +413,7 @@ mod tests {
         let flags = HostFlags {
             tailscale: true,
             rex: false,
+            tailscale_backend: None
         };
         flags.write(&dir).unwrap();
         let text = fs::read_to_string(path(&dir)).unwrap();
@@ -324,6 +430,7 @@ mod tests {
         let flags = HostFlags {
             tailscale: true,
             rex: true,
+            tailscale_backend: None
         };
         flags.write(&dir).unwrap();
         assert_eq!(
@@ -338,14 +445,78 @@ mod tests {
             HostFlags::parse("\u{feff}tailscale = true\n").unwrap(),
             HostFlags {
                 tailscale: true,
-                rex: false
+                rex: false,
+                tailscale_backend: None
             }
         );
         let error = HostFlags::parse("unknown = true\n").unwrap_err();
         assert!(
-            error.to_string().contains("allowed: tailscale, rex"),
+            error
+                .to_string()
+                .contains("allowed: tailscale, tailscaleBackend, rex"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn tailscale_backend_parses_defaults_and_roundtrips() {
+        assert_eq!(
+            HostFlags::parse("tailscale = true\nrex = true\n")
+                .unwrap()
+                .backend(),
+            TailscaleBackend::Daemon
+        );
+        let flags = HostFlags::parse(
+            "tailscale = true\ntailscaleBackend = \"app\" # GUI\nrex = true\n",
+        )
+        .unwrap();
+        assert_eq!(flags.tailscale_backend, Some(TailscaleBackend::App));
+        assert!(flags.uses_tailscale_app());
+        assert!(!flags.uses_tailscale_daemon());
+
+        let dir = tempdir();
+        fs::write(
+            path(&dir),
+            "tailscale = true\ntailscaleBackend = \"app\" # GUI\nrex = true\n",
+        )
+        .unwrap();
+        flags.write(&dir).unwrap();
+        let text = fs::read_to_string(path(&dir)).unwrap();
+        assert!(
+            text.contains("tailscaleBackend = \"app\" # GUI"),
+            "{text}"
+        );
+        assert_eq!(HostFlags::load(&dir).unwrap(), flags);
+
+        // Writing a fresh file with a backend appends the quoted key.
+        let dir = tempdir();
+        HostFlags {
+            tailscale: true,
+            rex: false,
+            tailscale_backend: Some(TailscaleBackend::App)
+        }
+        .write(&dir)
+        .unwrap();
+        let text = fs::read_to_string(path(&dir)).unwrap();
+        assert!(text.contains("tailscaleBackend = \"app\""), "{text}");
+        assert_eq!(
+            HostFlags::load(&dir).unwrap().tailscale_backend,
+            Some(TailscaleBackend::App)
+        );
+    }
+
+    #[test]
+    fn an_invalid_tailscale_backend_is_rejected() {
+        for text in [
+            "tailscaleBackend = \"service\"\n",
+            "tailscaleBackend = true\n",
+        ] {
+            let error = HostFlags::parse(text).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("tailscaleBackend"),
+                "{error:#}"
+            );
+        }
     }
 
     #[test]
@@ -355,6 +526,7 @@ mod tests {
         assert!(HostFlags {
             tailscale: true,
             rex: false,
+            tailscale_backend: None
         }
         .write(&dir)
         .is_err());
@@ -369,6 +541,7 @@ mod tests {
         HostFlags {
             tailscale: true,
             rex: true,
+            tailscale_backend: None
         }
         .write(&dir)
         .unwrap();
@@ -386,7 +559,8 @@ mod tests {
             HostFlags::load(&dir).unwrap(),
             HostFlags {
                 tailscale: true,
-                rex: false
+                rex: false,
+                tailscale_backend: None
             }
         );
     }
@@ -398,6 +572,7 @@ mod tests {
         HostFlags {
             tailscale: true,
             rex: true,
+            tailscale_backend: None
         }
         .write(&dir)
         .unwrap();
@@ -405,7 +580,8 @@ mod tests {
             HostFlags::load(&dir).unwrap(),
             HostFlags {
                 tailscale: true,
-                rex: true
+                rex: true,
+                tailscale_backend: None
             }
         );
         let text = fs::read_to_string(path(&dir)).unwrap();
@@ -423,6 +599,7 @@ mod tests {
         HostFlags {
             tailscale: true,
             rex: true,
+            tailscale_backend: None
         }
         .write(&dir)
         .unwrap();
@@ -434,7 +611,8 @@ mod tests {
             HostFlags::parse(&fs::read_to_string(&target).unwrap()).unwrap(),
             HostFlags {
                 tailscale: true,
-                rex: true
+                rex: true,
+                tailscale_backend: None
             }
         );
     }
@@ -451,6 +629,7 @@ mod tests {
         HostFlags {
             tailscale: true,
             rex: true,
+            tailscale_backend: None
         }
         .write(&dir)
         .unwrap();
@@ -463,7 +642,8 @@ mod tests {
             HostFlags::parse(&fs::read_to_string(&target).unwrap()).unwrap(),
             HostFlags {
                 tailscale: true,
-                rex: true
+                rex: true,
+                tailscale_backend: None
             }
         );
     }

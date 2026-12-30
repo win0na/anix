@@ -592,7 +592,15 @@ The `anix` login is `[a-z_][a-z0-9_-]*`. `amac` accepts letters, digits, dot, un
 | `local/host.toml` key | Absent | Meaning |
 | --- | --- | --- |
 | `tailscale` | `false` | Run this host's Tailscale node (`anix`, `awsl`, or `amac`) for SSH, NFS, and Screen Sharing; on WSL, `anix tailscale enable` also installs or renames the Windows node `apc` |
+| `tailscaleBackend` | `daemon` | macOS host Tailscale backend: `daemon` for the nix-darwin service or `app` for standalone Tailscale.app; ignored on Linux |
 | `rex` | `false` | Run the Rex server on the built-in tsnet node (`rex-anix`, `rex-awsl`, or `rex-amac`; a numeric collision suffix is accepted) |
+
+A fresh Mac with standalone Tailscale.app writes `tailscaleBackend = "app"`;
+other fresh installs omit the key and use `daemon`. An explicit value wins.
+App mode uses the existing app, installs no cask, and declares no
+`tailscale-authkey` secret. Switching from `app` to `daemon` needs
+`tailscale-authkey` and verified auto-login; it renames the app node to
+`amac-app`, removes the app, and reboots through a one-shot resume LaunchDaemon.
 
 A fresh install writes both as `true`. An existing checkout with no `host.toml` keeps both off until `anix tailscale enable` or `anix install --tailscale` (host node) or `anix rex enable` (Rex). A Mac with a copied `local/` counts as existing. `--no-tailscale` writes both off. The file is host-local and machine-written: comments survive a rewrite, and an unknown key is rejected.
 
