@@ -307,13 +307,15 @@ in
     };
   };
 
-  # Apple's OpenSSH server. Key authentication only; the builder public key is
-  # installed into the primary user's authorized_keys.
+  # Apple's OpenSSH server. Keep password and keyboard-interactive login
+  # alongside public keys so a client without a key enrolled can still reach
+  # the Mac; the first switch applies the sshd_config before another key is
+  # added to authorized_keys.
   services.openssh = {
     enable = true;
     extraConfig = ''
-      PasswordAuthentication no
-      KbdInteractiveAuthentication no
+      PasswordAuthentication yes
+      KbdInteractiveAuthentication yes
     '';
   };
 
