@@ -862,7 +862,7 @@ check_rex_lock() {
   rm -rf "$apps"
   mkdir -p "$apps"
   {
-    printf '#!/usr/bin/env bash\nset -eu\napps=%q\n' "$apps"
+    printf '#!/usr/bin/env bash\nset -euo pipefail\napps=%q\n' "$apps"
     # Stubs for the macOS tools the block calls. `defaults` reports the
     # requested installed version (or nothing), `pgrep` says Rex is not
     # running, and `ditto` records that it ran and stages a bundle with the

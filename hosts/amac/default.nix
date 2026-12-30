@@ -77,7 +77,7 @@ let
     # so when a date is present, a maximum below 1000 means "no build".
     # Keep this in step with parse_bundle_version in rex_mac.rs.
     installed_text=$installed
-    installed=$(printf '%s\n' "$installed" | /usr/bin/tr -cs '0-9' '\n' | /usr/bin/grep -E '^[0-9]{1,6}$' | /usr/bin/sort -n | /usr/bin/tail -n 1)
+    installed=$(printf '%s\n' "$installed" | /usr/bin/tr -cs '0-9' '\n' | /usr/bin/grep -E '^[0-9]{1,6}$' | /usr/bin/sort -n | /usr/bin/tail -n 1 || true)
     case "$installed" in
       '''|*[!0-9]*) installed=0 ;;
     esac
