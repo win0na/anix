@@ -9,19 +9,10 @@ let
   home = "/Users/${userName}";
   logs = "${home}/Library/Logs";
   port = 8787;
-
-  # Python 3.13 is the newest runtime with Headroom's ONNX backends on macOS;
-  # 3.14 drops them. uvx keeps the tool env outside the store and out of the
-  # checkout.
-  headroom = pkgs.writeShellScript "anix-headroom" ''
-    exec ${pkgs.uv}/bin/uvx --python 3.13 \
-      --from 'headroom-ai[all]==0.46.0' \
-      headroom proxy --host 127.0.0.1 --port ${toString port}
-  '';
 in
 {
   launchd.user.agents.anix-headroom = {
-    command = "${headroom}";
+    command = "${pkgs.anix-headroom}/bin/anix-headroom";
     serviceConfig = {
       Label = "anix-headroom";
       RunAtLoad = true;

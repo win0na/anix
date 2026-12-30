@@ -44,6 +44,10 @@ let
       // {
         mcp = (opencodeBase.mcp or { }) // {
           servers = (opencodeBase.mcp.servers or { }) // {
+            headroom = {
+              type = "local";
+              command = [ "${pkgs.anix-headroom-mcp}/bin/anix-headroom-mcp" ];
+            };
             rea = {
               type = "local";
               command = [

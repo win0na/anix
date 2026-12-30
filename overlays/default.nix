@@ -2,6 +2,8 @@ final: prev:
 
 {
   anix-cli = final.callPackage ../pkgs/anix-cli { };
+  anix-headroom = final.callPackage ../pkgs/anix-headroom { };
+  anix-headroom-mcp = final.callPackage ../pkgs/anix-headroom { mode = "mcp"; };
   fff-mcp = final.callPackage ../pkgs/fff-mcp { };
   hcli = final.callPackage ../pkgs/hcli { };
   jadx-headless-mcp = final.callPackage ../pkgs/jadx-headless-mcp { };
