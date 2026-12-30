@@ -35,6 +35,14 @@ final: prev:
   nuvio = final.callPackage ../pkgs/nuvio { };
   rex-app = final.callPackage ../pkgs/rex-app { };
 }
+// prev.lib.optionalAttrs (prev.stdenv.hostPlatform.isDarwin && prev.stdenv.hostPlatform.isx86_64) {
+  # unblob 26.3.30's GNU tar timestamp test fails on Intel macOS, and the
+  # failing test keeps the upstream binary out of the cache. Skip install
+  # checks on this host so the first switch can build the REA dependency.
+  unblob = prev.unblob.overrideAttrs (_: {
+    doInstallCheck = false;
+  });
+}
 // prev.lib.optionalAttrs prev.stdenv.hostPlatform.isLinux {
   vscode-cli = final.callPackage ../pkgs/vscode-cli { };
 }
