@@ -32,6 +32,22 @@ let
   toolPath = lib.makeBinPath tools;
   jadxJar = "${jadx-headless-mcp}/share/jadx-headless-mcp/jadx-headless-mcp-0.8.0-all.jar";
   ghidraDir = "${ghidra}/lib/ghidra";
+  wrapperArgs = lib.concatStringsSep " " (
+    [
+      "--set-default REA_KUNA_COMMAND ${lib.getExe kuna}"
+      "--set-default REA_OBJDUMP_COMMAND ${binutils}/bin/objdump"
+      "--set-default REA_RIZIN_COMMAND ${rizin}/bin/rizin"
+      "--set-default REA_JADX_MCP_JAR ${jadxJar}"
+      "--set-default REA_APKTOOL_COMMAND ${apktool}/bin/apktool"
+      "--set-default REA_MITMDUMP_COMMAND ${mitmproxy}/bin/mitmdump"
+      "--set-default REA_TSHARK_COMMAND ${wireshark-cli}/bin/tshark"
+      "--set-default REA_CAPINFOS_COMMAND ${wireshark-cli}/bin/capinfos"
+      "--set-default REA_BINWALK_COMMAND ${binwalk}/bin/binwalk"
+    ]
+    ++ lib.optional hasGhidra "--set-default GHIDRA_INSTALL_DIR ${ghidraDir}"
+    ++ lib.optional hasJdk25 "--set-default JAVA_HOME ${jdk25.home}"
+    ++ lib.optional hasGdb "--set-default REA_GDB_COMMAND ${gdb}/bin/gdb"
+  );
 in
 stdenv.mkDerivation (finalAttrs: {
   pname = "rea";
@@ -60,18 +76,7 @@ stdenv.mkDerivation (finalAttrs: {
     makeWrapper ${lib.getExe nodejs} $out/bin/rea \
       --add-flags "$out/lib/node_modules/rea-agents/scripts/rea.mjs" \
       --prefix PATH : ${toolPath} \
-      --set-default REA_KUNA_COMMAND ${lib.getExe kuna} \
-      --set-default REA_OBJDUMP_COMMAND ${binutils}/bin/objdump \
-      --set-default REA_RIZIN_COMMAND ${rizin}/bin/rizin \
-      --set-default REA_JADX_MCP_JAR ${jadxJar} \
-      --set-default REA_APKTOOL_COMMAND ${apktool}/bin/apktool \
-      --set-default REA_MITMDUMP_COMMAND ${mitmproxy}/bin/mitmdump \
-      --set-default REA_TSHARK_COMMAND ${wireshark-cli}/bin/tshark \
-      --set-default REA_CAPINFOS_COMMAND ${wireshark-cli}/bin/capinfos \
-      --set-default REA_BINWALK_COMMAND ${binwalk}/bin/binwalk \
-      ${lib.optionalString hasGhidra ''--set-default GHIDRA_INSTALL_DIR ${ghidraDir} \''}
-      ${lib.optionalString hasJdk25 ''--set-default JAVA_HOME ${jdk25.home} \''}
-      ${lib.optionalString hasGdb ''--set-default REA_GDB_COMMAND ${gdb}/bin/gdb \''}
+      ${wrapperArgs} \
       --run 'ida_config="''${XDG_DATA_HOME:-$HOME/.local/share}/anix/rea/ida-mcp.json"; if [ -z "''${REA_IDA_MCP_CONFIG:-}" ] && [ -f "$ida_config" ]; then export REA_IDA_MCP_CONFIG="$ida_config"; fi'
     ln -s rea $out/bin/rea-agents
 
