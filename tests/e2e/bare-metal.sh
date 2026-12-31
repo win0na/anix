@@ -96,7 +96,12 @@ case "$name" in
     ;;
   sgdisk) touch "$STUB_WORK/dev/sda4"; exit 0 ;;
   mkfs.vfat) exit "${STUB_MKFS_VFAT_RC:-0}" ;;
-  sops) exit "${STUB_SOPS_RC:-1}" ;;
+  sops)
+    case "$*" in
+      *--value-stdin*) cat >/dev/null 2>&1 || true ;;
+    esac
+    exit "${STUB_SOPS_RC:-1}"
+    ;;
   ssh-to-age) exit 0 ;;
   nixos-enter) echo 1000 ;;
   sync) exit 0 ;;
@@ -341,7 +346,10 @@ test_install_recovery_fail_closed() {
   assert_contains "$work/cmd.log" "systemctl reboot" "recovery local copy"
   local local_recovery="$work/mnt/root/anix-luks-recovery.txt"
   [ -s "$local_recovery" ] || fail "local recovery copy missing or empty"
-  [ "$(stat -f '%Lp' "$local_recovery")" = "600" ] || fail "local recovery copy mode is not 600"
+  python3 - "$local_recovery" <<'PY' || fail "local recovery copy mode is not 600"
+import os, sys
+sys.exit(0 if (os.stat(sys.argv[1]).st_mode & 0o777) == 0o600 else 1)
+PY
   grep -Eq '^[A-Za-z0-9_-]+$' "$local_recovery" || fail "local recovery copy is not a single generated token"
   [ ! -e "$work/run-anix/recovery-hold" ] || fail "recovery hold flag survived successful local copy"
   for file in install.json repo.tar host_keys.tar authorized_keys install.log recovery.txt; do
