@@ -1,6 +1,6 @@
 # Bare metal
 
-Bare metal installs anix without WSL. The method builds generic and sealed installers; first target `apc`.
+Bare metal installs anix without WSL. It builds generic and sealed installers; first target `apc`.
 
 ## Scope
 
@@ -10,10 +10,8 @@ The target has a 2 TB NVMe disk with Windows 11, MSI MPG B850I EDGE TI WIFI, Ryz
 
 ## Installer modes
 
-Bare metal builds two image modes from host configuration.
-
 - The generic image carries no secrets. It boots to a root shell for a manual install.
-- The sealed image is built per host from `local/secrets` (Wi-Fi PSK, Tailscale auth key, SSH authorized keys). The installer generates the LUKS recovery passphrase, writes only `/run/anix/recovery.txt` on tmpfs, and stores it in sops as `luks-recovery-passphrase`. If sops fails, it refuses reboot until `touch /run/anix/recovery-saved` confirms an offline copy; otherwise it waits five minutes and wipes the file.
+- The sealed image is built per host from `local/secrets` (Wi-Fi PSK, Tailscale auth key, SSH authorized keys). The installer generates the LUKS recovery passphrase, writes `/run/anix/recovery.txt` on tmpfs, and stores it in sops as `luks-recovery-passphrase`. If sops fails, it writes the passphrase to `/root/anix-luks-recovery.txt` on encrypted root and reboots after five minutes; if that write fails, it waits for `touch /run/anix/recovery-saved`. It retries Wi-Fi and Tailscale enrollment.
 
 Both modes keep Windows ESP and existing partitions. The 4 GB staging partition holds installer and host config; the 1 GB ESP holds bootloader, kernel, and initrd. The passphrase never lands on staging; the installer wipes staging secrets and stale staging recovery on exit, including failure.
 
@@ -25,15 +23,15 @@ The conversion frees 305 GB from C: in three partitions:
 - a 4 GB staging partition for the installer image;
 - a 300 GB LUKS container with btrfs subvolumes for `/`, `/home`, `/nix`, `/var`, and a swapfile.
 
-Windows shrinks C: 5 GB for ESP/staging; installer shrinks NTFS offline 300 GB for LUKS. Before shrink, `install.sh` evaluates target and fetches flake inputs, leaving Windows untouched. `cache.yml` caches CLI only, not the sealed host closure (needs local secrets); `nixos-install` may still build uncached host packages from source via disk `build-dir` and `anix.cachix.org`; failure needs `-Reset`.
+Windows shrinks C: 5 GB for ESP/staging; installer shrinks NTFS offline 300 GB for LUKS. Before shrink, `install.sh` evaluates target and fetches flake inputs, leaving Windows untouched. `cache.yml` caches CLI only, not the sealed host closure; `nixos-install` may build uncached packages via disk `build-dir` and `anix.cachix.org`; failure needs `-Reset`.
 
-zram supplies extra swap. `systemd-boot` loads kernel and initrd from new ESP. TPM2 PCR7 unlocks LUKS but measures neither kernel nor initrd; with Secure Boot off, TPM unlock is not tamper-resistant. If unsealing fails, initrd brings up Wi-Fi, Tailscale, and SSH recovery passphrase, stored in sops and offline copy. Initrd Wi-Fi, Tailscale, and SSH secrets sit in unencrypted ESP and world-readable Nix store.
+zram supplies extra swap. `systemd-boot` loads kernel and initrd from new ESP. TPM2 PCR7 unlocks LUKS without measuring kernel or initrd; Secure Boot off makes it tamperable. If unsealing fails, initrd brings up Wi-Fi, Tailscale, and SSH recovery passphrase, stored in sops and offline copy. Initrd secrets sit in unencrypted ESP and world-readable Nix store.
 
 ## Network, user, and services
 
 The host keeps the `winona` user, home-manager, rex, sops, and anix services. SSH reuses WSL host keys and authorized_keys on port 4597. Tailscale registers `anix` from sops auth key; initrd and installer use ephemeral `anix-initrd` and `anix-installer` nodes. Old WSL node leaves the tailnet.
 
-BootOrder keeps Windows first while testing. A one-shot `BootNext` entry boots installer then NixOS. While promotion pending, healthy boot re-arms `BootNext`. Five-minute health check waits for Tailscale and SSH: failure reboots Windows before promotion, stays on NixOS after. To promote, run `sudo mkdir -p /var/lib/anix && sudo touch /var/lib/anix/promote` and reboot; next healthy boot moves NixOS first and stops arming `BootNext`. Windows stage script restricts `C:\ProgramData\awin` ACLs, journals there, validates bundle files before partitioning, verifies staged copy, deletes source `esp` and `payload`, removes staged partitions and installer `anix-luks` root before restoring C: size on failure, and refuses existing journals until `-Reset`; use `-Reset -ForceRollback` if NixOS boot entries exist.
+BootOrder keeps Windows first while testing. A one-shot `BootNext` entry boots installer then NixOS; pending healthy boots re-arm it. Before promotion, failure of the five-minute Tailscale/SSH health check returns to Windows; promoted hosts stay on NixOS. A failed or four-hour live installer returns to Windows; initrd fallback reboots once without a Windows entry; `stage.ps1` suspends BitLocker for three reboots before shrinking C: and resumes on rollback. To promote, run `sudo mkdir -p /var/lib/anix && sudo touch /var/lib/anix/promote` and reboot; the next healthy boot promotes NixOS and stops arming `BootNext`. Windows stage script restricts `C:\ProgramData\awin` ACLs, journals there, validates bundle files, verifies the staged copy, deletes source `esp` and `payload`, removes staged partitions and installer `anix-luks` root on failure, and refuses existing journals until `-Reset`; use `-Reset -ForceRollback` for NixOS boot entries.
 
 ## Streaming
 
@@ -53,10 +51,10 @@ Phase B adds HDR after SDR path passes remote verification. It compares stock Su
 5. Verify boot, LUKS unlock, Wi-Fi, SSH, Tailscale, Sunshine, VoidLink, and the five-minute fallback.
 6. Create `/var/lib/anix/promote` and reboot to promote NixOS, remove WSL Tailscale node, and keep Windows until later.
 
-Operator runs the stage script only after explicit confirmation; it restarts Windows when done.
+Run the stage script only after explicit confirmation; it restarts Windows.
 
 ## Repo gates
 
 See [Install](install.md) for WSL installs and [How it works](how-it-works.md) for host configuration.
 
-Work lands on a feature branch with signed commits. Full `./scripts/check.sh` gate runs before push; covers `anix`, `awsl`, `amac`, `amac-intel`, CLI tests, docs budgets, Vale, and e2e parsing.
+Work lands on a feature branch with signed commits. `./scripts/check.sh` runs before push and covers host evals, tests, docs budgets, Vale, and e2e parsing.

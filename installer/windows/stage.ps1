@@ -275,6 +275,201 @@ function Get-InstallerRootPartitions {
   return $candidates
 }
 
+function Get-CBitLockerStatus {
+  $cmd = Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue
+  if ($null -ne $cmd) {
+    $vol = $null
+    try {
+      $vol = Get-BitLockerVolume -MountPoint 'C:' -ErrorAction Stop | Select-Object -First 1
+    } catch {
+      $vol = $null
+    }
+    if ($null -ne $vol) {
+      $volumeStatus = [string]$vol.VolumeStatus
+      $protectionStatus = [string]$vol.ProtectionStatus
+      $lockStatus = [string]$vol.LockStatus
+      $known = @('FullyDecrypted', 'FullyEncrypted', 'EncryptionInProgress', 'DecryptionInProgress', 'EncryptionPaused', 'DecryptionPaused')
+      if ($known -notcontains $volumeStatus) {
+        throw "BitLocker: unrecognized volume status '$volumeStatus' for C:"
+      }
+      if (@('On', 'Off') -notcontains $protectionStatus) {
+        throw "BitLocker: unrecognized protection status '$protectionStatus' for C:"
+      }
+      if (@('Locked', 'Unlocked') -notcontains $lockStatus) {
+        throw "BitLocker: unrecognized lock status '$lockStatus' for C:"
+      }
+      $inProgress = $volumeStatus -match 'InProgress|Paused'
+      $locked = $lockStatus -eq 'Locked'
+      if ($inProgress -or $locked) {
+        throw "BitLocker: C: state is not stable (VolumeStatus=$volumeStatus LockStatus=$lockStatus)"
+      }
+      return [pscustomobject]@{
+        Provider = 'Get-BitLockerVolume'
+        VolumeStatus = $volumeStatus
+        ProtectionOn = ($protectionStatus -eq 'On')
+        Encrypted = ($volumeStatus -ne 'FullyDecrypted')
+        InProgress = $inProgress
+        Locked = $locked
+        ManageBde = $null
+      }
+    }
+  }
+  $systemRoot = $env:SystemRoot
+  if (-not $systemRoot) { $systemRoot = $env:windir }
+  $manageBde = $null
+  if ($systemRoot) { $manageBde = Join-Path $systemRoot 'System32\manage-bde.exe' }
+  if (-not $manageBde -or -not (Test-Path -LiteralPath $manageBde -PathType Leaf)) {
+    throw 'BitLocker: neither Get-BitLockerVolume nor manage-bde.exe is available'
+  }
+  $exitCode = $null
+  $output = @()
+  try {
+    $output = @(& $manageBde -status C:)
+    $exitCode = $LASTEXITCODE
+  } catch {
+    throw "BitLocker: manage-bde status failed: $($_.Exception.Message)"
+  }
+  if ($exitCode -ne 0) {
+    throw "BitLocker: manage-bde status exited with $exitCode"
+  }
+  $conversionStatus = $null
+  $protectionStatus = $null
+  foreach ($line in ($output | ForEach-Object { [string]$_ })) {
+    if ($line -match '^\s*Conversion Status:\s*(.+?)\s*$') {
+      $conversionStatus = $Matches[1]
+    } elseif ($line -match '^\s*Protection Status:\s*(.+?)\s*$') {
+      $protectionStatus = $Matches[1]
+    }
+  }
+  if (-not $conversionStatus -or -not $protectionStatus) {
+    throw 'BitLocker: manage-bde status output could not be parsed or was localized'
+  }
+  $conversionMap = @{
+    'Fully Decrypted' = 'FullyDecrypted'
+    'Fully Encrypted' = 'FullyEncrypted'
+    'Used Space Only Encrypted' = 'FullyEncrypted'
+    'Encryption in Progress' = 'EncryptionInProgress'
+    'Decryption in Progress' = 'DecryptionInProgress'
+    'Encryption Paused' = 'EncryptionPaused'
+    'Decryption Paused' = 'DecryptionPaused'
+  }
+  $conversionToken = $conversionStatus.Trim()
+  if (-not $conversionMap.ContainsKey($conversionToken)) {
+    throw "BitLocker: unrecognized manage-bde conversion status '$conversionToken'"
+  }
+  $volumeStatus = $conversionMap[$conversionToken]
+  $protectionToken = $protectionStatus.Trim()
+  $protectionOn = $false
+  if ($protectionToken -eq 'Protection On') {
+    $protectionOn = $true
+  } elseif ($protectionToken -eq 'Protection Off') {
+    $protectionOn = $false
+  } else {
+    throw "BitLocker: unrecognized manage-bde protection status '$protectionToken'"
+  }
+  $inProgress = $volumeStatus -match 'InProgress|Paused'
+  if ($inProgress) {
+    throw "BitLocker: C: encryption state is not stable ($volumeStatus)"
+  }
+  return [pscustomobject]@{
+    Provider = 'manage-bde'
+    VolumeStatus = $volumeStatus
+    ProtectionOn = $protectionOn
+    Encrypted = ($volumeStatus -ne 'FullyDecrypted')
+    InProgress = $inProgress
+    Locked = $false
+    ManageBde = $manageBde
+  }
+}
+
+function Suspend-CBitLockerForResize {
+  param([object]$Status, [switch]$DryRun)
+  if ($null -eq $Status) {
+    throw 'BitLocker: status is required before suspending protection'
+  }
+  if ($Status.InProgress -or $Status.Locked) {
+    throw "BitLocker: cannot suspend protection while C: is busy (VolumeStatus=$($Status.VolumeStatus) Locked=$($Status.Locked))"
+  }
+  if (-not $Status.Encrypted) {
+    Write-Log 'BitLocker: C: fully decrypted; no suspension needed'
+    return $false
+  }
+  if (-not $Status.ProtectionOn) {
+    Write-Log 'BitLocker: C: protection already off; no suspension needed'
+    return $false
+  }
+  if ($DryRun) {
+    Write-Log 'dry-run: would suspend BitLocker protection on C: for 3 reboots'
+    return $false
+  }
+  if ($Status.Provider -eq 'Get-BitLockerVolume') {
+    Suspend-BitLocker -MountPoint 'C:' -RebootCount 3 -ErrorAction Stop
+  } else {
+    $manageBde = $Status.ManageBde
+    if (-not $manageBde -or -not (Test-Path -LiteralPath $manageBde -PathType Leaf)) {
+      throw 'BitLocker: manage-bde.exe is not available to suspend protection'
+    }
+    & $manageBde -protectors -disable C: -RebootCount 3 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      throw "BitLocker: manage-bde suspend exited with $LASTEXITCODE"
+    }
+  }
+  $after = $null
+  for ($attempt = 0; $attempt -lt 5; $attempt++) {
+    $after = Get-CBitLockerStatus
+    if (-not $after.ProtectionOn -and -not $after.InProgress) { break }
+    Start-Sleep -Seconds 1
+  }
+  if ($after.InProgress) {
+    throw "BitLocker: C: entered unexpected state after suspend ($($after.VolumeStatus))"
+  }
+  if ($after.ProtectionOn) {
+    throw 'BitLocker: C: protection is still on after suspend'
+  }
+  Write-Log 'BitLocker: suspended protection on C: for 3 reboots'
+  return $true
+}
+
+function Resume-CBitLockerProtection {
+  param([hashtable]$State)
+  if ($null -eq $State -or -not $State.ContainsKey('bitlockerSuspended') -or -not $State.bitlockerSuspended) {
+    return
+  }
+  if ($DryRun) {
+    Write-Log 'dry-run: would resume BitLocker protection on C:'
+    return
+  }
+  try {
+    $before = Get-CBitLockerStatus
+    if ($before.ProtectionOn) {
+      Write-Log 'BitLocker: C: protection already on'
+      $State.bitlockerSuspended = $false
+      return
+    }
+    if ($before.Provider -eq 'Get-BitLockerVolume') {
+      Resume-BitLocker -MountPoint 'C:' -ErrorAction Stop
+    } else {
+      $manageBde = $before.ManageBde
+      if (-not $manageBde -or -not (Test-Path -LiteralPath $manageBde -PathType Leaf)) {
+        throw 'manage-bde.exe is not available to resume protection'
+      }
+      & $manageBde -protectors -enable C: | Out-Null
+      if ($LASTEXITCODE -ne 0) {
+        throw "manage-bde resume exited with $LASTEXITCODE"
+      }
+    }
+    $after = Get-CBitLockerStatus
+    if ($after.ProtectionOn) {
+      Write-Log 'BitLocker: resumed protection on C:'
+      $State.bitlockerSuspended = $false
+    } else {
+      Write-Log 'WARNING: BitLocker protection on C: remains off after resume'
+    }
+  } catch {
+    Write-Log "WARNING: could not resume BitLocker protection on C: $($_.Exception.Message)"
+  }
+}
+
 function Restore-StageState {
   param([hashtable]$State)
   if ($DryRun) {
@@ -423,6 +618,7 @@ function Restore-StageState {
       Write-Log "rollback failed for UEFI boot variables: $($_.Exception.Message)"
     }
   }
+  Resume-CBitLockerProtection -State $State
   return $complete
 }
 
@@ -634,8 +830,15 @@ try {
     @{ role = 'esp'; offset = [uint64]$espOffset; size = [uint64]([uint64]$EspSizeGB * 1GB) },
     @{ role = 'stage'; offset = [uint64]$stageOffset; size = [uint64]([uint64]$StagingSizeGB * 1GB) }
   )
+  $bitlockerStatus = Get-CBitLockerStatus
+  $willSuspendBitLocker = $bitlockerStatus.Encrypted -and $bitlockerStatus.ProtectionOn
+  if (-not $DryRun -and $willSuspendBitLocker) {
+    $state.bitlockerSuspended = $true
+    Save-Journal $state
+  }
   if (-not $DryRun) {
     Save-Journal $state
+    Suspend-CBitLockerForResize -Status $bitlockerStatus | Out-Null
     Resize-Partition -DriveLetter C -Size $newSize
     Start-Sleep -Seconds 2
     $c = Get-Partition -DriveLetter C
@@ -693,6 +896,7 @@ try {
     }
     Write-Log "verified staged copy"
   } else {
+    Suspend-CBitLockerForResize -Status $bitlockerStatus -DryRun | Out-Null
     Write-Log "dry-run: would Resize-Partition C: to $newSize"
     $espPart = [pscustomobject]@{
       PartitionNumber = 99

@@ -1021,12 +1021,12 @@ done < <(find "$repo_root/.github/scripts" -type f -name '*.sh' -print0)
 
 echo "==> bash -n install.sh and installer/*.sh"
 bash -n "$repo_root/install.sh" || fail "syntax error in install.sh"
-for file in "$repo_root/installer/install.sh" "$repo_root/installer/stage.sh"; do
+for file in "$repo_root/installer/install.sh" "$repo_root/installer/fallback.sh" "$repo_root/installer/stage.sh"; do
   bash -n "$file" || fail "syntax error in ${file#"$repo_root"/}"
 done
 
 echo "==> shellcheck install.sh and installer/*.sh"
-for file in "$repo_root/install.sh" "$repo_root/installer/install.sh" "$repo_root/installer/stage.sh"; do
+for file in "$repo_root/install.sh" "$repo_root/installer/install.sh" "$repo_root/installer/fallback.sh" "$repo_root/installer/stage.sh"; do
   shellcheck_cmd "$file" || fail "shellcheck failed for ${file#"$repo_root"/}"
 done
 

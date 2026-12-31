@@ -36,6 +36,35 @@ cleanup_staging_secrets() {
   done
 }
 
+save_local_recovery() {
+  local src
+  local target=/mnt/root/anix-luks-recovery.txt
+  local tmp="$target.tmp"
+  src=$(findmnt -rn -M /mnt -o SOURCE 2>/dev/null || true)
+  src=${src%%\[*}
+  if [ "$src" != "/dev/mapper/cryptroot" ]; then
+    log "ERROR: refusing local recovery write; /mnt source is '$src'"
+    return 1
+  fi
+  mkdir -p /mnt/root || return 1
+  chmod 700 /mnt/root || return 1
+  if ! (umask 077; printf '%s\n' "$recovery" > "$tmp"); then
+    rm -f "$tmp" || true
+    return 1
+  fi
+  chmod 600 "$tmp" || { rm -f "$tmp" || true; return 1; }
+  chown 0:0 "$tmp" || { rm -f "$tmp" || true; return 1; }
+  mv "$tmp" "$target" || { rm -f "$tmp" || true; return 1; }
+  if ! timeout 30 sync; then
+    rm -f "$target" || true
+    return 1
+  fi
+  if [ ! -s "$target" ]; then
+    return 1
+  fi
+  return 0
+}
+
 record_root_uuid() {
   local uuid=$1
   local tmp_conf="$conf.tmp"
@@ -66,12 +95,32 @@ ts_key=$(jq -r '.tailscale.installer_authkey // empty' "$conf")
 
 if [ -n "$wifi_ssid" ]; then
   log "connecting Wi-Fi $wifi_ssid"
-  nmcli radio wifi on >/dev/null 2>&1 || true
-  nmcli connection delete anix-installer >/dev/null 2>&1 || true
-  nmcli connection add type wifi con-name anix-installer ifname '*' \
+  wifi_ready=0
+  for _ in $(seq 1 60); do
+    if timeout 10 nmcli -t -f TYPE device status | grep -qx wifi; then
+      wifi_ready=1
+      break
+    fi
+    sleep 1
+  done
+  [ "$wifi_ready" -eq 1 ] || fail "no Wi-Fi device found within 60s"
+  timeout 10 nmcli radio wifi on >/dev/null 2>&1 || true
+  timeout 10 nmcli connection delete anix-installer >/dev/null 2>&1 || true
+  timeout 10 nmcli connection add type wifi con-name anix-installer ifname '*' \
     wifi.ssid "$wifi_ssid" wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$wifi_psk" \
     connection.autoconnect yes >/dev/null
-  nmcli connection up anix-installer >/dev/null || fail "could not join Wi-Fi $wifi_ssid"
+  wifi_up=0
+  for attempt in $(seq 1 12); do
+    if timeout 30 nmcli connection up anix-installer >/dev/null; then
+      wifi_up=1
+      break
+    fi
+    log "WARN: Wi-Fi join attempt $attempt/12 failed"
+    if [ "$attempt" -lt 12 ]; then
+      sleep 5
+    fi
+  done
+  [ "$wifi_up" -eq 1 ] || fail "could not join Wi-Fi $wifi_ssid"
 fi
 
 log "waiting for network"
@@ -92,9 +141,22 @@ if [ -n "$ts_key" ]; then
   printf '%s\n' "$ts_key" > /run/anix-tailscale-key
   chmod 600 /run/anix-tailscale-key
   systemctl start tailscaled.service || true
-  tailscale up --auth-key=file:/run/anix-tailscale-key --hostname=anix-installer \
-    --accept-dns=false --accept-routes=false --operator=root ||
-    log "Tailscale join failed; continuing with local network"
+  ts_up=0
+  for attempt in $(seq 1 12); do
+    if timeout 30 tailscale up --auth-key=file:/run/anix-tailscale-key \
+      --hostname=anix-installer --accept-dns=false --accept-routes=false \
+      --operator=root; then
+      ts_up=1
+      break
+    fi
+    log "WARN: Tailscale join attempt $attempt/12 failed"
+    if [ "$attempt" -lt 12 ]; then
+      sleep 5
+    fi
+  done
+  if [ "$ts_up" -ne 1 ]; then
+    log "WARN: Tailscale join failed after 12 attempts; continuing with local network"
+  fi
 fi
 
 esp_dev=$(readlink -f "/dev/disk/by-partuuid/$esp_uuid") || fail "ESP partition not found"
@@ -352,30 +414,40 @@ printf 'anix installed\n' > "$stage/install-complete"
 sync
 log "install complete; save the recovery passphrase from /run/anix/recovery.txt to offline storage"
 confirm=/run/anix/recovery-saved
+recovery_timeout=${ANIX_RECOVERY_TIMEOUT:-300}
 rm -f "$confirm"
 log "when the offline copy is saved, run over SSH: touch $confirm"
 waited=0
-if [ "$sops_saved" -eq 1 ]; then
-  while [ ! -e "$confirm" ] && [ "$waited" -lt 300 ]; do
-    sleep 5
-    waited=$((waited + 5))
-  done
-  if [ -e "$confirm" ]; then
-    log "recovery copy confirmed; rebooting into NixOS"
-  else
-    log "WARN: no offline confirmation after 300s; recovery passphrase is stored in sops; rebooting into NixOS"
-  fi
-else
-  log "ERROR: recovery passphrase is not stored in sops; waiting for $confirm before rebooting"
-  while [ ! -e "$confirm" ]; do
-    sleep 5
-    waited=$((waited + 5))
-    if [ $((waited % 60)) -eq 0 ]; then
-      log "waiting for recovery confirmation; touch $confirm after saving /run/anix/recovery.txt"
-    fi
-  done
+while [ ! -e "$confirm" ] && [ "$waited" -lt "$recovery_timeout" ]; do
+  sleep 5
+  waited=$((waited + 5))
+done
+if [ -e "$confirm" ]; then
   log "recovery copy confirmed; rebooting into NixOS"
+elif [ "$sops_saved" -eq 1 ]; then
+  log "WARN: no offline confirmation after ${recovery_timeout}s; recovery passphrase is stored in sops; rebooting into NixOS"
+else
+  log "WARN: no offline confirmation after ${recovery_timeout}s; saving recovery passphrase to /mnt/root/anix-luks-recovery.txt"
+  if save_local_recovery; then
+    log "WARN: recovery passphrase saved to /mnt/root/anix-luks-recovery.txt; rebooting into NixOS"
+  else
+    log "ERROR: could not save recovery passphrase locally; holding installer without rebooting"
+    mkdir -p /run/anix
+    : > /run/anix/recovery-hold
+    while :; do
+      if [ -e "$confirm" ]; then
+        log "recovery copy confirmed; rebooting into NixOS"
+        break
+      fi
+      if save_local_recovery; then
+        log "WARN: recovery passphrase saved to /mnt/root/anix-luks-recovery.txt; rebooting into NixOS"
+        break
+      fi
+      sleep 30
+    done
+  fi
 fi
+rm -f /run/anix/recovery-hold
 umount -R /mnt || true
 cleanup_staging_secrets
 cleanup_staging_recovery

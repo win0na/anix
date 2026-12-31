@@ -28,6 +28,16 @@ let
     ];
     text = builtins.readFile ./install.sh;
   };
+  fallbackScript = pkgs.writeShellApplication {
+    name = "anix-install-fallback";
+    runtimeInputs = with pkgs; [
+      coreutils
+      efibootmgr
+      gawk
+      systemd
+    ];
+    text = builtins.readFile ./fallback.sh;
+  };
   squashfs = pkgs.callPackage (pkgs.path + "/nixos/lib/make-squashfs.nix") {
     storeContents = [ config.system.build.toplevel ];
     comp = "zstd -Xcompression-level 6";
@@ -217,9 +227,22 @@ in
     '';
   };
 
+  systemd.services.anix-install-fallback = {
+    description = "Anix installer failure fallback";
+    after = [ "local-fs.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      TimeoutStartSec = 480;
+      ExecStart = "${fallbackScript}/bin/anix-install-fallback";
+      StandardOutput = "journal+console";
+      StandardError = "journal+console";
+    };
+  };
+
   systemd.services.anix-install = {
     description = "Anix bare-metal installer";
     wantedBy = [ "multi-user.target" ];
+    onFailure = [ "anix-install-fallback.service" ];
     after = [
       "NetworkManager.service"
       "anix-installer-keys.service"
@@ -234,7 +257,9 @@ in
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
-      TimeoutStartSec = 0;
+      TimeoutStartSec = 14400;
+      TimeoutStopSec = 30;
+      KillMode = "control-group";
       StandardOutput = "journal+console";
       StandardError = "journal+console";
       ExecStart = "${installScript}/bin/anix-install";

@@ -47,6 +47,16 @@ case "$name" in
     fi
     read -r -t "${STUB_SLEEP:-0.01}" _ < /dev/null || true
     ;;
+  timeout)
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -k|--kill-after|-s|--signal) shift 2 ;;
+        -*) shift ;;
+        *) shift; break ;;
+      esac
+    done
+    exec "$@"
+    ;;
   readlink)
     case "$*" in
       *esp-uuid*) printf '%s\n' "$STUB_WORK/dev/sda2" ;;
@@ -78,27 +88,60 @@ case "$name" in
       *) exit 0 ;;
     esac
     ;;
-  findmnt) exit 1 ;;
+  findmnt)
+    case "$*" in
+      *"-M $STUB_WORK/mnt"*) printf '%s\n' "$STUB_WORK/dev/mapper/cryptroot[/@]" ;;
+      *) exit 1 ;;
+    esac
+    ;;
   sgdisk) touch "$STUB_WORK/dev/sda4"; exit 0 ;;
   mkfs.vfat) exit "${STUB_MKFS_VFAT_RC:-0}" ;;
   sops) exit "${STUB_SOPS_RC:-1}" ;;
   ssh-to-age) exit 0 ;;
   nixos-enter) echo 1000 ;;
+  sync) exit 0 ;;
   efibootmgr)
     if [ "$#" -eq 0 ]; then
       printf 'Boot0001* Linux Boot Manager\nBoot0002* Windows Boot Manager\nBootOrder: 0002,0001\n'
     fi
     exit 0
     ;;
-  parted|partprobe|ntfsresize|mkfs.btrfs|cryptsetup|systemd-cryptenroll|mount|umount|btrfs|tar|nixos-install|chown|nmcli|tailscale|systemctl) exit 0 ;;
+  nmcli)
+    case "$*" in
+      *"device status"*) printf '%s\n' "${STUB_WIFI_TYPE-wifi}" ;;
+      "connection up anix-installer")
+        file="$STUB_WORK/nmcli-up.count"
+        count=0
+        [ -f "$file" ] && count=$(cat "$file")
+        count=$((count + 1))
+        printf '%s\n' "$count" > "$file"
+        [ "$count" -ge "${STUB_NMCLI_SUCCESS_ON:-1}" ]
+        ;;
+      *) exit 0 ;;
+    esac
+    ;;
+  tailscale)
+    case "$*" in
+      "up "*|*" up "*)
+        file="$STUB_WORK/tailscale-up.count"
+        count=0
+        [ -f "$file" ] && count=$(cat "$file")
+        count=$((count + 1))
+        printf '%s\n' "$count" > "$file"
+        [ "$count" -ge "${STUB_TS_SUCCESS_ON:-1}" ]
+        ;;
+      *) exit 0 ;;
+    esac
+    ;;
+  parted|partprobe|ntfsresize|mkfs.btrfs|cryptsetup|systemd-cryptenroll|mount|umount|btrfs|tar|nixos-install|chown|systemctl) exit 0 ;;
   *) exit 0 ;;
 esac
 STUB
   chmod +x "$bin/_anix_stub"
   local name
-  for name in curl nix sleep readlink lsblk blkid findmnt parted ntfsresize sgdisk \
+  for name in curl nix sleep timeout readlink lsblk blkid findmnt parted ntfsresize sgdisk \
     partprobe mkfs.vfat mkfs.btrfs cryptsetup systemd-cryptenroll mount umount btrfs \
-    tar nixos-install nixos-enter chown sops ssh-to-age efibootmgr systemctl nmcli tailscale; do
+    tar nixos-install nixos-enter chown sops ssh-to-age efibootmgr systemctl nmcli tailscale sync; do
     ln -s _anix_stub "$bin/$name"
   done
 }
@@ -155,7 +198,8 @@ JSON
   CMD_LOG=$work/cmd.log
   : > "$CMD_LOG"
   unset STUB_PARTLABELS STUB_PARTNS STUB_ROOT_PARTUUID STUB_MKFS_VFAT_RC \
-    STUB_SOPS_RC STUB_TOUCH_CONFIRM STUB_SLEEP STUB_NIX_RC STUB_NIX_DRV
+    STUB_SOPS_RC STUB_TOUCH_CONFIRM STUB_SLEEP STUB_NIX_RC STUB_NIX_DRV \
+    STUB_WIFI_TYPE STUB_NMCLI_SUCCESS_ON STUB_TS_SUCCESS_ON
   export PATH="$work/bin:$base_path" CMD_LOG STUB_WORK=$work \
     STUB_CONFIRM=$work/run-anix/recovery-saved
 }
@@ -288,19 +332,222 @@ test_install_full_sops_and_build_dir() {
 test_install_recovery_fail_closed() {
   prepare_full_case full-sops-fail
   local work=$work
-  export STUB_MKFS_VFAT_RC=0 STUB_SOPS_RC=1 STUB_TOUCH_CONFIRM=0 STUB_SLEEP=0.02
-  set +e
-  timeout -k 1s 4s env PATH="$work/bin:$base_path" "$work/install.sh" >"$work/stdout.log" 2>&1
-  rc=$?
-  set -e
-  [ "$rc" -eq 124 ] || fail "sops failure should wait for confirmation (rc=$rc)"
-  assert_not_contains "$work/cmd.log" "systemctl reboot" "recovery fail-closed"
-  assert_contains "$work/stdout.log" "waiting for recovery confirmation" "recovery fail-closed"
+  export STUB_MKFS_VFAT_RC=0 STUB_SOPS_RC=1 STUB_TOUCH_CONFIRM=0 STUB_SLEEP=0.01
+  run_install "$work"
+  [ "$rc" -eq 0 ] || fail "failed sops save should save local copy and reboot after bounded wait (rc=$rc)"
+  assert_contains "$work/stdout.log" "saving recovery passphrase to $work/mnt/root/anix-luks-recovery.txt" "recovery local copy"
+  assert_contains "$work/stdout.log" "recovery passphrase saved to $work/mnt/root/anix-luks-recovery.txt; rebooting into NixOS" "recovery local copy"
+  assert_not_contains "$work/stdout.log" "recovery passphrase is stored in sops" "recovery local copy"
+  assert_contains "$work/cmd.log" "systemctl reboot" "recovery local copy"
+  local local_recovery="$work/mnt/root/anix-luks-recovery.txt"
+  [ -s "$local_recovery" ] || fail "local recovery copy missing or empty"
+  [ "$(stat -f '%Lp' "$local_recovery")" = "600" ] || fail "local recovery copy mode is not 600"
+  grep -Eq '^[A-Za-z0-9_-]+$' "$local_recovery" || fail "local recovery copy is not a single generated token"
+  [ ! -e "$work/run-anix/recovery-hold" ] || fail "recovery hold flag survived successful local copy"
   for file in install.json repo.tar host_keys.tar authorized_keys install.log recovery.txt; do
-    [ ! -e "$work/stage/$file" ] || fail "staging $file survived recovery failure cleanup"
+    [ ! -e "$work/stage/$file" ] || fail "staging $file survived recovery fallback cleanup"
   done
-  [ -e "$work/run-anix/recovery.txt" ] || fail "/run recovery file should remain while waiting"
-  echo "ok: failed sops save blocks reboot until operator confirmation"
+  [ ! -e "$work/run-anix/recovery.txt" ] || fail "/run recovery file survived reboot path"
+  echo "ok: failed sops save persists recovery on encrypted root and reboots after bounded wait"
+}
+
+test_install_network_retries() {
+  setup_install_case network-retries
+  local work=$work
+  python3 - "$work/stage/install.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+data = json.load(open(path))
+data["wifi"] = {"ssid": "TestWifi", "psk": "test-secret"}
+data["tailscale"] = {"installer_authkey": "tskey-test"}
+json.dump(data, open(path, "w"))
+PY
+  export STUB_NMCLI_SUCCESS_ON=2 STUB_TS_SUCCESS_ON=2 STUB_MKFS_VFAT_RC=1
+  run_install "$work"
+  [ "$rc" -ne 0 ] || fail "network retry test should stop at stubbed mkfs.vfat"
+  assert_contains "$work/stdout.log" "Wi-Fi join attempt 1/12 failed" "wifi retry"
+  assert_contains "$work/cmd.log" "connection up anix-installer" "wifi retry"
+  [ "$(cat "$work/nmcli-up.count")" -eq 2 ] || fail "wifi retry did not retry connection up once"
+  assert_contains "$work/stdout.log" "Tailscale join attempt 1/12 failed" "tailscale retry"
+  [ "$(cat "$work/tailscale-up.count")" -eq 2 ] || fail "tailscale retry did not retry enrollment once"
+  assert_contains "$work/cmd.log" "tailscale up --auth-key=file:$work/run-anix-tailscale-key --hostname=anix-installer" "tailscale retry"
+  echo "ok: install waits for wifi and retries wifi and Tailscale enrollment"
+}
+
+make_fallback_copy() {
+  local work=$1
+  python3 - "$repo_root/installer/fallback.sh" "$work/fallback.sh" "$work" <<'PY'
+import sys
+src, dst, work = sys.argv[1:4]
+text = open(src).read()
+text = text.replace("/iso/anix", work + "/stage")
+text = text.replace("/run/anix", work + "/run-anix")
+open(dst, "w").write("#!/usr/bin/env bash\nset -euo pipefail\n" + text)
+PY
+  chmod +x "$work/fallback.sh"
+}
+
+test_install_fallback() {
+  local work=$tmp/install-fallback
+  rm -rf "$work"
+  mkdir -p "$work/bin" "$work/stage" "$work/run-anix"
+  cat > "$work/bin/_fallback_stub" <<'STUB'
+#!/usr/bin/env bash
+set -u
+name=${0##*/}
+printf '%s %s\n' "$name" "$*" >> "$CMD_LOG"
+case "$name" in
+  timeout)
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -k|--kill-after|-s|--signal) shift 2 ;;
+        -*) shift ;;
+        *) shift; break ;;
+      esac
+    done
+    exec "$@"
+    ;;
+  efibootmgr)
+    if [ "$#" -eq 0 ]; then
+      cat "$EFI_OUT"
+    fi
+    exit 0
+    ;;
+  shred)
+    file="${@: -1}"
+    rm -f "$file"
+    exit 0
+    ;;
+  dd|sync|systemctl) exit 0 ;;
+  *) exit 0 ;;
+esac
+STUB
+  chmod +x "$work/bin/_fallback_stub"
+  local name
+  for name in timeout efibootmgr shred dd sync systemctl; do
+    ln -s _fallback_stub "$work/bin/$name"
+  done
+  make_fallback_copy "$work"
+  printf 'secret\n' > "$work/stage/install.json"
+  printf 'archive\n' > "$work/stage/repo.tar"
+  printf 'recovery\n' > "$work/stage/recovery.txt"
+
+  printf 'Boot0001* Linux Boot Manager\nBoot0002* Windows Boot Manager\nBootOrder: 0002,0001\n' > "$work/efi-windows.txt"
+  printf 'Boot0001* Linux Boot Manager\nBootOrder: 0001\n' > "$work/efi-linux.txt"
+
+  CMD_LOG=$work/cmd.log
+  : > "$CMD_LOG"
+  PATH="$work/bin:$base_path" CMD_LOG="$CMD_LOG" EFI_OUT=$work/efi-windows.txt "$work/fallback.sh" > "$work/out.log" 2>&1 ||
+    fail "fallback script failed with Windows entry"
+  assert_contains "$CMD_LOG" "efibootmgr -n 0002" "installer fallback windows"
+  assert_contains "$CMD_LOG" "systemctl reboot -ff" "installer fallback windows"
+  assert_not_contains "$CMD_LOG" "efibootmgr -N" "installer fallback windows"
+  for file in install.json repo.tar recovery.txt; do
+    [ ! -e "$work/stage/$file" ] || fail "installer fallback left staging secret $file"
+  done
+
+  printf 'secret\n' > "$work/stage/install.json"
+  : > "$CMD_LOG"
+  PATH="$work/bin:$base_path" CMD_LOG="$CMD_LOG" EFI_OUT=$work/efi-linux.txt "$work/fallback.sh" > "$work/out.log" 2>&1 ||
+    fail "fallback script failed without Windows entry"
+  assert_contains "$CMD_LOG" "efibootmgr -N" "installer fallback no windows"
+  assert_contains "$CMD_LOG" "systemctl reboot -ff" "installer fallback no windows"
+  [ ! -e "$work/stage/install.json" ] || fail "installer fallback left staging secret without Windows"
+
+  printf 'secret\n' > "$work/stage/install.json"
+  : > "$work/run-anix/recovery-hold"
+  : > "$CMD_LOG"
+  PATH="$work/bin:$base_path" CMD_LOG="$CMD_LOG" EFI_OUT=$work/efi-windows.txt "$work/fallback.sh" > "$work/out.log" 2>&1 ||
+    fail "fallback hold script failed"
+  assert_not_contains "$CMD_LOG" "systemctl reboot" "installer fallback hold"
+  [ -e "$work/stage/install.json" ] || fail "installer fallback hold wiped staging"
+  echo "ok: installer fallback arms Windows, clears BootNext, wipes staging, and honors recovery hold"
+}
+
+test_initrd_fallback_runtime() {
+  local work=$tmp/initrd-fallback
+  rm -rf "$work"
+  mkdir -p "$work/bin" "$work/mnt"
+  python3 - "$repo_root/hosts/anix/initrd-unlock.nix" "$work/fallback.sh" "$work" <<'PY'
+import re, sys
+src, dst, work = sys.argv[1:4]
+text = open(src).read()
+marker = 'initrdFallback = pkgs.writeShellScript "anix-initrd-fallback" \'\''
+start = text.index(marker) + len(marker)
+end = text.index("'';", start)
+script = text[start:end]
+script = script.replace("''${", "${")
+script = re.sub(r"\$\{pkgs\.[^}]+\}/bin/([A-Za-z0-9_-]+)", r"\1", script)
+script = script.replace("/dev/disk/by-label/ANIXESP", work + "/esp-dev")
+script = script.replace("/run/anix-initrd-esp", work + "/mnt")
+open(dst, "w").write("#!/usr/bin/env bash\n" + script)
+PY
+  chmod +x "$work/fallback.sh"
+  cat > "$work/bin/_initrd_stub" <<'STUB'
+#!/usr/bin/env bash
+set -u
+name=${0##*/}
+printf '%s %s\n' "$name" "$*" >> "$CMD_LOG"
+case "$name" in
+  sleep) exit 0 ;;
+  timeout)
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -k|--kill-after|-s|--signal) shift 2 ;;
+        -*) shift ;;
+        *) shift; break ;;
+      esac
+    done
+    exec "$@"
+    ;;
+  efibootmgr)
+    if [ "$#" -eq 0 ]; then
+      cat "$EFI_OUT"
+    fi
+    exit 0
+    ;;
+  mount) exit "${STUB_MOUNT_RC:-0}" ;;
+  umount|sync|systemctl) exit 0 ;;
+  *) exit 0 ;;
+esac
+STUB
+  chmod +x "$work/bin/_initrd_stub"
+  local name
+  for name in sleep timeout efibootmgr mount umount sync systemctl; do
+    ln -s _initrd_stub "$work/bin/$name"
+  done
+  printf 'Boot0001* Linux Boot Manager\nBoot0002* Windows Boot Manager\nBootOrder: 0002,0001\n' > "$work/efi-windows.txt"
+  printf 'Boot0001* Linux Boot Manager\nBootOrder: 0001\n' > "$work/efi-linux.txt"
+  CMD_LOG=$work/cmd.log
+  export CMD_LOG EFI_OUT=$work/efi-windows.txt
+  : > "$CMD_LOG"
+  PATH="$work/bin:$base_path" "$work/fallback.sh" > "$work/out.log" 2>&1 ||
+    fail "initrd fallback failed with Windows entry"
+  assert_contains "$CMD_LOG" "efibootmgr -n 0002" "initrd fallback windows"
+  assert_contains "$CMD_LOG" "systemctl reboot -ff" "initrd fallback windows"
+
+  rm -f "$work/mnt/anix-initrd-fallback-count"
+  EFI_OUT=$work/efi-linux.txt
+  : > "$CMD_LOG"
+  PATH="$work/bin:$base_path" "$work/fallback.sh" > "$work/out.log" 2>&1 ||
+    fail "initrd fallback failed on first no-Windows attempt"
+  assert_contains "$CMD_LOG" "systemctl reboot -ff" "initrd fallback retry once"
+  [ "$(cat "$work/mnt/anix-initrd-fallback-count" 2>/dev/null)" = "1" ] ||
+    fail "initrd fallback did not persist attempt counter"
+
+  : > "$CMD_LOG"
+  PATH="$work/bin:$base_path" "$work/fallback.sh" > "$work/out.log" 2>&1 ||
+    fail "initrd fallback failed on second no-Windows attempt"
+  assert_not_contains "$CMD_LOG" "systemctl reboot" "initrd fallback no loop"
+  assert_contains "$work/out.log" "fallback already attempted once" "initrd fallback no loop"
+
+  rm -f "$work/mnt/anix-initrd-fallback-count"
+  : > "$CMD_LOG"
+  PATH="$work/bin:$base_path" STUB_MOUNT_RC=1 "$work/fallback.sh" > "$work/out.log" 2>&1 ||
+    fail "initrd fallback failed when ESP mount fails"
+  assert_not_contains "$CMD_LOG" "systemctl reboot" "initrd fallback mount failure"
+  assert_contains "$work/out.log" "ANIXESP mount failed" "initrd fallback mount failure"
+  echo "ok: initrd fallback reboots once without Windows entry, persists counter, and avoids loops"
 }
 
 test_boot_health() {
@@ -429,6 +676,7 @@ need("Save-Journal" not in stage[dry:dry + 200], "dry-run must not save journal"
 initrd = read("hosts/anix/initrd-unlock.nix")
 defs = read("installer/default.nix")
 install = read("installer/install.sh")
+docs = read("docs/bare-metal.md")
 need("--state=mem:" in initrd, "initrd tailscaled must use mem: ephemeral state")
 need("--hostname=anix-initrd" in initrd, "initrd hostname must remain anix-initrd")
 need("--state=mem:" in defs and "extraDaemonFlags" in defs, "installer tailscaled must use mem: ephemeral state")
@@ -454,6 +702,40 @@ need(recovery_gen < install.index("cleanup_staging_recovery", recovery_gen), "st
 hostcfg = read("hosts/common/anix.nix")
 need("extra-substituters = [ \"https://anix.cachix.org\" ]" in hostcfg, "installed host must use anix Cachix substituter")
 need("anix.cachix.org-1:/Y3ChA8woDKcAZC1vxrkRpje+Vg0vthRNM2f0XugW4k=" in hostcfg, "installed host must trust anix Cachix public key")
+need("save_local_recovery" in install, "install.sh must persist recovery locally when sops fails")
+need("findmnt -rn -M /mnt -o SOURCE" in install, "local recovery write must verify mounted LUKS root")
+need("/mnt/root/anix-luks-recovery.txt" in install, "local recovery copy path missing")
+need("recovery-hold" in install, "failed local recovery write must hold installer")
+need("recovery_timeout=${ANIX_RECOVERY_TIMEOUT:-300}" in install, "recovery confirmation wait must be bounded")
+need("nmcli -t -f TYPE device status" in install, "installer must wait for a Wi-Fi device")
+need("timeout 30 nmcli connection up anix-installer" in install, "installer must retry Wi-Fi association")
+need("timeout 30 tailscale up" in install, "installer must retry Tailscale enrollment")
+need("onFailure = [ \"anix-install-fallback.service\" ]" in defs, "installer service must trigger fallback on failure")
+need("TimeoutStartSec = 14400" in defs and "TimeoutStopSec = 30" in defs and "KillMode = \"control-group\"" in defs, "installer service must have bounded start and kill controls")
+need("anix-install-fallback" in defs and "fallbackScript" in defs, "installer fallback unit missing")
+need("TimeoutStartSec = 480" in defs, "fallback unit timeout must bound slow staging wipes")
+fallback_unit = defs[defs.index("systemd.services.anix-install-fallback"):defs.index("systemd.services.anix-install =")]
+need("TimeoutStartSec = 480" in fallback_unit, "fallback unit timeout must cover bounded wipe and reboot steps")
+fallback = read("installer/fallback.sh")
+need("timeout 10 efibootmgr -n" in fallback, "fallback must bound Windows BootNext arming")
+need("efibootmgr -N" in fallback, "fallback must clear BootNext when Windows entry is missing")
+need("systemctl reboot -ff" in fallback, "fallback must force reboot")
+need("recovery-hold" in fallback, "fallback must honor recovery hold")
+need("/run/anix-initrd-esp" in initrd and "anix-initrd-fallback-count" in initrd, "initrd fallback must persist a no-Windows attempt count")
+need("\"vfat\"" in initrd and "${pkgs.util-linux}" in initrd, "initrd fallback needs vfat and util-linux for ESP counter")
+need('"$attempts" -lt 1' in initrd and "fallback already attempted once" in initrd, "initrd fallback must avoid endless reboot loop")
+need("timeout 30 ${pkgs.tailscale}/bin/tailscale" in initrd, "initrd Tailscale attempts must be bounded")
+need("function Get-CBitLockerStatus" in stage and "Get-BitLockerVolume -MountPoint 'C:'" in stage, "stage must query BitLocker with Get-BitLockerVolume")
+need("-RebootCount 3" in stage and "Resume-CBitLockerProtection" in stage, "stage must suspend and resume BitLocker")
+main_start = stage.index("$state.plannedPartitions = @(")
+resize_main = stage.index("Resize-Partition -DriveLetter C -Size $newSize", main_start)
+intent = stage.index("$state.bitlockerSuspended = $true", main_start)
+intent_save = stage.index("Save-Journal $state", intent)
+suspend_call = stage.index("Suspend-CBitLockerForResize -Status $bitlockerStatus", main_start)
+need(intent < intent_save < suspend_call < resize_main, "BitLocker suspend intent must be journaled before suspension and resize")
+need("Suspend-CBitLockerForResize -Status $bitlockerStatus -DryRun" in stage[resize_main:], "dry-run must check BitLocker without mutating")
+need("BitLocker" in docs, "docs must cover BitLocker suspension")
+need("/root/anix-luks-recovery.txt" in docs, "docs must cover local recovery fallback")
 PY
   echo "ok: stage.ps1 journal, cleanup, ACL, preflight, cache, and ephemeral Tailscale invariants"
 }
@@ -534,6 +816,152 @@ PY
   echo "ok: stage.ps1 reset removes installer anix-luks root before C: expansion and docs cover -ForceRollback"
 }
 
+test_stage_bitlocker_runtime() {
+  local work=$tmp/stage-bitlocker-runtime
+  rm -rf "$work"
+  mkdir -p "$work"
+  python3 - "$repo_root/installer/windows/stage.ps1" "$work/runtime.ps1" <<'PY'
+import sys
+src, dst = sys.argv[1:3]
+text = open(src).read()
+start = text.index("function Get-CBitLockerStatus")
+end = text.index("function Restore-StageState", start)
+functions = text[start:end]
+harness = r'''$ErrorActionPreference = 'Stop'
+$DryRun = $false
+$script:Logs = New-Object System.Collections.ArrayList
+$script:Calls = New-Object System.Collections.ArrayList
+$script:VolumeStatus = 'FullyEncrypted'
+$script:ProtectionStatus = 'On'
+$script:LockStatus = 'Unlocked'
+$script:KeepProtectionOn = $false
+$script:ResumeFails = $false
+function Write-Log {
+  param([string]$Message)
+  [void]$script:Logs.Add($Message)
+  Write-Host $Message
+}
+function Get-BitLockerVolume {
+  [CmdletBinding()]
+  param([string]$MountPoint)
+  [void]$script:Calls.Add(('query:{0}' -f $MountPoint))
+  return [pscustomobject]@{
+    MountPoint = $MountPoint
+    VolumeStatus = $script:VolumeStatus
+    ProtectionStatus = $script:ProtectionStatus
+    LockStatus = $script:LockStatus
+  }
+}
+function Suspend-BitLocker {
+  [CmdletBinding()]
+  param([string]$MountPoint, [int]$RebootCount)
+  [void]$script:Calls.Add(('suspend:{0}:{1}' -f $MountPoint, $RebootCount))
+  if (-not $script:KeepProtectionOn) { $script:ProtectionStatus = 'Off' }
+}
+function Resume-BitLocker {
+  [CmdletBinding()]
+  param([string]$MountPoint)
+  [void]$script:Calls.Add(('resume:{0}' -f $MountPoint))
+  if ($script:ResumeFails) { throw 'mock resume failure' }
+  $script:ProtectionStatus = 'On'
+}
+function Reset-Mocks {
+  $script:Logs.Clear()
+  $script:Calls.Clear()
+  $script:VolumeStatus = 'FullyEncrypted'
+  $script:ProtectionStatus = 'On'
+  $script:LockStatus = 'Unlocked'
+  $script:KeepProtectionOn = $false
+  $script:ResumeFails = $false
+}
+function Test-HasCall {
+  param([string]$Prefix)
+  return [bool](@($script:Calls | Where-Object { $_ -like ($Prefix + '*') }))
+}
+'''
+test = r'''
+Reset-Mocks
+$script:VolumeStatus = 'FullyDecrypted'
+$script:ProtectionStatus = 'Off'
+if (Suspend-CBitLockerForResize -Status (Get-CBitLockerStatus)) { throw 'decrypted should not suspend' }
+if (Test-HasCall 'suspend') { throw 'decrypted called suspend' }
+
+Reset-Mocks
+if (Suspend-CBitLockerForResize -Status (Get-CBitLockerStatus) -DryRun) { throw 'dry-run should not suspend' }
+if ($script:ProtectionStatus -ne 'On') { throw 'dry-run changed protection state' }
+if (Test-HasCall 'suspend') { throw 'dry-run called suspend' }
+
+Reset-Mocks
+$status = Get-CBitLockerStatus
+if (-not (Suspend-CBitLockerForResize -Status $status)) { throw 'encrypted volume did not suspend' }
+if ($script:ProtectionStatus -ne 'Off') { throw 'suspend did not turn protection off' }
+if (-not (Test-HasCall 'suspend:C::3')) { throw ('missing suspend call: ' + ($script:Calls -join ',')) }
+
+Reset-Mocks
+$script:ProtectionStatus = 'Off'
+if (Suspend-CBitLockerForResize -Status (Get-CBitLockerStatus)) { throw 'already-off volume suspended again' }
+if (Test-HasCall 'suspend') { throw 'already-off called suspend' }
+
+Reset-Mocks
+$script:VolumeStatus = 'EncryptionInProgress'
+$threw = $false
+try { Get-CBitLockerStatus | Out-Null } catch { $threw = $true }
+if (-not $threw) { throw 'in-progress conversion should throw' }
+
+Reset-Mocks
+$script:LockStatus = 'Locked'
+$threw = $false
+try { Get-CBitLockerStatus | Out-Null } catch { $threw = $true }
+if (-not $threw) { throw 'locked volume should throw' }
+
+Reset-Mocks
+$script:ProtectionStatus = 'Unknown'
+$threw = $false
+try { Get-CBitLockerStatus | Out-Null } catch { $threw = $true }
+if (-not $threw) { throw 'unknown protection status should throw' }
+
+Reset-Mocks
+$script:LockStatus = 'Unknown'
+$threw = $false
+try { Get-CBitLockerStatus | Out-Null } catch { $threw = $true }
+if (-not $threw) { throw 'unknown lock status should throw' }
+
+Reset-Mocks
+$script:KeepProtectionOn = $true
+$threw = $false
+try { Suspend-CBitLockerForResize -Status (Get-CBitLockerStatus) | Out-Null } catch { $threw = $true }
+if (-not $threw) { throw 'failed suspension should throw' }
+
+Reset-Mocks
+$script:ProtectionStatus = 'Off'
+$state = @{ bitlockerSuspended = $true }
+Resume-CBitLockerProtection -State $state
+if ($script:ProtectionStatus -ne 'On') { throw 'resume did not turn protection on' }
+if ($state.bitlockerSuspended) { throw 'resume did not clear journal flag' }
+if (-not (Test-HasCall 'resume:C:')) { throw 'resume did not call Resume-BitLocker' }
+
+Reset-Mocks
+$state = @{ bitlockerSuspended = $true }
+Resume-CBitLockerProtection -State $state
+if (Test-HasCall 'resume') { throw 'already-on resume called Resume-BitLocker' }
+if ($state.bitlockerSuspended) { throw 'already-on resume kept journal flag' }
+
+Reset-Mocks
+$script:ProtectionStatus = 'Off'
+$script:ResumeFails = $true
+$state = @{ bitlockerSuspended = $true }
+try { Resume-CBitLockerProtection -State $state } catch { throw 'resume must not throw on failure' }
+if ($script:ProtectionStatus -ne 'Off') { throw 'failed resume changed state' }
+if (-not $state.bitlockerSuspended) { throw 'failed resume cleared journal flag' }
+if (-not (($script:Logs -join "`n") -match 'WARNING: could not resume')) { throw 'failed resume did not log warning' }
+Write-Output 'runtime BitLocker simulation passed'
+'''
+open(dst, "w").write(harness + functions + "\n" + test)
+PY
+  pwsh -NoProfile -File "$work/runtime.ps1" > "$work/out.log" 2>&1 ||
+    { cat "$work/out.log" >&2; fail "stage.ps1 BitLocker runtime simulation failed"; }
+  echo "ok: stage.ps1 BitLocker checks, suspension, verification, and rollback resume (runtime simulation)"
+}
 test_stage_reset_runtime() {
   local work=$tmp/stage-reset-runtime
   rm -rf "$work"
@@ -681,13 +1109,17 @@ test_install_fresh_shrink
 test_install_preflight_failure_closed
 test_install_full_sops_and_build_dir
 test_install_recovery_fail_closed
+test_install_network_retries
+test_install_fallback
+test_initrd_fallback_runtime
 test_boot_health
 test_static_invariants
 test_stage_journal_invariants
 test_stage_reset_root_invariants
 if command -v pwsh >/dev/null 2>&1; then
+  test_stage_bitlocker_runtime
   test_stage_reset_runtime
 else
-  echo "skip: pwsh not in PATH; stage.ps1 reset runtime simulation not run"
+  echo "skip: pwsh not in PATH; stage.ps1 BitLocker and reset runtime simulations not run"
 fi
 echo "bare-metal synthetic tests passed"

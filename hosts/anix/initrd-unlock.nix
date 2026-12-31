@@ -24,19 +24,48 @@ let
   '';
   initrdFallback = pkgs.writeShellScript "anix-initrd-fallback" ''
     ${pkgs.coreutils}/bin/sleep 300
-    windows_id=$(${pkgs.efibootmgr}/bin/efibootmgr 2>/dev/null | while IFS= read -r line; do
-      case "$line" in
-        Boot????*"Windows Boot Manager"*)
-          printf '%s\n' "''${line:4:4}"
-          break
-          ;;
-      esac
-    done)
+    windows_id=$({
+      ${pkgs.coreutils}/bin/timeout 10 ${pkgs.efibootmgr}/bin/efibootmgr 2>/dev/null || true
+    } | ${pkgs.gawk}/bin/awk '/^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*?[[:space:]].*Windows Boot Manager/ { print substr($0, 5, 4); exit }')
+    case "$windows_id" in
+      [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) ;;
+      *) windows_id="" ;;
+    esac
     if [ -n "$windows_id" ]; then
-      ${pkgs.efibootmgr}/bin/efibootmgr -n "$windows_id" >/dev/null 2>&1 || true
-      ${pkgs.coreutils}/bin/sync
-      ${pkgs.systemd}/bin/systemctl reboot -f
+      ${pkgs.coreutils}/bin/timeout 10 ${pkgs.efibootmgr}/bin/efibootmgr -n "$windows_id" >/dev/null 2>&1 || true
+      ${pkgs.coreutils}/bin/timeout 10 ${pkgs.coreutils}/bin/sync || true
+      ${pkgs.coreutils}/bin/timeout 30 ${pkgs.systemd}/bin/systemctl reboot -ff || true
+      exit 0
     fi
+    mount_point=/run/anix-initrd-esp
+    counter="$mount_point/anix-initrd-fallback-count"
+    ${pkgs.coreutils}/bin/mkdir -p "$mount_point"
+    if ! ${pkgs.coreutils}/bin/timeout 15 ${pkgs.util-linux}/bin/mount -t vfat -o rw /dev/disk/by-label/ANIXESP "$mount_point"; then
+      echo "anix-initrd: no Windows Boot Manager entry and ANIXESP mount failed; staying up" >&2
+      exit 0
+    fi
+    attempts=0
+    if [ -f "$counter" ]; then
+      raw_attempts=$(${pkgs.coreutils}/bin/cat "$counter" 2>/dev/null || true)
+      case "$raw_attempts" in
+        ""|*[!0-9]*) attempts=0 ;;
+        *) attempts=$raw_attempts ;;
+      esac
+    fi
+    if [ "$attempts" -lt 1 ]; then
+      next_attempt=$((attempts + 1))
+      if printf '%s\n' "$next_attempt" > "$counter"; then
+        ${pkgs.coreutils}/bin/timeout 10 ${pkgs.coreutils}/bin/sync || true
+        ${pkgs.coreutils}/bin/timeout 10 ${pkgs.util-linux}/bin/umount "$mount_point" >/dev/null 2>&1 || true
+        ${pkgs.coreutils}/bin/timeout 30 ${pkgs.systemd}/bin/systemctl reboot -ff || true
+        exit 0
+      fi
+      echo "anix-initrd: failed to write ANIXESP fallback counter; staying up" >&2
+    else
+      echo "anix-initrd: no Windows Boot Manager entry and fallback already attempted once; staying up" >&2
+    fi
+    ${pkgs.coreutils}/bin/timeout 10 ${pkgs.util-linux}/bin/umount "$mount_point" >/dev/null 2>&1 || true
+    exit 0
   '';
 in
 {
@@ -54,12 +83,14 @@ in
     networkConfig.DHCP = "yes";
   };
 
-  boot.initrd.availableKernelModules = [ "tun" ];
+  boot.initrd.availableKernelModules = [ "tun" "vfat" "nls_cp437" "nls_iso8859_1" ];
   boot.initrd.systemd.storePaths = [
     "${pkgs.wpa_supplicant}"
     "${pkgs.tailscale}"
     "${pkgs.cacert}"
     "${pkgs.coreutils}"
+    "${pkgs.gawk}"
+    "${pkgs.util-linux}"
     "${wpaStart}"
     "${initrdFallback}"
     "${pkgs.efibootmgr}"
@@ -133,7 +164,7 @@ in
         "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
         "PATH=${pkgs.coreutils}/bin"
       ];
-      ExecStart = "${pkgs.bash}/bin/bash -c 'for i in $(seq 1 30); do ${pkgs.tailscale}/bin/tailscale --socket=/run/tailscale/tailscaled.sock status >/dev/null 2>&1 && break; sleep 1; done; for i in $(seq 1 30); do ${pkgs.tailscale}/bin/tailscale --socket=/run/tailscale/tailscaled.sock up --auth-key=file:/etc/anix/initrd-tailscale-authkey --hostname=anix-initrd --accept-dns=false --accept-routes=false --operator=root && exit 0; sleep 5; done; exit 1'";
+      ExecStart = "${pkgs.bash}/bin/bash -c 'for i in $(seq 1 30); do ${pkgs.tailscale}/bin/tailscale --socket=/run/tailscale/tailscaled.sock status >/dev/null 2>&1 && break; sleep 1; done; for i in $(seq 1 30); do ${pkgs.coreutils}/bin/timeout 30 ${pkgs.tailscale}/bin/tailscale --socket=/run/tailscale/tailscaled.sock up --auth-key=file:/etc/anix/initrd-tailscale-authkey --hostname=anix-initrd --accept-dns=false --accept-routes=false --operator=root && exit 0; sleep 5; done; exit 1'";
     };
   };
 }
