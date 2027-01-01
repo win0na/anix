@@ -1,0 +1,169 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "experimental": {
+    "full_codemode": true,
+    "codemode_shell_timeout": true,
+    "codemode_repl": true
+  },
+  "permissions": [
+    { "action": "*", "resource": "*", "effect": "allow" }
+  ],
+  "agent": {
+    "explore": {
+      "disable": true
+    },
+    "general": {
+      "disable": true
+    }
+  },
+  "mcp": {
+    "servers": {
+      "fff": {
+        "type": "local",
+        "command": [
+          "fff-mcp"
+        ]
+      },
+      "serena": {
+        "type": "local",
+        "command": [
+          "uvx",
+          "--python",
+          "3.14",
+          "--from",
+          "serena-agent",
+          "serena",
+          "start-mcp-server",
+          "--project-from-cwd",
+          "--context",
+          "agent",
+          "--open-web-dashboard",
+          "False"
+        ]
+      },
+      "context7": {
+        "type": "remote",
+        "url": "https://mcp.context7.com/mcp"
+      },
+      "gh_grep": {
+        "type": "remote",
+        "url": "https://mcp.grep.app"
+      },
+      "apify": {
+        "type": "remote",
+        "url": "https://mcp.apify.com",
+        "oauth": false,
+        "headers": {
+          "Authorization": "Bearer {file:/run/secrets/apify-api-key}"
+        }
+      }
+    }
+  },
+  "lsp": true,
+  "websearch": {
+    "provider": "tavily"
+  },
+  "plugins": [
+    "oh-my-opencode-slim@latest",
+    "@tarquinen/opencode-dcp@latest",
+    "@slkiser/opencode-quota@latest",
+    {
+      "package": "headroom-opencode@latest",
+      "options": {
+        "proxyUrl": "http://127.0.0.1:8787"
+      }
+    },
+    "./dcp-fix",
+    "./long-command",
+    "./rex-resume",
+    "opencode-mobile-notifications"
+  ],
+  "compaction": {
+    "auto": true,
+    "background": true,
+    "keep": {
+      "tokens": 20000
+    },
+    "buffer": 600000
+  },
+  "tool_output": {
+    "max_lines": 500,
+    "max_bytes": 20000
+  },
+  "providers": {
+    "orcarouter": {
+      "models": {
+        "deepseek/deepseek-v4.1-flash-free": {
+          "modelID": "deepseek/deepseek-v4.1-flash-free",
+          "family": "deepseek-flash",
+          "name": "DeepSeek V4.1 Flash (free)",
+          "cost": [
+            {
+              "input": 0,
+              "output": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          ],
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ],
+            "temperature": true
+          },
+          "variants": [
+            {
+              "id": "low",
+              "settings": {
+                "reasoningEffort": "low"
+              }
+            },
+            {
+              "id": "high",
+              "settings": {
+                "reasoningEffort": "high"
+              }
+            },
+            {
+              "id": "max",
+              "settings": {
+                "reasoningEffort": "max"
+              }
+            }
+          ],
+          "limit": {
+            "context": 1000000,
+            "output": 384000
+          }
+        }
+      }
+    },
+    "opencode-go": {
+      "settings": {
+        "transport": "http"
+      }
+    }
+  },
+  "provider": {
+    "headroom": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Headroom Proxy",
+      "options": {
+        "baseURL": "http://127.0.0.1:8787/v1"
+      }
+    },
+    "anthropic": {},
+    "opencode-go": {},
+    "opencode": {}
+  },
+  "model": "opencode-go/deepseek-v4.1-flash"
+}

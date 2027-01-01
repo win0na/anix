@@ -14,7 +14,7 @@ import {
   resumeReport,
   stripShellHook,
   stripToken,
-} from "../../home/default/opencode/rex-resume/osc.js";
+} from "../../nix/home/default/opencode/rex-resume/osc.js";
 
 const TEST_TOKEN = "test-token-not-a-secret";
 
@@ -24,7 +24,7 @@ test("the Rex token environment name is stable", () => {
 
 test("the server plugin registers the shell-create hook", async () => {
   const text = await readFile(
-    new URL("../../home/default/opencode/rex-resume/index.js", import.meta.url),
+    new URL("../../nix/home/default/opencode/rex-resume/index.js", import.meta.url),
     "utf8",
   );
   assert.match(text, /Plugin\.define/);
@@ -36,7 +36,7 @@ test("the server plugin registers the shell-create hook", async () => {
 
 test("the resume report is strictly newer than the previous one", async () => {
   const text = await readFile(
-    new URL("../../home/default/opencode/rex-resume/tui.js", import.meta.url),
+    new URL("../../nix/home/default/opencode/rex-resume/tui.js", import.meta.url),
     "utf8",
   );
   const publish = text.slice(text.indexOf("function publish"), text.indexOf("function poll"));
@@ -152,7 +152,7 @@ test("resumeReport rejects missing inputs instead of writing a bad report", () =
 
 test("the TUI plugin is registered in cli.json", async () => {
   const cli = JSON.parse(
-    await readFile(new URL("../../home/default/opencode/cli.json", import.meta.url), "utf8"),
+    await readFile(new URL("../../nix/home/default/opencode/cli.json", import.meta.url), "utf8"),
   );
   assert.ok(cli.plugins.includes("./rex-resume"));
 });

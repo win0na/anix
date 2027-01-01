@@ -13,7 +13,7 @@ import {
   supportedVersion,
   supportsRenderer,
   toggleExpanded,
-} from "../../home/default/opencode/compaction-auto-hide/core.js";
+} from "../../nix/home/default/opencode/compaction-auto-hide/core.js";
 
 function textNode(text) {
   return {

@@ -3,6 +3,6 @@ $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 if (-not $admin) { throw "the runner is not elevated; the console job needs an administrator token" }
 $flake = "github:win0na/anix/$env:GITHUB_SHA#anix"
 # Reuse the imported distro: it has no user yet, so the install must
-# provision winona instead of assuming a previous run did.
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\install.ps1" -Action Install -Distro NixOS -User winona -Yes -NoMac -NoTailscale -Flake $flake
+# provision anix instead of assuming a previous run did.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\installer\windows\bootstrap.ps1" -Action Install -Distro NixOS -User anix -Yes -NoMac -NoTailscale -Flake $flake
 if ($LASTEXITCODE -ne 0) { throw "the console install failed with $LASTEXITCODE" }

@@ -3,15 +3,16 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
-host=anix
-user=winona
-ssid=CiaoBella
-wifi_secret=wifi-ciaobella-env
+host=${ANIX_HOST:-}
+user=${ANIX_USER:-}
+ssid=${ANIX_WIFI_SSID:-}
+wifi_secret=${ANIX_WIFI_SECRET:-}
 root_gb=300
 out=
 
 usage() {
-  echo "usage: $0 --out DIR [--repo DIR] [--host HOST] [--user USER] [--ssid SSID] [--wifi-secret KEY] [--root-gb N]" >&2
+  echo "usage: $0 --out DIR --host HOST --user USER --ssid SSID --wifi-secret KEY [--repo DIR] [--root-gb N]" >&2
+  echo "   or set ANIX_HOST, ANIX_USER, ANIX_WIFI_SSID, and ANIX_WIFI_SECRET" >&2
   exit 2
 }
 
@@ -29,6 +30,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$out" ] || usage
+[ -n "$host" ] && [ -n "$user" ] && [ -n "$ssid" ] && [ -n "$wifi_secret" ] || usage
 test -d "$repo"
 repo=$(cd "$repo" && pwd)
 

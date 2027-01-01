@@ -46,7 +46,7 @@ cat /home/$user/.ssh/id_ed25519.pub >> /home/$user/.ssh/authorized_keys
 chmod 700 /home/$user/.ssh
 chmod 600 /home/$user/.ssh/authorized_keys
 chown -R ${user}:${user} /home/$user/.ssh
-# install.sh installs Nix with the daemon and refuses to run without
+# installer/bootstrap.sh installs Nix with the daemon and refuses to run without
 # systemd; the base image ships no /etc/wsl.conf.
 if [ -e /etc/wsl.conf ]; then
   grep -Eq '^[[:space:]]*systemd[[:space:]]*=[[:space:]]*true' /etc/wsl.conf ||

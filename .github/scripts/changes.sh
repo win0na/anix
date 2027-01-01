@@ -22,7 +22,7 @@ seen=0
 while IFS= read -r -d '' path; do
   seen=1
   case "$path" in
-    README.md|docs/*|styles/*|.vale.ini|typos.toml) ;;
+    README.md|docs/*|config/styles/*|config/.vale.ini|config/typos.toml) ;;
     *) docs_only=false ;;
   esac
 done < <(git diff --name-only --no-renames -z "$base" "$head")

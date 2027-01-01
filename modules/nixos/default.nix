@@ -1,7 +1,0 @@
-{ ... }:
-
-{
-  imports = [
-    ./code-tunnel.nix
-  ];
-}

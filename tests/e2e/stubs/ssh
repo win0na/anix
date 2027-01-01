@@ -80,10 +80,6 @@ case "$cmd" in
     touch "$mac/anix-first-switch/post.ok"
     exit 0
     ;;
-  'uname -m; mount | grep " on /Users/" || true; herdr plugin list 2>/dev/null || true')
-    echo arm64
-    exit 0
-    ;;
 esac
 if (( tty )); then
   # `ssh -t` gives the remote command a pty, where its stderr is the same

@@ -8,7 +8,7 @@ setup() {
   # Point the flake at the fixture copy, not ANIX_E2E_SOURCE: `anix install`
   # writes local/anix.toml, reads local/secrets, and sets core.hooksPath in the
   # checkout the flake names. A real install must never touch the developer's
-  # own `local/`. ANIX_E2E_SOURCE stays set for install.sh's plain-host escape.
+  # own `local/`. ANIX_E2E_SOURCE stays set for installer/bootstrap.sh's plain-host escape.
   export ANIX_FLAKE="path:$(e2e_repo)#anix"
 }
 
@@ -18,7 +18,7 @@ setup() {
   fi
   local source_state
   source_state=$(e2e_source_mutations)
-  run ./install.sh --yes
+  run ./installer/bootstrap.sh --yes
   [ "$status" -eq 0 ]
 
   assert_file "$(e2e_distro_home NixOS)/.config/anix/local/anix.toml"
@@ -29,7 +29,7 @@ setup() {
 }
 
 @test "without a tty and without --yes the config prompts stop" {
-  run ./install.sh
+  run ./installer/bootstrap.sh
   [ "$status" -eq 1 ]
   echo "$output" | grep -q "no terminal for the config prompts"
   echo "$output" | grep -q "anix = $E2E_USER"
@@ -42,7 +42,7 @@ setup() {
   mkdir -p "$fx/wsl/distros/NixOS"
   # The Lxss BasePath is the only proof of ownership; a distro on another disk
   # must stop the run before the import or the project copy.
-  run env ANIX_E2E_WIN_DISTRO_PATH='C:\WSL\NixOS' ./install.sh --yes
+  run env ANIX_E2E_WIN_DISTRO_PATH='C:\WSL\NixOS' ./installer/bootstrap.sh --yes
   [ "$status" -ne 0 ]
   [[ $output == *"is not the anix disk"* ]]
   [ ! -e "$fx/wsl/distros/NixOS/home" ]

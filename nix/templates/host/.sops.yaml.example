@@ -1,0 +1,6 @@
+# Example host sops configuration; the installer writes the real file.
+creation_rules:
+  - path_regex: secrets/secrets\.yaml$
+    age:
+      - age1REPLACE_WITH_HOST_RECIPIENT
+      - age1REPLACE_WITH_RECOVERY_RECIPIENT

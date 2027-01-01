@@ -15,7 +15,7 @@ inputs:
     description: Check the logon task, firewall rule, and WSL path setting
     default: "false"
   host-check:
-    description: Run scripts/check.sh inside NixOS
+    description: Run tests/check.sh inside NixOS
     default: "false"
 
 runs:

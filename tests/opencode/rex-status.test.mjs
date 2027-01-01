@@ -7,7 +7,7 @@ import {
   createStatusReporter,
   encodeProgramStatus,
   recordID,
-} from "../../home/default/opencode/rex-status/core.js";
+} from "../../nix/home/default/opencode/rex-status/core.js";
 
 class FakeClock {
   constructor(start = 1_000_000) {

@@ -7,7 +7,7 @@ inputs:
     default: Ubuntu
   user:
     description: Linux user to create
-    default: winona
+    default: anix
 
 runs:
   using: composite

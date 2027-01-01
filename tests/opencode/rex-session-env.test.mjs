@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {
   resolveRexSession,
   rexBinary,
-} from "../../home/default/opencode/rex-session-env/core.js";
+} from "../../nix/home/default/opencode/rex-session-env/core.js";
 
 test("resolves REX_SESSION from rex whoami when only REX_BLOCK is set", () => {
   const env = { REX_BLOCK: "block:test" };

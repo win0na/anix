@@ -7,7 +7,7 @@ import {
   scrollbarVisibleFromConfig,
   subscribeResize,
   terminalSize,
-} from "../../home/default/opencode/scrollbar-orientation/core.js";
+} from "../../nix/home/default/opencode/scrollbar-orientation/core.js";
 
 test("vertical means narrow or portrait", () => {
   assert.equal(isVerticalTerminal(54, 51), true);

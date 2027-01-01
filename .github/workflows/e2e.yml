@@ -26,14 +26,6 @@ on:
         description: Run the Windows Tailscale key lane
         type: boolean
         default: true
-      macos_check:
-        description: Run the macOS check lane
-        type: boolean
-        default: true
-      macos_install:
-        description: Run the macOS install lane
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -181,43 +173,3 @@ jobs:
         shell: pwsh
         run: '& "$env:GITHUB_WORKSPACE/.github/scripts/windows-tailscale-smoke.ps1"'
 
-  macos-check:
-    # Repository gate on both macOS architectures.
-    if: github.event_name == 'schedule' || inputs.macos_check == true
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, macos-15-intel]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-nix
-        with:
-          cachix_cache: ${{ env.CACHIX_CACHE }}
-          cachix_public_key: ${{ env.CACHIX_PUBLIC_KEY }}
-      - name: Check this revision on macOS
-        run: ./scripts/check.sh
-
-  macos-install:
-    # Install dry-run and rerun check on macOS.
-    if: github.event_name == 'schedule' || inputs.macos_install == true
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: ./.github/actions/setup-nix
-        with:
-          cachix_cache: ${{ env.CACHIX_CACHE }}
-          cachix_public_key: ${{ env.CACHIX_PUBLIC_KEY }}
-      - name: Run the macOS install path
-        run: ./.github/scripts/macos-install.sh
-      - name: Check the CLI on macOS
-        run: ./.github/scripts/macos-doctor.sh
-      - name: Adapter self-test
-        run: nix run .#anix -- apw self-test

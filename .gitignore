@@ -21,8 +21,12 @@ node_modules/
 # Rust build output for flake-packaged crates.
 pkgs/*/target/
 
-# Vale packages fetched by `vale sync`; `scripts/check.sh` refetches them.
-styles/Google/
+# Vale packages fetched by `vale sync`; `tests/check.sh` refetches them.
+config/styles/Google/
+
+# Rust build output for the CLI.
+/cli/target/
+
 
 # The apw-exported sops bootstrap (mode 0600); this checkout is often
 # ~/.config/anix, so keep the payload out of git.

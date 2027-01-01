@@ -5,12 +5,12 @@ if ($env:ASSERT_DISTRO -eq 'true') {
   if ($env:ASSERT_PROJECT_MARKER -eq 'true') {
     $check += ' && test -f ~/src/ci-proj/marker'
   }
-  wsl -d NixOS -u winona --exec bash -lc $check
+  wsl -d NixOS -u anix --exec bash -lc $check
   if ($LASTEXITCODE -ne 0) { throw "the fresh install did not reach the NixOS distro" }
 }
 
 if ($env:ASSERT_INTEROP -eq 'true') {
-  # The inner install's `anix install` runs install.ps1 -Action Interop,
+  # The inner install's `anix install` runs installer/windows/bootstrap.ps1 -Action Interop,
   # which rewrites [interop]. The CLI's `wsl --shutdown` note is
   # best-effort (printed on InteropOutcome::Changed, silent on exit 3),
   # so the rewritten file is the durable assertion here; the PS1
@@ -35,8 +35,8 @@ if ($env:ASSERT_WINDOWS_EXTRAS -eq 'true') {
   if (-not (Get-NetFirewallHyperVRule -Name 'WSL-nfsd-2049' -ErrorAction SilentlyContinue)) {
     throw "the WSL-nfsd-2049 firewall rule is missing"
   }
-  wsl -d NixOS -u winona -- test -s /home/winona/.ssh/authorized_keys
-  if ($LASTEXITCODE -ne 0) { throw "winona's authorized_keys is missing" }
+  wsl -d NixOS -u anix -- test -s /home/anix/.ssh/authorized_keys
+  if ($LASTEXITCODE -ne 0) { throw "anix's authorized_keys is missing" }
   $wslconfig = Get-Content (Join-Path $env:USERPROFILE '.wslconfig') -Raw
   if ($wslconfig -notmatch 'appendWindowsPath=false') {
     throw ".wslconfig does not set appendWindowsPath=false"
@@ -44,6 +44,6 @@ if ($env:ASSERT_WINDOWS_EXTRAS -eq 'true') {
 }
 
 if ($env:ASSERT_HOST_CHECK -eq 'true') {
-  wsl -d NixOS -u winona --exec bash -lc 'cd ~/.config/anix && timeout --kill-after=10s 3600s ./scripts/check.sh'
+  wsl -d NixOS -u anix --exec bash -lc 'cd ~/.config/anix && timeout --kill-after=10s 3600s ./tests/check.sh'
   if ($LASTEXITCODE -ne 0) { throw "check.sh failed in the new distro with $LASTEXITCODE" }
 }
