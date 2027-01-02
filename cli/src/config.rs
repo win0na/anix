@@ -6,6 +6,7 @@ use std::process::Command;
 use anyhow::{bail, Result};
 
 pub const DEFAULT_CONFIG_ROOT: &str = "/etc/anix";
+pub const DEFAULT_STATE_DIR: &str = "/var/lib/anix";
 
 /// Configuration root, overridable with ANIX_CONFIG_DIR.
 pub fn config_root() -> PathBuf {
@@ -13,6 +14,19 @@ pub fn config_root() -> PathBuf {
         Ok(value) if !value.trim().is_empty() => PathBuf::from(value.trim()),
         _ => PathBuf::from(DEFAULT_CONFIG_ROOT),
     }
+}
+
+/// State directory for host age/recovery keys. Defaults to /var/lib/anix;
+/// ANIX_STATE_DIR (or ANIX_VAR_LIB) allows safe testing and non-root setups.
+pub fn state_dir() -> PathBuf {
+    for name in ["ANIX_STATE_DIR", "ANIX_VAR_LIB"] {
+        if let Ok(value) = env::var(name) {
+            if !value.trim().is_empty() {
+                return PathBuf::from(value.trim());
+            }
+        }
+    }
+    PathBuf::from(DEFAULT_STATE_DIR)
 }
 
 /// Host names are used as file names and flake attribute names. Keep the

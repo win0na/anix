@@ -1,4 +1,4 @@
-# Folded values for the current CI hosts.
+# Folded values for the current CI hosts and flake outputs.
 #
 # Pass the flake reference of the tree:
 # `import ./check-values.nix { root = "git+file:///abs/tree"; }`.
@@ -14,6 +14,23 @@ let
     "ci-server"
     "ci-t2"
   ];
+
+  packageNames = [
+    "anix"
+    "iso"
+    "t2-iso"
+    "t2-iso-no-firmware"
+    "netboot-kernel"
+    "netboot-initrd"
+    "netboot-ipxe"
+  ];
+
+  packageDrvPath =
+    name:
+    let
+      pkg = flake.packages.x86_64-linux.${name} or null;
+    in
+    if pkg == null then null else pkg.drvPath;
 
   host =
     name:
@@ -40,5 +57,11 @@ in
       value = host name;
     }) hostNames
   );
-  package = flake.packages.x86_64-linux.anix.drvPath;
+  packages = builtins.listToAttrs (
+    map (name: {
+      inherit name;
+      value = packageDrvPath name;
+    }) packageNames
+  );
+  nixosModules = builtins.attrNames flake.nixosModules;
 }

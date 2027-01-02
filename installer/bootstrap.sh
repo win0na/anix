@@ -10,24 +10,12 @@ usage() {
   cat <<'EOF'
 Usage: installer/bootstrap.sh [options]
 
-Installs Nix when missing, then runs `anix install`; options pass through.
+Installs Nix when missing, then runs `anix install` on Linux (NixOS or WSL2);
+options pass through.
 EOF
 }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 say() { printf '\n==> %s\n' "$*"; }
-install_clt() {
-  local marker=/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
-  local label
-  sudo touch "$marker"
-  trap 'sudo rm -f "$marker"' EXIT
-  label=$(sudo softwareupdate -l 2>&1 |
-    awk -F'Label: ' '/^\* Label: .*Command Line Tools/ {print $2; exit}' |
-    sed 's/[[:space:]]*$//')
-  [[ -n $label ]] || die "no Command Line Tools update found"
-  sudo softwareupdate -i "$label" --verbose --agree-to-license
-  sudo rm -f "$marker"
-  trap - EXIT
-}
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
 esac
@@ -55,7 +43,7 @@ is_wsl2() {
   # A custom WSL2 kernel still has the distro name and interop handler.
   [[ -n ${WSL_DISTRO_NAME:-} && -e /proc/sys/fs/binfmt_misc/WSLInterop ]]
 }
-[[ $os == Darwin || $os == Linux ]] || die "unsupported operating system: $os"
+[[ $os == Linux ]] || die "unsupported operating system: $os; only Linux (NixOS or WSL2) is supported"
 
 # A plain Linux host is not a target: it would get a root Nix daemon and then a
 # CLI with nothing to configure. Refuse before find_nix so no daemon lands. The
@@ -64,10 +52,10 @@ is_wsl2() {
 if [[ $os == Linux && ! -e /etc/NIXOS ]] && ! is_wsl &&
   [[ -z ${ANIX_E2E_SOURCE:-} ]]; then
   if [[ $dry_run -eq 1 ]]; then
-    say "would require WSL2, NixOS, or macOS"
+    say "would require WSL2 or NixOS"
     exit 0
   fi
-  die "run this on WSL2, NixOS, or macOS"
+  die "run this on WSL2 or NixOS"
 fi
 
 # WSL1 cannot run the CLI: refuse before looking for Nix, so the failure names
@@ -93,17 +81,6 @@ if [[ $os == Linux && ! -e /etc/NIXOS ]] && is_wsl && is_wsl2 &&
   fi
 fi
 
-if [[ $os == Darwin ]] && ! xcode-select -p >/dev/null 2>&1; then
-  if [[ $dry_run -eq 1 ]]; then
-    say "would install the Xcode command line tools"
-  else
-    say "installing the Xcode command line tools"
-    install_clt
-    xcode-select -p >/dev/null 2>&1 ||
-      die "the Xcode command line tools are still missing"
-    say "the Xcode command line tools are installed"
-  fi
-fi
 find_nix() {
   command -v nix >/dev/null 2>&1 && return 0
   local dir

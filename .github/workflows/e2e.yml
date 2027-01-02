@@ -172,4 +172,3 @@ jobs:
       - name: Reject an invalid key without leaving the staged file
         shell: pwsh
         run: '& "$env:GITHUB_WORKSPACE/.github/scripts/windows-tailscale-smoke.ps1"'
-

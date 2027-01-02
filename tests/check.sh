@@ -9,7 +9,8 @@ Validate the repository without installing anything:
   - check the repository root whitelist for the anix layout
   - reject legacy paths and removed terms in active tracked files
   - evaluate the declared system drvPaths for nixosConfigurations.ci-base,
-    ci-wsl, ci-server, ci-t2 and packages.x86_64-linux.anix
+    ci-wsl, ci-server, ci-t2 and the packages.x86_64-linux anix, ISO and
+    netboot outputs, plus the nixosModules export names
   - run cargo test for cli/
   - run bash -n and shellcheck on shell scripts in installer/ and tests/
   - parse installer/windows/*.ps1 and .github/scripts/*.ps1 with pwsh
@@ -235,7 +236,7 @@ check_removed_terms() {
 
 run_nix_eval() {
   echo "==> nix eval"
-  local host attr drv err="$tmp_dir/nix-eval.err"
+  local host attr drv package modules err="$tmp_dir/nix-eval.err"
   for host in ci-base ci-wsl ci-server ci-t2; do
     attr="nixosConfigurations.$host.config.system.build.toplevel.drvPath"
     if ! drv="$(nix "${nix_flags[@]}" eval --no-warn-dirty --no-eval-cache --raw ".#$attr" 2>"$err")"; then
@@ -246,13 +247,43 @@ run_nix_eval() {
     echo "  ok $host"
   done
 
-  attr="packages.x86_64-linux.anix.drvPath"
-  if ! drv="$(nix "${nix_flags[@]}" eval --no-warn-dirty --no-eval-cache --raw ".#$attr" 2>"$err")"; then
+  # drvPath only: evaluating these must not build the ISO or netboot images.
+  # Run the independent evaluations together so the package set stays bounded
+  # in wall time (the ISO systems dominate evaluation).
+  local packages=(anix iso t2-iso t2-iso-no-firmware netboot-kernel netboot-initrd netboot-ipxe)
+  local pkg_dir="$tmp_dir/nix-package-eval"
+  local -a pids=()
+  local i pid failed_package=""
+  mkdir -p "$pkg_dir" || fail "could not create $pkg_dir"
+  for package in "${packages[@]}"; do
+    nix "${nix_flags[@]}" eval --no-warn-dirty --no-eval-cache --raw \
+      ".#packages.x86_64-linux.$package.drvPath" \
+      >"$pkg_dir/$package.out" 2>"$pkg_dir/$package.err" &
+    pids+=("$!")
+  done
+  for i in "${!packages[@]}"; do
+    package="${packages[$i]}"
+    pid="${pids[$i]}"
+    if ! wait "$pid"; then
+      sed 's/^/    /' "$pkg_dir/$package.err" >&2 || true
+      failed_package="$package"
+    fi
+  done
+  [[ -z $failed_package ]] ||
+    fail "nix eval failed for packages.x86_64-linux.$failed_package.drvPath"
+  for package in "${packages[@]}"; do
+    drv="$(<"$pkg_dir/$package.out")"
+    [[ -n $drv ]] || fail "empty drvPath for packages.x86_64-linux.$package.drvPath"
+    echo "  ok packages.x86_64-linux.$package"
+  done
+
+  if ! modules="$(nix "${nix_flags[@]}" eval --no-warn-dirty --no-eval-cache --json ".#nixosModules" --apply 'm: builtins.attrNames m' 2>"$err")"; then
     sed 's/^/    /' "$err" >&2 || true
-    fail "nix eval failed for $attr"
+    fail "nix eval failed for nixosModules"
   fi
-  [[ -n $drv ]] || fail "empty drvPath for $attr"
-  echo "  ok packages.x86_64-linux.anix"
+  [[ $modules == *'"default"'* && $modules == *'"anix"'* ]] ||
+    fail "nixosModules is missing default or anix (got $modules)"
+  echo "  ok nixosModules (default, anix)"
 }
 
 run_cli_tests() {

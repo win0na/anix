@@ -186,7 +186,7 @@ Validation rules: `remote-desktop` and `desktop` share the Hyprland aspect; `gam
 - Pass 2b: installer/storage/LUKS/TPM/wizard, conversion full takeover with storage preservation, zero-touch ANIXCFG, netboot build/serve, remote kexec, Windows staging/BitLocker/boot-health/initrd recovery ports; oracle gate.
 - Pass 2c: T2 ISO/firmware/stay-awake, WSL/Windows interop helpers, Punktfunk/HDR/gaming polish, docs; oracle gate.
 - Pass 2d: VM/CI matrix, compatibility/hardening, release artifacts, docs gates, manual verification docs, final signed commits, open new PR.
-- Run gates and signed commits at each pass; keep known-issues list.
+- Run gates and signed commits at each pass; push every implementation commit immediately so the user can review remotely (do not wait for CI); continue work after the commit; keep known-issues list.
 
 ## Audit and oracle follow-up status
 

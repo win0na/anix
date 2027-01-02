@@ -77,7 +77,7 @@ fix(install): export the Ubuntu distro, not the target
 ```
 
 During a multi-round audit, do not commit after each round. Keep every fix in
-the working tree and make the final signed commit(s) only at the end of all
+the working tree and make the final signed commits only at the end of all
 work, after the full gate passes. One concern per commit. No formatter or
 clippy gate is configured, so keep a repo-wide `cargo fmt` or other drive-by
 formatting out of a focused change.

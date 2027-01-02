@@ -1,51 +1,44 @@
 # Blood
 
-Installs Blood 0.0.25 on anix and Apple Silicon Macs and adds its compiler,
-standard library, and OpenCode skill.
+Installs Blood 0.0.25 on x86_64 NixOS through the `dev` profile and links its
+compiler, standard library, and OpenCode skill.
 
 ## Requirements
 
-- You need anix or an Apple Silicon Mac with macOS 15 or later. Intel Macs
-  have no upstream Blood binary and stay unchanged.
-- Blood is early pre-alpha. It has no compatibility before 1.0, and its crypto
-  and TLS packages are unaudited. Do not use it in production.
-- The package includes Clang, LLD, Git, and LLVM 21, so building programs does
-  not need extra host packages.
+- x86_64 NixOS with the `dev` profile.
+- Blood is early pre-alpha. It makes no compatibility promises before 1.0, and
+  its crypto and TLS packages are unaudited. Do not use it in production.
+- The package includes Clang, LLD, Git, and LLVM 21. Building programs needs no
+  extra host packages.
 
 ## Install
 
-Run the switch for the host you want to update.
-
 ```sh
-anix rebuild
+anix profile add dev --yes
+anix switch
 ```
 
-From anix, run `anix rebuild amac` to switch the Mac. The switch installs
-`blood` 0.0.25 and links the upstream skill at
+The switch installs `blood` 0.0.25 and links the upstream skill at
 `~/.config/opencode/skills/blood`. Restart OpenCode to load it.
 
 ## Use Blood
 
-Create a project and move into its directory.
+Create a project and move into its directory:
 
 ```sh
 blood new hello
-```
-
-```sh
 cd hello
 ```
 
-```sh
-blood test
-```
+Build and test the project:
 
 ```sh
+blood test
 blood build
 ```
 
-`blood run` builds and runs the entry. `blood check` and `blood lint` finish
-the source before a build. `blood guide` lists language topics and
+`blood run` builds and runs the entry. `blood check` and `blood lint` finish the
+source before a build. `blood guide` lists language topics and
 `blood guide std` lists standard-library signatures.
 
 ## Language server

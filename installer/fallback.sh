@@ -1,4 +1,5 @@
 # shellcheck shell=bash
+# Legacy staging path for old payloads; live installer state is under /run/anix.
 stage=/iso/anix
 
 log() {
@@ -52,6 +53,10 @@ log "wiping installer staging secrets and recovery files"
 for file in install.json repo.tar host_keys.tar authorized_keys install.log recovery.txt; do
   wipe_file "$stage/$file"
 done
+for file in authorized_keys tailscale-auth-key tailscale-hostname install.json install.log recovery.txt; do
+  wipe_file "/run/anix/$file"
+done
+wipe_file /root/.ssh/authorized_keys
 timeout 10 sync || true
 log "rebooting"
 timeout 30 systemctl reboot -ff || log "ERROR: systemctl reboot failed"

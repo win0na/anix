@@ -1,18 +1,24 @@
 mod cli;
 mod completions;
 mod config;
+mod desktop;
 mod doctor;
+mod hardware;
 mod host;
 mod lifecycle;
 mod lists;
 mod mutate;
+mod secrets;
 mod status;
+mod util;
 
 use std::process::ExitCode;
 
 use clap::Parser;
 
-use cli::{Cli, Command, FeatureCommand, ProfileCommand};
+use cli::{
+    Cli, Command, DesktopCommand, FeatureCommand, HardwareCommand, ProfileCommand, SecretsCommand,
+};
 use lifecycle::RebuildAction;
 
 #[derive(Debug, thiserror::Error)]
@@ -87,6 +93,67 @@ fn run(cli: Cli) -> Result<ExitCode, AnixError> {
                 Ok(ExitCode::SUCCESS)
             }
         },
+        Command::Secrets { command } => match command {
+            SecretsCommand::Init => {
+                secrets::init(json, yes, dry_run)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            SecretsCommand::Edit => {
+                secrets::edit(json, yes, dry_run)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            SecretsCommand::AddHost { host } => {
+                secrets::add_host(&host, json, yes, dry_run)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            SecretsCommand::RemoveHost { host } => {
+                secrets::remove_host(&host, json, yes, dry_run)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            SecretsCommand::Rotate => {
+                secrets::rotate(json, yes, dry_run)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            SecretsCommand::Recovery(args) => {
+                secrets::recovery(args.recovery_out.as_deref(), args.force, json, yes, dry_run)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            SecretsCommand::Doctor => {
+                let report = secrets::doctor(json)?;
+                if report.healthy {
+                    Ok(ExitCode::SUCCESS)
+                } else {
+                    Ok(ExitCode::from(1))
+                }
+            }
+            SecretsCommand::Initrd { .. } => Err(AnixError::NotImplemented {
+                command: "secrets initrd".to_string(),
+            }),
+        },
+        Command::Desktop { command } => match command {
+            DesktopCommand::Status => {
+                desktop::status(json)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            DesktopCommand::Web => {
+                desktop::web(json)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            DesktopCommand::Pair => {
+                desktop::pair(json, dry_run)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            DesktopCommand::Password(args) => {
+                desktop::password(args.rotate, json, yes, dry_run)?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Command::Hardware {
+            command: HardwareCommand::Detect,
+        } => {
+            hardware::detect(json)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Switch => {
             lifecycle::run_rebuild(RebuildAction::Switch, json, yes, dry_run)?;
             Ok(ExitCode::SUCCESS)

@@ -15,12 +15,12 @@ rex_hosts_stub() {
 case " $* " in
   *" hosts check "*)
     cat <<'JSON'
-{"hosts":[{"name":"amac","endpoint":"https://amac.tailnet.ts.net","status":"reachable"}]}
+{"hosts":[{"name":"anix","endpoint":"https://anix.tailnet.ts.net","status":"reachable"}]}
 JSON
     ;;
   *" hosts "*)
     cat <<'JSON'
-{"hosts":[{"name":"amac","endpoint":"https://amac.tailnet.ts.net"}]}
+{"hosts":[{"name":"anix","endpoint":"https://anix.tailnet.ts.net"}]}
 JSON
     ;;
   *) exit 0 ;;
@@ -416,7 +416,7 @@ SH
   [ "$status" -eq 0 ] || { echo "$output"; echo "$stderr" >&2; return 1; }
   jq -e '.ok == true and .host == "awsl" and .dry_run == false' <<<"$output" >/dev/null
   [[ $output != *"host Tailscale"* ]] || { echo "$output"; return 1; }
-  # The PowerShell stub narrates on stdout like install.ps1. Under --json that
+  # The PowerShell stub narrates on stdout like installer/windows/bootstrap.ps1. Under --json that
   # stream must land on stderr, so stdout stays one object.
   assert_contains "$stderr" "==> using the staged Tailscale key"
   [[ $stderr != *"Tailscale is up"* ]] || { echo "$stderr"; return 1; }
@@ -646,8 +646,8 @@ SH
   export ANIX_REX_BIN=$BATS_TEST_TMPDIR/bin/rex
   e2e_run_split "$ANIX_CLI" rex hosts -q
   [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
-  assert_contains "$output" "amac"
-  assert_contains "$output" "https://amac.tailnet.ts.net"
+  assert_contains "$output" "anix"
+  assert_contains "$output" "https://anix.tailnet.ts.net"
 }
 
 @test "rex hosts check -q keeps the check report" {
@@ -657,7 +657,7 @@ SH
   export ANIX_REX_BIN=$BATS_TEST_TMPDIR/bin/rex
   e2e_run_split "$ANIX_CLI" rex hosts check -q
   [ "$status" -eq 0 ] || { echo "$stderr" >&2; return 1; }
-  assert_contains "$output" "amac"
+  assert_contains "$output" "anix"
   assert_contains "$output" "reachable"
 }
 

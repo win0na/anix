@@ -26,19 +26,19 @@ skip_unless_plain_linux() {
   skip_unless_plain_linux
   run env -u ANIX_E2E_SOURCE ./installer/bootstrap.sh --dry-run
   [ "$status" -eq 0 ]
-  [[ $output == *"would require WSL2, NixOS, or macOS"* ]]
+  [[ $output == *"would require WSL2 or NixOS"* ]]
 }
 
 @test "a plain Linux install is refused with exit 1" {
   skip_unless_plain_linux
   run env -u ANIX_E2E_SOURCE ./installer/bootstrap.sh
   [ "$status" -eq 1 ]
-  [[ $output == *"run this on WSL2, NixOS, or macOS"* ]]
+  [[ $output == *"run this on WSL2 or NixOS"* ]]
 }
 
 @test "the CLI refuses a plain Linux host with exit 1" {
   skip_unless_plain_linux
   run env -u ANIX_E2E_SOURCE "$ANIX_CLI" install --dry-run
   [ "$status" -eq 1 ]
-  [[ $output == *"run this on WSL2, NixOS, or macOS"* ]]
+  [[ $output == *"run this on WSL2 or NixOS"* ]]
 }

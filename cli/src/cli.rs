@@ -169,8 +169,8 @@ pub enum SecretsCommand {
     },
     /// Rotate host secrets.
     Rotate,
-    /// Manage the recovery key.
-    Recovery,
+    /// Provision or rotate the recovery key.
+    Recovery(RecoveryArgs),
     /// Diagnose secrets configuration.
     Doctor,
     /// Manage initrd recovery boot credentials.
@@ -178,6 +178,16 @@ pub enum SecretsCommand {
         #[command(subcommand)]
         action: Option<InitrdAction>,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct RecoveryArgs {
+    /// Also write the recovery key to PATH with mode 0600.
+    #[arg(long, value_name = "PATH")]
+    pub recovery_out: Option<String>,
+    /// Overwrite an existing recovery key or output file (requires confirmation unless --yes).
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -322,7 +332,7 @@ impl SecretsCommand {
             SecretsCommand::AddHost { .. } => "add-host".to_string(),
             SecretsCommand::RemoveHost { .. } => "remove-host".to_string(),
             SecretsCommand::Rotate => "rotate".to_string(),
-            SecretsCommand::Recovery => "recovery".to_string(),
+            SecretsCommand::Recovery(_) => "recovery".to_string(),
             SecretsCommand::Doctor => "doctor".to_string(),
             SecretsCommand::Initrd { action } => match action {
                 Some(action) => format!("initrd {}", action.label()),
@@ -502,6 +512,8 @@ mod tests {
             &["secrets", "remove-host", "laptop"],
             &["secrets", "rotate"],
             &["secrets", "recovery"],
+            &["secrets", "recovery", "--recovery-out", "/tmp/recovery.key"],
+            &["secrets", "recovery", "--force"],
             &["secrets", "doctor"],
             &["secrets", "initrd"],
             &["secrets", "initrd", "init"],

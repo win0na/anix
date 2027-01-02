@@ -1,76 +1,79 @@
 # Writing docs
 
 These rules cover every page in `docs/` and `README.md`. The measurements come
-from uv, deno, ruff, bun, ghostty, starship, zoxide, atuin, and apw, checked on
-2026-11-29, and from this repo on 2026-12-10.
+from uv, deno, ruff, bun, ghostty, starship, zoxide, and this repo.
 
-Ghostwriter is installed by anix from pinned inputs in `home/default/skills.nix`
-and reads the profile in `home/default/ghostwriter/`: `soul.md` for the voice,
-`docs.md` for these pages, and `readme.md` for the README. The profile repeats
-these rules. Change both in the same commit. Run `avoid-ai-writing` in edit mode
-after a draft.
+Ghostwriter is installed from pinned inputs in `nix/home/default/skills.nix`
+and reads the profile in `nix/home/default/ghostwriter/`: `soul.md` for the
+voice, `docs.md` for these pages, and `readme.md` for the README. The profile
+repeats these rules. Change both in the same commit. Run `avoid-ai-writing` in
+edit mode after a draft.
 
 ## Where behavior goes
 
 | Page | Carries | Never carries |
 | --- | --- | --- |
-| how-to: `install`, `operate`, `herdr` | the action, the result, the stop condition | what a script or command does inside |
-| explanation: `how-it-works` | why and how it works | a procedure |
+| how-to: `install`, `operate`, `desktop`, `t2`, `conversion`, `windows` | the action, the result, the stop condition | what a script or command does inside |
+| runbook: `secrets`, `bare-metal` | paths, keys, recovery steps, stop conditions | script internals |
+| explanation: `how-it-works`, `architecture` | why and how it works | a procedure |
+| tool guide: `rex`, `rea`, `blood` | the installed tool and its setup steps | repository architecture |
 | reference: `reference.md` | flags, defaults, paths, exit codes | instructions |
 
-`how-it-works.md` is the only page outside `reference.md` where internal
-behavior belongs. A how-to links to it instead of explaining it.
+`how-it-works.md` and `architecture.md` carry internal behavior. A how-to links
+to them instead of explaining the mechanism.
 
 ## Budgets
 
 | Page | Lines | Words |
 | --- | --- | --- |
 | `README.md` | 60 | 300 |
-| a how-to: `install` | 75 | 480 |
-| a runbook: `operate` | 85 | 500 |
-| a how-to: `herdr` | 75 | 450 |
-| a how-to: `ios` | 85 | 480 |
-| a how-to: `rea` | 70 | 450 |
-| a how-to: `blood` | 70 | 450 |
-| an explanation: `how-it-works` | 190 | 1350 |
-| `troubleshooting.md` | 115 | 660 |
-| `rex.md` | 160 | 1200 |
-| `bare-metal.md` | 82 | 800 |
-| `reference.md` | generated | - |
+| `install` | 75 | 480 |
+| `operate` | 85 | 500 |
+| `desktop` | 80 | 500 |
+| `t2` | 80 | 480 |
+| `conversion` | 75 | 450 |
+| `secrets` | 80 | 500 |
+| `windows` | 80 | 500 |
+| `bare-metal` | 82 | 800 |
+| `architecture` | 70 | 450 |
+| `rea` | 70 | 450 |
+| `blood` | 70 | 450 |
+| `how-it-works` | 190 | 1350 |
+| `troubleshooting` | 115 | 660 |
+| `rex` | 160 | 1200 |
+| `reference` | generated | - |
 
-`./scripts/check.sh` fails a page over its ceiling. `reference.md` and this page
-are exempt. A line ceiling tracks structure and a word ceiling tracks content,
-so a page with more headings and lists can grow in lines without growing in
-words.
+Pages must stay under these ceilings. `reference.md` and this page are exempt.
+A line ceiling tracks structure and a word ceiling tracks content, so a page
+with more headings and lists can grow in lines without growing in words.
 
 ## Enforcement
 
-`./scripts/check.sh` runs two doc gates: the budget table above, and Vale at
-error level over `README.md` and `docs/*.md`.
+`tests/check.sh --docs` runs the docs check and typos. The full gate also runs
+Vale at error level over `README.md` and `docs/**/*.md` when `config/styles`
+and `vale` are available.
 
-Vale reads `.vale.ini`. Its house rules are in `styles/House/`:
+Vale reads `config/.vale.ini`. Its house rules are in `config/styles/House/`:
 
 - `SentenceLength` fails a page whose average sentence runs over 28 words.
 - `EmDash` fails any em dash, because the voice bans them.
 - `Antithesis` fails "not just X, but Y", including the split form.
 - `SlopPhrases` fails the phrases listed in that file.
 
-The word list is `styles/config/vocabularies/House/reject.txt`, and every entry
-fails. `accept.txt` fixes the spelling of project names, so `Anix` fails and
-`anix` passes. Add a term to one file or the other, then rerun.
+The word list is `config/styles/config/vocabularies/House/reject.txt`, and every
+entry fails. `accept.txt` fixes the spelling of project names, so `Anix` fails
+and `anix` passes. Add a term to one file or the other, then rerun.
 
-Run the gate alone:
+Run the docs gate alone:
 
 ```sh
-vale --minAlertLevel=error README.md docs/*.md
+./tests/check.sh --docs
 ```
-
-`vale sync` fetches the Google package on first use.
 
 ## Shape
 
-- Open with the outcome: "Installs `apw` and opens the interface", not "Covers
-  a first install".
+- Open with the outcome: "Installs Blood and links its OpenCode skill", not
+  "Covers a Blood install".
 - Install before the feature list. The shortest working top layer is one
   sentence, the install command, a first run, and links (deno: 116 lines).
 - Conditions before steps: platform, rights, disk, keys.
@@ -92,7 +95,8 @@ vale --minAlertLevel=error README.md docs/*.md
   need Ubuntu 24.04".
 - One idea per sentence. A sentence over 25 words with two "and"s is a candidate
   to split.
-- Do not chain several actions with semicolons. Three actions in one sentence become three items.
+- Do not chain several actions with semicolons. Three actions in one sentence
+  become three items.
 - One action per step, with a visible result.
 - Define a term at first use. "The script", not "the shim".
 - A heading carries the message the reader sees. In troubleshooting it is the
@@ -105,7 +109,7 @@ vale --minAlertLevel=error README.md docs/*.md
 
 - Rationale the command does not need.
 - A step-by-step account of what a script does. It belongs in
-  `how-it-works.md`.
+  `how-it-works.md` or `architecture.md`.
 - A prompt-by-prompt description of a form.
 - A symptom that `troubleshooting.md` already carries.
 - Branches and fallbacks the reader does not act on.
@@ -123,8 +127,7 @@ vale --minAlertLevel=error README.md docs/*.md
 | starship | 402 | 1421 | 142 |
 | ruff | 454 | 1921 | 133 |
 | zoxide | 554 | 1897 | 98 |
-| apw | 89 | 346 | 12 |
-| anix | 57 | 245 | 10 |
+| anix | 52 | 249 | 12 |
 
 Our pages are shorter than these because `docs/` carries the detail. ripgrep,
 fd, and bat run 541 to 949 lines because the README is also the manual. Their

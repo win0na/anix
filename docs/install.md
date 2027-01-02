@@ -1,73 +1,74 @@
 # Install
 
-anix installs on Windows 11 with WSL2, Ubuntu 24.04 or newer on WSL2,
-NixOS-WSL, or macOS 15 or newer. Windows needs virtualization and admin rights;
-Ubuntu WSL needs systemd and elevated interop. Run as your user; allow about
-5 GB of disk.
+Installs anix on x86_64 Linux, NixOS-WSL, or a T2 Mac. The bootstrap entry
+points exist; the install, media, netboot, and remote commands are still being
+implemented in the Rust CLI, so treat those flows as planned.
 
-The shell installer adds Nix if missing. `anix install` detects your
-user and time zone, defaults the project root and Mac identity, and shows one
-plan before switching.
+## Requirements
 
-## Bare metal
-Build the generic installer for hands-on installs or a sealed image for remote conversion. See [Bare metal](bare-metal.md).
+- x86_64 Linux with UEFI boot, or Windows 11 with WSL2 and systemd for NixOS-WSL.
+- A backup of existing disks and a working network connection.
+- Root or administrative access for Nix installation and disk changes.
+- For T2 Macs, complete the one-time macOS Recovery preparation in [T2 Mac](t2.md).
 
-## Windows
+## Linux
 
-1. Open PowerShell.
-2. Run `irm "https://raw.githubusercontent.com/win0na/anix/main/install.ps1" | iex`.
-3. Approve the elevation prompt. The run installs WSL and NixOS-WSL and
-   provisions your user.
-4. Answer the prompts. If WSL is missing, restart Windows and rerun.
-5. Run `wsl -d NixOS`, then `anix doctor`. It exits 0 when the host is ready.
+Run the bootstrap from a live installer or an existing NixOS host:
 
-With Tailscale on, the installer also installs it and names the Windows node
-`apc`. `-NoTailscale` leaves Tailscale and Rex off and implies `-NoMac`.
-`-AuthKeyFile PATH -Yes` runs unattended.
+```sh
+bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/installer/bootstrap.sh")
+```
 
-## macOS
+The bootstrap installs Nix when missing and runs the flake CLI. Confirm the
+target disk and keep a backup before any step that writes disks. The interactive
+wizard is planned and will write a host configuration for the selected profile.
 
-`anix install` bootstraps the Mac itself: it generates the personal age key,
-builder key, secrets, and recovery key, then switches the host. An Apple
-Passwords bootstrap item or `ANIX_SOPS_BOOTSTRAP_FILE` is restored only when
-present; neither is required. An unsigned build cannot read the keychain item.
+## NixOS-WSL
 
-1. Run `bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")`.
-2. Answer the prompts, wait for the switch, and approve App Management in
-   Terminal.
-3. Run `anix doctor`; it exits 0 when the host is ready.
+In PowerShell on Windows 11:
 
-FileVault is off by default; `--keep-filevault` breaks auto-login. Standalone
-Tailscale.app is the default Mac backend and logs in through its GUI. For the
-daemon, remove it and reboot. The first SSH switch opens Terminal for App
-Management.
+```powershell
+irm "https://raw.githubusercontent.com/win0na/anix/main/installer/windows/bootstrap.ps1" | iex
+```
 
-## Ubuntu WSL
+Approve elevation. The bootstrap imports a pinned NixOS-WSL image under
+`%LOCALAPPDATA%\anix` and runs anix inside it. It does not convert an existing
+Ubuntu WSL distro. [Windows](windows.md) covers interop, firewall, Tailscale,
+and troubleshooting.
 
-Ubuntu stays installed. The installer imports a fresh NixOS-WSL beside it,
-copies the checkout, keys, and project root (a `/mnt/<drive>` root is shared),
-and starts the install in tmux.
+## Existing NixOS
 
-1. Start Ubuntu from an elevated Windows terminal, or run
-   `gsudo wsl -d Ubuntu`.
-2. Run `bash <(curl -fsSL "https://raw.githubusercontent.com/win0na/anix/main/install.sh")`.
-3. Answer the prompts.
-4. Attach with `wsl -d NixOS -u USER --exec /run/current-system/sw/bin/tmux attach -t anix-install`.
-5. Run `anix doctor` inside NixOS.
+Conversion takes over an existing x86_64 NixOS host while preserving storage,
+boot, and accounts. The `anix convert` command is scaffold in the current CLI.
+[Conversion](conversion.md) describes the design and safeguards.
 
-The installer stops on WSL1 and WSL2 without systemd, and names the fix. It
-returns 3 when `.wslconfig` needs a change: run `wsl --shutdown`, restart the
-distro, and rerun.
+## Installer media
 
-## Updates and SSH
+The flake exports installer media packages: `iso`, `t2-iso`, `t2-iso-no-firmware`,
+`netboot-ipxe`, `netboot-kernel`, and `netboot-initrd`. CLI flows are scaffold.
 
-Run `anix install` again inside an existing host. `anix rebuild` switches the
-current host. `anix rebuild amac` builds the Mac from anix.
+- Generic hybrid BIOS and UEFI ISO with the live CLI and console. Remote SSH and
+  Tailscale access need `ANIXCFG` SSH keys and a Tailscale auth key; there is no
+  LAN-wide SSH by default.
+- T2 ISO with the `t2` profile and bundled firmware, plus a no-firmware option.
+- Netboot artifacts built by the flake; the netboot CLI is scaffold. The
+  planned flow pairs a secret-free store initrd with a mode-0600 secret cpio.
+- `ANIXCFG` FAT32 partition with `anix-installer.toml` (host tag, SSH public
+  keys, ephemeral Tailscale auth key); live media parse it for SSH and Tailscale
+  access and refuse private keys. Planned zero-touch adds network settings and
+  waits for a remote operator; never put private keys on `ANIXCFG`.
+- `anix installer media`, `anix installer config`, `anix netboot build`, and
+  `anix netboot serve` are in the CLI scaffold; see [Bare metal](bare-metal.md).
 
-anix accepts keys only on 4597; the Mac uses 22. From Windows, run
-`ssh -p 4597 USER@localhost`. From another tailnet machine, run
-`ssh -p 4597 USER@anix`, or `ssh USER@amac` for the Mac.
+## Remote installs
 
-To install over SSH, save the script, run `gsudo cache on`, then run
-`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Yes`.
-An SSH session cannot answer a UAC prompt.
+`anix install --remote`, `anix convert --remote`, and `anix reinstall --remote`
+are planned controller operations. The controller SSHes to the target, runs
+preflight checks, and kexecs into the installer with its public key and network
+configuration staged in RAM. Destructive operations require typed confirmation
+or `--yes`. T2 hosts have no netboot fallback; use media or in-OS conversion.
+
+## Next
+
+Run `anix doctor` after the first boot. [How it works](how-it-works.md) explains
+the flake, host configuration, and installation mechanism.

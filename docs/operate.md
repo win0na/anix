@@ -1,77 +1,65 @@
 # Operate
 
-Run these from the checkout at `~/.config/anix`. [Reference](reference.md) has
-flags and exit codes, and [How it works](how-it-works.md) has the behavior
-behind each command.
+Run these commands on an x86_64 NixOS host. [Reference](reference.md) lists
+current commands, flags, and paths. [How it works](how-it-works.md) explains the
+host file and commit behavior.
 
-## Rebuild
+## Check the host
 
-- `anix rebuild` switches the current host.
-- `anix rebuild amac` switches the Mac over SSH from anix.
-- On the Mac, `anix rebuild anix` copies the checkout to anix without `local/`,
-  `.git`, `result*`, `target`, or `node_modules`, then runs
-  `nixos-rebuild switch`. The anix `local/` is not overwritten.
-- `--update` updates every flake input, nixpkgs included, then rebuilds.
-- `--update` leaves `flake.lock` modified. Commit it with the change that needs
-  the new input.
-- `--dry-run` prints each step and changes nothing.
+- `anix status` prints the hostname, Nix version, `/etc/anix`, the
+  `/etc/nixos` link, `/var/lib/anix`, and configured profiles and features.
+  Add `--json` for a machine-readable report.
+- `anix doctor` checks Nix, host discovery, directories, systemd, `tailscaled`,
+  and `sshd`. Exit 0 means no check failed, warnings are allowed, and exit 1
+  means a check failed.
 
-Rebuild both hosts after you change `local/anix.toml` or a shared module.
+## Change profiles and features
 
-## Projects and mounts
+1. Preview with `anix profile add desktop --dry-run`.
+2. Apply with `anix profile add desktop --yes`.
+3. Switch with `anix switch`.
 
-- `anix projects` lists home directories that contain `.git`.
-- `anix projects NAME...` moves each directory under the project root and
-  leaves a symlink in the home directory.
-- The host exports the project root over NFSv4 on port 2049.
-- On the Mac, run `sudo "$(command -v anix)" mount-src` from the checkout. The
-  root mounts at `/Users/<MAC_USER>/<basename>`.
-- The launchd daemon remounts it and logs to `/var/log/anix-nfs.log`.
-- `ANIX_NFS_HOST` and `ANIX_MOUNT_POINT` override the host and mount point.
+`anix profile add|remove NAME` and `anix feature enable|disable NAME` edit
+`/etc/anix/hosts/<host>.nix`, validate the result, and commit the file. They
+require a git repository and configured git identity in `/etc/anix`. `--yes`
+skips the prompt; without a TTY, `--yes` is required.
 
-## iOS
+Profiles are `base`, `desktop`, `remote-desktop`, `dev`, and `t2`. Features
+are `gaming` and `recovery`. `base` is always required. `gaming` requires
+`desktop`. Windows coexistence requires `recovery`.
 
-- `anix ios` runs on the Mac only; run `anix ios doctor` there to check Xcode
-  and the simulator runtimes.
-- [iOS](ios.md) covers builds, tests, launches, screenshots, and devices.
+## Switch and update
 
-## Services
+- `anix switch` rebuilds and switches the current host.
+- `anix boot` builds the next boot generation without switching.
+- `anix test` activates the configuration without changing the boot default.
+- `anix rollback` returns to the previous system generation.
+- `anix update` updates `flake.lock` and switches; `--no-switch` stops after the
+  lock update.
 
-- Log in once with
-  `VSCODE_CLI_USE_FILE_KEYCHAIN=1 code tunnel user login --provider github`.
-  The `code-tunnel` service starts when `~/.vscode/cli/token.json` exists on
-  Linux, and the launchd agent starts it at login on the Mac.
-- `systemctl status code-tunnel` shows the state on Linux.
-- `anix mac screen-sharing` reports Screen Sharing on port 5900. `--enable`
-  turns it on and `--disable` turns it off.
+These commands call `nixos-rebuild` against `/etc/anix#<host>`. Pass
+`--dry-run` to print the command without running it. Commit a lock update with
+the change that needs the new input, or use `anix update` to switch it.
 
-## apw
+## Host discovery
 
-apw runs on Linux and macOS; the macOS build is the command line only, and
-`bootstrap` (the writer) stays Linux-only.
+The CLI uses `/etc/anix` unless `ANIX_CONFIG_DIR` names another root. The host
+defaults to the system hostname unless `ANIX_HOST` sets it. A host name uses
+letters, digits, dot, underscore, and dash.
 
-- `anix apw install` builds the pinned binary on Linux or downloads the pinned
-  release on macOS to `~/.local/bin/apw`.
-- `anix apw login` signs in to Apple Passwords.
-- `anix apw backup` compares the stored `anix-sops-age-key` with the local age
-  key.
-- `anix apw secret set anix-sops-age-key --value-stdin` stores a new copy of the
-  key.
-- `APW_BIN` selects another binary.
+## Other areas
 
-## Secrets
+- [Desktop](desktop.md) covers desktop and Punktfunk remote desktop profiles.
+- [Secrets](secrets.md) covers sops, age, and recovery keys.
+- [Conversion](conversion.md) covers taking over an existing NixOS host.
+- [Windows](windows.md) covers NixOS-WSL and Windows helpers.
+- [T2 Mac](t2.md) covers T2 hardware preparation.
 
-- Add the value to `local/secrets/secrets.yaml` with
-  `sops --config local/.sops.yaml local/secrets/secrets.yaml`.
-- Declare it under `sops.secrets` in the host's `sops.nix`, then rebuild.
+`anix secrets` manages the sops store and recovery key. `anix desktop` reports
+remote desktop services and manages the Punktfunk web password. `anix hardware
+detect` reports CPU, memory, GPU, T2, and disk details on x86_64 Linux.
 
-## Doctor
-
-- `anix doctor` checks this machine.
-- `anix doctor amac` names the host you expect. A machine that looks like
-  another host is a warning.
-- `--json` prints the report as JSON.
-- Exit 0 means every check passed, 1 means one failed, and 3 means you have to
-  act first.
-
-Next, use [Troubleshooting](troubleshooting.md) when a command stops.
+Commands such as `anix install`, `convert`, `reinstall`, `netboot`, `installer`,
+`windows`, and `anix secrets initrd` appear in the CLI help but return exit 2
+until their implementation lands. [Troubleshooting](troubleshooting.md) covers
+failed commands.

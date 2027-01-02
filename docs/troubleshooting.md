@@ -1,115 +1,100 @@
 # Troubleshooting
 
-[Reference](reference.md) has flags and exit codes, [How it works](how-it-works.md)
-has the mechanism, and [Rex](rex.md) covers login and endpoint errors.
+[Reference](reference.md) has flags and exit codes. [How it works](how-it-works.md)
+explains the mechanism.
 
 ## `nix is not on PATH`
+The bootstrap could not find Nix. Rerun `installer/bootstrap.sh`, or add
+`/nix/var/nix/profiles/default/bin` or `~/.nix-profile/bin` to `PATH`.
 
-Nix is missing from this shell. Run `install.sh`, or add `~/.nix-profile/bin` to
-`PATH`.
+## `/etc/anix is missing; host is not configured`
+The host has no managed configuration. Install anix or convert an existing
+NixOS host. For a test tree, set `ANIX_CONFIG_DIR` to a directory with
+`hosts/<host>.nix`.
 
-## `error: enabled, not elevated (USER)`
+## `confirmation required ...; pass --yes`
+The command changes configuration. Rerun in a TTY, or pass `--yes`. Use
+`--dry-run` to preview.
 
-`anix interop` exits 3 when interop is on but this Windows session is not
-elevated. Run `anix interop --fix`. Locally it asks before it restarts the
-distro. Over SSH, run `gsudo cache on` on Windows and rerun, or run
-`gsudo wsl -d <DISTRO>`.
+## `git identity is not configured`
+Host changes commit to `/etc/anix`. Set `user.name` and `user.email` there, then
+rerun. A missing repository needs initialization or reinstall.
 
-## `error: interop is enabled, but powershell.exe is not reachable`
+## `unknown profile` or `unknown feature`
+Use a current name. Profiles are `base`, `desktop`, `remote-desktop`, `dev`, and
+`t2`. Features are `gaming` and `recovery`.
 
-Windows interop is on, but the distro cannot run PowerShell. Add this block to
-`%USERPROFILE%\.wslconfig`:
+## `gaming requires the desktop profile`
+Enable `desktop` first with `anix profile add desktop --yes`, or remove `gaming`.
 
-```ini
-[interop]
-enabled=true
-appendWindowsPath=false
-```
+## `Windows coexistence requires the recovery feature`
+Enable `recovery`, or set `anix.features.recovery.enable = true` in the host file.
 
-Run `wsl --shutdown`, then start the distro. `appendWindowsPath=false` is
-deliberate. `anix interop --fix` prints this block and exits 1. The error
-`off; powershell.exe did not run` takes the same fix.
+## `nix eval failed` or `rendered host file failed nix eval validation`
+The host file or a module does not evaluate. Read the error, check
+`/etc/anix/hosts/<host>.nix` and `flake.lock`, then fix the first error.
 
-## `Tailscale did not start`
+## `nixos-rebuild not found in PATH`
+Lifecycle commands require a NixOS host with `nixos-rebuild`.
 
-The Windows Tailscale node is down. Open the Tailscale app on `apc` and sign in,
-then rerun `anix tailscale enable`. The service alone is not enough: the tray
-app holds the local client session, and the node returns to `NoState` when the
-app stops.
+## `sshd service is not active`
+`anix doctor` warns because remote access is unavailable. Check
+`systemctl status sshd` and TCP 22 on `tailscale0`. SSH is tailnet-only; connect
+through Tailscale.
 
-When the warning says `Tailscale is running as <name>`, open **Machines** in the
-admin console, choose **Edit machine name**, and set `apc`.
+## `tailscaled service is not active`
+Start the service and authenticate the node. The base profile runs Tailscale
+unless `anix.tailscale.authMode = "windows-host"`. For an auth key, check the key
+file and permissions. A login URL needs a console or SSH session.
 
-## Install is still running
+## `not implemented in this scaffold`
+The command is in help but not implemented. It exits 2. Use an implemented
+command. [Reference](reference.md) marks scaffold commands.
 
-The Ubuntu-WSL install runs its first switch in the tmux session `anix-install`
-and writes `~/.config/anix/install.status`. The file holds `0` on success, another
-number on failure, and `started` while the switch runs. Attach with
-`tmux attach -t anix-install`, or from Windows with
-`wsl -d NixOS -u USER --exec /run/current-system/sw/bin/tmux attach -t anix-install`.
+## WSL2 and systemd errors
+- `WSL2 is required`: run `wsl --set-version <DISTRO> 2` and rerun the bootstrap.
+- `systemd is not running`: add `[boot]` and `systemd=true` to `/etc/wsl.conf`,
+  run `wsl --shutdown`, and restart the distro.
+- `error: enabled, not elevated`: start an elevated terminal or run
+  `gsudo wsl -d <DISTRO>`. Over SSH, run `gsudo cache on` on Windows first.
+- `error: interop is enabled, but powershell.exe is not reachable`: add
+  `[interop]`, `enabled=true`, and `appendWindowsPath=false` to
+  `%USERPROFILE%\.wslconfig`, then run `wsl --shutdown`.
+- Exit 3 means `.wslconfig` needs a change: run `wsl --shutdown`, restart the
+  distro, and rerun.
 
-## `error: the user NAME already exists; run anix install as that user`
+## Secrets errors
+If `sops config ... does not exist` appears, run `anix secrets init`. `edit`,
+`add-host`, and `remove-host` need that store and `sops` or `age-keygen` on
+PATH. Unsupported `.sops.yaml` forms are refused unchanged.
+`recovery key already exists` means pass `--force` to rotate with confirmation.
 
-Provisioning found a login it cannot replace. Log in as that user and run
-`anix install`.
+When unset, the CLI sets `SOPS_AGE_KEY_FILE` to
+`/var/lib/anix/secrets/age.key`. If decryption fails, check that key and its
+recipient in `/etc/anix/.sops.yaml`; restore from backup if lost. The recovery
+key is not yet a sops recipient.
 
-## `anix: a NixOS distro exists but is not the anix disk`
+## Desktop errors
+`host ... does not enable the remote-desktop profile` means add the profile and
+switch. `web password is missing` clears with `anix desktop password --rotate`.
+Pair in the web console at `https://<host>:47992/` (HTTPS).
 
-The existing `NixOS` distro sits outside the anix destination. Run
-`wsl --unregister NixOS`, then rerun. `-Distro` names another distro only on a
-fresh Windows install.
+## `hardware detect supports x86_64 Linux only`
+Run `anix hardware detect` only on x86_64 Linux.
 
-## C: is too small for the distro
+## Initrd remote unlock
+When planned initrd remote unlock is enabled, wait for retries and use the
+passphrase prompt if it fails. Check the Wi-Fi PSK, Tailscale auth
+key, authorized initrd keys, and `/boot/efi/anix/recovery.conf`. The default SSH
+port is 4597. On T2 hosts without TPM2, treat the ESP copy as plaintext and keep
+it root-only.
 
-The image imports under `%LOCALAPPDATA%\anix\<Distro>`. Link that path to
-`D:\anix` with
-`New-Item -ItemType Junction -Path "$env:LOCALAPPDATA\anix" -Target D:\anix`.
+## Windows staging
+If `stage.ps1` refuses to run, an existing journal needs `-Reset`. Use
+`-Reset -ForceRollback` to remove NixOS boot entries and restore Windows.
+BitLocker fails closed on unknown or in-progress states; resolve the state and
+retry. Run `-DryRun` to inspect the plan.
 
-## `cannot decrypt local/secrets/secrets.yaml`
-
-The personal age key does not match the recipients in `local/.sops.yaml`. Run
-`sops --config local/.sops.yaml updatekeys -y local/secrets/secrets.yaml`.
-
-## `secrets exist but ~/.config/sops/age/keys.txt is missing`
-
-The key is gone. Rerun `anix install`; it reads
-`ANIX_SOPS_BOOTSTRAP_FILE` first, then `apw`, the keychain, and the default
-file. Otherwise, run `anix apw bootstrap` on anix, or `apw export
-anix-sops-bootstrap --out FILE`, move the 0600 file, and set it. It adds a
-missing builder key; the builder-key error takes the same fix. Back up the age
-key, builder key, and `local/`.
-
-## `projectsDir` must not be …
-
-The value points at `/`, a home directory, a hidden segment, an empty segment, a
-bare `/mnt/<drive>`, `/mnt/wsl*`, or a protected name. Set `projectsDir` to
-`src`, a home path, or `/mnt/<drive>/<path>`, then rebuild.
-
-## `the privileged commands failed`
-
-`anix mac screen-sharing` runs `sudo` on the Mac and prints this when sudo
-rejects the password. `anix install` prints
-`error: sudo rejected mac-login-password`. Retype it at the prompt, or replace
-it with
-`sops --config local/.sops.yaml set --value-stdin local/secrets/secrets.yaml '["mac-login-password"]'`,
-feeding the password on stdin.
-
-## `anix mac` stopped
-
-The command exits 3 when you have to act first.
-
-- Screen Sharing: turn on Sharing in System Settings.
-- Command Line Tools: run `xcode-select --install`.
-- FileVault: connect through Screen Sharing and run `sudo fdesetup disable`.
-- Auto-login: run `sysadminctl -secureTokenStatus <MAC_USER>`. FileVault must be
-  off and the account needs a secure token.
-- First switch: read `/Users/<MAC_USER>/anix-first-switch/first-switch.log` and
-  approve App Management.
-- SSH: `reached the Mac, but SSH authentication was refused` means Remote Login
-  is off or `mac-login-password` is wrong.
-
-## The NFS mount is missing
-
-On anix, run `sudo systemctl start nfs-server`. On the Mac, run
-`sudo "$(command -v anix)" mount-src` from the checkout and read
-`/var/log/anix-nfs.log`.
+## Next
+[Operate](operate.md) lists daily commands. [Secrets](secrets.md) covers
+recovery keys and initrd credentials.

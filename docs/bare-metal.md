@@ -1,60 +1,80 @@
 # Bare metal
 
-Bare metal installs anix without WSL. It builds generic and sealed installers; first target `apc`.
+Bare-metal installs use installer media or Windows coexistence staging. The
+installer wizard, zero-touch, and CLI flows are scaffold; the boot-health path
+and live wrapper below are wired. Remaining items are marked planned.
 
-## Scope
+## Live and zero-touch media
 
-`anix` names the bare-metal host; `awsl` the optional NixOS-WSL host. WSL hosts keep existing modules, commands, and tests.
+- The `iso` package boots BIOS and UEFI and starts the live CLI on tty1 with a
+  rescue shell on tty2. The installer wizard is scaffold. Remote SSH and
+  Tailscale access require `ANIXCFG` (`anix-installer.toml` with SSH public keys
+  and an ephemeral Tailscale auth key); no LAN-wide SSH is enabled by default.
+- The live image mounts `ANIXCFG` read-only at `/run/anix/config` with `nosuid`,
+  `nodev`, and `noexec`, then parses `anix-installer.toml` for SSH keys, the
+  Tailscale auth key, and host tag while refusing private key material. The
+  planned zero-touch pass also reads network settings, keeps secrets in RAM,
+  and waits for a remote operator without changing disks; it is not ported.
+- The live wrapper runs `anix install` with a bounded timeout, default 4 hours.
+  On failure it starts `anix-install-fallback.service` only when
+  `ANIX_INSTALL_FALLBACK=1`. The service refuses to act when
+  `/run/anix/recovery-hold` exists; otherwise it arms Windows Boot Manager when
+  present, wipes legacy `/iso/anix`, `/run/anix` staging files, and root
+  authorized keys, and reboots. It is not automatic, and zero-touch/headless
+  fallback policy is not ported.
+- Netboot artifacts (`netboot-ipxe`, `netboot-kernel`, `netboot-initrd`) are
+  built by the flake; the netboot CLI is scaffold. The planned flow embeds
+  configuration in a separate mode-0600 secret initrd outside the store, not by
+  URL. T2 hosts have no netboot dependency.
 
-The target has a 2 TB NVMe disk with Windows 11, MSI MPG B850I EDGE TI WIFI, Ryzen 7 9800X3D, and Radeon RX 9070 XT. Secure Boot stays off. It connects to `CiaoBella` Wi-Fi through `ath12k` and `wpa_supplicant`.
+## Windows coexistence
 
-## Installer modes
+- Windows mode requires the `recovery` feature and
+  `anix.windows.enable = true`.
+- `installer/windows/stage.ps1` runs as Administrator. It validates BitLocker
+  state, suspends BitLocker for three reboots when needed, shrinks C: for a
+  1 GB ESP and a 4 GB staging partition, writes `systemd-boot` and the payload,
+  and arms a one-shot `BootNext` entry. It journals state under
+  `C:\ProgramData\awin` with restricted ACLs.
+- The staging helper refuses an existing journal until `-Reset`. Use
+  `-Reset -ForceRollback` to remove NixOS boot entries and restore the Windows
+  state. `-DryRun` prints the plan without writing disks.
+- The planned installer shrinks NTFS offline for the default 300 GB LUKS
+  container and creates a btrfs root with subvolumes `@`, `@home`, `@nix`,
+  `@var`, and `@swap`, plus zram swap. Windows Boot Manager and the Windows ESP
+  stay intact.
+- Boot health waits five minutes for Tailscale and SSH. An unhealthy pending
+  host returns to Windows. Create `/var/lib/anix/promote` and reboot to promote
+  NixOS to first `BootOrder` and stop arming `BootNext`.
+- The planned installer does not use `ANIXCFG` for Windows staged boot.
+  `stage.ps1` handles rollback and resumes BitLocker protection.
 
-- The generic image carries no secrets. It boots to a root shell for a manual install.
-- The sealed image is built per host from `local/secrets` (Wi-Fi PSK, Tailscale auth key, SSH authorized keys). The installer generates the LUKS recovery passphrase, writes `/run/anix/recovery.txt` on tmpfs, and stores it in sops as `luks-recovery-passphrase`. If sops fails, it writes the passphrase to `/root/anix-luks-recovery.txt` on encrypted root and reboots after five minutes; if that write fails, it waits for `touch /run/anix/recovery-saved`. It retries Wi-Fi and Tailscale enrollment.
+## Disk and recovery
 
-Both modes keep Windows ESP and existing partitions. The 4 GB staging partition holds installer and host config; the 1 GB ESP holds bootloader, kernel, and initrd. The passphrase never lands on staging; the installer wipes staging secrets and stale staging recovery on exit, including failure.
+- The planned installer default storage is LUKS2 with btrfs and labels
+  `anix-luks` and `ANIXESP`. `systemd-boot` keeps four configurations, boot
+  counting tries three times, and kernel parameters set `panic=10` and
+  `watchdog_thresh=30`.
+- TPM2 PCR7 unlock is planned for LUKS storage. A separate passphrase keyslot is
+  always enrolled. PCR7 with Secure Boot off has a tampering caveat.
+- The planned installer prints the LUKS passphrase once, optionally exports it
+  to a 0600 file, and never stores it in sops. Keep an offline copy.
+- The optional `recovery` feature wires boot health and initrd networking. The
+  planned initrd remote unlock uses Wi-Fi and Tailscale SSH on port 4597 with
+  bounded retries and a passphrase fallback.
+- The planned initrd credentials go to `/boot/efi/anix/recovery.conf` on
+  `ANIXESP` with root-only permissions. TPM2 sealing is used when available. On
+  T2 hosts without usable TPM2, treat this file as plaintext exposure.
+- Initrd credential commands are scaffold; see [Secrets](secrets.md).
 
-## Disk and boot
+## T2 Macs
 
-The conversion frees 305 GB from C: in three partitions:
+T2 installs never wipe macOS and have no whole-disk mode. Create free space in
+Disk Utility; the planned installer creates a dedicated `ANIXESP` in that free
+space. If Startup Manager cannot boot it, an explicit confirmed fallback adds
+`EFI/anix` to the existing Apple ESP after a backup. See [T2 Mac](t2.md).
 
-- a 1 GB ESP for NixOS;
-- a 4 GB staging partition for the installer image;
-- a 300 GB LUKS container with btrfs subvolumes for `/`, `/home`, `/nix`, `/var`, and a swapfile.
+## Next
 
-Windows shrinks C: 5 GB for ESP/staging; installer shrinks NTFS offline 300 GB for LUKS. Before shrink, `install.sh` evaluates target and fetches flake inputs, leaving Windows untouched. `cache.yml` caches CLI only, not the sealed host closure; `nixos-install` may build uncached packages via disk `build-dir` and `anix.cachix.org`; failure needs `-Reset`.
-
-zram supplies extra swap. `systemd-boot` loads kernel and initrd from new ESP. TPM2 PCR7 unlocks LUKS without measuring kernel or initrd; Secure Boot off makes it tamperable. If unsealing fails, initrd brings up Wi-Fi, Tailscale, and SSH recovery passphrase, stored in sops and offline copy. Initrd secrets sit in unencrypted ESP and world-readable Nix store.
-
-## Network, user, and services
-
-The host keeps the `winona` user, home-manager, rex, sops, and anix services. SSH reuses WSL host keys and authorized_keys on port 4597. Tailscale registers `anix` from sops auth key; initrd and installer use ephemeral `anix-initrd` and `anix-installer` nodes. Old WSL node leaves the tailnet.
-
-BootOrder keeps Windows first while testing. A one-shot `BootNext` entry boots installer then NixOS; pending healthy boots re-arm it. Before promotion, failure of the five-minute Tailscale/SSH health check returns to Windows; promoted hosts stay on NixOS. A failed or four-hour live installer returns to Windows; initrd fallback reboots once without a Windows entry; `stage.ps1` suspends BitLocker for three reboots before shrinking C: and resumes on rollback. To promote, run `sudo mkdir -p /var/lib/anix && sudo touch /var/lib/anix/promote` and reboot; the next healthy boot promotes NixOS and stops arming `BootNext`. Windows stage script restricts `C:\ProgramData\awin` ACLs, journals there, validates bundle files, verifies the staged copy, deletes source `esp` and `payload`, removes staged partitions and installer `anix-luks` root on failure, and refuses existing journals until `-Reset`; use `-Reset -ForceRollback` for NixOS boot entries.
-
-## Streaming
-
-Phase A uses stock Sunshine from nixpkgs with Hyprland on headless output. greetd logs in as `winona` at boot. Sunshine captures `HEADLESS-0` and exposes 2420x1668 and 3840x2160 at 60 Hz in SDR. VoidLink Extreme connects over Moonlight.
-
-Phase B adds HDR after SDR path passes remote verification. It compares stock Sunshine, KMS capture, and Foundation-Sunshine fork, then picks what works on RDNA4.
-
-## Tools
-`installer/stage.sh --out DIR` builds sealed bundle for host. Run `installer/windows/stage.ps1 -BundleRoot DIR` as Administrator or SYSTEM to stage Windows and arm installation.
-
-## Conversion sequence
-
-1. Build the bare-metal host config and installer support.
-2. Archive `~/src`, `/tmp/opencode`, opencode sessions, and c-41 worktrees without caches; confirm size and send it to `apad` via Tailscale Taildrop.
-3. Stage sealed image and run `installer/windows/stage.ps1` as Administrator. It stops WSL, disables hibernation, shrinks C: 5 GB, creates ESP and staging, writes image, arms `BootNext`, and reboots.
-4. Monitor the installer over SSH and Tailscale. It shrinks NTFS offline 300 GB, creates LUKS root, writes NixOS, enrolls TPM2, confirms passphrase copy, and reboots.
-5. Verify boot, LUKS unlock, Wi-Fi, SSH, Tailscale, Sunshine, VoidLink, and the five-minute fallback.
-6. Create `/var/lib/anix/promote` and reboot to promote NixOS, remove WSL Tailscale node, and keep Windows until later.
-
-Run the stage script only after explicit confirmation; it restarts Windows.
-
-## Repo gates
-
-See [Install](install.md) for WSL installs and [How it works](how-it-works.md) for host configuration.
-
-Work lands on a feature branch with signed commits. `./scripts/check.sh` runs before push and covers host evals, tests, docs budgets, Vale, and e2e parsing.
+[Install](install.md) covers media and remote installs. [Troubleshooting](troubleshooting.md)
+covers recovery failures.

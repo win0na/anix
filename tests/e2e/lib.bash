@@ -38,10 +38,9 @@ e2e_setup() {
   chmod 600 "$fx/home/.ssh/authorized_keys"
   age-keygen -o "$fx/recovery.txt" 2>/dev/null
 
-  local pub recovery builder
+  local pub recovery
   pub=$(age-keygen -y "$fx/home/.config/sops/age/keys.txt")
   recovery=$(age-keygen -y "$fx/recovery.txt")
-  builder=$(cat "$fx/home/.ssh/mac-builder.pub")
 
   mkdir -p local/secrets
   cat >local/.sops.yaml <<SOPS
@@ -62,7 +61,6 @@ SOPS
     printf 'mac-builder-key: |\n'
     sed 's/^/  /' "$fx/home/.ssh/mac-builder"
     printf 'cachix-token: ""\n'
-    printf 'mac-login-password: "macpass"\n'
     printf 'tailscale-authkey: "tskey-test"\n'
     printf 'hcli-api-key: ""\n'
     printf 'apify-api-key: ""\n'
@@ -70,11 +68,8 @@ SOPS
   sops --encrypt --age "$pub,$recovery" "$plain" >local/secrets/secrets.yaml
   rm -f "$plain"
   chmod 600 local/secrets/secrets.yaml
-  printf '%s\n' "$builder" > local/mac-builder.pub
   cat > local/anix.toml <<TOML
 anix = "$E2E_USER"
-amac = "$E2E_USER"
-macHost = "amac"
 projectsDir = "code/src"
 TOML
 
@@ -100,7 +95,7 @@ TOML
   export ANIX_E2E_MAC_SYSTEM=$fx/mac-system
   export ANIX_E2E_SECRETS_DIR=$ANIX_E2E_MAC_SYSTEM/run/secrets
   mkdir -p "$ANIX_E2E_SECRETS_DIR"
-  for secret in mac-login-password mac-builder-key tailscale-authkey; do
+  for secret in mac-builder-key tailscale-authkey; do
     printf "x\n" >"$ANIX_E2E_SECRETS_DIR/$secret"
   done
   export WSL_DISTRO_NAME=Ubuntu

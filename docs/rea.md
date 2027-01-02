@@ -1,70 +1,50 @@
 # REA
 
-Installs REA and the native reverse-engineering tools, connects REA to
-OpenCode, and prepares the IDA Free MCP plugin on anix and amac.
+Installs REA and reverse-engineering tools through the `dev` profile and connects
+REA to OpenCode.
 
 ## Requirements
 
-- The managed packages run on anix, Apple silicon Macs, and Intel Macs.
-- Intel Macs have no Ghidra or JADX package in nixpkgs 26.05.
-- IDA Free needs a valid licence; setup accepts it automatically. HCLI needs a stored login, a sops `hcli-api-key`, or `HCLI_API_KEY`.
-- Analyze only software you own or are authorized to examine. Do not bypass
-  DRM or licence checks.
+- x86_64 NixOS with the `dev` profile.
+- IDA Free needs a valid licence. HCLI can use `HCLI_API_KEY` or the sops
+  secret at `/run/secrets/hcli-api-key`.
+- Analyze only software you own or are authorized to examine.
 
 ## Install
 
 ```sh
-anix rebuild
+anix profile add dev --yes
+anix switch
 ```
 
-The switch installs `rea` 7.1.0, the reverse-engineering toolchain, the `rea`
-MCP entry in `~/.config/opencode/opencode.json`, and the real workflow skill
-files under `~/.config/opencode/skills/reverse-engineer-anything`. Restart
-OpenCode after the switch.
+The switch installs `rea` 7.1.0 and the managed toolchain in the user profile:
+kuna, ghidra, jdk25, rizin, binutils, patchelf, frida-tools, jadx,
+jadx-headless-mcp, apktool, mitmproxy, wireshark-cli, binwalk, unblob, pwntools,
+hcli, and gdb on Linux. Packages missing for the host are skipped. It also adds
+the `rea` MCP server to `~/.config/opencode/opencode.json` and copies the
+`reverse-engineer-anything` skill to
+`~/.config/opencode/skills/reverse-engineer-anything`. Restart OpenCode after
+the switch.
 
-## Prepare IDA Free
+## MCP and tools
 
-The setup accepts the IDA Free licence and uses `hcli` to download the official
-IDA Free installer for this host under `~/.local/share/anix/rea/ida-free`.
-To authenticate HCLI, create an API key at `https://my.hex-rays.com` and store
-it in sops. The command applies the host switch so `hcli` commands receive the
-key as `HCLI_API_KEY`.
+The managed `rea` MCP entry sets tool paths for kuna, jadx-headless-mcp,
+objdump, rizin, apktool, mitmdump, tshark, capinfos, binwalk, and gdb. It sets
+`GHIDRA_INSTALL_DIR`, `JAVA_HOME`, and `REA_IDA_MCP_CONFIG` when those packages
+exist. `hcli` reads `/run/secrets/hcli-api-key` when `HCLI_API_KEY` is unset.
+See [Reference](reference.md) for paths and [Secrets](secrets.md) for secret
+storage.
 
-```sh
-anix rea key
-```
+## IDA Free
 
-```sh
-anix rea setup
-```
-
-The setup reads the stored key directly. An explicit `HCLI_API_KEY` overrides
-it; `hcli login` works without a stored key. It downloads the pinned `ida-free-mcp` plugin, installs
-it under `~/.idapro/plugins`, and writes `~/.local/share/anix/rea/ida-mcp.json`.
-
-To use an installer already on the host, pass `--ida-installer PATH`. It can
-be `.run`, `.deb`, `.tar.*`, `.zip`, `.dmg`, or `.pkg`. Archive installers
-unpack; `.run` installers run the official unattended install. Use `--dry-run`
-to see the plan. The command never reads, stores, or activates licence keys.
-
-Open a binary in IDA Free, start the plugin with Ctrl+Alt+M, and select the
-`ida` provider in OpenCode.
-
-## Check the setup
-
-```sh
-anix rea status
-```
-
-The report covers REA, HCLI, the OpenCode entry, the skill, each tool group,
-and the IDA plugin and registration. Pass `--json` for one document. Exit 0
-passes, 3 needs an action, and 1 fails.
+The new CLI has no REA setup subcommand. Install IDA Free and any IDA MCP
+plugin yourself, and point `REA_IDA_MCP_CONFIG` at the registration JSON if you
+use it. Open a binary in IDA Free and select the `ida` provider in OpenCode.
 
 ## Limits
 
 - Frida instrumentation needs the optional npm `frida` binding, which the pinned
   Nix package does not build. The `frida` command-line tools are installed.
 - Binary Ninja is not a REA provider and is not installed.
-- `anix rea setup` fetches the pinned IDA plugin and downloads IDA Free through HCLI, or uses a local installer.
-
-[Reference](reference.md) lists the managed paths and exit codes.
+- The managed packages run on x86_64 NixOS. Hosts missing a platform package
+  skip that tool.

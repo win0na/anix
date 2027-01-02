@@ -81,7 +81,6 @@ in
   };
   home.sessionPath = [ "$HOME/.local/bin" ];
   home.sessionVariables = {
-    SOPS_AGE_KEY_FILE = "${config.home.homeDirectory}/.config/sops/age/keys.txt";
     ANIX_PROJECTS_DIR = projectsDir;
   } // lib.optionalAttrs (projectsPath != null) {
     ANIX_SRC_ROOT = projectsPath;
@@ -94,8 +93,6 @@ in
       "${anixHost}" = {
         hostname = anixHost;
         user = anixUser;
-        port = 4597;
-        identityFile = "~/.ssh/mac-builder";
       };
     };
   };

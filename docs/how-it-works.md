@@ -1,187 +1,171 @@
 # How it works
 
-This page holds the behavior behind the task pages. [Reference](reference.md)
-has flags, paths, exit codes; [Rex](rex.md) covers its hooks.
+This page explains the flake, host configuration, profiles, installer, and
+recovery mechanisms behind the task pages. [Reference](reference.md) carries
+flags, paths, and exit codes. The Rust CLI and installer are being rewritten,
+so some mechanisms below describe the planned contract.
 
-## Install and first switch
+## Host configuration and flake
 
-### Shell installer
+Each machine keeps its configuration in `/etc/anix`, a root-owned git
+repository. `/etc/nixos` links to `/etc/anix`, and `/var/lib/anix` holds
+runtime state and secret keys. The repository contains `flake.nix`,
+`flake.lock`, `hosts/<host>.nix`, sops configuration, and encrypted secrets.
 
-`install.sh` runs on Linux, WSL, and macOS. It refuses root, because sudo would
-put the checkout, keys, and secrets under `/root`. It stops on plain Linux
-without `/etc/NIXOS` and on WSL1 before Nix runs, and on WSL2 without systemd.
-It also installs missing macOS Command Line Tools.
+A host flake has one input, `anix`, and calls `anix.lib.mkHostFlake` with a host
+name and modules. The builder validates the platform modules, then exports
+`nixosConfigurations.<host>` and a lightweight
+`anixConfigurations.<host>.json` snapshot. The CLI reads that JSON snapshot
+with `nix eval` instead of parsing Nix text. It calls `nixos-rebuild` against
+`/etc/anix#<host>` for switch, boot, test, and rollback.
 
-It finds Nix on `PATH` or in the three profile locations, and installs it with
-the anix cachix substituter when missing. It strips any `#...` from `ANIX_FLAKE`
-and runs `nix run "$flake#anix" -- install`.
+Profile and feature changes use the managed host file. The CLI renders
+`hosts/<host>.nix` from typed options, validates the Nix syntax, prints a diff,
+and commits the file with the repository's git identity. `--dry-run` prints the
+diff without writing, and a failed commit aborts the operation. The hostname
+resolution prefers `ANIX_HOST` and otherwise uses the system hostname. The
+configuration root prefers `ANIX_CONFIG_DIR` and otherwise uses `/etc/anix`.
 
-### CLI install
+## Profiles and features
 
-`anix install` repeats the root and platform checks. On Ubuntu WSL it checks
-interop before Nix and exits 3 when interop is not elevated. A bare NixOS
-refuses, because only NixOS-WSL is supported.
+Profiles are bundles in `nix/options.nix`. `base` is required everywhere.
+`desktop` and `remote-desktop` share one Hyprland aspect. `dev` enables
+home-manager, Rex, OpenCode, REA, and the development packages. `t2` adds T2
+hardware support.
 
-The checkout is `~/.config/anix`. `ANIX_ROOT` wins when it looks like a
-checkout. The command writes `local/host.toml` with the host flags, then
-`local/anix.toml` atomically with mode 0600, where Linux reads `cfg.anix` and
-macOS reads `cfg.amac`. On WSL it checks `.wslconfig` before the switch and
-stops at exit 3 when `wsl --shutdown` is needed.
+Features are separate booleans. `gaming` requires `desktop`, and Windows
+coexistence requires `recovery`. Nix assertions fail evaluation with an
+actionable message for invalid combinations. The CLI applies the same rules
+before it writes a host file.
 
-The guided path detects the user and time zone, defaults the project root and
-Mac identity, and shows one plan. `--yes` accepts it.
+The `base` module wires current boot and host defaults. It sets systemd-boot
+for UEFI with a configuration limit of four, boot counting with three tries, and
+kernel parameters `panic=10` and `watchdog_thresh=30`.
+Nix settings add the anix cachix substituter, trusted users, automatic store
+optimisation, disk-backed build and temp directories, and hourly garbage
+collection older than three days. The module enables NetworkManager, key-only
+SSH without root login, zram, microcode updates, graphics drivers, and an
+always-on Tailscale node. The firewall opens TCP 22 only on `tailscale0`; SSH is
+not exposed to the LAN by default.
 
-The switch runs `nixos-rebuild switch` with temp and build directories on the
-Linux filesystem. A switch that exits 4 is accepted when every failed unit is
-one WSL tolerates, such as `getty@tty1` or `nfs-server`. On a Mac the switch
-uses `amac` or `amac-intel`. The first Mac switch moves six `/etc` files aside
-as `.before-nix-darwin`, then runs nix-darwin 26.05's `darwin-rebuild switch`.
+The storage defaults are installer work. The design uses LUKS2 with btrfs and
+the labels `anix-luks` and `ANIXESP`, with subvolumes `@`, `@home`, `@nix`,
+`@var`, and `@swap`. A separate passphrase keyslot is always enrolled when TPM2
+unlock is used, because PCR7 without Secure Boot has a tampering caveat. The
+installation wizard offers ext4, unencrypted storage, and GRUB or BIOS where
+supported.
 
-Install offers `anix mac` unless `--no-mac` or a dry run. With `--yes` and no
-stored password it warns and skips the Mac.
+## Secrets and recovery
 
-### Windows installer
+The sops-nix module sets the host age key path to
+`/var/lib/anix/secrets/age.key`. Encrypted secrets and recipient rules live in
+`/etc/anix/secrets/secrets.yaml` and `/etc/anix/.sops.yaml`. The CLI creates and
+rotates the store and manages recipients without exposing secrets in argv, logs,
+or JSON. It edits `.sops.yaml` structurally, refuses unsupported forms, restores
+it if `sops` fails, and sets `SOPS_AGE_KEY_FILE` to the host key for `sops`. The
+planned optional-secret mechanism records missing secrets in metadata without
+Nix decryption.
 
-`install.ps1` runs one action: `Install`, `Import`, `Firewall`, `KeepAlive`,
-`Tssh`, `Interop`, or `Tailscale`. It elevates through gsudo and refuses a UAC
-account that differs from the caller. The one-liner cannot pin a non-GitHub
-`-Flake`.
+The recovery key is a separate secret stored at
+`/var/lib/anix/secrets/recovery.key`. `anix secrets recovery` generates it,
+prints it once, and can export a 0600 copy. Keep an offline copy. Registering it
+as a sops recipient is planned. The LUKS passphrase is independent of sops and
+is printed or exported once during installation.
 
-It enables WSL, writes `[interop]` with `appendWindowsPath=false`, downloads the
-pinned NixOS-WSL image, and imports it under `%LOCALAPPDATA%\anix`. It
-provisions the login only when `-Action Install` finds it missing; `-Action
-Import` never provisions. With `tailscale` on, the installed CLI drives
-`-Action Tailscale`, which installs Tailscale if needed and names the Windows
-node `apc`.
+The optional `recovery` feature owns boot health and initrd recovery. The
+initrd design starts Wi-Fi and Tailscale SSH on port 4597 by default with
+bounded retries. It uses an ephemeral initrd SSH host key, a separate
+short-lived Tailscale auth key, and the Wi-Fi PSK from feature secrets. The
+credentials go to `/boot/efi/anix/recovery.conf` on `ANIXESP` with root-only
+permissions. TPM2 sealing is used when available; T2 hosts without usable TPM2
+treat that file as plaintext exposure. The current module wires initrd
+networking and the Windows boot-health service. Remote unlock and credential
+provisioning are still landing.
 
-An existing distro is reused only at the anix destination. The install ends by
-running `anix install` as the distro user.
+## Installation and media
 
-### Mac preparation
+`installer/bootstrap.sh` is the minimal Linux entry point. It installs Nix when
+missing and runs the flake CLI. `installer/windows/bootstrap.ps1` imports a
+pinned NixOS-WSL image under `%LOCALAPPDATA%\anix` and runs anix inside WSL. It
+does not convert Ubuntu WSL.
 
-`anix mac` connects over SSH with the builder key or your SSH config. It needs
-`nfs-server` on anix. It copies keys and secrets, appends the builder public key
-to the Mac's `authorized_keys`, and checks key-only SSH three times.
+The flake exports installer media packages: the generic hybrid BIOS and UEFI
+`iso`, the `t2-iso` and `t2-iso-no-firmware` images, and the `netboot-ipxe`,
+`netboot-kernel`, and `netboot-initrd` artifacts. The live image starts the CLI
+on tty1 and a rescue shell on tty2; the installer wizard is scaffold. Remote
+SSH and Tailscale access require `ANIXCFG` with SSH public keys and an ephemeral
+Tailscale auth key; no LAN-wide SSH is on by default.
 
-It enables Screen Sharing, requires port 5900, applies `pmset` settings, and
-verifies auto-login and FileVault. A macOS update resets the `pmset` settings,
-and the next switch restores them.
+Live media mount FAT32 `ANIXCFG` read-only and read `anix-installer.toml` for
+SSH keys, the Tailscale auth key, and host tag, refusing private key material.
+The planned zero-touch pass adds network settings, keeps secrets in RAM, and
+waits for a remote operator without disk changes; it is not ported.
 
-The Mac password goes to sops. The first switch runs in Terminal from
-`~/anix-first-switch/first-switch.command`, writes `post.ok` or `post.fail`,
-and records the Mac host key while the CLI waits.
+The netboot design builds a secret-free kernel and initrd from the Nix store and
+writes a separate mode-0600 secret initrd outside the store with embedded
+config, not a URL. Remote install, convert, and reinstall design kexec into the
+installer with the controller key and network config in RAM; destructive steps
+require typed confirmation. Those CLI commands are scaffold.
 
-## Secrets and keys
+Windows coexistence uses `installer/windows/stage.ps1`. The helper validates
+BitLocker, suspends protection for three reboots when needed, shrinks C: for a
+1 GB ESP and 4 GB staging partition, and arms a one-shot `BootNext` entry. It
+journals state under `C:\ProgramData\awin` with restricted ACLs. The planned
+installer shrinks NTFS offline for the default 300 GB LUKS container. Boot
+health waits five minutes for Tailscale and SSH. An unhealthy pending host
+returns to Windows; creating `/var/lib/anix/promote` and rebooting promotes
+NixOS to first `BootOrder` and stops arming `BootNext`. Installer and netboot
+CLI commands are scaffold.
 
-The personal age key is `~/.config/sops/age/keys.txt`, and the host-to-host
-builder key is `~/.ssh/mac-builder`. `ssh-to-age` turns the host's public key
-into a sops recipient. Interactive `anix install` ensures the personal key, the
-builder key, `secrets.yaml`, and the host recipient. It creates a recovery key
-when the encrypted file lists no other recipient; `--yes` skips that step.
+## Desktop and remote desktop
 
-`anix apw bootstrap` optionally stores the age key and encrypted bundle in
-Apple Passwords as `anix-sops-bootstrap`. `anix install` generates any missing
-personal key, builder key, secrets, and recovery key on every host. A Mac
-restores a bootstrap item or 0600 file only when present; an unsigned build
-cannot read the item from the keychain.
+The `desktop` aspect enables Hyprland with UWSM, the Hyprland and GTK desktop
+portals, PipeWire, and greetd. A desktop-only host prompts at greetd unless
+`anix.desktop.autologin` is true. A remote-desktop host autologins unless that
+option is false.
 
-A switch adds a missing host recipient before sops activation and refuses when
-it cannot update it, including a Mac without the personal key and without that
-recipient.
+The `remote-desktop` profile enables Punktfunk host, web, and scripting with
+GameStream off and `gamescopeHdr = true`. Punktfunk sets `openFirewall = false`.
+The firewall allows TCP 47990 (host management API), 47992 (web console,
+HTTPS), and 47993 (plugin origin), plus UDP 9777, 9778, and 5353 only on
+`tailscale0`, so remote desktop traffic stays on the tailnet. The `gaming`
+feature currently enables Steam, GameMode, and Heronite. The wider gaming stack
+is planned.
 
-Required: `mac-builder-key`, `cachix-token`, and `mac-login-password`; optional
-values may be empty. The host reads the first two, amac the third, `hcli`
-reads `hcli-api-key`, and OpenCode reads `apify-api-key` as `APIFY_TOKEN`.
-On Linux, `tailscale` or `rex` also require `tailscale-authkey`. A fresh
-`--yes` install with Tailscale on and no key continues with no secrets file and
-leaves both nodes in `needs_login`. One
-reusable key serves the host node, the Rex node, and Windows. On macOS the key
-is optional because the apps log in through their GUIs. `local/host.toml`
-picks the Mac backend: `daemon` runs the nix-darwin service; `app` uses
-standalone Tailscale.app. Switching to the daemon verifies auto-login, renames
-the app node, removes the app, and reboots.
-The builder key is at `/etc/nix/mac-builder` with mode 0400, and a missing file
-warns and asks for another `anix rebuild`.
+## T2 Macs
 
-Both hosts set `SOPS_AGE_KEY_FILE`. The flow asks before generating a personal
-key. It refuses existing secrets without that key and advises restoring it from
-a password manager. A generated recovery key writes its private half to
-`~/anix-recovery-<date>.txt`.
+The `t2` profile imports `nixos-hardware` Apple T2 support, selects the latest
+kernel channel, enables the Touch Bar, and adds the T2 initrd keyboard and
+trackpad modules. It enables the iGPU by default. Firmware support is enabled
+with the unfree Apple firmware package; `t2-iso` enables it and
+`t2-iso-no-firmware` disables it.
 
-## Projects and builds
+T2 installs never wipe macOS. The one-time preparation happens in macOS
+Recovery: set Startup Security and create free space in Disk Utility. The
+planned installer creates a dedicated `ANIXESP` in that free space and leaves
+the Apple ESP intact. If Startup Manager cannot boot the dedicated ESP, an explicit
+confirmed fallback uses the Apple ESP after a backup. T2 hosts have no netboot
+dependency. On AC power the lid stays awake; on battery the host suspends on lid
+close unless `anix.t2.stayAwakeOnBattery` is true.
 
-A relative `projectsDir` becomes `/home/<ANIX_USER>/<dir>`. An absolute path
-must sit under the anix or amac home, or under `/mnt/<drive>/<path>`. The root,
-hidden segments, and protected names such as `Documents` are rejected.
+## NixOS-WSL
 
-The host exports the project root over NFSv4 only, to `amac`, with `all_squash`
-to uid and gid 1000. A launchd daemon runs `anix mount-src` every 300 seconds.
+The `wsl` module enables NixOS-WSL, sets the default user, and disables
+NetworkManager. In the default in-WSL Tailscale mode, it disables WSL-generated
+resolv.conf and configures systemd-resolved with DNS `10.255.255.254` and
+fallbacks `1.1.1.1` and `8.8.8.8`. The firewall accepts the WSL localhost relay
+source on `127.0.0.1`. The `windows-host` Tailscale mode disables in-WSL
+Tailscale and leaves the tailnet to Windows. The planned `.wslconfig` editor
+preserves comments and stops for a `wsl --shutdown` checkpoint. The
+`anix windows` helpers are still scaffold and call PowerShell through WSL
+interop.
 
-`amac` is the only distributed builder, over `ssh-ng` for both Darwin systems.
-`anix ios` runs only on the Mac and drives `xcodebuild` and `xcrun simctl` for
-simulator builds, tests, launches, and screenshots. It requires a scheme and
-uses the nearest Xcode project. `run` boots the simulator, installs the app,
-and launches its bundle identifier.
+## Current CLI dispatch
 
-## Editor wiring
-
-Rootshell control mode sends raw bytes, so TUI keys never fire.
-Shortcuts call `anix herdr action`: `ide` builds the layout, `bar` and `ttt`
-open panes, and `sidebar` shows the Explorer.
-
-Activation links four plugins; a failure prints `herdr plugin link` without
-failing the switch.
-
-anix's sshd listens on 4597 and accepts keys only; the Mac uses port 22.
-
-OpenCode reads writable copies installed by activation. Headroom is a user
-service on `127.0.0.1:8787` for OpenCode's MCP server, provider, and plugin.
-Local plugins include `herdr-opencode`, `oc-title-strip`, `dcp-fix`,
-`rex-resume`, and `rex-status`.
-
-Rex records a program's restart command through OSC 7577. The plugin strips the
-token from shell children. `rex-status` adds done and error through OSC 7501,
-while OpenCode reports working and blocked. A restart relaunches only a trusted,
-chosen record.
-
-Rex detects `ttt` and `ttt <dir>` and keeps `TMPDIR`. `rex-ttt` labels ttt
-blocks and corrects their pane share.
-
-`BROWSER` points at the vendored `xdg-open`, which intercepts only HTTP(S) under
-Rootshell, Herdr, or Mosh. `rootshell-open` picks the clipboard path or an
-iTerm2 `OpenURL`, and `ROOTSHELL_OPEN_MODE` forces one.
-
-## Services, apw, doctor
-
-On Linux the `code-tunnel` service starts only when `~/.vscode/cli/token.json`
-exists, and runs a tunnel named `anix`. On the Mac a launchd agent starts at
-login and runs `amac`. Install asks for the GitHub login; `--yes` prints the
-command.
-
-`anix apw install` puts the pinned `apw` at `~/.local/bin/apw`, built on Linux
-or downloaded on macOS; macOS is CLI-only. `anix apw login` and `anix apw sync`
-proxy to apw and never push the age key.
-
-`anix apw backup` compares the stored `anix-sops-age-key` secret with the local
-key. `anix doctor` checks platform, interop, host, checkout, config, secrets,
-and keys. It exits 1 on failure, 3 when a human must act, and 0 otherwise.
-
-`anix interop --fix` caches one gsudo elevation and restarts WSL. Over SSH it
-prints `gsudo cache on`. When PowerShell is unreachable it prints the
-`.wslconfig` block and exits 1.
-
-## Plugin and skill pins
-
-The OpenCode plugin list is in `home/default/opencode/opencode.json`.
-
-- `oh-my-opencode-slim`, the quota plugin, and the headroom plugin follow
-  `@latest`. OpenCode checks daily and keeps the running release when a new one
-  fails.
-- Anthropic sign-in uses OpenCode's native provider, which offers `claude-max`
-  and `key` methods, so no auth plugin is installed.
-- Skills follow `main`. `flake.lock` pins them, and `anix rebuild --update`
-  refreshes them with `nix flake update` before the switch.
-
-## See also
-
-[Install](install.md) · [Operate](operate.md) · [Herdr](herdr.md) · [Troubleshooting](troubleshooting.md) · [Reference](reference.md)
+The Rust CLI implements `status`, `doctor`, `profile`, `feature`, `secrets`,
+`desktop`, `hardware detect`, `switch`, `boot`, `test`, `rollback`, `update`, and
+`completions`. Mutations write the managed host file and commit it. Lifecycle
+commands call `nixos-rebuild`, and `update` runs `nix flake update` before
+switching unless `--no-switch` is set. The remaining commands (`install`,
+`convert`, `reinstall`, `secrets initrd`, `netboot`, `installer`, and `windows`)
+return exit 2 with a scaffold message until their implementation lands.
